@@ -10102,9 +10102,12 @@ export class PatchSyncEngine {
         const fontJson = this._fontJson as {
             glyphs?: Array<{ name?: string }>;
         } | null;
-        const oldOrder = Array.isArray(fontJson?.glyphs)
-            ? fontJson.glyphs.map((glyph) => glyph.name || '')
-            : [];
+        const yOrder = this._readYGlyphOrderNames();
+        const oldOrder = yOrder.length
+            ? yOrder
+            : Array.isArray(fontJson?.glyphs)
+              ? fontJson.glyphs.map((glyph) => glyph.name || '')
+              : [];
         const renameMap = new Map(
             prepared.map(({ oldName, newName }) => [oldName, newName])
         );
@@ -19556,8 +19559,8 @@ export class PatchSyncEngine {
         glyphName: string,
         mode: 'add' | 'remove'
     ): TransactionBufferedOperation | null {
-        const nextOrder = this._glyphNamesFromFontJson();
-        const nameInModel = nextOrder.includes(glyphName);
+        const modelOrder = this._glyphNamesFromFontJson();
+        const nameInModel = modelOrder.includes(glyphName);
         if (mode === 'add' && !nameInModel) {
             return null;
         }
@@ -19565,6 +19568,27 @@ export class PatchSyncEngine {
             return null;
         }
         const oldOrder = this._readYGlyphOrderNames();
+        let nextOrder: string[];
+        if (this._sparseSession && oldOrder.length > 0) {
+            if (mode === 'remove') {
+                nextOrder = oldOrder.filter((name) => name !== glyphName);
+            } else if (oldOrder.includes(glyphName)) {
+                return null;
+            } else {
+                nextOrder = [...oldOrder];
+                const modelIndex = modelOrder.indexOf(glyphName);
+                const prevName =
+                    modelIndex > 0 ? modelOrder[modelIndex - 1] : null;
+                const prevIndex = prevName ? nextOrder.indexOf(prevName) : -1;
+                if (prevIndex >= 0) {
+                    nextOrder.splice(prevIndex + 1, 0, glyphName);
+                } else {
+                    nextOrder.push(glyphName);
+                }
+            }
+        } else {
+            nextOrder = modelOrder;
+        }
         if (
             oldOrder.length === nextOrder.length &&
             oldOrder.every((name, index) => name === nextOrder[index])

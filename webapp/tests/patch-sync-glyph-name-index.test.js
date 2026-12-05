@@ -99,3 +99,29 @@ test('incremental name index sync prefers the glyph shard’s new name over a st
     expect(engine._glyphNameById.get(glyphId)).toBe('fuzz.old');
     expect(engine._glyphIdByName.get('fuzz.old')).toBe(glyphId);
 });
+
+test('renameGlyphs in sparse mode preserves evicted glyphs in font-core glyphOrder (PM-232)', () => {
+    const { engine, json, idOf } = engineWith(['A', 'idotless', 'n', 'm', 'p']);
+    const keepIds = [idOf('A'), idOf('idotless')];
+    engine.beginSparseWorkingSet(keepIds);
+    engine.unloadCleanGlyphDocuments(keepIds, { ignorePeers: true });
+    // Simulate sparse _fontJson.glyphs containing only resident glyphs while
+    // font-core glyphOrder still lists all 5 glyphs.
+    json.glyphs = json.glyphs.filter((g) => keepIds.includes(g.id));
+
+    engine.beginTransaction('Rename idotless', null, {
+        compileChangeSource: 'model-edit',
+        compileEditType: null
+    });
+    engine.renameGlyphs(
+        [{ oldName: 'idotless', newName: 'idotless.tmp' }],
+        'Rename idotless'
+    );
+    engine.endTransaction();
+
+    const orderAfterRename = engine.fontMap
+        .get('glyphOrder')
+        .toArray()
+        .map(String);
+    expect(orderAfterRename).toEqual(['A', 'idotless.tmp', 'n', 'm', 'p']);
+});
