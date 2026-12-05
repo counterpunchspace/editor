@@ -9242,6 +9242,150 @@ test.describe('cloud collaboration fuzz', () => {
                         o2Page.off('request', onO2EvictedRequest);
                     }
                     // Exercise on-demand sparse hydration & sparse-rename
+                    // FG-5 (part 1): while `idieresis` is evicted, hydrate base
+                    // `idotless` (`purpose: 'compile'`, forward-only) and verify
+                    // `listSparseWriteBlockers` cleanly refuses both a local
+                    // width edit and `renameGlyphs` on `idotless` with zero
+                    // mutation and zero broken documents.
+                    record(
+                        'sparse eviction (FG-5): O2 verifies listSparseWriteBlockers refuses idotless edit & rename while idieresis is evicted'
+                    );
+                    const sparseBlockerRefusal = await o2Page.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const fm = w.fontManager;
+                            const bridge = w.patchSyncEngine;
+                            const font = w.currentFontModel;
+                            const baseName = 'idotless';
+                            const depName = 'idieresis';
+                            const renamedName = 'idotless.fuzz_sparse_tmp';
+                            const baseDocId =
+                                bridge?.glyphDocumentIdForName?.(baseName) ??
+                                null;
+                            const depDocId =
+                                bridge?.glyphDocumentIdForName?.(depName) ??
+                                null;
+                            if (
+                                !fm ||
+                                !bridge ||
+                                !font ||
+                                !baseDocId ||
+                                !depDocId
+                            ) {
+                                return { skipped: true as const };
+                            }
+                            await fm.ensureSparseHydration?.({
+                                glyphNames: [baseName],
+                                purpose: 'compile'
+                            });
+                            const depResidentBefore =
+                                bridge.hasResidentGlyphDocument?.(depDocId) ===
+                                true;
+                            const blockersBefore: string[] =
+                                bridge.listSparseWriteBlockers?.([baseName]) ??
+                                [];
+                            const widthBefore = Number(
+                                font
+                                    .findGlyph?.(baseName)
+                                    ?.findDrawingById?.('M1')?.width ?? 0
+                            );
+                            let editError = '';
+                            try {
+                                bridge.beginTransaction(
+                                    'Fuzz blocked sparse base edit',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const drawing = font
+                                        .findGlyph?.(baseName)
+                                        ?.findDrawingById?.('M1');
+                                    if (drawing) {
+                                        drawing.width = widthBefore + 4;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            } catch (err) {
+                                editError =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                            }
+                            const widthAfterBlockedEdit = Number(
+                                font
+                                    .findGlyph?.(baseName)
+                                    ?.findDrawingById?.('M1')?.width ?? 0
+                            );
+                            let renameError = '';
+                            try {
+                                font.renameGlyphs?.(
+                                    new Map([[baseName, renamedName]])
+                                );
+                            } catch (err) {
+                                renameError =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                            }
+                            const stillHasBaseAfterBlockedRename = Boolean(
+                                font.findGlyph?.(baseName)
+                            );
+                            const brokenAfterRefusals: string[] = (
+                                w.__collabBrokenDocuments?.() ?? []
+                            ).map((d: any) => String(d.documentId));
+                            return {
+                                skipped: false as const,
+                                depResidentBefore,
+                                blockersBefore,
+                                widthBefore,
+                                editError,
+                                widthUnchanged:
+                                    widthAfterBlockedEdit === widthBefore,
+                                renameError,
+                                stillHasBaseAfterBlockedRename,
+                                brokenAfterRefusals
+                            };
+                        }
+                    );
+                    expect(
+                        sparseBlockerRefusal.skipped,
+                        'sparse eviction (FG-5): ran sparse write-blocker refusal check on O2'
+                    ).toBe(false);
+                    if (!sparseBlockerRefusal.skipped) {
+                        expect(
+                            sparseBlockerRefusal.depResidentBefore,
+                            'sparse eviction (FG-5): idieresis evicted before write-blocker check'
+                        ).toBe(false);
+                        expect(
+                            sparseBlockerRefusal.blockersBefore,
+                            'sparse eviction (FG-5): listSparseWriteBlockers names evicted idieresis'
+                        ).toContain('idieresis');
+                        expect(
+                            sparseBlockerRefusal.editError,
+                            'sparse eviction (FG-5): local base-glyph edit refused while dependent is evicted'
+                        ).toMatch(/still on the server/i);
+                        expect(
+                            sparseBlockerRefusal.widthUnchanged,
+                            'sparse eviction (FG-5): refused base-glyph edit did not mutate width'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerRefusal.renameError,
+                            'sparse eviction (FG-5): local base-glyph rename refused while dependent is evicted'
+                        ).toMatch(/still on the server/i);
+                        expect(
+                            sparseBlockerRefusal.stillHasBaseAfterBlockedRename,
+                            'sparse eviction (FG-5): refused rename kept idotless intact'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerRefusal.brokenAfterRefusals,
+                            'sparse eviction (FG-5): zero broken documents after sparse write-blocker refusals'
+                        ).toEqual([]);
+                    }
                     // dependent hydration while O2 stays in sparse mode:
                     // `idieresis` depends on `dieresiscomb` and is evicted, so
                     // `listSparseWriteBlockers(['dieresiscomb'])` reports it
@@ -9402,6 +9546,156 @@ test.describe('cloud collaboration fuzz', () => {
                         onDemand.markResident && onDemand.compResident,
                         'sparse eviction: dieresiscomb and idieresis hydrated on demand'
                     ).toBe(true);
+                    // FG-5 (part 2): now that `idieresis` is hydrated, verify
+                    // `idotless` is unblocked, rename it (updating `idieresis`
+                    // component ref), edit width, and undo/restore cleanly.
+                    if (!sparseBlockerRefusal.skipped) {
+                        const widthBefore = sparseBlockerRefusal.widthBefore;
+                        const sparseBlockerUnblocked = await o2Page.evaluate(
+                            async (origWidth) => {
+                                const w = window as any;
+                                const fm = w.fontManager;
+                                const bridge = w.patchSyncEngine;
+                                const font = w.currentFontModel;
+                                const baseName = 'idotless';
+                                const depName = 'idieresis';
+                                const renamedName = 'idotless.fuzz_sparse_tmp';
+                                const depDocId =
+                                    bridge?.glyphDocumentIdForName?.(depName) ??
+                                    null;
+                                await fm.ensureSparseHydration?.({
+                                    glyphNames: [baseName],
+                                    purpose: 'ui'
+                                });
+                                const depResidentAfterHydrate =
+                                    depDocId !== null &&
+                                    bridge.hasResidentGlyphDocument?.(
+                                        depDocId
+                                    ) === true;
+                                const blockersAfterHydrate: string[] =
+                                    bridge.listSparseWriteBlockers?.([
+                                        baseName
+                                    ]) ?? [];
+                                let renamedOk = false;
+                                let depRefUpdated = false;
+                                let restoredOk = false;
+                                try {
+                                    font.renameGlyphs?.(
+                                        new Map([[baseName, renamedName]])
+                                    );
+                                    renamedOk = Boolean(
+                                        font.findGlyph?.(renamedName) &&
+                                        !font.findGlyph?.(baseName)
+                                    );
+                                    const depDrawing = font
+                                        .findGlyph?.(depName)
+                                        ?.findDrawingById?.('M1');
+                                    const shapes = depDrawing?.shapes ?? [];
+                                    depRefUpdated = shapes.some(
+                                        (s: any) =>
+                                            (s.isComponent?.()
+                                                ? s.asComponent?.()?.reference
+                                                : s.reference) === renamedName
+                                    );
+                                    bridge.beginTransaction(
+                                        'Fuzz unblocked sparse base edit',
+                                        null,
+                                        {
+                                            compileChangeSource:
+                                                'keyboard-sidebearing',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        const drawing = font
+                                            .findGlyph?.(renamedName)
+                                            ?.findDrawingById?.('M1');
+                                        if (drawing) {
+                                            drawing.width = origWidth + 4;
+                                        }
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    await w.runBridgeUndoRedo?.(
+                                        'undo',
+                                        renamedName,
+                                        renamedName,
+                                        'M1',
+                                        null
+                                    );
+                                } finally {
+                                    if (
+                                        font.findGlyph?.(renamedName) &&
+                                        !font.findGlyph?.(baseName)
+                                    ) {
+                                        font.renameGlyphs?.(
+                                            new Map([[renamedName, baseName]])
+                                        );
+                                    }
+                                    const restoredDrawing = font
+                                        .findGlyph?.(baseName)
+                                        ?.findDrawingById?.('M1');
+                                    if (
+                                        restoredDrawing &&
+                                        Number(restoredDrawing.width) !==
+                                            origWidth
+                                    ) {
+                                        bridge.beginTransaction(
+                                            'Fuzz restore sparse base width',
+                                            null,
+                                            {
+                                                compileChangeSource:
+                                                    'keyboard-sidebearing',
+                                                compileEditType: null
+                                            }
+                                        );
+                                        try {
+                                            restoredDrawing.width = origWidth;
+                                        } finally {
+                                            bridge.endTransaction();
+                                        }
+                                    }
+                                    restoredOk =
+                                        Boolean(font.findGlyph?.(baseName)) &&
+                                        !font.findGlyph?.(renamedName) &&
+                                        Number(
+                                            font
+                                                .findGlyph?.(baseName)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? -1
+                                        ) === origWidth;
+                                }
+                                const brokenAfterUnblock: string[] = (
+                                    w.__collabBrokenDocuments?.() ?? []
+                                ).map((d: any) => String(d.documentId));
+                                return {
+                                    depResidentAfterHydrate,
+                                    blockersAfterHydrate,
+                                    renamedOk,
+                                    depRefUpdated,
+                                    restoredOk,
+                                    brokenAfterUnblock
+                                };
+                            },
+                            widthBefore
+                        );
+                        expect(
+                            sparseBlockerUnblocked.depResidentAfterHydrate &&
+                                sparseBlockerUnblocked.blockersAfterHydrate
+                                    .length === 0,
+                            'sparse eviction (FG-5): ensureSparseHydration unblocked idotless by hydrating idieresis'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerUnblocked.renamedOk &&
+                                sparseBlockerUnblocked.depRefUpdated &&
+                                sparseBlockerUnblocked.restoredOk,
+                            'sparse eviction (FG-5): unblocked rename updated idieresis component ref and restored cleanly'
+                        ).toBe(true);
+                        expect(
+                            sparseBlockerUnblocked.brokenAfterUnblock,
+                            'sparse eviction (FG-5): zero broken documents after unblocked sparse rename & edit'
+                        ).toEqual([]);
+                    }
                     const [mMarkAnchors, o2MarkAnchors] = await Promise.all([
                         mainPage.evaluate(() =>
                             (
@@ -9763,288 +10057,6 @@ test.describe('cloud collaboration fuzz', () => {
                             fg1Rehydrate.residentAfterCompileHydrate,
                             'sparse eviction (FG-1): ensureSparseHydrationForCompile re-hydrated evicted reh-ar at unchanged changeVersion'
                         ).toBe(true);
-                    }
-                    // FG-5: sparse write-blocker enforcement (`listSparseWriteBlockers`)
-                    // on local base-glyph edit and rename while a dependent
-                    // composite (`idieresis`) is evicted, followed by
-                    // `ensureSparseHydration` unblock, edit + rename + undo.
-                    record(
-                        'sparse eviction (FG-5): O2 verifies listSparseWriteBlockers refusal on idotless edit & rename while idieresis is evicted, then hydrates & unblocks'
-                    );
-                    const sparseBlockerCheck = await o2Page.evaluate(
-                        async () => {
-                            const w = window as any;
-                            const fm = w.fontManager;
-                            const bridge = w.patchSyncEngine;
-                            const font = w.currentFontModel;
-                            const baseName = 'idotless';
-                            const depName = 'idieresis';
-                            const renamedName = 'idotless.fuzz_sparse_tmp';
-                            const baseDocId =
-                                bridge?.glyphDocumentIdForName?.(baseName) ??
-                                null;
-                            const depDocId =
-                                bridge?.glyphDocumentIdForName?.(depName) ??
-                                null;
-                            if (
-                                !fm ||
-                                !bridge ||
-                                !font ||
-                                !baseDocId ||
-                                !depDocId
-                            ) {
-                                return { skipped: true as const };
-                            }
-                            const depGlyphId = depDocId.slice('glyph:'.length);
-                            // Ensure base `idotless` is resident, then evict `idieresis`.
-                            await fm.ensureSparseHydration?.({
-                                glyphNames: [baseName],
-                                purpose: 'compile'
-                            });
-                            const keepIds = (
-                                bridge.listLiveGlyphDocumentIds?.() ?? []
-                            )
-                                .map((id: string) => id.slice('glyph:'.length))
-                                .filter((id: string) => id !== depGlyphId);
-                            bridge._sparseWorkingGlyphIds?.delete?.(depGlyphId);
-                            bridge.unloadCleanGlyphDocuments?.(keepIds);
-                            const depResidentBefore =
-                                bridge.hasResidentGlyphDocument?.(depDocId) ===
-                                true;
-                            const blockersBefore: string[] =
-                                bridge.listSparseWriteBlockers?.([baseName]) ??
-                                [];
-                            const widthBefore = Number(
-                                font
-                                    .findGlyph?.(baseName)
-                                    ?.findDrawingById?.('M1')?.width ?? 0
-                            );
-                            let editError = '';
-                            try {
-                                bridge.beginTransaction(
-                                    'Fuzz blocked sparse base edit',
-                                    null,
-                                    {
-                                        compileChangeSource:
-                                            'keyboard-sidebearing',
-                                        compileEditType: null
-                                    }
-                                );
-                                try {
-                                    const drawing = font
-                                        .findGlyph?.(baseName)
-                                        ?.findDrawingById?.('M1');
-                                    if (drawing) {
-                                        drawing.width = widthBefore + 4;
-                                    }
-                                } finally {
-                                    bridge.endTransaction();
-                                }
-                            } catch (err) {
-                                editError =
-                                    err instanceof Error
-                                        ? err.message
-                                        : String(err);
-                            }
-                            const widthAfterBlockedEdit = Number(
-                                font
-                                    .findGlyph?.(baseName)
-                                    ?.findDrawingById?.('M1')?.width ?? 0
-                            );
-                            let renameError = '';
-                            try {
-                                font.renameGlyphs?.(
-                                    new Map([[baseName, renamedName]])
-                                );
-                            } catch (err) {
-                                renameError =
-                                    err instanceof Error
-                                        ? err.message
-                                        : String(err);
-                            }
-                            const stillHasBaseAfterBlockedRename = Boolean(
-                                font.findGlyph?.(baseName)
-                            );
-                            const brokenAfterRefusals: string[] = (
-                                w.__collabBrokenDocuments?.() ?? []
-                            ).map((d: any) => String(d.documentId));
-
-                            // Now hydrate dependents via the production UI path
-                            // (`loadSparseRenameDependents` delegates to `ensureSparseHydration({ purpose: 'ui' })`).
-                            await fm.ensureSparseHydration?.({
-                                glyphNames: [baseName],
-                                purpose: 'ui'
-                            });
-                            const depResidentAfterHydrate =
-                                bridge.hasResidentGlyphDocument?.(depDocId) ===
-                                true;
-                            const blockersAfterHydrate: string[] =
-                                bridge.listSparseWriteBlockers?.([baseName]) ??
-                                [];
-                            let renamedOk = false;
-                            let depRefUpdated = false;
-                            let restoredOk = false;
-                            try {
-                                font.renameGlyphs?.(
-                                    new Map([[baseName, renamedName]])
-                                );
-                                renamedOk = Boolean(
-                                    font.findGlyph?.(renamedName) &&
-                                    !font.findGlyph?.(baseName)
-                                );
-                                const depDrawing = font
-                                    .findGlyph?.(depName)
-                                    ?.findDrawingById?.('M1');
-                                const shapes = depDrawing?.shapes ?? [];
-                                depRefUpdated = shapes.some(
-                                    (s: any) =>
-                                        (s.isComponent?.()
-                                            ? s.asComponent?.()?.reference
-                                            : s.reference) === renamedName
-                                );
-                                // Edit the renamed glyph's width and undo both
-                                // edit and rename (falling back to explicit
-                                // rename-back so canonical `idotless` is always
-                                // restored cleanly).
-                                bridge.beginTransaction(
-                                    'Fuzz unblocked sparse base edit',
-                                    null,
-                                    {
-                                        compileChangeSource:
-                                            'keyboard-sidebearing',
-                                        compileEditType: null
-                                    }
-                                );
-                                try {
-                                    const drawing = font
-                                        .findGlyph?.(renamedName)
-                                        ?.findDrawingById?.('M1');
-                                    if (drawing) {
-                                        drawing.width = widthBefore + 4;
-                                    }
-                                } finally {
-                                    bridge.endTransaction();
-                                }
-                                await w.runBridgeUndoRedo?.(
-                                    'undo',
-                                    renamedName,
-                                    renamedName,
-                                    'M1',
-                                    null
-                                );
-                            } finally {
-                                if (
-                                    font.findGlyph?.(renamedName) &&
-                                    !font.findGlyph?.(baseName)
-                                ) {
-                                    font.renameGlyphs?.(
-                                        new Map([[renamedName, baseName]])
-                                    );
-                                }
-                                const restoredDrawing = font
-                                    .findGlyph?.(baseName)
-                                    ?.findDrawingById?.('M1');
-                                if (
-                                    restoredDrawing &&
-                                    Number(restoredDrawing.width) !==
-                                        widthBefore
-                                ) {
-                                    bridge.beginTransaction(
-                                        'Fuzz restore sparse base width',
-                                        null,
-                                        {
-                                            compileChangeSource:
-                                                'keyboard-sidebearing',
-                                            compileEditType: null
-                                        }
-                                    );
-                                    try {
-                                        restoredDrawing.width = widthBefore;
-                                    } finally {
-                                        bridge.endTransaction();
-                                    }
-                                }
-                                restoredOk =
-                                    Boolean(font.findGlyph?.(baseName)) &&
-                                    !font.findGlyph?.(renamedName) &&
-                                    Number(
-                                        font
-                                            .findGlyph?.(baseName)
-                                            ?.findDrawingById?.('M1')?.width ??
-                                            -1
-                                    ) === widthBefore;
-                            }
-                            const brokenAfterUnblock: string[] = (
-                                w.__collabBrokenDocuments?.() ?? []
-                            ).map((d: any) => String(d.documentId));
-                            return {
-                                skipped: false as const,
-                                depResidentBefore,
-                                blockersBefore,
-                                editError,
-                                widthUnchanged:
-                                    widthAfterBlockedEdit === widthBefore,
-                                renameError,
-                                stillHasBaseAfterBlockedRename,
-                                brokenAfterRefusals,
-                                depResidentAfterHydrate,
-                                blockersAfterHydrate,
-                                renamedOk,
-                                depRefUpdated,
-                                restoredOk,
-                                brokenAfterUnblock
-                            };
-                        }
-                    );
-                    expect(
-                        sparseBlockerCheck.skipped,
-                        'sparse eviction (FG-5): ran sparse write-blocker check on O2'
-                    ).toBe(false);
-                    if (!sparseBlockerCheck.skipped) {
-                        expect(
-                            sparseBlockerCheck.depResidentBefore,
-                            'sparse eviction (FG-5): idieresis evicted before write-blocker check'
-                        ).toBe(false);
-                        expect(
-                            sparseBlockerCheck.blockersBefore,
-                            'sparse eviction (FG-5): listSparseWriteBlockers names evicted idieresis'
-                        ).toContain('idieresis');
-                        expect(
-                            sparseBlockerCheck.editError,
-                            'sparse eviction (FG-5): local base-glyph edit refused while dependent is evicted'
-                        ).toMatch(/still on the server/i);
-                        expect(
-                            sparseBlockerCheck.widthUnchanged,
-                            'sparse eviction (FG-5): refused base-glyph edit did not mutate width'
-                        ).toBe(true);
-                        expect(
-                            sparseBlockerCheck.renameError,
-                            'sparse eviction (FG-5): local base-glyph rename refused while dependent is evicted'
-                        ).toMatch(/still on the server/i);
-                        expect(
-                            sparseBlockerCheck.stillHasBaseAfterBlockedRename,
-                            'sparse eviction (FG-5): refused rename kept idotless intact'
-                        ).toBe(true);
-                        expect(
-                            sparseBlockerCheck.brokenAfterRefusals,
-                            'sparse eviction (FG-5): zero broken documents after sparse write-blocker refusals'
-                        ).toEqual([]);
-                        expect(
-                            sparseBlockerCheck.depResidentAfterHydrate &&
-                                sparseBlockerCheck.blockersAfterHydrate
-                                    .length === 0,
-                            'sparse eviction (FG-5): ensureSparseHydration unblocked idotless by hydrating idieresis'
-                        ).toBe(true);
-                        expect(
-                            sparseBlockerCheck.renamedOk &&
-                                sparseBlockerCheck.depRefUpdated &&
-                                sparseBlockerCheck.restoredOk,
-                            'sparse eviction (FG-5): unblocked rename updated idieresis component ref and restored cleanly'
-                        ).toBe(true);
-                        expect(
-                            sparseBlockerCheck.brokenAfterUnblock,
-                            'sparse eviction (FG-5): zero broken documents after unblocked sparse rename & edit'
-                        ).toEqual([]);
                     }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
