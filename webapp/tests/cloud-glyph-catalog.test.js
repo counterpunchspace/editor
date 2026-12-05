@@ -14,14 +14,9 @@ const {
 const {
     buildFontDepsIndex,
     buildFontDepsForGlyph,
-    computeSparseHydrationSet,
     computeSparseHydrationPartition,
-    countYDocItems,
     depsNeedUpdate,
-    glyphIdsForSparseHydration,
     layoutGlyphIdsFromFeatureCode,
-    layoutSubstitutionIdsFromFeatureCode,
-    closeLayoutSubstitutionsFromFeatureCode,
     closeForwardComponentIds,
     closeComponentNamesFromFontJson,
     closeReverseComponentNamesFromDeps,
@@ -32,15 +27,54 @@ const {
     parseMetricsKeyReferencedNames,
     patchSourceEdges,
     readFontDepsIndex,
-    readWorkingGlyphIds,
-    seedGlyphIdsFromCoreJson,
     seedGlyphIdsFromText,
-    sparseHydrationSeedsFromText,
     resolveHydrationSeeds,
     writeFontDepsYMap,
-    writeCompleteFontDepsIfLoaded,
-    writeWorkingGlyphIds
+    writeCompleteFontDepsIfLoaded
 } = require('../js/filesystem-plugins/cloud-font-deps');
+
+const computeSparseHydrationSet = (options) =>
+    computeSparseHydrationPartition(options).loadIds;
+const glyphIdsForSparseHydration = (options) =>
+    planSparseHydration({
+        ...options,
+        seedIds: options.seedIds || []
+    }).loadIds;
+const layoutSubstitutionIdsFromFeatureCode = layoutGlyphIdsFromFeatureCode;
+const closeLayoutSubstitutionsFromFeatureCode = layoutGlyphIdsFromFeatureCode;
+const sparseHydrationSeedsFromText = (fontJson, text) =>
+    resolveHydrationSeeds({ fontJson, text });
+const countYDocItems = (doc) => {
+    let count = 0;
+    doc.store.clients.forEach((structs) => {
+        count += structs.length;
+    });
+    return count;
+};
+const readWorkingGlyphIds = (depsMap) => {
+    const working = depsMap.get('working');
+    if (!(working instanceof Y.Map) || working.size === 0) {
+        return [];
+    }
+    const ids = [];
+    working.forEach((value, glyphId) => {
+        if (value === '1' && glyphId) {
+            ids.push(glyphId);
+        }
+    });
+    return ids;
+};
+const writeWorkingGlyphIds = (depsMap, glyphIds) => {
+    let working = depsMap.get('working');
+    if (!(working instanceof Y.Map)) {
+        working = new Y.Map();
+        depsMap.set('working', working);
+    }
+    working.clear();
+    for (const id of new Set(glyphIds.filter(Boolean))) {
+        working.set(id, '1');
+    }
+};
 const { mapPool } = require('../js/filesystem-plugins/cloud-bounded-io');
 const {
     classifyShardByteLength,
@@ -1701,17 +1735,6 @@ describe('font-deps UUID edges continued', () => {
             'component'
         );
         depsDoc.destroy();
-    });
-
-    it('uses glyphOrder as the default seed instead of the full catalog', () => {
-        const seeds = seedGlyphIdsFromCoreJson({
-            glyphOrder: ['a'],
-            [CORE_GLYPH_CATALOG_KEY]: {
-                'id-a': { glyphId: 'id-a', name: 'a' },
-                'id-z': { glyphId: 'id-z', name: 'z' }
-            }
-        });
-        expect(seeds).toEqual(['id-a']);
     });
 
     it('maps text= characters to cmap seeds and layout alts, or nothing when empty', () => {

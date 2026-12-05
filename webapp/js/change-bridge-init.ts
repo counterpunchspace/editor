@@ -31,6 +31,7 @@ import {
     DRAWING_SHAPE_DATA_KEY
 } from './drawing-geometry-ydoc';
 import { isGlyphRevisionPath } from './filesystem-plugins/cloud-document-set';
+import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     cloneJsonValue,
     Font,
@@ -3041,12 +3042,15 @@ async function refreshGlyphOverviewFromCommittedEntries(
         );
     });
     if (hasGlyphIdentityChange && window.glyphOverviewInstance) {
-        const glyphs = (window.currentFontModel?.glyphs || []).map(
-            (glyph: { name?: string }) => ({
-                id: glyph.name || '',
-                name: glyph.name || ''
-            })
-        );
+        const glyphs = listOverviewGlyphRecords({
+            fontJson: window.fontManager?.currentFont?.babelfontData as
+                Record<string, unknown> | null | undefined,
+            hydratedGlyphs: window.currentFontModel?.glyphs || []
+        }).map((glyph) => ({
+            id: glyph.id,
+            name: glyph.name,
+            codepoints: glyph.codepoints
+        }));
         if (typeof window.glyphOverviewInstance.syncGlyphs === 'function') {
             await window.glyphOverviewInstance.syncGlyphs(glyphs);
         } else if (

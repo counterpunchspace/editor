@@ -7069,24 +7069,32 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
     };
     merge_layout_documents_into_font_json(&mut core_json, kerning_range)?;
 
-    let deleted_names: HashSet<String> = core_json
-        .get("glyphCatalog")
-        .and_then(|v| v.as_object())
-        .map(|catalog| {
-            catalog
-                .values()
-                .filter(|entry| entry.get("deleted").and_then(|v| v.as_bool()) == Some(true))
-                .filter_map(|entry| {
-                    entry
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut has_catalog = false;
+    let mut live_catalog_names: HashSet<String> = HashSet::new();
+    let mut deleted_names: HashSet<String> = HashSet::new();
+    if let Some(catalog) = core_json.get("glyphCatalog").and_then(|v| v.as_object()) {
+        has_catalog = !catalog.is_empty();
+        for entry in catalog.values() {
+            let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if entry.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
+                deleted_names.insert(name.to_string());
+            } else {
+                live_catalog_names.insert(name.to_string());
+            }
+        }
+    }
+    // A tombstone from an older deleted glyph ID must never mask a live
+    // re-added glyph that reuses the same name.
+    deleted_names.retain(|name| !live_catalog_names.contains(name));
 
     let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME).clone();
+    let renamed_away_names: HashSet<String> = lock_unpoisoned(&PENDING_SHARD_PREV_NAMES)
+        .values()
+        .filter(|name| !live_catalog_names.contains(*name) && !id_by_name.contains_key(*name))
+        .cloned()
+        .collect();
     let mut order: Vec<String> = core_json
         .get("glyphOrder")
         .and_then(|value| value.as_array())
@@ -7142,12 +7150,20 @@ fn merge_ydoc_set_into_font_cache_str() -> Result<(), String> {
         untouched_by_name.insert(name, glyph);
     }
 
+    let keep_untouched = |name: &str| -> bool {
+        !deleted_names.contains(name)
+            && !renamed_away_names.contains(name)
+            && (!has_catalog || live_catalog_names.contains(name))
+    };
     if order.is_empty() {
-        order = prev_order;
+        order = prev_order
+            .into_iter()
+            .filter(|name| keep_untouched(name))
+            .collect();
     } else {
         let mut seen: HashSet<String> = order.iter().cloned().collect();
         for name in prev_order {
-            if !deleted_names.contains(&name) && seen.insert(name.clone()) {
+            if keep_untouched(&name) && seen.insert(name.clone()) {
                 order.push(name);
             }
         }
@@ -28268,6 +28284,170 @@ mod tests {
         assert!(
             glyphs_default.contains(".formatVersion = 3;"),
             "CM-2: FONT_CACHE must not be mutated by versioned save"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cm1_merge_ydoc_set_keeps_readded_glyph_despite_tombstone_with_same_name() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let mut base_font = babelfont::Font::new();
+        base_font.glyphs.push(babelfont::Glyph::new("A"));
+        base_font.glyphs.push(babelfont::Glyph::new("B"));
+        install_native_font_cache(base_font);
+        reset_ydoc_set_preserving_font_cache();
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let order_arr = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order_arr.push_back(&mut txn, "A");
+            order_arr.push_back(&mut txn, "B");
+            let catalog =
+                font_map.insert(&mut txn, "glyphCatalog", yrs::MapPrelim::<yrs::Any>::new());
+            let old_a = catalog.insert(&mut txn, "gid-a-old", yrs::MapPrelim::<yrs::Any>::new());
+            old_a.insert(&mut txn, "name", "A");
+            old_a.insert(&mut txn, "deleted", true);
+            let new_a = catalog.insert(&mut txn, "gid-a-new", yrs::MapPrelim::<yrs::Any>::new());
+            new_a.insert(&mut txn, "name", "A");
+            let b_entry = catalog.insert(&mut txn, "gid-b", yrs::MapPrelim::<yrs::Any>::new());
+            b_entry.insert(&mut txn, "name", "B");
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+
+        let glyph_doc = yrs::Doc::new();
+        {
+            let mut txn = glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", "A");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            gmap.insert(&mut txn, "codepoints", yrs::ArrayPrelim::default());
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer = layers.insert(&mut txn, "L1", yrs::MapPrelim::<yrs::Any>::new());
+            layer.insert(&mut txn, "id", "L1");
+            layer.insert(&mut txn, "width", 777.0f64);
+            let master = layer.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            master.insert(&mut txn, "type", "DefaultForMaster");
+            master.insert(&mut txn, "master", "M1");
+            layer.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+        }
+        let glyph_state = glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:gid-a-new", &glyph_state).unwrap();
+
+        merge_ydoc_set_into_font_cache_str().unwrap();
+
+        let merged = get_or_rebuild_font_cache().unwrap();
+        let names: Vec<&str> = merged.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["A", "B"],
+            "CM-1: re-added glyph A must not be masked by an older deleted catalog tombstone"
+        );
+        let a_glyph = merged.glyphs.get("A").expect("re-added A must exist");
+        assert_eq!(
+            a_glyph.layers.first().map(|l| l.width),
+            Some(777.0),
+            "CM-1: re-added glyph A must come from its live shard"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cm1_merge_ydoc_set_does_not_resurrect_renamed_away_glyph() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let mut base_font = babelfont::Font::new();
+        base_font.glyphs.push(babelfont::Glyph::new("A"));
+        base_font.glyphs.push(babelfont::Glyph::new("B"));
+        install_native_font_cache(base_font);
+        reset_ydoc_set_preserving_font_cache();
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let order_arr = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order_arr.push_back(&mut txn, "A.alt");
+            order_arr.push_back(&mut txn, "B");
+            let catalog =
+                font_map.insert(&mut txn, "glyphCatalog", yrs::MapPrelim::<yrs::Any>::new());
+            let a_alt = catalog.insert(&mut txn, "gid-a", yrs::MapPrelim::<yrs::Any>::new());
+            a_alt.insert(&mut txn, "name", "A.alt");
+            let b_entry = catalog.insert(&mut txn, "gid-b", yrs::MapPrelim::<yrs::Any>::new());
+            b_entry.insert(&mut txn, "name", "B");
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+
+        let glyph_doc = yrs::Doc::new();
+        {
+            let mut txn = glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", "A.alt");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            gmap.insert(&mut txn, "codepoints", yrs::ArrayPrelim::default());
+            gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+        }
+        let glyph_state = glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document("glyph:gid-a", &glyph_state).unwrap();
+
+        merge_ydoc_set_into_font_cache_str().unwrap();
+
+        let merged = get_or_rebuild_font_cache().unwrap();
+        let names: Vec<&str> = merged.glyphs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["A.alt", "B"],
+            "CM-1: renamed-away glyph A must not be resurrected from previous FONT_CACHE"
         );
 
         clear_font_cache();

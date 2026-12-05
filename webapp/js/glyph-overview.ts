@@ -2798,9 +2798,11 @@ class GlyphOverview extends GlyphOverviewView {
 
         const renames = new Map([[oldName, newName]]);
         const existingNames =
-            fontModel.glyphs?.map(
-                (glyph: { name?: string }) => glyph.name || ''
-            ) || [];
+            typeof fontModel._allKnownGlyphNames === 'function'
+                ? [...fontModel._allKnownGlyphNames()]
+                : fontModel.glyphs?.map(
+                      (glyph: { name?: string }) => glyph.name || ''
+                  ) || [];
         const errors = getGlyphRenamePreflightErrors(renames, existingNames, {
             requireSourcesExist: true
         });

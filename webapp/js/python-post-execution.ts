@@ -46,6 +46,7 @@ type PythonExecutionCommitContext = {
 type PythonExecutionCommitFont = {
     babelfontJson?: string | null;
     babelfontData?: unknown;
+    fontModel?: { invalidateReverseComponentIndex?: () => void } | null;
     syncJsonFromModel: () => void;
 };
 
@@ -306,6 +307,7 @@ export function commitPythonExecutionSyntheticChanges(
                         }
                     }
                     Object.assign(target, restored);
+                    currentFont.fontModel?.invalidateReverseComponentIndex?.();
                     currentFont.syncJsonFromModel();
                     window.dispatchEvent(new CustomEvent('fontModelSync'));
                 }

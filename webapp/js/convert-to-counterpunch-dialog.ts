@@ -150,6 +150,12 @@ async function runConvertToCounterpunch(
     if (!fontModel) {
         return;
     }
+    if (window.fontManager?.isLocalSparseFont?.()) {
+        await window.fontManager.hydrateAllLocalGlyphs?.();
+    }
+    if (selected.has('features')) {
+        await featureGeneratorEngine.ensureReady();
+    }
     const summary: ConvertSummary = {};
     const renames =
         selected.has('rename') && fontModel
@@ -175,7 +181,6 @@ async function runConvertToCounterpunch(
             summary.compositeCount = result.compositeGlyphCount;
         }
         if (selected.has('features')) {
-            await featureGeneratorEngine.ensureReady();
             const preview = featureGeneratorEngine.previewTakeover();
             fontModel.setCounterpunchManagesFeatures(true);
             if (preview && featureGeneratorEngine.applyTakeover()) {

@@ -3163,8 +3163,11 @@ export class TextRunEditor {
                 continue;
             }
 
-            const glyph = fontModel.findGlyph(name);
-            if (!glyph) {
+            const glyphKnown =
+                typeof fontModel._hasKnownGlyphName === 'function'
+                    ? fontModel._hasKnownGlyphName(name)
+                    : Boolean(fontModel.findGlyph(name));
+            if (!glyphKnown) {
                 i = start + 1;
                 continue;
             }
@@ -3202,8 +3205,12 @@ export class TextRunEditor {
             return false;
         }
 
-        // The token itself must still resolve to a glyph.
-        if (!fontModel.findGlyph(token.name)) {
+        // The token itself must still resolve to a glyph (resident or unhydrated sparse catalog).
+        const tokenKnown =
+            typeof fontModel._hasKnownGlyphName === 'function'
+                ? fontModel._hasKnownGlyphName(token.name)
+                : Boolean(fontModel.findGlyph(token.name));
+        if (!tokenKnown) {
             return false;
         }
 

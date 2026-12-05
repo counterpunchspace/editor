@@ -3357,7 +3357,10 @@ export class OutlineEditor {
 
         const fontModel = fontManager.currentFont?.fontModel;
         const station = this.getCurrentStationModel();
-        const glyphExists = (name: string) => !!fontModel?.findGlyph?.(name);
+        const glyphExists = (name: string) =>
+            typeof fontModel?._hasKnownGlyphName === 'function'
+                ? fontModel._hasKnownGlyphName(name)
+                : !!fontModel?.findGlyph?.(name);
 
         const shapesBefore = activeDrawing.shapes?.length ?? 0;
         const anchorsBefore = activeDrawing.anchors?.length ?? 0;

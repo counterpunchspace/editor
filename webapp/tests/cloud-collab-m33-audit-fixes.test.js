@@ -21,7 +21,7 @@ const {
     createPendingCloudAsset
 } = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
 const {
-    closeLayoutSubstitutionsFromFeatureCode
+    layoutGlyphIdsFromFeatureCode
 } = require('../js/filesystem-plugins/cloud-font-deps');
 const { WindowSync } = require('../js/window-sync');
 
@@ -510,8 +510,8 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
             expect(calls).toBe(2);
         });
 
-        test('closeLayoutSubstitutionsFromFeatureCode still resolves contextual glyph substitutions', () => {
-            const ids = closeLayoutSubstitutionsFromFeatureCode({
+        test('layoutGlyphIdsFromFeatureCode still resolves contextual glyph substitutions', () => {
+            const ids = layoutGlyphIdsFromFeatureCode({
                 featureCode: "sub a' b by a.alt;",
                 seedIds: ['g-a', 'g-b'],
                 catalog: [

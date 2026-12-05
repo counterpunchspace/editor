@@ -709,6 +709,26 @@ export async function collectBinaryFacts(
                     if (lruSize > 64) {
                         problems.push(`patchSync.liveGlyphLru=${lruSize}`);
                     }
+                    if (bridge._cloudHold?.hasPending?.() === true) {
+                        problems.push('patchSync.cloudHold=pending');
+                    }
+                    const heldCloudDocs: number =
+                        bridge._heldCloudDocumentCounts?.size ?? 0;
+                    if (heldCloudDocs > 0) {
+                        problems.push(
+                            `patchSync.heldCloudDocs=${heldCloudDocs}`
+                        );
+                    }
+                    const ambientBursts: number = Array.isArray(
+                        bridge._ambientBursts
+                    )
+                        ? bridge._ambientBursts.length
+                        : 0;
+                    if (ambientBursts > 0) {
+                        problems.push(
+                            `patchSync.ambientBursts=${ambientBursts}`
+                        );
+                    }
                 }
                 if (typeof w.getUndoRedoLifecycleState === 'function') {
                     const undoRedoLc = w.getUndoRedoLifecycleState();

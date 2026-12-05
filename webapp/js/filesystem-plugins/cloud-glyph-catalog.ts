@@ -786,6 +786,18 @@ export function listOverviewGlyphRecords(options: {
     for (const entry of liveEntries) {
         pushEntry(entry);
     }
+    for (const glyph of hydratedByName.values()) {
+        if (seen.has(glyph.name)) {
+            continue;
+        }
+        seen.add(glyph.name);
+        records.push({
+            id: glyph.name,
+            name: glyph.name,
+            codepoints: glyph.codepoints,
+            hydrated: true
+        });
+    }
     return records;
 }
 

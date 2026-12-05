@@ -2101,7 +2101,12 @@ export class CloudPlugin extends FilesystemPlugin {
                       offlineLevel: this._offlineEditLimit.level,
                       readOnlyReason: this._engineReadOnlyReason()
                   }
-                : {}),
+                : !assetId
+                  ? {
+                        offlineLevel: 'none' as OfflineLevel,
+                        readOnlyReason: null
+                    }
+                  : {}),
             ...(notice ? { notice } : {}),
             ...(detail ? { detail } : {})
         };
@@ -2120,7 +2125,9 @@ export class CloudPlugin extends FilesystemPlugin {
         // Main decides whether this user may write; this window's engine
         // refuses local edits exactly while main's does. A message without
         // the field carries no verdict (a status for another font).
-        if (state.readOnlyReason !== undefined) {
+        if (!state.assetId) {
+            window.patchSyncEngine?.setReadOnly?.(null);
+        } else if (state.readOnlyReason !== undefined) {
             window.patchSyncEngine?.setReadOnly?.(state.readOnlyReason);
         }
         const prev = this._relayedState;
@@ -4501,10 +4508,11 @@ export class CloudPlugin extends FilesystemPlugin {
         this._liveSession = null;
         this._cloudAdapter?.disconnect();
         this._cloudAdapter = null;
-        if (this._activeAssetId) {
-            this._updatePendingSyncCount(this._activeAssetId, pending);
-            this._updateTransferActivity(this._activeAssetId, 'idle');
-            this._updateConnectionStatus(this._activeAssetId, 'disconnected');
+        const disconnectedAssetId = this._activeAssetId;
+        if (disconnectedAssetId) {
+            this._updatePendingSyncCount(disconnectedAssetId, pending);
+            this._updateTransferActivity(disconnectedAssetId, 'idle');
+            this._updateConnectionStatus(disconnectedAssetId, 'disconnected');
         }
         this._activeAssetId = null;
         // The font closed, another one opens, or the session is replaced:
@@ -4514,6 +4522,15 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         this._readOnlyEngine = null;
         this._offlineEditLimit.reset();
+        if (
+            !preserveOpeningState &&
+            disconnectedAssetId &&
+            window.windowRole?.isMainWindow?.()
+        ) {
+            window.windowSync?.broadcastCloudConnectionStatus?.(
+                this.getRelayConnectionState()
+            );
+        }
         const nextGeneration = this._openAssetState.generation + 1;
         if (!preserveOpeningState && this._openAssetState.kind === 'opening') {
             this._openAssetState = {

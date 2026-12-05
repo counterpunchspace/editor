@@ -476,25 +476,6 @@ export function closeComponentNamesFromFontJson(options: {
         .filter((name) => !seedNameSet.has(name));
 }
 
-export function mergeFontDepEdges(
-    base: Record<string, Record<string, FontDepEdgeKind>>,
-    extra: Record<string, Record<string, FontDepEdgeKind>>
-): Record<string, Record<string, FontDepEdgeKind>> {
-    const merged: Record<string, Record<string, FontDepEdgeKind>> = {};
-    for (const source of [base, extra]) {
-        for (const [glyphId, targets] of Object.entries(source)) {
-            const mergedTargets = (merged[glyphId] ||= {});
-            for (const [targetId, kind] of Object.entries(targets)) {
-                mergedTargets[targetId] = mergeEdgeKind(
-                    mergedTargets[targetId],
-                    kind
-                );
-            }
-        }
-    }
-    return merged;
-}
-
 function isLikelyMarkGlyphName(name: string): boolean {
     return (
         /(?:^|[._-])(?:comb|mark)(?:$|[._-])/i.test(name) || /comb$/i.test(name)
@@ -978,21 +959,6 @@ export function planSparseHydration(options: {
 }
 
 /**
- * IDs that must be resident (working ∪ hidden). Prefer
- * `computeSparseHydrationPartition` / `planSparseHydration` when the caller
- * needs the working/hidden split.
- */
-export function computeSparseHydrationSet(options: {
-    seedIds: string[];
-    layoutIds?: string[];
-    previousWorkingIds?: string[];
-    edges: Record<string, Record<string, FontDepEdgeKind>>;
-    catalog?: Array<{ glyphId: string; name: string }>;
-}): string[] {
-    return computeSparseHydrationPartition(options).loadIds;
-}
-
-/**
  * When every live catalog glyph body is present, replace the denormalized
  * projection with a full rebuild so reverse dependents survive sparse seed.
  */
@@ -1014,124 +980,6 @@ export function writeCompleteFontDepsIfLoaded(
     }
     writeFontDepsYMap(depsMap, buildFontDepsIndex(fontJson));
     return true;
-}
-
-/**
- * Catalog IDs to hydrate for a UI seed set. Empty seeds load nothing.
- * OT/layout IDs are names-or-ids already resolved by the caller.
- */
-export function glyphIdsForSparseHydration(options: {
-    catalogIds: string[];
-    seedIds?: string[];
-    layoutIds?: string[];
-    previousWorkingIds?: string[];
-    loadedIds?: Iterable<string>;
-    edges: Record<string, Record<string, FontDepEdgeKind>>;
-    catalog?: Array<{ glyphId: string; name: string }>;
-}): string[] {
-    return planSparseHydration({
-        catalogIds: options.catalogIds,
-        seedIds: options.seedIds || [],
-        layoutIds: options.layoutIds,
-        previousWorkingIds: options.previousWorkingIds,
-        loadedIds: options.loadedIds,
-        edges: options.edges,
-        catalog: options.catalog
-    }).loadIds;
-}
-
-/** Leftover CRDT key. The editor must not persist the sparse working set here. */
-const DEPS_WORKING_KEY = 'working';
-
-export function readWorkingGlyphIds(depsMap: Y.Map<unknown>): string[] {
-    const working = depsMap.get(DEPS_WORKING_KEY);
-    if (!(working instanceof Y.Map) || working.size === 0) {
-        return [];
-    }
-    const ids: string[] = [];
-    working.forEach((value, glyphId) => {
-        if (value === '1' && glyphId) {
-            ids.push(glyphId);
-        }
-    });
-    return ids;
-}
-
-export function writeWorkingGlyphIds(
-    depsMap: Y.Map<unknown>,
-    glyphIds: string[]
-): void {
-    replaceScalarMap(
-        ensureChildMap(depsMap, DEPS_WORKING_KEY),
-        Object.fromEntries(
-            [...new Set(glyphIds.filter(Boolean))].map((id) => [id, '1'])
-        )
-    );
-}
-
-/**
- * Substitution targets of the requested seeds (`sub a by a.ss03`), not the
- * rest of the lookup (`g`, `l`, `y` in the same ss03/ss04 feature).
- */
-export function layoutSubstitutionIdsFromFeatureCode(options: {
-    featureCode: string;
-    seedIds: string[];
-    catalog: Array<{ glyphId: string; name: string }>;
-}): string[] {
-    return closeLayoutSubstitutionsFromFeatureCode(options);
-}
-
-/**
- * Reachability close over GSUB `sub`/`rsub` rules: 1:1 class rules,
- * multi-glyph ccmp decompositions, and init/medi/fina. A rule fires only
- * when every input slot already has a seed (no ligature-partner spill
- * from `ordn` / `sub N o period by numero`).
- */
-export function closeLayoutSubstitutionsFromFeatureCode(options: {
-    featureCode: string;
-    seedIds: string[];
-    catalog: Array<{ glyphId: string; name: string }>;
-}): string[] {
-    const nameToId = new Map(
-        options.catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const idToName = new Map(
-        options.catalog.map((entry) => [entry.glyphId, entry.name])
-    );
-    const catalogNames = new Set(
-        options.catalog.map((entry) => entry.name).filter(Boolean)
-    );
-    const seedNames = [
-        ...new Set(
-            options.seedIds
-                .map((id) => idToName.get(id))
-                .filter((name): name is string => Boolean(name))
-        )
-    ];
-    if (!seedNames.length || !options.featureCode) {
-        return [];
-    }
-    const closedNames = closeSubstitutionNames(
-        options.featureCode,
-        seedNames,
-        catalogNames
-    );
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    const seedNameSet = new Set(seedNames);
-    const seedIdSet = new Set(options.seedIds);
-    for (const name of closedNames) {
-        if (seedNameSet.has(name)) {
-            continue;
-        }
-        const id = nameToId.get(name);
-        if (!id || seedIdSet.has(id) || seen.has(id)) {
-            continue;
-        }
-        seen.add(id);
-        ids.push(id);
-    }
-    return ids;
 }
 
 type SubstitutionRule = {
@@ -1631,9 +1479,7 @@ export function seedGlyphIdsFromText(
                     nameToId.has(tokenName)
                 ) {
                     addGlyph(nameToId.get(tokenName)!);
-                    index =
-                        cursor +
-                        (terminator === '/' || /\s/.test(terminator) ? 1 : 0);
+                    index = cursor + (/\s/.test(terminator) ? 1 : 0);
                     continue;
                 }
             }
@@ -1682,13 +1528,6 @@ export function resolveHydrationSeeds(options: {
     };
 }
 
-export function sparseHydrationSeedsFromText(
-    fontJson: Record<string, unknown>,
-    text: string
-): { seedIds: string[]; layoutIds: string[] } {
-    return resolveHydrationSeeds({ fontJson, text });
-}
-
 export function layoutSubstitutionNamesFromSeeds(options: {
     fontJson: Record<string, unknown>;
     seedNames: string[];
@@ -1717,51 +1556,6 @@ export function layoutSubstitutionNamesFromSeeds(options: {
     })
         .map((id) => idToName.get(id))
         .filter((name): name is string => Boolean(name));
-}
-
-export function seedGlyphIdsFromCoreJson(
-    coreJson: Record<string, unknown>,
-    preferredNames: string[] = []
-): string[] {
-    const owned = catalogFromCoreJson(coreJson);
-    const catalog = owned ? Object.values(owned.glyphCatalog) : [];
-    const nameToId = new Map<string, string>();
-    const ids: string[] = [];
-    for (const entry of catalog) {
-        const id = entry.glyphId;
-        const name = entry.name;
-        if (!id) {
-            continue;
-        }
-        ids.push(id);
-        if (name) {
-            nameToId.set(name, id);
-        }
-    }
-    for (const name of preferredNames) {
-        const id = nameToId.get(name);
-        if (id) {
-            return [id];
-        }
-    }
-    const order = Array.isArray(coreJson.glyphOrder)
-        ? coreJson.glyphOrder.map(String)
-        : [];
-    for (const name of order) {
-        const id = nameToId.get(name);
-        if (id) {
-            return [id];
-        }
-    }
-    return ids.slice(0, 1);
-}
-
-export function countYDocItems(doc: Y.Doc): number {
-    let count = 0;
-    doc.store.clients.forEach((structs) => {
-        count += structs.length;
-    });
-    return count;
 }
 
 function replaceScalarMap(

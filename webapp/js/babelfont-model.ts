@@ -16284,7 +16284,15 @@ export class Font extends ModelBase {
         this._glyphWrappers = null; // Invalidate cache
         this.invalidateGlyphNameIndex();
         this.invalidateReverseComponentIndex();
-        recordAddAndMarkDirty(['glyphs', newName], clonedData);
+        try {
+            recordAddAndMarkDirty(['glyphs', newName], clonedData);
+        } catch (error) {
+            this._data.glyphs.splice(insertIndex, 1);
+            this._glyphWrappers = null;
+            this.invalidateGlyphNameIndex();
+            this.invalidateReverseComponentIndex();
+            throw error;
+        }
         notifyCatalogGlyphCount();
 
         // Return the newly created glyph
@@ -17419,6 +17427,9 @@ export class Font extends ModelBase {
     ): Glyph {
         assertModelMutationAllowed();
         assertCanAddGlyphs(1);
+        if (this._hasKnownGlyphName(name)) {
+            throw new Error(`Glyph “${name}” already exists in the font`);
+        }
         const glyphData: Babelfont.Glyph = {
             name,
             category: Glyph.normalizeCategory(category),
@@ -17455,7 +17466,15 @@ export class Font extends ModelBase {
                 );
             }
         });
-        recordAddAndMarkDirty(['glyphs', name], glyphData);
+        try {
+            recordAddAndMarkDirty(['glyphs', name], glyphData);
+        } catch (error) {
+            this._data.glyphs.splice(insertIndex, 1);
+            this._glyphWrappers = null;
+            this.invalidateGlyphNameIndex();
+            this.invalidateReverseComponentIndex();
+            throw error;
+        }
         notifyCatalogGlyphCount();
         return glyph;
     }

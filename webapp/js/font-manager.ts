@@ -5678,13 +5678,14 @@ class FontManager {
                     /\s/.test(terminator);
 
                 if (tokenName && validTerminator) {
-                    const tokenGlyph = fontModel.findGlyph(tokenName);
-                    if (tokenGlyph?.name) {
-                        pushGlyph(tokenGlyph.name);
+                    const tokenKnown =
+                        typeof fontModel._hasKnownGlyphName === 'function'
+                            ? fontModel._hasKnownGlyphName(tokenName)
+                            : Boolean(fontModel.findGlyph(tokenName));
+                    if (tokenKnown) {
+                        pushGlyph(tokenName);
                         index = cursor;
-                        if (terminator === '/') {
-                            index += 1;
-                        } else if (terminator && /\s/.test(terminator)) {
+                        if (terminator && /\s/.test(terminator)) {
                             index += 1;
                         }
                         continue;

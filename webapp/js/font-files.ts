@@ -1059,7 +1059,10 @@ async function saveCurrentFontAsIn(
             !needsStripOwned &&
             window.fontManager?.isLocalSparseFont?.()
         ) {
-            serializedFont = await serializeCachedLocalFontForSourceSave(path);
+            serializedFont = await serializeCachedLocalFontForSourceSave(
+                path,
+                currentFont.glyphsSaveVersion
+            );
         } else {
             currentFont.syncJsonFromModel();
             let babelfontJson: BabelfontJsonSource =

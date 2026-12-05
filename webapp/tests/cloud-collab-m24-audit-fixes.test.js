@@ -3,7 +3,6 @@ const { CloudDurableWal } = require('../js/cloud-durable-wal.ts');
 const { mapPool } = require('../js/filesystem-plugins/cloud-bounded-io.ts');
 const {
     invertForwardEdges,
-    closeLayoutSubstitutionsFromFeatureCode,
     layoutGlyphIdsFromFeatureCode
 } = require('../js/filesystem-plugins/cloud-font-deps.ts');
 const {
@@ -336,7 +335,7 @@ describe('Mega-Round 24 collab audit fixes (#1274)', () => {
             ).toEqual(['g3']);
 
             expect(
-                closeLayoutSubstitutionsFromFeatureCode({
+                layoutGlyphIdsFromFeatureCode({
                     featureCode: fea1,
                     seedIds: ['g1'],
                     catalog: catalog1

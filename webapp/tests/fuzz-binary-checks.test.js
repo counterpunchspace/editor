@@ -3417,4 +3417,44 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
         );
         expect(cleanResult.stateMachineIssues).toEqual([]);
     });
+
+    test('readStateMachineIssuesNow flags leaked _cloudHold, _heldCloudDocumentCounts, and _ambientBursts (FG-1)', async () => {
+        const dirtyBurstResult = await withWindowState(
+            {
+                patchSyncEngine: {
+                    _cloudHold: { hasPending: () => true },
+                    _heldCloudDocumentCounts: new Map([['font-core', 2]]),
+                    _ambientBursts: [{ key: 'fuzz:width:beh-ar:M1' }]
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(dirtyBurstResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'patchSync.cloudHold=pending',
+                'patchSync.heldCloudDocs=1',
+                'patchSync.ambientBursts=1'
+            ])
+        );
+
+        const cleanBurstResult = await withWindowState(
+            {
+                patchSyncEngine: {
+                    _cloudHold: { hasPending: () => false },
+                    _heldCloudDocumentCounts: new Map(),
+                    _ambientBursts: []
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(cleanBurstResult.stateMachineIssues).toEqual([]);
+    });
 });

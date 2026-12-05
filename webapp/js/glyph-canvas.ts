@@ -96,6 +96,7 @@ import {
     setKerningPairValueOnStation,
     type KerningContainer
 } from './kerning-utils';
+import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import { getPreviewArea } from './editor-preview-area-pref';
 import tippy from 'tippy.js';
 import {
@@ -1739,6 +1740,25 @@ class GlyphCanvas {
             }
         };
         let selectionQueuedForBridgeRefresh = false;
+        const rawGlyphs = fontManager.currentFont?.babelfontData?.glyphs;
+        const beforeGlyphData = Array.isArray(rawGlyphs)
+            ? new Set(rawGlyphs)
+            : null;
+        const rollbackAddedGlyphs = (): void => {
+            if (!beforeGlyphData || !Array.isArray(rawGlyphs)) {
+                return;
+            }
+            let removed = false;
+            for (let i = rawGlyphs.length - 1; i >= 0; i--) {
+                if (!beforeGlyphData.has(rawGlyphs[i])) {
+                    rawGlyphs.splice(i, 1);
+                    removed = true;
+                }
+            }
+            if (removed) {
+                fontModel.invalidateReverseComponentIndex?.();
+            }
+        };
         bridge?.beginTransaction('Paste glyphs', null, {
             compileChangeSource: 'keyboard-outline',
             compileEditType: null
@@ -1748,10 +1768,15 @@ class GlyphCanvas {
             result = withSuppressedModelRecording(() =>
                 applyPasteGlyphsDocument(document, {
                     font: fontModel,
-                    glyphExists: (name) => !!fontModel.findGlyph?.(name)
+                    glyphExists: (name) =>
+                        typeof fontModel._hasKnownGlyphName === 'function'
+                            ? fontModel._hasKnownGlyphName(name)
+                            : !!fontModel.findGlyph?.(name)
                 })
             );
-            if (!result.error) {
+            if (result.error) {
+                rollbackAddedGlyphs();
+            } else {
                 let recordedGlyph = false;
                 for (const name of result.createdGlyphNames) {
                     const glyph = fontModel.findGlyph?.(name);
@@ -1769,6 +1794,9 @@ class GlyphCanvas {
                     selectionQueuedForBridgeRefresh = true;
                 }
             }
+        } catch (error) {
+            rollbackAddedGlyphs();
+            throw error;
         } finally {
             bridge?.endTransaction();
         }
@@ -1786,12 +1814,15 @@ class GlyphCanvas {
         if (result.createdGlyphNames.length > 0) {
             // Update immediately for local feedback. The queued reveal token
             // also survives the bridge's later authoritative refresh.
-            const glyphData = fontModel.glyphs.map(
-                (glyph: { name?: string }) => ({
-                    id: glyph.name || '',
-                    name: glyph.name || ''
-                })
-            );
+            const glyphData = listOverviewGlyphRecords({
+                fontJson: fontManager.currentFont?.babelfontData as
+                    Record<string, unknown> | null | undefined,
+                hydratedGlyphs: fontModel.glyphs
+            }).map((glyph) => ({
+                id: glyph.id,
+                name: glyph.name,
+                codepoints: glyph.codepoints
+            }));
             if (typeof overview?.syncGlyphs === 'function') {
                 void overview.syncGlyphs(glyphData).then(() => {
                     if (!selectionQueuedForBridgeRefresh) {

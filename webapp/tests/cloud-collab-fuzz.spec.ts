@@ -2042,7 +2042,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.catalogProjection=(?:queued|flushing)|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|textRunEditor\.shapingDeferral=deferred|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth|heldCloudDocs)=\d+|patchSync\.cloudHold=pending|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.catalogProjection=(?:queued|flushing)|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|textRunEditor\.shapingDeferral=deferred|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -12778,6 +12778,348 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // ── Phase 4b-copies (FG-2): addAxisWithStationCopies + 2-axis 4-station parity + single-step undo ─
+            // Exercises the multi-document Rust WASM `addAxisWithStationCopiesYjs`
+            // path (font-core + every glyph shard, including reciprocal
+            // background_layer_id pairs and intermediate drawings), verifies
+            // 5-window convergence and 2-axis 4-station variable compile parity,
+            // then undoes the entire multi-doc topology change in one step.
+            {
+                const beforeCopyState = await reopenedSecond.evaluate(() => {
+                    const font = (window as any).currentFontModel;
+                    const pGlyph = font?.findGlyph?.('p');
+                    const m1Raw = (pGlyph?.data?.layers ?? []).find(
+                        (l: any) => l?.id === 'M1'
+                    );
+                    return {
+                        axisTags: (font?.axes ?? []).map((a: any) =>
+                            String(a.tag)
+                        ),
+                        stationIds: (font?.stations ?? []).map((s: any) =>
+                            String(s.id)
+                        ),
+                        pM1HasBackground: Boolean(m1Raw?.background_layer_id)
+                    };
+                });
+                if (!beforeCopyState.pM1HasBackground) {
+                    record(
+                        'axis-copies (FG-2): O2 materializes p/M1 background drawing for reciprocal copy check'
+                    );
+                    await applyFuzzEdit(reopenedSecond, {
+                        kind: 'background',
+                        glyph: 'p',
+                        master: 'M1',
+                        op: 'add',
+                        dx: 10,
+                        dy: 10
+                    });
+                    snapshot = await checkAll(
+                        'FG-2 materialized p/M1 background drawing'
+                    );
+                }
+                const copyM1Id = 'M1_slnt_copy';
+                const copyM2Id = 'M2_slnt_copy';
+                try {
+                    record(
+                        'axis-copies (FG-2): O2 runs addAxisWithStationCopies (slnt -12 copying M1 & M2)'
+                    );
+                    const sourceBgId = await reopenedSecond.evaluate(
+                        async ({ newM1Id, newM2Id }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const raw = JSON.parse(font.toJSONString());
+                            const srcBgId: string | null =
+                                (
+                                    font.findGlyph?.('p')?.data?.layers ?? []
+                                ).find((l: any) => l?.id === 'M1')
+                                    ?.background_layer_id ?? null;
+                            const withSlnt = (rec: any, val: number) => ({
+                                ...rec,
+                                location: {
+                                    ...(rec.location ?? {}),
+                                    slnt: val
+                                }
+                            });
+                            const existingMasters = (raw.masters ?? []).map(
+                                (m: any) => withSlnt(m, 0)
+                            );
+                            const m1Src = (raw.masters ?? []).find(
+                                (m: any) => m.id === 'M1'
+                            );
+                            const m2Src = (raw.masters ?? []).find(
+                                (m: any) => m.id === 'M2'
+                            );
+                            const m1Copy = {
+                                ...withSlnt(
+                                    JSON.parse(JSON.stringify(m1Src)),
+                                    -12
+                                ),
+                                id: newM1Id,
+                                name: { dflt: 'Regular Slanted' }
+                            };
+                            const m2Copy = {
+                                ...withSlnt(
+                                    JSON.parse(JSON.stringify(m2Src)),
+                                    -12
+                                ),
+                                id: newM2Id,
+                                name: { dflt: 'Bold Slanted' }
+                            };
+                            const slntAxis = {
+                                name: { dflt: 'Slant' },
+                                tag: 'slnt',
+                                id: 'slnt',
+                                min: -12,
+                                default: 0,
+                                max: 0,
+                                map: [
+                                    [-12, -12],
+                                    [0, 0]
+                                ]
+                            };
+                            const plan = {
+                                axes: [...(raw.axes ?? []), slntAxis],
+                                masters: [...existingMasters, m1Copy, m2Copy],
+                                instances: (raw.instances ?? []).map((i: any) =>
+                                    withSlnt(i, 0)
+                                ),
+                                axisTag: 'slnt',
+                                existingValue: 0,
+                                copies: [
+                                    {
+                                        sourceMasterId: 'M1',
+                                        newMasterId: newM1Id,
+                                        value: -12
+                                    },
+                                    {
+                                        sourceMasterId: 'M2',
+                                        newMasterId: newM2Id,
+                                        value: -12
+                                    }
+                                ],
+                                copyIntermediateLayers: true
+                            };
+                            await font.addAxisWithStationCopies(
+                                plan,
+                                'Fuzz add slnt axis with station copies'
+                            );
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return srcBgId;
+                        },
+                        { newM1Id: copyM1Id, newM2Id: copyM2Id }
+                    );
+                    snapshot = await checkAll(
+                        'after addAxisWithStationCopies (2-axis 4-station)',
+                        { convergeTimeout: 120000, expectChange: true }
+                    );
+                    expect(
+                        ((snapshot.font as any).axes ?? []).map(
+                            (axis: any) => axis[0]
+                        ),
+                        'FG-2: addAxisWithStationCopies added slnt axis'
+                    ).toEqual([...beforeCopyState.axisTags, 'slnt']);
+
+                    const verifyCopiedOn = async (
+                        page: Page,
+                        winName: string
+                    ) => {
+                        const info = await page.evaluate(
+                            ({ newM1Id, newM2Id }) => {
+                                const font = (window as any).currentFontModel;
+                                const stationIds = (font?.stations ?? []).map(
+                                    (s: any) => String(s.id)
+                                );
+                                const pLayers: any[] =
+                                    font?.findGlyph?.('p')?.data?.layers ?? [];
+                                const copyM1Fg = pLayers.find(
+                                    (l: any) =>
+                                        !l?.is_background &&
+                                        l?.master?.type ===
+                                            'DefaultForMaster' &&
+                                        l?.master?.master === newM1Id
+                                );
+                                const copyM2Fg = pLayers.find(
+                                    (l: any) =>
+                                        !l?.is_background &&
+                                        l?.master?.type ===
+                                            'DefaultForMaster' &&
+                                        l?.master?.master === newM2Id
+                                );
+                                const copyM1Bg = copyM1Fg?.background_layer_id
+                                    ? pLayers.find(
+                                          (l: any) =>
+                                              l?.id ===
+                                              copyM1Fg.background_layer_id
+                                      )
+                                    : null;
+                                return {
+                                    stationIds,
+                                    hasCopyM1Fg: Boolean(copyM1Fg),
+                                    hasCopyM2Fg: Boolean(copyM2Fg),
+                                    copyM1FgId: copyM1Fg?.id ?? null,
+                                    copyM1FgBgRef:
+                                        copyM1Fg?.background_layer_id ?? null,
+                                    copyM1BgIsBg:
+                                        copyM1Bg?.is_background === true,
+                                    copyM1BgFgRef:
+                                        copyM1Bg?.background_layer_id ?? null
+                                };
+                            },
+                            { newM1Id: copyM1Id, newM2Id: copyM2Id }
+                        );
+                        expect(
+                            info.stationIds,
+                            `FG-2 (${winName}): 4 stations present after addAxisWithStationCopies`
+                        ).toEqual([
+                            ...beforeCopyState.stationIds,
+                            copyM1Id,
+                            copyM2Id
+                        ]);
+                        expect(
+                            info.hasCopyM1Fg && info.hasCopyM2Fg,
+                            `FG-2 (${winName}): copied default drawings exist on glyph p`
+                        ).toBe(true);
+                        expect(
+                            info.copyM1FgBgRef,
+                            `FG-2 (${winName}): copied p/M1_slnt foreground has distinct copied background_layer_id`
+                        ).toBeTruthy();
+                        expect(
+                            info.copyM1FgBgRef,
+                            `FG-2 (${winName}): copied background_layer_id does not alias source M1 background`
+                        ).not.toBe(sourceBgId);
+                        expect(
+                            info.copyM1BgIsBg,
+                            `FG-2 (${winName}): copied background drawing has is_background === true`
+                        ).toBe(true);
+                        expect(
+                            info.copyM1BgFgRef,
+                            `FG-2 (${winName}): copied background reciprocally references copied foreground`
+                        ).toBe(info.copyM1FgId);
+                    };
+                    await verifyCopiedOn(mainPage, 'M');
+                    await verifyCopiedOn(inviteePage, 'I');
+
+                    record(
+                        'axis-copies (FG-2): O2 undoes addAxisWithStationCopies in one font-level step'
+                    );
+                    const undoneAxisCopy = await reopenedSecond.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const undone = w.patchSyncEngine.undo(
+                                null,
+                                null,
+                                null,
+                                'font'
+                            );
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return Boolean(undone);
+                        }
+                    );
+                    expect(
+                        undoneAxisCopy,
+                        'FG-2: single-step font-level undo of addAxisWithStationCopies succeeded on O2'
+                    ).toBe(true);
+                    snapshot = await checkAll(
+                        'after single-step undo of addAxisWithStationCopies',
+                        { convergeTimeout: 120000, expectChange: true }
+                    );
+                    expect(
+                        ((snapshot.font as any).axes ?? []).map(
+                            (axis: any) => axis[0]
+                        ),
+                        'FG-2: undo removed slnt axis across all 5 windows'
+                    ).toEqual(beforeCopyState.axisTags);
+                    for (const [page, winName] of [
+                        [mainPage, 'M'],
+                        [inviteePage, 'I']
+                    ] as const) {
+                        const afterUndo = await page.evaluate(
+                            ({ newM1Id, newM2Id }) => {
+                                const font = (window as any).currentFontModel;
+                                const stationIds = (font?.stations ?? []).map(
+                                    (s: any) => String(s.id)
+                                );
+                                const orphanLayers = (
+                                    font?.findGlyph?.('p')?.data?.layers ?? []
+                                ).filter(
+                                    (l: any) =>
+                                        l?.master?.master === newM1Id ||
+                                        l?.master?.master === newM2Id ||
+                                        String(l?.id ?? '').includes(newM1Id) ||
+                                        String(l?.id ?? '').includes(newM2Id)
+                                );
+                                return {
+                                    stationIds,
+                                    orphanCount: orphanLayers.length
+                                };
+                            },
+                            { newM1Id: copyM1Id, newM2Id: copyM2Id }
+                        );
+                        expect(
+                            afterUndo.stationIds,
+                            `FG-2 (${winName}): stations restored to 2 after single-step undo`
+                        ).toEqual(beforeCopyState.stationIds);
+                        expect(
+                            afterUndo.orphanCount,
+                            `FG-2 (${winName}): zero orphaned copied layers on glyph p after single-step undo`
+                        ).toBe(0);
+                    }
+                } finally {
+                    // FH-49: always remove copied stations and slnt axis before Phase 4c.
+                    const cleanedUp = await reopenedSecond
+                        .evaluate(
+                            async ({ newM1Id, newM2Id }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const mgr = w.fontInfoManager;
+                                let changed = false;
+                                const staleIds = (font?.stations ?? [])
+                                    .map((s: any) => String(s.id))
+                                    .filter(
+                                        (id: string) =>
+                                            id === newM1Id || id === newM2Id
+                                    );
+                                if (staleIds.length > 0) {
+                                    await font.removeStationsByIds?.(staleIds);
+                                    changed = true;
+                                }
+                                const slntIdx = (font?.axes ?? []).findIndex(
+                                    (ax: any) => ax.tag === 'slnt'
+                                );
+                                if (slntIdx >= 0 && mgr) {
+                                    const origConfirm =
+                                        mgr.showDeleteConfirmDialog;
+                                    mgr.showDeleteConfirmDialog = (
+                                        _msg: string,
+                                        cb: (ok: boolean) => void
+                                    ) => cb(true);
+                                    try {
+                                        mgr.selectedAxisIndices = new Set([
+                                            slntIdx
+                                        ]);
+                                        await mgr.removeSelectedAxisRecord();
+                                        changed = true;
+                                    } finally {
+                                        mgr.showDeleteConfirmDialog =
+                                            origConfirm;
+                                    }
+                                }
+                                if (changed) {
+                                    await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                                }
+                                return changed;
+                            },
+                            { newM1Id: copyM1Id, newM2Id: copyM2Id }
+                        )
+                        .catch(() => false);
+                    if (cleanedUp) {
+                        snapshot = await checkAll(
+                            'FG-2 cleanup addAxisWithStationCopies'
+                        );
+                    }
+                }
+            }
+
             // ── Phase 4c: instance reorder + rename + binary export parity ─
             record('instances: M reorders and renames named instance');
             await mainPage.evaluate(async () => {
@@ -13441,6 +13783,207 @@ test.describe('cloud collaboration fuzz', () => {
                         })
                         .catch(() => {});
                 }
+            }
+
+            // ── Phase 4d-burst (FG-1): linked-window runInEditBurst + CloudSendHold merge + in-order flush + single-step undo ─
+            // Exercises `runInEditBurst` on linked window L1 (3 rapid ticks on
+            // unkeyed `beh-ar`/M1 width), verifying M holds the relayed burst
+            // in `_cloudHold`, flushes it ahead of an unrelated own-window edit
+            // on M (`l:a` kerning) as 1 merged glyph room update (not 3), and
+            // reverts all 3 ticks in 1 canvas undo on L1 while preserving M's edit.
+            {
+                const burstGlyph = 'beh-ar';
+                const beforeBehWidth = Number(
+                    (snapshot.glyphs[burstGlyph] as any)?.M1?.width ?? 0
+                );
+                const beforeLA = Number(snapshot.kerning.M1?.['l:a'] ?? 0);
+                record(
+                    `edit burst (FG-1): L1 3-tick width burst on ${burstGlyph}/M1 (${beforeBehWidth} -> ${beforeBehWidth + 15}) + M l:a flush (${beforeLA} -> ${beforeLA + 15}) + 1-step undo`
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(linkedPage)
+                ]);
+                const behDocId = await mainPage.evaluate((glyphName) => {
+                    return (
+                        (
+                            window as any
+                        ).patchSyncEngine?.glyphDocumentIdForName?.(
+                            glyphName
+                        ) ?? null
+                    );
+                }, burstGlyph);
+                expect(
+                    behDocId,
+                    `edit burst (FG-1): resolved glyph document id for ${burstGlyph}`
+                ).toBeTruthy();
+                const roomDocsForBurst = ['font-core', behDocId as string];
+                const beforeRooms = await readRoomCounters(
+                    mainPage,
+                    roomDocsForBurst,
+                    cachedMainRoomSession
+                );
+
+                // 1. L1 commits 3 rapid ticks inside one edit burst key.
+                await linkedPage.evaluate(
+                    ({ glyphName, baseWidth }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const font = w.currentFontModel;
+                        const drawing = font
+                            .findGlyph(glyphName)
+                            .findDrawingById('M1');
+                        const burstKey = `fuzz:width:${glyphName}:M1`;
+                        for (const delta of [5, 10, 15]) {
+                            bridge.runInEditBurst(burstKey, () => {
+                                bridge.beginTransaction(
+                                    'Fuzz edit burst width',
+                                    null,
+                                    {
+                                        compileChangeSource: 'sidebearing',
+                                        compileEditType: 'sidebearing'
+                                    }
+                                );
+                                try {
+                                    drawing.width = baseWidth + delta;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            });
+                        }
+                    },
+                    { glyphName: burstGlyph, baseWidth: beforeBehWidth }
+                );
+
+                // 2. Wait for M to receive all 3 relayed ticks over BroadcastChannel
+                //    while still holding them in `_cloudHold`.
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate(
+                                ({ glyphName, expectedWidth }) => {
+                                    const w = window as any;
+                                    const width = Number(
+                                        w.currentFontModel
+                                            ?.findGlyph?.(glyphName)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                            NaN
+                                    );
+                                    const holdPending =
+                                        w.patchSyncEngine?._cloudHold?.hasPending?.() ===
+                                        true;
+                                    return {
+                                        matchedWidth: width === expectedWidth,
+                                        holdPending
+                                    };
+                                },
+                                {
+                                    glyphName: burstGlyph,
+                                    expectedWidth: beforeBehWidth + 15
+                                }
+                            ),
+                        {
+                            timeout: 5000,
+                            intervals: [5, 10, 15, 25],
+                            message:
+                                'edit burst (FG-1): M received all 3 relayed burst ticks and held them in _cloudHold'
+                        }
+                    )
+                    .toEqual({ matchedWidth: true, holdPending: true });
+
+                // 3. M commits an unrelated non-burst edit (`l:a` kerning +15),
+                //    flushing L1's held burst ahead of M's edit in arrival order.
+                await mainPage.evaluate(
+                    async ({ nextLA }) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const station = (
+                            w.currentFontModel?.stations ?? []
+                        ).find((s: any) => s.id === 'M1');
+                        bridge.beginTransaction(
+                            'Fuzz burst flush kerning',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-kerning-value',
+                                compileEditType: 'kerning-value'
+                            }
+                        );
+                        try {
+                            station.kerning = {
+                                ...station.kerning,
+                                ['l:a']: nextLA
+                            };
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    },
+                    { nextLA: beforeLA + 15 }
+                );
+
+                snapshot = await checkAll(
+                    'after linked 3-tick edit burst + M flush',
+                    { convergeTimeout: 90000, expectChange: true }
+                );
+                expect(
+                    Number((snapshot.glyphs[burstGlyph] as any)?.M1?.width),
+                    `edit burst (FG-1): all 3 relayed burst ticks persisted on ${burstGlyph}/M1`
+                ).toBe(beforeBehWidth + 15);
+                expect(
+                    snapshot.kerning.M1?.['l:a'],
+                    'edit burst (FG-1): M unrelated kerning edit persisted after burst flush'
+                ).toBe(beforeLA + 15);
+
+                const afterRooms = await readRoomCounters(
+                    mainPage,
+                    roomDocsForBurst,
+                    cachedMainRoomSession
+                );
+                const behUpdatesDelta =
+                    (afterRooms[behDocId as string]?.updatesApplied ?? 0) -
+                    (beforeRooms[behDocId as string]?.updatesApplied ?? 0);
+                const coreUpdatesDelta =
+                    (afterRooms['font-core']?.updatesApplied ?? 0) -
+                    (beforeRooms['font-core']?.updatesApplied ?? 0);
+                expect(
+                    behUpdatesDelta,
+                    `edit burst (FG-1): 3 relayed ${burstGlyph} burst ticks merged into 1 single room update`
+                ).toBe(1);
+                expect(
+                    coreUpdatesDelta,
+                    'edit burst (FG-1): font-core received at most 2 updates (1 merged relay revision + 1 M kerning, not 4)'
+                ).toBeLessThanOrEqual(2);
+
+                // 4. Single canvas undo on L1 reverts all 3 ticks in one step
+                //    while preserving M's unrelated l:a kerning edit.
+                const undoneBurst = await linkedPage.evaluate((glyphName) => {
+                    const w = window as any;
+                    return Boolean(
+                        w.patchSyncEngine.undo(glyphName, 'M1', null, 'canvas')
+                    );
+                }, burstGlyph);
+                expect(
+                    undoneBurst,
+                    'edit burst (FG-1): L1 single-step canvas undo succeeded'
+                ).toBe(true);
+                await mainPage.evaluate(async () => {
+                    await (
+                        window as any
+                    ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                });
+                snapshot = await checkAll(
+                    'after single-step undo of 3-tick linked burst',
+                    { convergeTimeout: 90000, expectChange: true }
+                );
+                expect(
+                    Number((snapshot.glyphs[burstGlyph] as any)?.M1?.width),
+                    `edit burst (FG-1): single undo reverted all 3 burst ticks on ${burstGlyph}/M1`
+                ).toBe(beforeBehWidth);
+                expect(
+                    snapshot.kerning.M1?.['l:a'],
+                    'edit burst (FG-1): M unrelated kerning edit stayed intact after L1 burst undo'
+                ).toBe(beforeLA + 15);
+                step++;
             }
 
             // ── Phase 5: the cloud kept it all ───────────────────────────
