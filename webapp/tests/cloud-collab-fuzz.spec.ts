@@ -9540,9 +9540,99 @@ test.describe('cloud collaboration fuzz', () => {
                         onDemand.markResident && onDemand.compResident,
                         'sparse eviction: dieresiscomb and idieresis hydrated on demand'
                     ).toBe(true);
-                    // FG-5 (part 2): now that `idieresis` is hydrated, verify
-                    // `idotless` is unblocked, rename it (updating `idieresis`
-                    // component ref), edit width, and undo/restore cleanly.
+                    const [mMarkAnchors, o2MarkAnchors] = await Promise.all([
+                        mainPage.evaluate(() =>
+                            (
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('dieresiscomb')
+                                    ?.findDrawingById?.('M1')?.anchors ?? []
+                            ).map((a: any) => ({
+                                name: a.name,
+                                x: a.x,
+                                y: a.y
+                            }))
+                        ),
+                        o2Page.evaluate(() =>
+                            (
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('dieresiscomb')
+                                    ?.findDrawingById?.('M1')?.anchors ?? []
+                            ).map((a: any) => ({
+                                name: a.name,
+                                x: a.x,
+                                y: a.y
+                            }))
+                        )
+                    ]);
+                    expect(
+                        o2MarkAnchors,
+                        'sparse eviction (FG-1): on-demand hydration brought M anchor edit on dieresiscomb cleanly'
+                    ).toEqual(mMarkAnchors);
+                    const sparseKernHydrated = await o2Page.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            await w.cloudPlugin?.ensureSparseHydration?.({
+                                glyphNames: ['a', 'o'],
+                                purpose: 'ui'
+                            });
+                            const ligDocIdAfter =
+                                bridge?.glyphDocumentIdForName?.('a_o');
+                            return ligDocIdAfter
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      ligDocIdAfter
+                                  ) === true
+                                : false;
+                        }
+                    );
+                    expect(
+                        sparseKernHydrated,
+                        'sparse kerning: a_o hydrated on demand before kerning edit'
+                    ).toBe(true);
+                    // Undo O2's pre-eviction q/M1 width edit while O2 is STILL
+                    // in sparse mode (without hydrating FUZZ_TEXT), proving
+                    // history-retained glyphs undo cleanly in sparse sessions.
+                    record(
+                        'sparse eviction: O2 undoes pre-eviction q/M1 width edit while still sparse'
+                    );
+                    const sparseUndoState = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const undone = bridge?.undo?.(
+                            'q',
+                            'M1',
+                            null,
+                            'canvas'
+                        );
+                        await bridge?.waitForPendingCloudCommits?.();
+                        return {
+                            undone: !!undone,
+                            stillSparse:
+                                bridge?.hasSparseWorkingSet?.() === true,
+                            qWidth: w.currentFontModel
+                                ?.findGlyph?.('q')
+                                ?.findDrawingById?.('M1')?.width
+                        };
+                    });
+                    expect(
+                        sparseUndoState.undone,
+                        'sparse eviction: O2 undo of q/M1 succeeded while sparse'
+                    ).toBe(true);
+                    expect(
+                        sparseUndoState.stillSparse,
+                        'sparse eviction: O2 remained in sparse mode during undo'
+                    ).toBe(true);
+                    if (typeof qWidthBeforeSparse === 'number') {
+                        expect(
+                            sparseUndoState.qWidth,
+                            'sparse eviction: O2 undo restored q/M1 width while sparse'
+                        ).toBe(qWidthBeforeSparse);
+                    }
+                    // FG-5 (part 2): run AFTER `sparseUndoState` so the rename
+                    // transaction never sits ahead of `q/M1` on O2's undo stack.
+                    // Now that `idieresis` is hydrated, verify `idotless` is
+                    // unblocked, rename it (updating `idieresis` component ref),
+                    // edit width, and undo/restore cleanly.
                     if (!sparseBlockerRefusal.skipped) {
                         const widthBefore = sparseBlockerRefusal.widthBefore;
                         const sparseBlockerUnblocked = await o2Page.evaluate(
@@ -9689,94 +9779,6 @@ test.describe('cloud collaboration fuzz', () => {
                             sparseBlockerUnblocked.brokenAfterUnblock,
                             'sparse eviction (FG-5): zero broken documents after unblocked sparse rename & edit'
                         ).toEqual([]);
-                    }
-                    const [mMarkAnchors, o2MarkAnchors] = await Promise.all([
-                        mainPage.evaluate(() =>
-                            (
-                                (window as any).currentFontModel
-                                    ?.findGlyph?.('dieresiscomb')
-                                    ?.findDrawingById?.('M1')?.anchors ?? []
-                            ).map((a: any) => ({
-                                name: a.name,
-                                x: a.x,
-                                y: a.y
-                            }))
-                        ),
-                        o2Page.evaluate(() =>
-                            (
-                                (window as any).currentFontModel
-                                    ?.findGlyph?.('dieresiscomb')
-                                    ?.findDrawingById?.('M1')?.anchors ?? []
-                            ).map((a: any) => ({
-                                name: a.name,
-                                x: a.x,
-                                y: a.y
-                            }))
-                        )
-                    ]);
-                    expect(
-                        o2MarkAnchors,
-                        'sparse eviction (FG-1): on-demand hydration brought M anchor edit on dieresiscomb cleanly'
-                    ).toEqual(mMarkAnchors);
-                    const sparseKernHydrated = await o2Page.evaluate(
-                        async () => {
-                            const w = window as any;
-                            const bridge = w.patchSyncEngine;
-                            await w.cloudPlugin?.ensureSparseHydration?.({
-                                glyphNames: ['a', 'o'],
-                                purpose: 'ui'
-                            });
-                            const ligDocIdAfter =
-                                bridge?.glyphDocumentIdForName?.('a_o');
-                            return ligDocIdAfter
-                                ? bridge?.hasResidentGlyphDocument?.(
-                                      ligDocIdAfter
-                                  ) === true
-                                : false;
-                        }
-                    );
-                    expect(
-                        sparseKernHydrated,
-                        'sparse kerning: a_o hydrated on demand before kerning edit'
-                    ).toBe(true);
-                    // Undo O2's pre-eviction q/M1 width edit while O2 is STILL
-                    // in sparse mode (without hydrating FUZZ_TEXT), proving
-                    // history-retained glyphs undo cleanly in sparse sessions.
-                    record(
-                        'sparse eviction: O2 undoes pre-eviction q/M1 width edit while still sparse'
-                    );
-                    const sparseUndoState = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const undone = bridge?.undo?.(
-                            'q',
-                            'M1',
-                            null,
-                            'canvas'
-                        );
-                        await bridge?.waitForPendingCloudCommits?.();
-                        return {
-                            undone: !!undone,
-                            stillSparse:
-                                bridge?.hasSparseWorkingSet?.() === true,
-                            qWidth: w.currentFontModel
-                                ?.findGlyph?.('q')
-                                ?.findDrawingById?.('M1')?.width
-                        };
-                    });
-                    expect(
-                        sparseUndoState.undone,
-                        'sparse eviction: O2 undo of q/M1 succeeded while sparse'
-                    ).toBe(true);
-                    expect(
-                        sparseUndoState.stillSparse,
-                        'sparse eviction: O2 remained in sparse mode during undo'
-                    ).toBe(true);
-                    if (typeof qWidthBeforeSparse === 'number') {
-                        expect(
-                            sparseUndoState.qWidth,
-                            'sparse eviction: O2 undo restored q/M1 width while sparse'
-                        ).toBe(qWidthBeforeSparse);
                     }
                     // FG-2: hold a non-active sparse glyph's POST /live with a
                     // transient 503, shift the sparse working set away from it
