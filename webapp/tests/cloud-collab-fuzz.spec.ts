@@ -12175,7 +12175,7 @@ test.describe('cloud collaboration fuzz', () => {
             record('axis: O2 reorders wdth ahead of wght');
             await reopenedSecond.evaluate(async () => {
                 const w = window as any;
-                w.fontInfoManager.reorderAxesList(1, 0);
+                await w.fontInfoManager.reorderAxesList(1, 0);
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll('axes reordered');
@@ -12256,7 +12256,7 @@ test.describe('cloud collaboration fuzz', () => {
             record('axis: I renames wdth tag to opsz');
             await inviteePage.evaluate(async () => {
                 const w = window as any;
-                w.fontInfoManager.commitAxisTagFieldValue(0, 'opsz');
+                await w.fontInfoManager.commitAxisTagFieldValue(0, 'opsz');
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll('axis tag renamed');
@@ -12308,7 +12308,7 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     });
                     mgr.selectedAxisIndices = removeIndices;
-                    mgr.removeSelectedAxisRecord();
+                    await mgr.removeSelectedAxisRecord();
                 } finally {
                     mgr.showDeleteConfirmDialog = origConfirm;
                 }
@@ -12438,7 +12438,7 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         if (slntIdx >= 0) {
                             mgr.selectedAxisIndices = new Set([slntIdx]);
-                            mgr.removeSelectedAxisRecord();
+                            await mgr.removeSelectedAxisRecord();
                         }
                     } finally {
                         mgr.showDeleteConfirmDialog = origConfirm;
@@ -12570,7 +12570,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ) => cb(true);
                         try {
                             mgr.selectedAxisIndices = new Set([slntIdx]);
-                            mgr.removeSelectedAxisRecord();
+                            await mgr.removeSelectedAxisRecord();
                         } finally {
                             mgr.showDeleteConfirmDialog = origConfirm;
                         }

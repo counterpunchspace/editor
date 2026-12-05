@@ -8206,7 +8206,9 @@ class FontInfoManager {
     }
 
     private async removeSelectedAxisRecord() {
-        await window.fontManager?.hydrateAllLocalGlyphs?.();
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+        }
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
         if (axes.length === 0 || !this.assertAxisTopologyAllowed()) {
@@ -8318,7 +8320,9 @@ class FontInfoManager {
     }
 
     private async reorderAxesList(fromIndex: number, insertionIndex: number) {
-        await window.fontManager?.hydrateAllLocalGlyphs?.();
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+        }
         if (!this.assertAxisTopologyAllowed()) {
             return;
         }
@@ -8397,7 +8401,9 @@ class FontInfoManager {
         axisIndex: number,
         nextValue: string
     ) {
-        await window.fontManager?.hydrateAllLocalGlyphs?.();
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+        }
         const font = window.currentFontModel ?? undefined;
         const axis = font?.axes?.[axisIndex];
         if (!axis) {
