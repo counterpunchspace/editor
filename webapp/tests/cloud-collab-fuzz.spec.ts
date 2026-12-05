@@ -9259,28 +9259,20 @@ test.describe('cloud collaboration fuzz', () => {
                             const baseName = 'idotless';
                             const depName = 'idieresis';
                             const renamedName = 'idotless.fuzz_sparse_tmp';
-                            const baseDocId =
-                                bridge?.glyphDocumentIdForName?.(baseName) ??
-                                null;
-                            const depDocId =
-                                bridge?.glyphDocumentIdForName?.(depName) ??
-                                null;
-                            if (
-                                !fm ||
-                                !bridge ||
-                                !font ||
-                                !baseDocId ||
-                                !depDocId
-                            ) {
+                            if (!fm || !bridge || !font) {
                                 return { skipped: true as const };
                             }
                             await fm.ensureSparseHydration?.({
                                 glyphNames: [baseName],
                                 purpose: 'compile'
                             });
+                            const depDocId =
+                                bridge?.glyphDocumentIdForName?.(depName) ??
+                                null;
                             const depResidentBefore =
+                                depDocId !== null &&
                                 bridge.hasResidentGlyphDocument?.(depDocId) ===
-                                true;
+                                    true;
                             const blockersBefore: string[] =
                                 bridge.listSparseWriteBlockers?.([baseName]) ??
                                 [];
