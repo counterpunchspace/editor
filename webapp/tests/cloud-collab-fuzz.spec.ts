@@ -10761,8 +10761,6 @@ test.describe('cloud collaboration fuzz', () => {
                         Date.now(),
                         syntheticLogId
                     );
-                    aAdapter._partedHeldFromLogId =
-                        aAdapter._partedInbound.earliestHeldLogId();
                     aAdapter._appliedLogId = syntheticLogId;
                     coreAdapter._glyphRevisionFeedState.requestInFlight = true;
                     return {
@@ -10895,7 +10893,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     partedSize:
                                         aAdapter?._partedInbound?.size ?? -1,
                                     partedHeldFromLogId:
-                                        aAdapter?._partedHeldFromLogId ?? null,
+                                        aAdapter?._partedInbound?.earliestHeldLogId?.() ??
+                                        null,
                                     appliedLogId: aAdapter?._appliedLogId ?? -1,
                                     initialSyncKind:
                                         aAdapter?.initialSyncState?.kind ??
@@ -10916,7 +10915,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toBe(0);
                         expect(
                             postSignOutWsState.partedHeldFromLogId,
-                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss cleared _partedHeldFromLogId'
+                            'sign-out recovery (FG-5/FG-2): _stopForAccessLoss cleared _partedInbound.earliestHeldLogId()'
                         ).toBeNull();
                         expect(
                             postSignOutWsState.appliedLogId,
@@ -10966,7 +10965,6 @@ test.describe('cloud collaboration fuzz', () => {
                                     const coreAdapter = getAdapter('font-core');
                                     aAdapter?._partedInbound?.clear?.();
                                     if (aAdapter) {
-                                        aAdapter._partedHeldFromLogId = null;
                                         aAdapter._appliedLogId = appliedBefore;
                                     }
                                     if (coreAdapter?._glyphRevisionFeedState) {
