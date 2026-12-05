@@ -6990,7 +6990,8 @@ class GlyphCanvas {
             window.patchSyncEngine?.endTransaction();
         }
 
-        await this.finalizeComponentPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'component',
             Array.from(affectedGlyphNames),
             drawing.id ?? null
         );
@@ -7175,7 +7176,8 @@ class GlyphCanvas {
             this.outlineEditor.selectedComponents = [shapeIndex];
         }
 
-        await this.finalizeComponentPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'component',
             Array.from(affectedGlyphNames),
             activeDrawing.id ?? null
         );
@@ -7259,7 +7261,8 @@ class GlyphCanvas {
             this.outlineEditor.selectedSidebearingHandle = null;
         }
 
-        await this.finalizeAnchorPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'anchor',
             Array.from(affectedGlyphNames),
             activeDrawing.id ?? null
         );
@@ -7279,7 +7282,8 @@ class GlyphCanvas {
         return values.every((value) => value === first) ? first : 'mixed';
     }
 
-    private async finalizeComponentPropertyPanelMutation(
+    private async finalizeDrawingPropertyPanelMutation(
+        kind: 'component' | 'anchor',
         affectedGlyphNames: string[],
         drawingId: string | null
     ): Promise<void> {
@@ -7300,32 +7304,7 @@ class GlyphCanvas {
             await this.outlineEditor.fetchDrawingData(true);
         } catch (error) {
             console.warn(
-                'Failed to refresh drawing after component property-panel update',
-                error
-            );
-        }
-
-        this.updatePropertyPanel();
-        this.outlineEditor.performHitDetection(null);
-        this.render();
-    }
-
-    private async finalizeAnchorPropertyPanelMutation(
-        affectedGlyphNames: string[],
-        drawingId: string | null
-    ): Promise<void> {
-        try {
-            const bridgeOwnsCommittedRefresh = !!window.patchSyncEngine;
-            if (!bridgeOwnsCommittedRefresh && affectedGlyphNames.length > 0) {
-                await window.fontManager?.refreshGlyphsAfterModelBatch?.(
-                    affectedGlyphNames,
-                    drawingId || undefined
-                );
-            }
-            await this.outlineEditor.fetchDrawingData(true);
-        } catch (error) {
-            console.warn(
-                'Failed to refresh drawing after anchor property-panel update',
+                `Failed to refresh drawing after ${kind} property-panel update`,
                 error
             );
         }
@@ -7493,21 +7472,20 @@ class GlyphCanvas {
               }
             : undefined;
 
-        if (isGlobal) {
-            // Local → Global
-            const selectedIndex = handle.index;
-            const selectedName = guide.name;
-            const linkedDrawings = drawing._getLinkedDrawings?.() || [];
-
-            window.patchSyncEngine?.beginTransaction(
-                'Make guide global',
-                null,
-                {
-                    compileChangeSource: 'keyboard-guide',
-                    compileEditType: 'guide'
-                }
-            );
-            try {
+        const selectedIndex = handle.index;
+        window.patchSyncEngine?.beginTransaction(
+            isGlobal ? 'Make guide global' : 'Make guide local',
+            null,
+            {
+                compileChangeSource: 'keyboard-guide',
+                compileEditType: 'guide'
+            }
+        );
+        try {
+            let newIndex: number;
+            if (isGlobal) {
+                const selectedName = guide.name;
+                const linkedDrawings = drawing._getLinkedDrawings?.() || [];
                 drawing.removeGuide(selectedIndex);
                 if (selectedName) {
                     for (const linkedDrawing of linkedDrawings) {
@@ -7523,43 +7501,23 @@ class GlyphCanvas {
                         }
                     }
                 }
-
                 station.addGuide(pos, name, color);
-                const newIndex = (station.guides?.length ?? 1) - 1;
-                this.outlineEditor.selectedPoints = [];
-                this.outlineEditor.selectedAnchors = [];
-                this.outlineEditor.selectedComponents = [];
-                this.outlineEditor.selectedSidebearingHandle = null;
-                this.outlineEditor.selectedGuideHandle = {
-                    scope: 'station',
-                    index: newIndex
-                };
-            } finally {
-                window.patchSyncEngine?.endTransaction();
-            }
-        } else {
-            // Global → Local
-            const selectedIndex = handle.index;
-
-            window.patchSyncEngine?.beginTransaction('Make guide local', null, {
-                compileChangeSource: 'keyboard-guide',
-                compileEditType: 'guide'
-            });
-            try {
+                newIndex = (station.guides?.length ?? 1) - 1;
+            } else {
                 station.removeGuide(selectedIndex);
                 drawing.addGuide(pos, name, color);
-                const newIndex = (drawing.guides?.length ?? 1) - 1;
-                this.outlineEditor.selectedPoints = [];
-                this.outlineEditor.selectedAnchors = [];
-                this.outlineEditor.selectedComponents = [];
-                this.outlineEditor.selectedSidebearingHandle = null;
-                this.outlineEditor.selectedGuideHandle = {
-                    scope: 'drawing',
-                    index: newIndex
-                };
-            } finally {
-                window.patchSyncEngine?.endTransaction();
+                newIndex = (drawing.guides?.length ?? 1) - 1;
             }
+            this.outlineEditor.selectedPoints = [];
+            this.outlineEditor.selectedAnchors = [];
+            this.outlineEditor.selectedComponents = [];
+            this.outlineEditor.selectedSidebearingHandle = null;
+            this.outlineEditor.selectedGuideHandle = {
+                scope: isGlobal ? 'station' : 'drawing',
+                index: newIndex
+            };
+        } finally {
+            window.patchSyncEngine?.endTransaction();
         }
 
         await this.finalizeGuidePropertyPanelMutation();
@@ -7661,7 +7619,8 @@ class GlyphCanvas {
             window.patchSyncEngine?.endTransaction();
         }
 
-        await this.finalizeAnchorPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'anchor',
             Array.from(affectedGlyphNames),
             drawing.id ?? null
         );
@@ -7760,7 +7719,8 @@ class GlyphCanvas {
                 return changed;
             },
             (affectedGlyphNames, drawingId) =>
-                this.finalizeAnchorPropertyPanelMutation(
+                this.finalizeDrawingPropertyPanelMutation(
+                    'anchor',
                     affectedGlyphNames,
                     drawingId
                 )
@@ -7805,7 +7765,8 @@ class GlyphCanvas {
                 return changed;
             },
             (affectedGlyphNames, drawingId) =>
-                this.finalizeComponentPropertyPanelMutation(
+                this.finalizeDrawingPropertyPanelMutation(
+                    'component',
                     affectedGlyphNames,
                     drawingId
                 )
@@ -7868,7 +7829,8 @@ class GlyphCanvas {
             return;
         }
 
-        await this.finalizeComponentPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'component',
             Array.from(affectedGlyphNames),
             currentDrawing.id ?? null
         );
@@ -7919,7 +7881,8 @@ class GlyphCanvas {
             window.patchSyncEngine?.endTransaction();
         }
 
-        await this.finalizeComponentPropertyPanelMutation(
+        await this.finalizeDrawingPropertyPanelMutation(
+            'component',
             Array.from(affectedGlyphNames),
             currentDrawing.id ?? null
         );
@@ -10131,6 +10094,161 @@ class GlyphCanvas {
         });
     }
 
+    private createPropertyPanelFieldGrid(): {
+        content: HTMLDivElement;
+        fieldsRow: HTMLDivElement;
+    } {
+        this.propertyPanel!.classList.add('component-properties');
+        const content = document.createElement('div');
+        content.className = 'glyph-component-property-panel-content';
+        const fieldsRow = document.createElement('div');
+        fieldsRow.className = 'glyph-component-property-grid';
+        return { content, fieldsRow };
+    }
+
+    private createPropertyTextControl(options: {
+        field: string;
+        label: string;
+        labelTitle: string;
+        value: string;
+        className?: string;
+        onCommit: (value: string) => Promise<void> | void;
+    }): HTMLDivElement {
+        const control = document.createElement('div');
+        control.className = options.className
+            ? `glyph-component-property-control ${options.className}`
+            : 'glyph-component-property-control';
+
+        const labelEl = document.createElement('span');
+        labelEl.className = 'glyph-property-control-label';
+        labelEl.textContent = options.label;
+        labelEl.title = options.labelTitle;
+        control.appendChild(labelEl);
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'glyph-property-input';
+        input.dataset.propertyField = options.field;
+        input.value = options.value;
+        this.wirePropertyPanelInput(input, { onCommit: options.onCommit });
+        control.appendChild(input);
+        return control;
+    }
+
+    private createPropertyNumericControl(options: {
+        field: string;
+        value: number | null;
+        title?: string;
+        label?: string;
+        labelTitle?: string;
+        disabled?: boolean;
+        disabledTitle?: string;
+        onCommit: (value: string) => Promise<void> | void;
+        getFallbackValue: () => number;
+    }): HTMLDivElement {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'glyph-component-property-control';
+
+        if (options.label) {
+            const labelEl = document.createElement('span');
+            labelEl.className = 'glyph-property-control-label';
+            labelEl.textContent = options.label;
+            if (options.labelTitle) {
+                labelEl.title = options.labelTitle;
+            }
+            wrapper.appendChild(labelEl);
+        }
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'glyph-property-input';
+        input.dataset.propertyField = options.field;
+        if (options.title) {
+            input.title = options.title;
+        }
+        if (options.value === null) {
+            input.value = '';
+            input.placeholder = 'Multiple values';
+            input.classList.add('glyph-property-input-mixed');
+        } else {
+            input.value = String(Number(options.value.toFixed(4)));
+        }
+        if (options.disabled) {
+            input.disabled = true;
+            if (options.disabledTitle) {
+                input.title = options.disabledTitle;
+            }
+        }
+
+        this.wirePropertyPanelInput(input, {
+            onCommit: options.onCommit,
+            arrow: options.disabled
+                ? undefined
+                : {
+                      fieldSelector: options.field,
+                      getFallbackValue: options.getFallbackValue
+                  }
+        });
+
+        wrapper.appendChild(input);
+        return wrapper;
+    }
+
+    private createPropertyTransformGroup(
+        labelText: string,
+        controls: HTMLElement[]
+    ): HTMLDivElement {
+        const group = document.createElement('div');
+        group.className = 'glyph-component-property-transform-group';
+        const label = document.createElement('span');
+        label.className = 'glyph-property-control-label';
+        label.textContent = labelText;
+        group.appendChild(label);
+        for (const control of controls) {
+            group.appendChild(control);
+        }
+        return group;
+    }
+
+    private createPropertyCheckboxControl(options: {
+        field: string;
+        label: string;
+        labelTitle: string;
+        checked: boolean;
+        indeterminate?: boolean;
+        className?: string;
+        controlTitle?: string;
+        onChange: (checked: boolean) => void;
+    }): HTMLLabelElement {
+        const control = document.createElement('label');
+        control.className = options.className
+            ? `glyph-component-property-control glyph-component-property-checkbox ${options.className}`
+            : 'glyph-component-property-control glyph-component-property-checkbox';
+        if (options.controlTitle) {
+            control.dataset.propertyField = options.field;
+            control.title = options.controlTitle;
+        }
+
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'glyph-component-property-checkbox-input';
+        input.dataset.propertyField = options.field;
+        input.checked = options.checked;
+        if (options.indeterminate) {
+            input.indeterminate = true;
+        }
+        input.addEventListener('change', () => options.onChange(input.checked));
+
+        const labelEl = document.createElement('span');
+        labelEl.className = 'glyph-property-control-label';
+        labelEl.textContent = options.label;
+        labelEl.title = options.labelTitle;
+
+        control.appendChild(labelEl);
+        control.appendChild(input);
+        return control;
+    }
+
     updatePropertyPanel(): void {
         if (!this.propertyPanel) {
             return;
@@ -10139,10 +10257,12 @@ class GlyphCanvas {
         destroyAutoQaTippy();
 
         const activeInputState = this.getActivePropertyInputState();
-        this.propertyPanel.classList.remove('component-properties');
-        this.propertyPanel.classList.remove('text-mode-kerning-panel');
-        this.propertyPanel.classList.remove('glyph-kerning-groups-panel');
-        this.propertyPanel.classList.remove('glyph-kerning-groups-rtl');
+        this.propertyPanel.classList.remove(
+            'component-properties',
+            'text-mode-kerning-panel',
+            'glyph-kerning-groups-panel',
+            'glyph-kerning-groups-rtl'
+        );
 
         this.propertyPanel.textContent = '';
 
@@ -10153,8 +10273,7 @@ class GlyphCanvas {
 
         this.propertyPanel.classList.remove('hidden');
 
-        const isAnchorOnlySelection = this.hasAnchorOnlySelection();
-        if (isAnchorOnlySelection) {
+        if (this.hasAnchorOnlySelection()) {
             const currentDrawing = this.getCurrentEditingDrawingModel();
             if (!currentDrawing) {
                 return;
@@ -10166,100 +10285,56 @@ class GlyphCanvas {
                 return;
             }
 
-            this.propertyPanel.classList.add('component-properties');
-
-            const content = document.createElement('div');
-            content.className = 'glyph-component-property-panel-content';
-
-            const fieldsRow = document.createElement('div');
-            fieldsRow.className = 'glyph-component-property-grid';
+            const { content, fieldsRow } = this.createPropertyPanelFieldGrid();
 
             if (selectedAnchors.length === 1) {
-                const nameControl = document.createElement('div');
-                nameControl.className =
-                    'glyph-component-property-control glyph-anchor-property-name';
-
-                const nameLabel = document.createElement('span');
-                nameLabel.className = 'glyph-property-control-label';
-                nameLabel.textContent = 'Name';
-                nameLabel.title = 'Anchor name';
-                nameControl.appendChild(nameLabel);
-
-                const nameInput = document.createElement('input');
-                nameInput.type = 'text';
-                nameInput.className = 'glyph-property-input';
-                nameInput.dataset.propertyField = 'anchor-name';
-                nameInput.value = selectedAnchors[0].name || '';
-
-                this.wirePropertyPanelInput(nameInput, {
-                    onCommit: (value) =>
-                        this.commitAnchorNamePropertyPanelValue(value)
-                });
-
-                nameControl.appendChild(nameInput);
-                fieldsRow.appendChild(nameControl);
+                fieldsRow.appendChild(
+                    this.createPropertyTextControl({
+                        field: 'anchor-name',
+                        label: 'Name',
+                        labelTitle: 'Anchor name',
+                        value: selectedAnchors[0].name || '',
+                        className: 'glyph-anchor-property-name',
+                        onCommit: (value) =>
+                            this.commitAnchorNamePropertyPanelValue(value)
+                    })
+                );
             }
 
             const createAnchorPositionControl = (
                 field: AnchorPositionField
             ) => {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'glyph-component-property-control';
-
-                const input = document.createElement('input');
-                input.type = 'text';
-                input.className = 'glyph-property-input';
-                input.dataset.propertyField = `anchor-${field}`;
-                input.title =
-                    field === 'x'
-                        ? 'Anchor position on X axis'
-                        : 'Anchor position on Y axis';
-
                 const sharedValue = getSharedNumericValue(
                     selectedAnchors.map((anchor) =>
                         field === 'x' ? anchor.x : anchor.y
                     )
                 );
-
-                if (sharedValue === null) {
-                    input.value = '';
-                    input.placeholder = 'Multiple values';
-                    input.classList.add('glyph-property-input-mixed');
-                } else {
-                    input.value = String(Number(sharedValue.toFixed(4)));
-                }
-
-                this.wirePropertyPanelInput(input, {
+                return this.createPropertyNumericControl({
+                    field: `anchor-${field}`,
+                    value: sharedValue,
+                    title:
+                        field === 'x'
+                            ? 'Anchor position on X axis'
+                            : 'Anchor position on Y axis',
                     onCommit: (value) =>
                         this.commitAnchorPositionPropertyPanelValue(
                             field,
                             value
                         ),
-                    arrow: {
-                        fieldSelector: `anchor-${field}`,
-                        getFallbackValue: () =>
-                            sharedValue ??
-                            (field === 'x'
-                                ? selectedAnchors[0].x
-                                : selectedAnchors[0].y)
-                    }
+                    getFallbackValue: () =>
+                        sharedValue ??
+                        (field === 'x'
+                            ? selectedAnchors[0].x
+                            : selectedAnchors[0].y)
                 });
-
-                wrapper.appendChild(input);
-                return wrapper;
             };
 
-            const positionGroup = document.createElement('div');
-            positionGroup.className =
-                'glyph-component-property-transform-group';
-
-            const positionLabel = document.createElement('span');
-            positionLabel.className = 'glyph-property-control-label';
-            positionLabel.textContent = 'Position X/Y';
-            positionGroup.appendChild(positionLabel);
-            positionGroup.appendChild(createAnchorPositionControl('x'));
-            positionGroup.appendChild(createAnchorPositionControl('y'));
-            fieldsRow.appendChild(positionGroup);
+            fieldsRow.appendChild(
+                this.createPropertyTransformGroup('Position X/Y', [
+                    createAnchorPositionControl('x'),
+                    createAnchorPositionControl('y')
+                ])
+            );
 
             content.appendChild(fieldsRow);
             this.propertyPanel.appendChild(content);
@@ -10267,137 +10342,79 @@ class GlyphCanvas {
             return;
         }
 
-        const isGuideOnlySelection = this.hasGuideOnlySelection();
-        if (isGuideOnlySelection) {
+        if (this.hasGuideOnlySelection()) {
             const guide = this.getSelectedGuideModel();
             if (!guide) {
                 return;
             }
 
             const guideHandle = this.outlineEditor.selectedGuideHandle!;
-            const isGlobal = guideHandle.scope === 'station';
+            const { content, fieldsRow } = this.createPropertyPanelFieldGrid();
 
-            this.propertyPanel.classList.add('component-properties');
+            fieldsRow.appendChild(
+                this.createPropertyTextControl({
+                    field: 'guide-name',
+                    label: 'Name',
+                    labelTitle: 'Guideline name',
+                    value: guide.name || '',
+                    className: 'glyph-anchor-property-name',
+                    onCommit: (value) =>
+                        this.commitGuideNamePropertyPanelValue(value)
+                })
+            );
 
-            const content = document.createElement('div');
-            content.className = 'glyph-component-property-panel-content';
-
-            const fieldsRow = document.createElement('div');
-            fieldsRow.className = 'glyph-component-property-grid';
-
-            const nameControl = document.createElement('div');
-            nameControl.className =
-                'glyph-component-property-control glyph-anchor-property-name';
-
-            const nameLabel = document.createElement('span');
-            nameLabel.className = 'glyph-property-control-label';
-            nameLabel.textContent = 'Name';
-            nameLabel.title = 'Guideline name';
-            nameControl.appendChild(nameLabel);
-
-            const nameInput = document.createElement('input');
-            nameInput.type = 'text';
-            nameInput.className = 'glyph-property-input';
-            nameInput.dataset.propertyField = 'guide-name';
-            nameInput.value = guide.name || '';
-
-            this.wirePropertyPanelInput(nameInput, {
-                onCommit: (value) =>
-                    this.commitGuideNamePropertyPanelValue(value)
-            });
-
-            nameControl.appendChild(nameInput);
-            fieldsRow.appendChild(nameControl);
-
-            const createGuideNumericControl = (field: GuidePositionField) => {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'glyph-component-property-control';
-
-                const input = document.createElement('input');
-                input.type = 'text';
-                input.className = 'glyph-property-input';
-                input.dataset.propertyField = `guide-${field}`;
-                input.title =
+            const createGuideNumericControl = (
+                field: GuidePositionField,
+                label?: string
+            ) => {
+                const fieldTitle =
                     field === 'x'
                         ? 'Guideline position on X axis'
                         : field === 'y'
                           ? 'Guideline position on Y axis'
                           : 'Guideline angle in degrees';
-
-                const fieldValue =
+                const getGuideValue = () =>
                     field === 'angle'
                         ? (guide.pos.angle ?? 0)
                         : guide.pos[field];
-                input.value = String(Number(fieldValue.toFixed(4)));
-
-                this.wirePropertyPanelInput(input, {
+                return this.createPropertyNumericControl({
+                    field: `guide-${field}`,
+                    value: getGuideValue(),
+                    title: fieldTitle,
+                    label,
+                    labelTitle: label ? fieldTitle : undefined,
                     onCommit: (value) =>
                         this.commitGuidePositionPropertyPanelValue(
                             field,
                             value
                         ),
-                    arrow: {
-                        fieldSelector: `guide-${field}`,
-                        getFallbackValue: () =>
-                            field === 'angle'
-                                ? (guide.pos.angle ?? 0)
-                                : guide.pos[field]
-                    }
+                    getFallbackValue: getGuideValue
                 });
-
-                wrapper.appendChild(input);
-                return wrapper;
             };
 
-            const positionGroup = document.createElement('div');
-            positionGroup.className =
-                'glyph-component-property-transform-group';
-
-            const positionLabel = document.createElement('span');
-            positionLabel.className = 'glyph-property-control-label';
-            positionLabel.textContent = 'Position X/Y';
-            positionGroup.appendChild(positionLabel);
-            positionGroup.appendChild(createGuideNumericControl('x'));
-            positionGroup.appendChild(createGuideNumericControl('y'));
-            fieldsRow.appendChild(positionGroup);
-
-            const angleControl = createGuideNumericControl('angle');
-            const angleLabel = document.createElement('span');
-            angleLabel.className = 'glyph-property-control-label';
-            angleLabel.textContent = 'Angle';
-            angleLabel.title = 'Guideline angle in degrees';
-            angleControl.insertBefore(angleLabel, angleControl.firstChild);
-            fieldsRow.appendChild(angleControl);
-
-            const globalControl = document.createElement('label');
-            globalControl.className =
-                'glyph-component-property-control glyph-component-property-checkbox';
-
-            const globalInput = document.createElement('input');
-            globalInput.type = 'checkbox';
-            globalInput.className = 'glyph-component-property-checkbox-input';
-            globalInput.dataset.propertyField = 'guide-global';
-            globalInput.checked = isGlobal;
-            globalInput.addEventListener('change', () => {
-                if (this.outlineEditor.draggingSomething) {
-                    this.updatePropertyPanel();
-                    return;
-                }
-
-                void this.commitGuideGlobalPropertyPanelValue(
-                    globalInput.checked
-                );
-            });
-
-            const globalLabel = document.createElement('span');
-            globalLabel.className = 'glyph-property-control-label';
-            globalLabel.textContent = 'Global';
-            globalLabel.title =
-                'Station-level guideline (shared across glyphs for this station)';
-
-            globalControl.appendChild(globalLabel);
-            globalControl.appendChild(globalInput);
-            fieldsRow.appendChild(globalControl);
+            fieldsRow.appendChild(
+                this.createPropertyTransformGroup('Position X/Y', [
+                    createGuideNumericControl('x'),
+                    createGuideNumericControl('y')
+                ])
+            );
+            fieldsRow.appendChild(createGuideNumericControl('angle', 'Angle'));
+            fieldsRow.appendChild(
+                this.createPropertyCheckboxControl({
+                    field: 'guide-global',
+                    label: 'Global',
+                    labelTitle:
+                        'Station-level guideline (shared across glyphs for this station)',
+                    checked: guideHandle.scope === 'station',
+                    onChange: (checked) => {
+                        if (this.outlineEditor.draggingSomething) {
+                            this.updatePropertyPanel();
+                            return;
+                        }
+                        void this.commitGuideGlobalPropertyPanelValue(checked);
+                    }
+                })
+            );
 
             content.appendChild(fieldsRow);
             this.propertyPanel.appendChild(content);
@@ -10437,35 +10454,23 @@ class GlyphCanvas {
                         currentDrawing.shapes?.[index]?.asPath?.().isSubtraction
                     )
                 );
-                const subtractControl = document.createElement('label');
-                subtractControl.className =
-                    'glyph-component-property-control glyph-component-property-checkbox';
-                subtractControl.dataset.propertyField = 'path-subtraction';
-                subtractControl.title =
-                    'Subtract selected paths from shapes below them';
-
-                const subtractInput = document.createElement('input');
-                subtractInput.type = 'checkbox';
-                subtractInput.className =
-                    'glyph-component-property-checkbox-input';
-                subtractInput.dataset.propertyField = 'path-subtraction';
-                subtractInput.checked = allSubtracting;
-                subtractInput.addEventListener('change', () => {
-                    this.outlineEditor.setSelectedPathsSubtraction(
-                        subtractInput.checked
-                    );
-                    this.canvas!.focus();
-                });
-
-                const subtractLabel = document.createElement('span');
-                subtractLabel.className = 'glyph-property-control-label';
-                subtractLabel.textContent = 'Subtract';
-                subtractLabel.title =
-                    'Subtract selected paths from shapes below them';
-
-                subtractControl.appendChild(subtractLabel);
-                subtractControl.appendChild(subtractInput);
-                content.appendChild(subtractControl);
+                content.appendChild(
+                    this.createPropertyCheckboxControl({
+                        field: 'path-subtraction',
+                        label: 'Subtract',
+                        labelTitle:
+                            'Subtract selected paths from shapes below them',
+                        controlTitle:
+                            'Subtract selected paths from shapes below them',
+                        checked: allSubtracting,
+                        onChange: (checked) => {
+                            this.outlineEditor.setSelectedPathsSubtraction(
+                                checked
+                            );
+                            this.canvas!.focus();
+                        }
+                    })
+                );
 
                 const allClosed = selectedPathIndexes.every(
                     (index) =>
@@ -10528,10 +10533,7 @@ class GlyphCanvas {
                 return;
             }
 
-            this.propertyPanel.classList.add('component-properties');
-
-            const content = document.createElement('div');
-            content.className = 'glyph-component-property-panel-content';
+            const { content, fieldsRow } = this.createPropertyPanelFieldGrid();
             const translationLocked = !this.canEditSelectedComponentTranslation(
                 currentDrawing,
                 selectedComponents
@@ -10542,102 +10544,49 @@ class GlyphCanvas {
                     selectedComponents
                 );
 
+            const labelTooltips: Record<ComponentTransformField, string> = {
+                translateX: 'Component translation on X axis',
+                translateY: 'Component translation on Y axis',
+                rotation: 'Component rotation in degrees',
+                scaleX: 'Component scale on X axis',
+                scaleY: 'Component scale on Y axis',
+                skewX: 'Component skew on X axis in degrees',
+                skewY: 'Component skew on Y axis in degrees'
+            };
+
             const createComponentFieldControl = (
                 field: ComponentTransformField,
                 labelText?: string
             ) => {
-                const wrapper = document.createElement('div');
-                wrapper.className = 'glyph-component-property-control';
-
-                const labelTooltips: Record<ComponentTransformField, string> = {
-                    translateX: 'Component translation on X axis',
-                    translateY: 'Component translation on Y axis',
-                    rotation: 'Component rotation in degrees',
-                    scaleX: 'Component scale on X axis',
-                    scaleY: 'Component scale on Y axis',
-                    skewX: 'Component skew on X axis in degrees',
-                    skewY: 'Component skew on Y axis in degrees'
-                };
-                if (labelText) {
-                    const label = document.createElement('span');
-                    label.className = 'glyph-property-control-label';
-                    label.textContent = labelText;
-                    label.title = labelTooltips[field];
-                    wrapper.appendChild(label);
-                }
-
-                const input = document.createElement('input');
-                input.type = 'text';
-                input.className = 'glyph-property-input';
-                input.dataset.propertyField = `component-${field}`;
-
                 const sharedValue = getSharedNumericValue(
                     selectedComponents.map((component) =>
                         this.getComponentTransformFieldValue(component, field)
                     )
                 );
-
-                if (sharedValue === null) {
-                    input.value = '';
-                    input.placeholder = 'Multiple values';
-                    input.classList.add('glyph-property-input-mixed');
-                } else {
-                    input.value = String(Number(sharedValue.toFixed(4)));
-                }
-
-                const isTranslationField =
-                    field === 'translateX' || field === 'translateY';
-                if (translationLocked && isTranslationField) {
-                    input.disabled = true;
-                    input.title =
-                        'Automatic component translation is derived from anchor alignment';
-                }
-
-                this.wirePropertyPanelInput(input, {
+                const isLockedTranslation =
+                    translationLocked &&
+                    (field === 'translateX' || field === 'translateY');
+                return this.createPropertyNumericControl({
+                    field: `component-${field}`,
+                    value: sharedValue,
+                    label: labelText,
+                    labelTitle: labelText ? labelTooltips[field] : undefined,
+                    disabled: isLockedTranslation,
+                    disabledTitle:
+                        'Automatic component translation is derived from anchor alignment',
                     onCommit: (value) =>
                         this.commitComponentTransformPropertyPanelValue(
                             field,
                             value
                         ),
-                    arrow:
-                        translationLocked && isTranslationField
-                            ? undefined
-                            : {
-                                  fieldSelector: `component-${field}`,
-                                  getFallbackValue: () =>
-                                      sharedValue ??
-                                      this.getComponentTransformFieldValue(
-                                          selectedComponents[0],
-                                          field
-                                      )
-                              }
+                    getFallbackValue: () =>
+                        sharedValue ??
+                        this.getComponentTransformFieldValue(
+                            selectedComponents[0],
+                            field
+                        )
                 });
-
-                wrapper.appendChild(input);
-                return wrapper;
             };
-
-            const createComponentTransformGroup = (
-                labelText: string,
-                fields: ComponentTransformField[]
-            ) => {
-                const group = document.createElement('div');
-                group.className = 'glyph-component-property-transform-group';
-
-                const label = document.createElement('span');
-                label.className = 'glyph-property-control-label';
-                label.textContent = labelText;
-                group.appendChild(label);
-
-                for (const field of fields) {
-                    group.appendChild(createComponentFieldControl(field));
-                }
-
-                return group;
-            };
-
-            const fieldsRow = document.createElement('div');
-            fieldsRow.className = 'glyph-component-property-grid';
 
             if (selectedComponents.length === 1) {
                 const component = selectedComponents[0];
@@ -10682,49 +10631,44 @@ class GlyphCanvas {
 
             const alignmentState =
                 this.getComponentAutoAlignmentState(selectedComponents);
-            const alignmentControl = document.createElement('label');
-            alignmentControl.className =
-                'glyph-component-property-control glyph-component-property-checkbox glyph-component-property-auto-align';
-
-            const alignmentInput = document.createElement('input');
-            alignmentInput.type = 'checkbox';
-            alignmentInput.className =
-                'glyph-component-property-checkbox-input';
-            alignmentInput.dataset.propertyField = 'component-auto-alignment';
-            alignmentInput.checked = alignmentState === true;
-            alignmentInput.indeterminate = alignmentState === 'mixed';
-
-            const alignmentLabel = document.createElement('span');
-            alignmentLabel.className = 'glyph-property-control-label';
-            alignmentLabel.textContent = 'Auto Align';
-            alignmentLabel.title =
-                'Enable automatic component alignment for selected components';
-
-            alignmentInput.addEventListener('change', () => {
-                void this.commitComponentAutoAlignmentPropertyPanelValue(
-                    alignmentInput.checked
-                );
-                this.canvas!.focus();
-            });
-
-            alignmentControl.appendChild(alignmentLabel);
-            alignmentControl.appendChild(alignmentInput);
-            fieldsRow.appendChild(alignmentControl);
+            fieldsRow.appendChild(
+                this.createPropertyCheckboxControl({
+                    field: 'component-auto-alignment',
+                    label: 'Auto Align',
+                    labelTitle:
+                        'Enable automatic component alignment for selected components',
+                    className: 'glyph-component-property-auto-align',
+                    checked: alignmentState === true,
+                    indeterminate: alignmentState === 'mixed',
+                    onChange: (checked) => {
+                        void this.commitComponentAutoAlignmentPropertyPanelValue(
+                            checked
+                        );
+                        this.canvas!.focus();
+                    }
+                })
+            );
 
             fieldsRow.appendChild(
-                createComponentTransformGroup('Translate X/Y', [
-                    'translateX',
-                    'translateY'
+                this.createPropertyTransformGroup('Translate X/Y', [
+                    createComponentFieldControl('translateX'),
+                    createComponentFieldControl('translateY')
                 ])
             );
             fieldsRow.appendChild(
                 createComponentFieldControl('rotation', 'Rotate')
             );
             fieldsRow.appendChild(
-                createComponentTransformGroup('Scale X/Y', ['scaleX', 'scaleY'])
+                this.createPropertyTransformGroup('Scale X/Y', [
+                    createComponentFieldControl('scaleX'),
+                    createComponentFieldControl('scaleY')
+                ])
             );
             fieldsRow.appendChild(
-                createComponentTransformGroup('Skew X/Y', ['skewX', 'skewY'])
+                this.createPropertyTransformGroup('Skew X/Y', [
+                    createComponentFieldControl('skewX'),
+                    createComponentFieldControl('skewY')
+                ])
             );
 
             content.appendChild(fieldsRow);

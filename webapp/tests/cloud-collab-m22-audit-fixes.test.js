@@ -336,7 +336,7 @@ describe('Mega-Round 22 cloud collab audit fixes (#1219)', () => {
 
     test('#1219.8: _enqueueCatalogProjection uses Sets and applies latest-op-wins across deferred batches', () => {
         const plugin = new CloudPlugin();
-        plugin._isSyncingCatalog = true; // hold flush to inspect queue
+        plugin._catalogProjection = { kind: 'flushing', pending: null }; // hold flush to inspect queue
         plugin._enqueueCatalogProjection({
             catalogDirty: true,
             catalogFullRebuild: false,
@@ -356,7 +356,7 @@ describe('Mega-Round 22 cloud collab audit fixes (#1219)', () => {
             depsGlyphs: new Set(['D'])
         });
 
-        const pending = plugin._pendingCatalogProjection;
+        const pending = plugin.catalogProjectionState.pending;
         expect(pending.deletedGlyphIds).toBeInstanceOf(Set);
         expect(pending.catalogGlyphs).toBeInstanceOf(Set);
         expect([...pending.deletedGlyphIds].sort()).toEqual(['g2', 'g3']);

@@ -862,6 +862,7 @@ export async function readFuzzConvergeState(
                 revisionStamp: string | null;
                 snapshotHash: string | null;
                 waiters: Set<() => void>;
+                readHash?: () => Promise<string | null>;
             };
             const notifyWaiters = (cache: ConvergeDigestCache | undefined) => {
                 if (!cache?.waiters?.size) {
@@ -931,7 +932,8 @@ export async function readFuzzConvergeState(
                     digestCache.snapshotHash = null;
                 }
             }
-            const readOnce = async () => {
+            const readOnce = async (overrideDigestOnly?: boolean) => {
+                const effectiveDigestOnly = overrideDigestOnly ?? digestOnly;
                 const liveFont = w.currentFontModel;
                 if (digestCache!.font !== liveFont) {
                     digestCache!.font = liveFont;
@@ -984,7 +986,7 @@ export async function readFuzzConvergeState(
                       }
                     : null;
                 if (
-                    (digestOnly || skipSnapshotWhenPending) &&
+                    (effectiveDigestOnly || skipSnapshotWhenPending) &&
                     (broken.length > 0 || pendingTargets.length > 0)
                 ) {
                     return {
@@ -1054,10 +1056,10 @@ export async function readFuzzConvergeState(
                     adapterLogIds
                 ].join('|');
                 if (
-                    (digestOnly || skipSnapshotIfHash !== null) &&
+                    (effectiveDigestOnly || skipSnapshotIfHash !== null) &&
                     digestCache.revisionStamp === revisionStamp &&
                     digestCache.snapshotHash !== null &&
-                    (digestOnly ||
+                    (effectiveDigestOnly ||
                         digestCache.snapshotHash === skipSnapshotIfHash)
                 ) {
                     return {
@@ -1548,7 +1550,7 @@ export async function readFuzzConvergeState(
                 }
                 return {
                     snapshot:
-                        digestOnly ||
+                        effectiveDigestOnly ||
                         (skipSnapshotIfHash !== null &&
                             snapshotHash === skipSnapshotIfHash)
                             ? null
@@ -1561,6 +1563,11 @@ export async function readFuzzConvergeState(
                     roomMeta
                 };
             };
+            digestCache.readHash = () =>
+                w.__fuzzConvergeDigestCache === digestCache &&
+                w.patchSyncEngine === bridge
+                    ? readOnce(true).then((r) => r.snapshotHash)
+                    : Promise.resolve(null);
             let result = await readOnce();
             if (awaitHashChange && awaitHashChange.timeoutMs > 0) {
                 const isSatisfied = (r: typeof result): boolean => {
@@ -2383,12 +2390,17 @@ export type FuzzEditHistoryMeta = {
     historyGlyph: string | null;
     fontWide: boolean;
     glyphWide: boolean;
+    postCommitHash?: string | null;
 };
 
 export async function applyFuzzEdit(
     page: Page,
     edit: FuzzEdit,
-    options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
+    options: {
+        awaitCloud?: boolean;
+        skipOpen?: boolean;
+        readPostCommitHash?: boolean;
+    } = {}
 ): Promise<FuzzEditHistoryMeta> {
     try {
         return await applyFuzzEditUnguarded(page, edit, options);
@@ -2409,7 +2421,7 @@ export async function applyFuzzEdit(
                         relayed?.kind === 'active' ? relayed.canMutate : null,
                     relayedStatus:
                         relayed?.kind === 'active'
-                            ? relayed.connectionStatus
+                            ? (relayed.status ?? null)
                             : null,
                     linkedReadOnly: w.windowSync?.linkedReadOnly ?? null,
                     mainMissing: w.windowSync?.mainMissingLatched ?? null,
@@ -2428,13 +2440,22 @@ export async function applyFuzzEdit(
 async function applyFuzzEditUnguarded(
     page: Page,
     edit: FuzzEdit,
-    options: { awaitCloud?: boolean; skipOpen?: boolean } = {}
+    options: {
+        awaitCloud?: boolean;
+        skipOpen?: boolean;
+        readPostCommitHash?: boolean;
+    } = {}
 ): Promise<FuzzEditHistoryMeta> {
     if (options.skipOpen !== true) {
         await openFuzzGlyph(page, fuzzEditOpenGlyph(edit), edit.master);
     }
     if (isExtendedFuzzEdit(edit)) {
-        return applyExtendedFuzzEdit(page, edit, options.awaitCloud !== false);
+        return applyExtendedFuzzEdit(
+            page,
+            edit,
+            options.awaitCloud !== false,
+            options.readPostCommitHash === true
+        );
     }
     return page.evaluate(
         async (step) => {
@@ -2690,11 +2711,17 @@ async function applyFuzzEditUnguarded(
             if (step.awaitCloud) {
                 await bridge.waitForPendingCloudCommits?.();
             }
+            const postCommitHash = step.readPostCommitHash
+                ? ((await w.__fuzzConvergeDigestCache
+                      ?.readHash?.()
+                      ?.catch(() => null)) ?? null)
+                : null;
             if (step.kind === 'undo' || step.kind === 'redo') {
                 return {
                     historyGlyph: null,
                     fontWide: false,
-                    glyphWide: false
+                    glyphWide: false,
+                    postCommitHash
                 };
             }
             const log: any[] = bridge?._changeLog ?? [];
@@ -2711,7 +2738,8 @@ async function applyFuzzEditUnguarded(
                 return {
                     historyGlyph: null,
                     fontWide: false,
-                    glyphWide: false
+                    glyphWide: false,
+                    postCommitHash
                 };
             }
             const lastEntries = own.filter(
@@ -2726,12 +2754,14 @@ async function applyFuzzEditUnguarded(
             return {
                 historyGlyph: null,
                 fontWide: hasNonGlyphPath,
-                glyphWide
+                glyphWide,
+                postCommitHash
             };
         },
         {
             ...edit,
             awaitCloud: options.awaitCloud !== false,
+            readPostCommitHash: options.readPostCommitHash === true,
             tag: FUZZ_FEATURE_TAG,
             base: FUZZ_FEATURE_CODE,
             extraCodepoint: FUZZ_EXTRA_CODEPOINT
@@ -2747,12 +2777,14 @@ async function applyFuzzEditUnguarded(
 async function applyExtendedFuzzEdit(
     page: Page,
     edit: ExtendedFuzzEdit,
-    awaitCloud: boolean
+    awaitCloud: boolean,
+    readPostCommitHash = false
 ): Promise<FuzzEditHistoryMeta> {
     return page.evaluate(
         async ({
             step,
             awaitCloud: wait,
+            readPostCommitHash: wantPostHash,
             stationIds,
             extra,
             systems,
@@ -3630,6 +3662,11 @@ async function applyExtendedFuzzEdit(
             if (wait) {
                 await bridge.waitForPendingCloudCommits?.();
             }
+            const postCommitHash = wantPostHash
+                ? ((await w.__fuzzConvergeDigestCache
+                      ?.readHash?.()
+                      ?.catch(() => null)) ?? null)
+                : null;
             const log: any[] = bridge?._changeLog ?? [];
             const isUserHistoryEntry = (entry: any) =>
                 entry.historyAction === 'change' &&
@@ -3644,7 +3681,8 @@ async function applyExtendedFuzzEdit(
                 return {
                     historyGlyph: null,
                     fontWide: false,
-                    glyphWide: false
+                    glyphWide: false,
+                    postCommitHash
                 };
             }
             const lastEntries = own.filter(
@@ -3667,12 +3705,14 @@ async function applyExtendedFuzzEdit(
             return {
                 historyGlyph,
                 fontWide: hasNonGlyphPath,
-                glyphWide
+                glyphWide,
+                postCommitHash
             };
         },
         {
             step: edit,
             awaitCloud,
+            readPostCommitHash,
             stationIds: FUZZ_STATIONS.map((station) => station.id),
             extra: FUZZ_EXTRA_FEATURE,
             systems: FUZZ_LANGUAGE_SYSTEMS,

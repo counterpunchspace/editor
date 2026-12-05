@@ -115,18 +115,15 @@ export {
 } from './cloud-adapter-support';
 import { cloudAdapterShardIoMethods } from './cloud-adapter-shard-io';
 import {
-    applyUnsentRowsInOrder,
+    applyUnsentRowsWithTrace,
     documentInstanceOf
 } from './cloud-adapter-wal-restore';
 import { cloudAdapterFsMethods } from './cloud-adapter-fs';
 import {
-    cloudAdapterLivenessMethods,
-    type CloudAdapterLivenessHost
-} from './cloud-adapter-liveness';
-import {
     cloudAdapterTimeoutMethods,
     reconnectAfterTimeout,
-    teardownSocketForReconnect
+    teardownSocketForReconnect,
+    type CloudAdapterTimeoutHost
 } from './cloud-adapter-timeouts';
 export type {
     CloudAccessCloseEvent,
@@ -510,6 +507,10 @@ export type HeldUntilLoadedState =
           fullLoadRequested: boolean;
       };
 
+/** Explicit microtask-scheduled queue state for CloudAdapter inbound/outbound queues. */
+export type AdapterFlushQueueState<T> =
+    { kind: 'idle'; items: T[] } | { kind: 'scheduled'; items: T[] };
+
 export class CloudAdapter implements FileSystemAdapter {
     private _assetId: string;
     private _websiteBaseUrl: string;
@@ -568,8 +569,39 @@ export class CloudAdapter implements FileSystemAdapter {
     };
     private _compactStatus = 'ok';
     private _tailFull = false;
-    private _pendingOutboundPackets: CloudOutboundUpdatePacket[] = [];
-    private _outboundFlushScheduled = false;
+    private _outboundFlush: AdapterFlushQueueState<CloudOutboundUpdatePacket> =
+        { kind: 'idle', items: [] };
+    private _pendingOutboundTxIds: Set<string> | null = null;
+    private get _pendingOutboundPackets() {
+        return this._outboundFlush.items;
+    }
+    private set _pendingOutboundPackets(packets: CloudOutboundUpdatePacket[]) {
+        this._outboundFlush.items = packets;
+        this._pendingOutboundTxIds = null;
+    }
+    private get _outboundFlushScheduled() {
+        return this._outboundFlush.kind === 'scheduled';
+    }
+    private set _outboundFlushScheduled(scheduled: boolean) {
+        this._outboundFlush = {
+            kind: scheduled ? 'scheduled' : 'idle',
+            items: this._outboundFlush.items
+        };
+    }
+    /** Read-only view of the outbound microtask flush queue state. */
+    get outboundFlushState(): AdapterFlushQueueState<CloudOutboundUpdatePacket> {
+        return this._outboundFlush;
+    }
+    private _isOutboundQueued(clientTransactionId: string): boolean {
+        if (!this._pendingOutboundTxIds) {
+            this._pendingOutboundTxIds = new Set(
+                this._outboundFlush.items
+                    .map((p) => p.clientTransactionId)
+                    .filter((id): id is string => Boolean(id))
+            );
+        }
+        return this._pendingOutboundTxIds.has(clientTransactionId);
+    }
     /** Acknowledged parts per large edit, kept across reconnects to resume. */
     private _partedOutboundProgress = new Map<string, number>();
     /** Leading parts of peers’ large edits, held until their last part. */
@@ -596,8 +628,29 @@ export class CloudAdapter implements FileSystemAdapter {
     private _lastWalHealth: CloudWalHealth | null = null;
     private _walInstance: CloudDurableWal | null = null;
     private readonly _ownsWal: boolean;
-    private _pendingInboundUpdates: CloudLiveUpdateMessage[] = [];
-    private _inboundFlushScheduled = false;
+    private _inboundFlush: AdapterFlushQueueState<CloudLiveUpdateMessage> = {
+        kind: 'idle',
+        items: []
+    };
+    private get _pendingInboundUpdates() {
+        return this._inboundFlush.items;
+    }
+    private set _pendingInboundUpdates(messages: CloudLiveUpdateMessage[]) {
+        this._inboundFlush.items = messages;
+    }
+    private get _inboundFlushScheduled() {
+        return this._inboundFlush.kind === 'scheduled';
+    }
+    private set _inboundFlushScheduled(scheduled: boolean) {
+        this._inboundFlush = {
+            kind: scheduled ? 'scheduled' : 'idle',
+            items: this._inboundFlush.items
+        };
+    }
+    /** Read-only view of the inbound microtask flush queue state. */
+    get inboundFlushState(): AdapterFlushQueueState<CloudLiveUpdateMessage> {
+        return this._inboundFlush;
+    }
     private _bootstrappedRoomState = false;
     private _canSkipBootstrapOnReconnect = false;
     private _workerRebaselineState: WorkerRebaselineState = {
@@ -1921,8 +1974,19 @@ export class CloudAdapter implements FileSystemAdapter {
                 assetId: this._assetId,
                 getPendingPackets: () => this._pendingOutboundPackets,
                 setPendingPackets: (packets) => {
-                    this._pendingOutboundPackets = packets;
+                    if (packets !== this._outboundFlush.items) {
+                        this._pendingOutboundPackets = packets;
+                    } else if (this._pendingOutboundTxIds) {
+                        const last = packets[packets.length - 1];
+                        if (last?.clientTransactionId) {
+                            this._pendingOutboundTxIds.add(
+                                last.clientTransactionId
+                            );
+                        }
+                    }
                 },
+                isQueued: (clientTransactionId) =>
+                    this._isOutboundQueued(clientTransactionId),
                 noteTransferActivity: (activity) =>
                     this._noteTransferActivity(activity),
                 emitPendingSyncCountChange: () =>
@@ -2129,7 +2193,8 @@ export class CloudAdapter implements FileSystemAdapter {
             this._unsentRowsAwaitingRoomState = [];
             return;
         }
-        const result = applyUnsentRowsInOrder(ordered, {
+        const hadWaiting = this._unsentRowsAwaitingRoomState.length > 0;
+        applyUnsentRowsWithTrace(ordered, {
             documentId: this._documentId,
             doc: () => documentInstanceOf(this._bridge, this._documentId),
             inspectable:
@@ -2137,27 +2202,14 @@ export class CloudAdapter implements FileSystemAdapter {
                     this._bridge as { getDocumentInstance?: unknown } | null
                 )?.getDocumentInstance === 'function',
             update: (row) => row.update,
-            apply: options.apply
+            apply: options.apply,
+            stage: options.stage,
+            final: options.final,
+            traceIf: hadWaiting,
+            onWaiting: (waiting) => {
+                this._unsentRowsAwaitingRoomState = waiting;
+            }
         });
-        const hadWaiting = this._unsentRowsAwaitingRoomState.length;
-        this._unsentRowsAwaitingRoomState = result.waiting;
-        if (result.waiting.length || hadWaiting) {
-            recordCollabTrace('unsent-rows-await-room-state', [], {
-                document: this._documentId,
-                stage: options.stage,
-                final: options.final,
-                applied: result.applied.length,
-                skipped: result.skipped.length,
-                waiting: result.waiting.length,
-                gap: result.gap?.message ?? null
-            });
-        }
-        if (options.final && result.gap && result.waiting.length) {
-            // The room's complete state is in and the row still does not
-            // fit: the gate refuses it, marks the document broken and
-            // throws. The row stays in the write-ahead log.
-            options.apply(result.waiting[0]);
-        }
     }
 
     /**
@@ -3295,6 +3347,98 @@ export class CloudAdapter implements FileSystemAdapter {
         }
     }
 
+    private _completeSyncPageUpdates(
+        updates: Uint8Array[],
+        options: {
+            framed: boolean;
+            hasMore: boolean;
+            throughLogId: number | null;
+            serverStateVector?: Uint8Array;
+            pageMsg?: Record<string, unknown>;
+        }
+    ): void {
+        // Prepend any held leading part(s) before merging so a held leading
+        // part + trailing part(s) apply atomically.
+        const held = this._partedInbound.takeAll();
+        this._partedHeldFromLogId = null;
+        const mergedUpdates = mergeContiguousTailUpdates(
+            held ? [held, ...updates] : updates
+        );
+        if (options.framed) {
+            let appliedBytes = 0;
+            try {
+                for (const update of mergedUpdates) {
+                    if (!this._bridge) {
+                        throw new CloudProtocolError(
+                            this._documentId,
+                            'a sync page arrived with no document to apply it to'
+                        );
+                    }
+                    this._applyServerStateToBridge(update);
+                    this._lastAppliedServerUpdate = update;
+                    appliedBytes += update.length;
+                }
+            } catch (err) {
+                this._failDocument(
+                    err instanceof Error ? err : new Error(String(err)),
+                    'sync-page-failed'
+                );
+                return;
+            }
+            this._markInitialServerStateApplied();
+            if (
+                appliedBytes > 0 &&
+                this._documentId === FONT_CORE_DOCUMENT_ID
+            ) {
+                // Preserve CT-186: reset fullFontCompilation tracking synchronously
+                // on every font-core page, but defer the full Rust worker reseed
+                // until the final page (`!hasMore`).
+                window.fullFontCompilation?.resetWorkerDocumentTracking?.();
+                if (options.hasMore) {
+                    if (this._initialSyncState.kind === 'awaiting-pages') {
+                        this._initialSyncState.needsWorkerReseed = true;
+                    }
+                } else {
+                    if (this._initialSyncState.kind === 'awaiting-pages') {
+                        this._initialSyncState.needsWorkerReseed = false;
+                    }
+                    if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
+                        return;
+                    }
+                }
+            }
+            if (
+                options.throughLogId !== null &&
+                Number.isInteger(options.throughLogId) &&
+                options.throughLogId > 0
+            ) {
+                this._appliedLogId = Math.max(
+                    this._appliedLogId ?? 0,
+                    options.throughLogId
+                );
+            }
+        } else {
+            let updatesToApply = mergedUpdates;
+            if (held && mergedUpdates[0] === held) {
+                if (!this._applyHeldPartOrFail(held)) {
+                    return;
+                }
+                updatesToApply = mergedUpdates.slice(1);
+            }
+            if (!this._applySyncUpdateBatch(updatesToApply, options.hasMore)) {
+                return;
+            }
+            if (options.pageMsg) {
+                this._advanceAppliedLogIdFromPage(options.pageMsg);
+            }
+        }
+        if (options.hasMore) {
+            this._sendFollowupSyncRequest();
+        } else {
+            this._finishInitialSyncAfterPages(options.serverStateVector);
+        }
+    }
+
     private _finishFramedSyncPage(throughLogId: number): void {
         const pageState =
             this._initialSyncState.kind === 'receiving-page'
@@ -3312,11 +3456,9 @@ export class CloudAdapter implements FileSystemAdapter {
                 ...(priorNeedsWorkerReseed ? { needsWorkerReseed: true } : {})
             });
         }
-        let appliedBytes = 0;
+        let updates: Uint8Array[];
         try {
-            // The room replays from the cursor, or from its checkpoint when
-            // this document holds that checkpoint and the cursor is older.
-            const updates = assertAndAssembleContiguousTailFrames(
+            updates = assertAndAssembleContiguousTailFrames(
                 this._documentId,
                 frames,
                 typeof this._appliedLogId === 'number' && this._appliedLogId > 0
@@ -3324,70 +3466,19 @@ export class CloudAdapter implements FileSystemAdapter {
                     : null,
                 throughLogId
             );
-            // Prepend any held leading part(s) before merging so a held
-            // leading part + trailing part(s) in this page apply atomically
-            // in one `_applyServerStateToBridge` call.
-            const held = this._partedInbound.takeAll();
-            this._partedHeldFromLogId = null;
-            const mergedUpdates = mergeContiguousTailUpdates(
-                held ? [held, ...updates] : updates
-            );
-            for (const update of mergedUpdates) {
-                if (!this._bridge) {
-                    throw new CloudProtocolError(
-                        this._documentId,
-                        'a sync page arrived with no document to apply it to'
-                    );
-                }
-                // Journal tails are incremental Yjs updates. Apply them to the
-                // bridge without a per-update Rust worker reseed — reseeding
-                // once per row hung saveAs attach ("cloud sync timed out").
-                this._applyServerStateToBridge(update);
-                this._lastAppliedServerUpdate = update;
-                appliedBytes += update.length;
-            }
         } catch (err) {
-            // A page that does not apply leaves the document without rows
-            // the cursor would claim; nothing after it may apply either.
             this._failDocument(
                 err instanceof Error ? err : new Error(String(err)),
                 'sync-page-failed'
             );
             return;
         }
-        this._markInitialServerStateApplied();
-        if (appliedBytes > 0 && this._documentId === FONT_CORE_DOCUMENT_ID) {
-            // Preserve CT-186: reset fullFontCompilation tracking synchronously
-            // on every font-core page, but defer the full Rust worker reseed
-            // until the final page (`!hasMore`) so multi-page reconnects only
-            // encode and reseed once.
-            window.fullFontCompilation?.resetWorkerDocumentTracking?.();
-            if (pageMeta?.hasMore) {
-                if (this._initialSyncState.kind === 'awaiting-pages') {
-                    this._initialSyncState.needsWorkerReseed = true;
-                }
-            } else {
-                if (this._initialSyncState.kind === 'awaiting-pages') {
-                    this._initialSyncState.needsWorkerReseed = false;
-                }
-                if (!this._scheduleWorkerBridgeSyncAfterServerState()) {
-                    return;
-                }
-            }
-        }
-        // Every row through the page's end is in the document now.
-        const pageThrough = pageMeta?.throughLogId ?? throughLogId;
-        if (Number.isInteger(pageThrough) && pageThrough > 0) {
-            this._appliedLogId = Math.max(this._appliedLogId ?? 0, pageThrough);
-        }
-        if (pageMeta?.hasMore) {
-            this._sendFollowupSyncRequest();
-        } else if (pageMeta) {
-            this._finishInitialSyncAfterPages(pageMeta.serverStateVector);
-        } else {
-            // Terminal without checkpoint meta must still complete sync.
-            this._finishInitialSyncAfterPages();
-        }
+        this._completeSyncPageUpdates(updates, {
+            framed: true,
+            hasMore: pageMeta?.hasMore === true,
+            throughLogId: pageMeta?.throughLogId ?? throughLogId,
+            serverStateVector: pageMeta?.serverStateVector
+        });
     }
 
     /**
@@ -3789,47 +3880,22 @@ export class CloudAdapter implements FileSystemAdapter {
                 }
 
                 this._armInitialSyncTimeout();
-                const pageHasMore = this._syncPageHasMore(msg);
                 const encodedUpdates = Array.isArray(msg.updates)
                     ? (msg.updates as string[])
                     : typeof msg.update === 'string' &&
                         (msg.update as string).length > 0
                       ? [msg.update as string]
                       : [];
-                // Prepend any held leading part(s) before merging so a held
-                // leading part + trailing part(s) apply atomically.
-                const held = this._partedInbound.takeAll();
-                this._partedHeldFromLogId = null;
-                const decodedUpdates = encodedUpdates.map((encoded) =>
-                    base64ToU8(encoded)
+                this._completeSyncPageUpdates(
+                    encodedUpdates.map((encoded) => base64ToU8(encoded)),
+                    {
+                        framed: false,
+                        hasMore: this._syncPageHasMore(msg),
+                        throughLogId: null,
+                        serverStateVector: serverSV,
+                        pageMsg: msg
+                    }
                 );
-                const mergedUpdates = mergeContiguousTailUpdates(
-                    held ? [held, ...decodedUpdates] : decodedUpdates
-                );
-                let applied = true;
-                let updatesToApply = mergedUpdates;
-                if (held && mergedUpdates[0] === held) {
-                    // Could not merge `held` with synthetic/unmergeable page
-                    // rows; apply `held` as room state first, then the page.
-                    applied = this._applyHeldPartOrFail(held);
-                    updatesToApply = mergedUpdates.slice(1);
-                }
-                if (
-                    applied &&
-                    !this._applySyncUpdateBatch(updatesToApply, pageHasMore)
-                ) {
-                    applied = false;
-                }
-                if (!applied) {
-                    break;
-                }
-                // Every row through the page's end is in the document now.
-                this._advanceAppliedLogIdFromPage(msg);
-                if (pageHasMore) {
-                    this._sendFollowupSyncRequest();
-                } else {
-                    this._finishInitialSyncAfterPages(serverSV);
-                }
                 break;
             }
 
@@ -3864,13 +3930,8 @@ export class CloudAdapter implements FileSystemAdapter {
                 if (typeof msg.clientTransactionId === 'string') {
                     const txId = msg.clientTransactionId;
                     if (msg.durable !== true) {
-                        const detail = `Cloud update ${txId} was not durable`;
-                        console.warn(`CloudAdapter: ${detail}`);
-                        this._setStatus('error', detail);
-                        this._requestSocketClose(
-                            this._ws,
-                            CLIENT_RECONNECT_CLOSE_CODE,
-                            'undurable-update'
+                        this._closeUndurableAck(
+                            `Cloud update ${txId} was not durable`
                         );
                         return;
                     }
@@ -3910,13 +3971,8 @@ export class CloudAdapter implements FileSystemAdapter {
                         this._outboundInFlightAcks.get(msg.seq)
                             ?.transactionIds ?? [];
                     if (!this._ackIsDurable(msg, pendingIds, msg.seq)) {
-                        const detail = `Cloud update seq ${String(msg.seq ?? '?')} was not durable`;
-                        console.warn(`CloudAdapter: ${detail}`);
-                        this._setStatus('error', detail);
-                        this._requestSocketClose(
-                            this._ws,
-                            CLIENT_RECONNECT_CLOSE_CODE,
-                            'undurable-update'
+                        this._closeUndurableAck(
+                            `Cloud update seq ${String(msg.seq ?? '?')} was not durable`
                         );
                         return;
                     }
@@ -5068,6 +5124,9 @@ export class CloudAdapter implements FileSystemAdapter {
     ): void {
         if (!this._ws) {
             this._pendingOutboundPackets.unshift(packet);
+            if (packet.clientTransactionId) {
+                this._pendingOutboundTxIds?.add(packet.clientTransactionId);
+            }
             return;
         }
         const precedingInFlight = this._currentInFlightPackets().filter(
@@ -5746,8 +5805,18 @@ export class CloudAdapter implements FileSystemAdapter {
         this._transientRefusedSeqs.clear();
     }
 
-    private _asLivenessHost(): CloudAdapterLivenessHost {
-        return this as unknown as CloudAdapterLivenessHost;
+    private _closeUndurableAck(detail: string): void {
+        console.warn(`CloudAdapter: ${detail}`);
+        this._setStatus('error', detail);
+        this._requestSocketClose(
+            this._ws,
+            CLIENT_RECONNECT_CLOSE_CODE,
+            'undurable-update'
+        );
+    }
+
+    private _asLivenessHost(): CloudAdapterTimeoutHost {
+        return this as unknown as CloudAdapterTimeoutHost;
     }
 
     private _getTerminalCloseDetail(
@@ -6013,7 +6082,6 @@ export interface CloudAdapter {
 Object.assign(
     CloudAdapter.prototype,
     cloudAdapterFsMethods,
-    cloudAdapterLivenessMethods,
     cloudAdapterTimeoutMethods,
     cloudAdapterShardIoMethods
 );

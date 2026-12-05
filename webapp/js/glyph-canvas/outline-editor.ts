@@ -644,6 +644,17 @@ function projectDeltaOntoDirection(
     };
 }
 
+function getAdjacentNodeIndices(
+    contour: Pick<EditableContour, 'nodes' | 'closed'>,
+    nodeIndex: number
+): { prevIndex: number | null; nextIndex: number | null } {
+    const length = contour.nodes.length;
+    return {
+        prevIndex: getNeighborNodeIndex(nodeIndex, -1, length, contour.closed),
+        nextIndex: getNeighborNodeIndex(nodeIndex, 1, length, contour.closed)
+    };
+}
+
 function getSmoothAnchorConstraintDirection(
     contour: EditableContour,
     nodeIndex: number
@@ -653,43 +664,14 @@ function getSmoothAnchorConstraintDirection(
         return null;
     }
 
-    const prevIndex = getNeighborNodeIndex(
-        nodeIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    const nextIndex = getNeighborNodeIndex(
-        nodeIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-
+    const { prevIndex, nextIndex } = getAdjacentNodeIndices(contour, nodeIndex);
     if (prevIndex === null || nextIndex === null) {
         return null;
     }
 
     const prevNode = contour.nodes[prevIndex];
     const nextNode = contour.nodes[nextIndex];
-    const prevIsHandle = isOffCurveNode(prevNode);
-    const nextIsHandle = isOffCurveNode(nextNode);
-
-    if (prevIsHandle && nextIsHandle) {
-        return {
-            directionX: nextNode.x - prevNode.x,
-            directionY: nextNode.y - prevNode.y
-        };
-    }
-
-    if (prevIsHandle && !nextIsHandle) {
-        return {
-            directionX: nextNode.x - prevNode.x,
-            directionY: nextNode.y - prevNode.y
-        };
-    }
-
-    if (!prevIsHandle && nextIsHandle) {
+    if (isOffCurveNode(prevNode) || isOffCurveNode(nextNode)) {
         return {
             directionX: nextNode.x - prevNode.x,
             directionY: nextNode.y - prevNode.y
@@ -708,19 +690,7 @@ function canOnCurvePointBeSmooth(
         return false;
     }
 
-    const prevIndex = getNeighborNodeIndex(
-        nodeIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    const nextIndex = getNeighborNodeIndex(
-        nodeIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-
+    const { prevIndex, nextIndex } = getAdjacentNodeIndices(contour, nodeIndex);
     if (prevIndex === null || nextIndex === null) {
         return false;
     }
@@ -13619,17 +13589,9 @@ export class OutlineEditor {
             return;
         }
 
-        const prevIndex = getNeighborNodeIndex(
-            nodeIndex,
-            -1,
-            contour.nodes.length,
-            contour.closed
-        );
-        const nextIndex = getNeighborNodeIndex(
-            nodeIndex,
-            1,
-            contour.nodes.length,
-            contour.closed
+        const { prevIndex, nextIndex } = getAdjacentNodeIndices(
+            contour,
+            nodeIndex
         );
         if (prevIndex === null || nextIndex === null) {
             return;
@@ -18730,6 +18692,31 @@ export class OutlineEditor {
         return true;
     }
 
+    private _finalizeSelectedPointAfterPathEdit(
+        currentGlyphModel: any,
+        selectedPoint: Point,
+        options?: {
+            suppressCommandSeed?: boolean;
+            syncExactDrawingData?: boolean;
+            dispatchGlyphChanged?: boolean;
+        }
+    ): void {
+        if (options?.syncExactDrawingData !== false) {
+            this.syncCurrentExactDrawingDataFromModel();
+        }
+        if (options?.suppressCommandSeed) {
+            this.suppressSelectedEndpointCommandSeedUntilCommandRelease = true;
+        }
+        this.selectedPoints = [selectedPoint];
+        this.clearNonPointSelection();
+        this.performHitDetection(null);
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
+        if (options?.dispatchGlyphChanged !== false) {
+            this.dispatchStandaloneGlyphChanged(currentGlyphModel?.name);
+        }
+    }
+
     /**
      * After a structural cut/split has already been committed to Yjs, refresh
      * exact drawing data, select the produced node, and re-render.
@@ -18738,16 +18725,11 @@ export class OutlineEditor {
         currentGlyphModel: any,
         selectedPoint: Point
     ): void {
-        this.syncCurrentExactDrawingDataFromModel();
-
-        this.suppressSelectedEndpointCommandSeedUntilCommandRelease = true;
-        this.selectedPoints = [selectedPoint];
-        this.clearNonPointSelection();
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-
-        this.dispatchStandaloneGlyphChanged(currentGlyphModel?.name);
+        this._finalizeSelectedPointAfterPathEdit(
+            currentGlyphModel,
+            selectedPoint,
+            { suppressCommandSeed: true }
+        );
     }
 
     private openClosedPathAtNode(point: Point): boolean {
@@ -18787,15 +18769,8 @@ export class OutlineEditor {
             );
             return false;
         }
-        const structuralDrawingTargets = [
-            currentDrawingModel,
-            ...linkedDrawings
-        ]
-            .filter((drawing) => !!drawing.id)
-            .map((drawing) => ({
-                glyphName: currentGlyphModel.name,
-                layerId: drawing.id!
-            }));
+        const structuralDrawingTargets =
+            this.getCurrentGlyphStructuralDrawingTargets();
         let changed = false;
         this.withSyncTransaction(
             'Open path',
@@ -18859,15 +18834,8 @@ export class OutlineEditor {
         }
 
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
-        const structuralDrawingTargets = [
-            currentDrawingModel,
-            ...linkedDrawings
-        ]
-            .filter((drawing) => !!drawing.id)
-            .map((drawing) => ({
-                glyphName: currentGlyphModel.name,
-                layerId: drawing.id!
-            }));
+        const structuralDrawingTargets =
+            this.getCurrentGlyphStructuralDrawingTargets();
         let splitResult: {
             shapeIndex: number;
             insertedShapeIndex: number;
@@ -19037,16 +19005,14 @@ export class OutlineEditor {
         if (options.pendingCommandEdit) {
             this.notePendingCommandPathEdit('draw');
             this.activePathDrawingSession = null;
-            this.selectedPoints = [
+            this._finalizeSelectedPointAfterPathEdit(
+                currentGlyphModel,
                 {
                     contourIndex: finalizedResult.shapeIndex,
                     nodeIndex: finalizedResult.boundaryNodeIndex
-                }
-            ];
-            this.clearNonPointSelection();
-            this.performHitDetection(null);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+                },
+                { syncExactDrawingData: false, dispatchGlyphChanged: false }
+            );
             if (finalizedResult.closed) {
                 // Closed contours must enter the committed funnel immediately
                 // (same as contour delete) so other text-run slots recompile
@@ -19071,18 +19037,14 @@ export class OutlineEditor {
             bboxCenterAnchorScreen
         );
 
-        this.selectedPoints = [
+        this._finalizeSelectedPointAfterPathEdit(
+            currentGlyphModel,
             {
                 contourIndex: finalizedResult.shapeIndex,
                 nodeIndex: finalizedResult.boundaryNodeIndex
-            }
-        ];
-        this.clearNonPointSelection();
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-
-        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
+            },
+            { syncExactDrawingData: false }
+        );
 
         return true;
     }
@@ -19108,15 +19070,8 @@ export class OutlineEditor {
         }
 
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
-        const structuralDrawingTargets = [
-            currentDrawingModel,
-            ...linkedDrawings
-        ]
-            .filter((drawing) => !!drawing.id)
-            .map((drawing) => ({
-                glyphName: currentGlyphModel.name,
-                layerId: drawing.id!
-            }));
+        const structuralDrawingTargets =
+            this.getCurrentGlyphStructuralDrawingTargets();
         let changed = false;
 
         this.withSyncTransaction(
@@ -19162,15 +19117,10 @@ export class OutlineEditor {
             return false;
         }
 
-        this.syncCurrentExactDrawingDataFromModel();
-
-        this.selectedPoints = [{ contourIndex, nodeIndex: 0 }];
-        this.clearNonPointSelection();
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-
-        this.dispatchStandaloneGlyphChanged(currentGlyphModel.name);
+        this._finalizeSelectedPointAfterPathEdit(currentGlyphModel, {
+            contourIndex,
+            nodeIndex: 0
+        });
         return true;
     }
 
@@ -20167,17 +20117,9 @@ export class OutlineEditor {
                 continue;
             }
 
-            const prevIndex = getNeighborNodeIndex(
-                nodeIndex,
-                -1,
-                contour.nodes.length,
-                contour.closed
-            );
-            const nextIndex = getNeighborNodeIndex(
-                nodeIndex,
-                1,
-                contour.nodes.length,
-                contour.closed
+            const { prevIndex, nextIndex } = getAdjacentNodeIndices(
+                contour,
+                nodeIndex
             );
 
             if (
@@ -20284,18 +20226,10 @@ export class OutlineEditor {
             }
 
             if (!isOffCurveNode(node)) {
-                const prevIndexForAlignment = getNeighborNodeIndex(
-                    nodeIndex,
-                    -1,
-                    contour.nodes.length,
-                    contour.closed
-                );
-                const nextIndexForAlignment = getNeighborNodeIndex(
-                    nodeIndex,
-                    1,
-                    contour.nodes.length,
-                    contour.closed
-                );
+                const {
+                    prevIndex: prevIndexForAlignment,
+                    nextIndex: nextIndexForAlignment
+                } = getAdjacentNodeIndices(contour, nodeIndex);
 
                 if (
                     prevIndexForAlignment !== null &&
@@ -20325,17 +20259,9 @@ export class OutlineEditor {
                 continue;
             }
 
-            const prevIndex = getNeighborNodeIndex(
-                nodeIndex,
-                -1,
-                contour.nodes.length,
-                contour.closed
-            );
-            const nextIndex = getNeighborNodeIndex(
-                nodeIndex,
-                1,
-                contour.nodes.length,
-                contour.closed
+            const { prevIndex, nextIndex } = getAdjacentNodeIndices(
+                contour,
+                nodeIndex
             );
 
             if (

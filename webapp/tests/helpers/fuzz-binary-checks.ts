@@ -91,6 +91,7 @@ export type RawFacts = {
         designer: string | null;
         version: [number, number];
         vendor: string | null;
+        upm?: number | null;
         instances: Array<{ name: string; location: Location }>;
     };
     binary: {
@@ -830,7 +831,9 @@ export async function collectBinaryFacts(
                     }
                 }
                 if (!expectLinked && w.cloudPlugin) {
-                    const openState = w.cloudPlugin._openAssetState;
+                    const openState =
+                        w.cloudPlugin.openAssetState ??
+                        w.cloudPlugin._openAssetState;
                     if (openState && openState.kind !== 'idle') {
                         problems.push(
                             `cloudPlugin.openAsset=${openState.kind}`
@@ -885,6 +888,50 @@ export async function collectBinaryFacts(
                         problems.push(
                             `cloudPlugin.residentClosure=${residentClosure.kind}`
                         );
+                    }
+                    const relayed =
+                        w.cloudPlugin.relayedCloudState ??
+                        w.cloudPlugin._relayedState;
+                    if (relayed && relayed.kind !== 'none') {
+                        problems.push(
+                            `cloudPlugin.relayedCloud=${relayed.kind}`
+                        );
+                    }
+                    const offlineLevel = w.cloudPlugin._offlineEditLimit?.level;
+                    if (offlineLevel && offlineLevel !== 'none') {
+                        problems.push(
+                            `cloudPlugin.offlineEditLimit=${offlineLevel}`
+                        );
+                    }
+                } else if (expectLinked && w.cloudPlugin) {
+                    const relayed =
+                        w.cloudPlugin.relayedCloudState ??
+                        w.cloudPlugin._relayedState;
+                    if (relayed) {
+                        if (relayed.kind !== 'active') {
+                            problems.push(
+                                `cloudPlugin.relayedCloud=${relayed.kind}`
+                            );
+                        } else {
+                            if (relayed.status !== 'connected') {
+                                problems.push(
+                                    `cloudPlugin.relayedCloud=active(${relayed.status})`
+                                );
+                            }
+                            if (relayed.canMutate === false) {
+                                problems.push(
+                                    'cloudPlugin.relayedCloud.canMutate=false'
+                                );
+                            }
+                            if (
+                                relayed.offlineLevel &&
+                                relayed.offlineLevel !== 'none'
+                            ) {
+                                problems.push(
+                                    `cloudPlugin.relayedCloud.offlineLevel=${relayed.offlineLevel}`
+                                );
+                            }
+                        }
                     }
                 }
                 const session = w.cloudPlugin?._liveSession;
@@ -1085,7 +1132,9 @@ export async function collectBinaryFacts(
                                 );
                             }
                             const pendingOutbound: number =
-                                adapter?._pendingOutboundPackets?.length ?? 0;
+                                adapter?.outboundFlushState?.items?.length ??
+                                adapter?._pendingOutboundPackets?.length ??
+                                0;
                             if (pendingOutbound > 0) {
                                 problems.push(
                                     `adapter[${docId}].pendingOutboundPackets=${pendingOutbound}`
@@ -1256,6 +1305,24 @@ export async function collectBinaryFacts(
                             `fontManager.workerCacheSync=${workerCacheSync.kind}`
                         );
                     }
+                    const stagedLinkedPreview =
+                        fm.stagedLinkedPreviewState ??
+                        fm._stagedLinkedPreviewState;
+                    if (
+                        stagedLinkedPreview &&
+                        stagedLinkedPreview.kind !== 'empty'
+                    ) {
+                        problems.push(
+                            `fontManager.stagedLinkedPreview=${stagedLinkedPreview.kind}`
+                        );
+                    }
+                    const newFontCreation =
+                        fm.newFontCreationState ?? fm._newFontCreationState;
+                    if (newFontCreation && newFontCreation.kind !== 'idle') {
+                        problems.push(
+                            `fontManager.newFontCreation=${newFontCreation.kind}`
+                        );
+                    }
                 }
                 const liveKernPreview =
                     w.glyphCanvas?.liveKerningPreviewState ??
@@ -1294,6 +1361,14 @@ export async function collectBinaryFacts(
                                 `outlineEditor.${gateName}=${gate.state.kind}`
                             );
                         }
+                    }
+                    const interpReq =
+                        oe.interpolationRequestState ??
+                        oe._interpolationRequestState;
+                    if (interpReq && interpReq.kind !== 'idle') {
+                        problems.push(
+                            `outlineEditor.interpolationRequest=${interpReq.kind}`
+                        );
                     }
                 }
                 const fim = w.fontInfoManager;
@@ -2266,6 +2341,7 @@ export async function collectBinaryFacts(
                     designer: null,
                     version: [0, 0] as [number, number],
                     vendor: null,
+                    upm: null,
                     instances: []
                 },
                 binary: {
@@ -3280,6 +3356,10 @@ export async function collectBinaryFacts(
                 designer: font.names?.designer?.dflt ?? null,
                 version: (plain(font.version) ?? [0, 0]) as [number, number],
                 vendor: font.custom_ot_values?.os2_vendor_id ?? null,
+                upm:
+                    typeof font.upm === 'number' && Number.isFinite(font.upm)
+                        ? font.upm
+                        : null,
                 instances: (font.instances ?? []).map((instance: any) => ({
                     name: String(instance.name?.dflt ?? ''),
                     location: full(plain(instance.location))
@@ -5476,6 +5556,7 @@ export function mvarDeltas(
 
 export type Os2Facts = {
     typoAscender: number;
+    typoDescender: number;
     xHeight: number;
     capHeight: number;
     vendor: string;
@@ -5486,6 +5567,7 @@ export function parseOs2(base64: string | null): Os2Facts | null {
     if (!view || view.byteLength < 90) return null;
     return {
         typoAscender: view.getInt16(68),
+        typoDescender: view.getInt16(70),
         xHeight: view.getInt16(86),
         capHeight: view.getInt16(88),
         vendor: String.fromCharCode(
@@ -5500,6 +5582,11 @@ export function parseOs2(base64: string | null): Os2Facts | null {
 export function parseHeadRevision(base64: string | null): number | null {
     const view = bytesOf(base64);
     return view && view.byteLength >= 8 ? view.getInt32(4) / 65536 : null;
+}
+
+export function parseHeadUnitsPerEm(base64: string | null): number | null {
+    const view = bytesOf(base64);
+    return view && view.byteLength >= 20 ? view.getUint16(18) : null;
 }
 
 // ── The comparison ───────────────────────────────────────────────────
@@ -6206,7 +6293,8 @@ export function compareBinaryWithModel(
         const metricKeys: Array<[string, keyof Os2Facts, string]> = [
             ['XHeight', 'xHeight', 'xhgt'],
             ['CapHeight', 'capHeight', 'cpht'],
-            ['Ascender', 'typoAscender', 'hasc']
+            ['Ascender', 'typoAscender', 'hasc'],
+            ['Descender', 'typoDescender', 'hdsc']
         ];
         for (const station of model.stations) {
             const coords = normalize(
@@ -6247,6 +6335,12 @@ export function compareBinaryWithModel(
     const revision = parseHeadRevision(binary.tables.head ?? null);
     if (revision === null || Math.abs(revision - Number(version)) > 0.001) {
         problems.push(`head revision ${revision}, model ${version}`);
+    }
+    if (typeof model.upm === 'number' && Number.isFinite(model.upm)) {
+        const upm = parseHeadUnitsPerEm(binary.tables.head ?? null);
+        if (upm === null || upm !== model.upm) {
+            problems.push(`head unitsPerEm ${upm}, model ${model.upm}`);
+        }
     }
     if (model.vendor && os2 && os2.vendor !== model.vendor) {
         problems.push(

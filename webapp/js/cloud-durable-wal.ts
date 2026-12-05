@@ -241,6 +241,8 @@ export class CloudDurableWal {
         unacknowledged: number;
         byDoc: Map<string, number>;
     } | null = null;
+    /** Lazily built per-document record buckets; nulled on any `_records` mutation. */
+    private _recordsByDoc: Map<string, CloudWalRecord[]> | null = null;
     private _dbState: WalDbState = { kind: 'closed', generation: 0 };
     private _changeListeners = new Set<() => void>();
     /** Keys of rows held only in memory because IndexedDB refused them. */
@@ -366,6 +368,23 @@ export class CloudDurableWal {
     private _invalidatePendingCaches(): void {
         this._pendingTxIds = null;
         this._pendingSummary = null;
+        this._recordsByDoc = null;
+    }
+
+    private _getRecordsByDoc(): Map<string, CloudWalRecord[]> {
+        if (!this._recordsByDoc) {
+            const byDoc = new Map<string, CloudWalRecord[]>();
+            for (const record of this._records.values()) {
+                let list = byDoc.get(record.documentId);
+                if (!list) {
+                    list = [];
+                    byDoc.set(record.documentId, list);
+                }
+                list.push(record);
+            }
+            this._recordsByDoc = byDoc;
+        }
+        return this._recordsByDoc;
     }
 
     private _getPendingSummary(): {
@@ -451,9 +470,10 @@ export class CloudDurableWal {
     }
 
     recordsFor(documentId?: string): CloudWalRecord[] {
-        return [...this._records.values()]
-            .filter((record) => !documentId || record.documentId === documentId)
-            .sort((a, b) => a.createdAt - b.createdAt);
+        const list = documentId
+            ? [...(this._getRecordsByDoc().get(documentId) ?? [])]
+            : [...this._records.values()];
+        return list.sort((a, b) => a.createdAt - b.createdAt);
     }
 
     private _getPendingTransactionIds(): Set<string> {
@@ -510,10 +530,8 @@ export class CloudDurableWal {
 
     transactionIdsFor(documentId: string): Set<string> {
         const ids = new Set<string>();
-        for (const record of this._records.values()) {
-            if (record.documentId === documentId) {
-                ids.add(record.clientTransactionId);
-            }
+        for (const record of this._getRecordsByDoc().get(documentId) ?? []) {
+            ids.add(record.clientTransactionId);
         }
         return ids;
     }

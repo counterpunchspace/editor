@@ -5,6 +5,9 @@ import {
     AUTHENTICATION_MAX_WAIT_MS,
     AUTHENTICATION_TIMEOUT_MS,
     CLIENT_RECONNECT_CLOSE_CODE,
+    CLOUD_KEEPALIVE_PING,
+    CLOUD_LIVENESS_STALE_MS,
+    CLOUD_PING_INTERVAL_MS,
     INITIAL_SYNC_MAX_WAIT_MS,
     INITIAL_SYNC_TIMEOUT_MS,
     isWebSocketOpen,
@@ -35,8 +38,13 @@ export interface CloudAdapterTimeoutHost {
         number,
         { transactionIds: string[]; sentAt: number }
     >;
+    _livenessTimer: ReturnType<typeof setInterval> | null;
+    _livenessTimeoutCount: number;
     _clearReconnectTimer?(): void;
+    _startLiveness(): void;
     _stopLiveness(): void;
+    _sendPing(): void;
+    _checkLiveness(): void;
     _clearAuthenticationTimeout(): void;
     _clearInitialSyncTimeout(): void;
     _clearOutboundAckTimeout(): void;
@@ -61,13 +69,9 @@ export interface CloudAdapterTimeoutHost {
     ): void;
 }
 
-function isAdapterStopped(adapter: CloudAdapterTimeoutHost): boolean {
-    return adapter._isStopped();
-}
-
 function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     if (
-        isAdapterStopped(adapter) ||
+        adapter._isStopped() ||
         adapter.status !== 'syncing' ||
         !isWebSocketOpen(adapter._ws)
     ) {
@@ -257,7 +261,7 @@ export const cloudAdapterTimeoutMethods = {
         seq: number
     ): void {
         if (
-            isAdapterStopped(this) ||
+            this._isStopped() ||
             (this.status !== 'connected' && this.status !== 'syncing')
         ) {
             return;
@@ -310,7 +314,7 @@ export const cloudAdapterTimeoutMethods = {
                 authState.authTimer = null;
             }
             if (
-                isAdapterStopped(this) ||
+                this._isStopped() ||
                 this._ws !== ws ||
                 this.status !== 'authenticating'
             ) {
@@ -348,5 +352,61 @@ export const cloudAdapterTimeoutMethods = {
             this._lifecycleState.authTimer = null;
         }
         this._lifecycleState.authStartedAt = 0;
+    },
+
+    _startLiveness(this: CloudAdapterTimeoutHost): void {
+        this._stopLiveness();
+        if (this._isStopped() || !this._ws) {
+            return;
+        }
+        this._livenessTimer = setInterval(() => {
+            if (this._isStopped()) {
+                this._stopLiveness();
+                return;
+            }
+            this._checkLiveness();
+            if (!this._isStopped() && this._ws) {
+                this._sendPing();
+            }
+        }, CLOUD_PING_INTERVAL_MS);
+    },
+
+    _stopLiveness(this: CloudAdapterTimeoutHost): void {
+        if (this._livenessTimer !== null) {
+            clearInterval(this._livenessTimer);
+            this._livenessTimer = null;
+        }
+    },
+
+    _sendPing(this: CloudAdapterTimeoutHost): void {
+        const ws = this._ws;
+        if (!ws || !isWebSocketOpen(ws)) {
+            return;
+        }
+        try {
+            // Exactly this text: the room answers it without waking, and
+            // any other payload wakes the room for every ping.
+            ws.send(CLOUD_KEEPALIVE_PING);
+        } catch (error) {
+            console.warn('CloudAdapter: ping failed', error);
+        }
+    },
+
+    _checkLiveness(this: CloudAdapterTimeoutHost): void {
+        if (this._isStopped() || !this._ws || !this._lastInboundMessageAt) {
+            return;
+        }
+        const inboundAgeMs = Date.now() - this._lastInboundMessageAt;
+        if (inboundAgeMs < CLOUD_LIVENESS_STALE_MS) {
+            return;
+        }
+        this._livenessTimeoutCount += 1;
+        console.warn(
+            `CloudAdapter: liveness timeout after ${inboundAgeMs}ms without inbound traffic`
+        );
+        reconnectAfterTimeout(this, {
+            reason: 'liveness-timeout',
+            detail: 'Cloud connection timed out'
+        });
     }
 };

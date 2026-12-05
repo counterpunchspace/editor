@@ -12,6 +12,8 @@ const {
     locationKey,
     parseFvar,
     parseAvar,
+    parseOs2,
+    parseHeadUnitsPerEm,
     serializeDrawableOutline,
     sfntHasGsubFeatureVariations,
     hashDocumentSetWithCache,
@@ -2818,5 +2820,209 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             })
         );
         expect(cleanResult.stateMachineIssues).toEqual([]);
+    });
+
+    it('reports FG-4 state machines (stagedLinkedPreview, newFontCreation, interpolationRequest, relayedCloud, offlineEditLimit) and CO-2 outboundFlushState', async () => {
+        const dirtyMainWindow = {
+            fontManager: {
+                stagedLinkedPreviewState: { kind: 'staged' },
+                newFontCreationState: { kind: 'creating' }
+            },
+            glyphCanvas: {
+                outlineEditor: {
+                    interpolationRequestState: {
+                        kind: 'in-flight',
+                        generation: 1,
+                        bboxCenterAnchorScreen: null,
+                        queued: null
+                    }
+                }
+            },
+            cloudPlugin: {
+                openAssetState: { kind: 'idle', generation: 1 },
+                relayedCloudState: {
+                    kind: 'active',
+                    assetId: 'a1',
+                    status: 'connected',
+                    pendingSyncCount: 0,
+                    transferActivity: 'idle',
+                    walHealth: 'ready',
+                    canMutate: true,
+                    offlineLevel: 'none'
+                },
+                _offlineEditLimit: { level: 'paused' },
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:flush',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    outboundFlushState: {
+                                        kind: 'scheduled',
+                                        items: [{}, {}]
+                                    }
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+        const dirtyMainResult = await withWindowState(dirtyMainWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(dirtyMainResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'fontManager.stagedLinkedPreview=staged',
+                'fontManager.newFontCreation=creating',
+                'outlineEditor.interpolationRequest=in-flight',
+                'cloudPlugin.relayedCloud=active',
+                'cloudPlugin.offlineEditLimit=paused',
+                'adapter[glyph:flush].pendingOutboundPackets=2'
+            ])
+        );
+
+        const dirtyLinkedWindow = {
+            cloudPlugin: {
+                relayedCloudState: {
+                    kind: 'active',
+                    assetId: 'a1',
+                    status: 'reconnecting',
+                    pendingSyncCount: 0,
+                    transferActivity: 'idle',
+                    walHealth: 'ready',
+                    canMutate: false,
+                    offlineLevel: 'paused'
+                }
+            }
+        };
+        const dirtyLinkedResult = await withWindowState(
+            dirtyLinkedWindow,
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: true }
+                })
+        );
+        expect(dirtyLinkedResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'cloudPlugin.relayedCloud=active(reconnecting)',
+                'cloudPlugin.relayedCloud.canMutate=false',
+                'cloudPlugin.relayedCloud.offlineLevel=paused'
+            ])
+        );
+
+        const cleanLinkedWindow = {
+            fontManager: {
+                stagedLinkedPreviewState: { kind: 'empty' },
+                newFontCreationState: { kind: 'idle' }
+            },
+            glyphCanvas: {
+                outlineEditor: {
+                    interpolationRequestState: {
+                        kind: 'idle',
+                        generation: 0,
+                        bboxCenterAnchorScreen: null
+                    }
+                }
+            },
+            cloudPlugin: {
+                relayedCloudState: {
+                    kind: 'active',
+                    assetId: 'a1',
+                    status: 'connected',
+                    pendingSyncCount: 0,
+                    transferActivity: 'idle',
+                    walHealth: 'ready',
+                    canMutate: true,
+                    offlineLevel: 'none'
+                }
+            }
+        };
+        const cleanLinkedResult = await withWindowState(
+            cleanLinkedWindow,
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: true }
+                })
+        );
+        expect(cleanLinkedResult.stateMachineIssues).toEqual([]);
+    });
+
+    it('checks OS/2 typoDescender (Descender) and head.unitsPerEm (upm) in compareBinaryWithModel (FG-4)', () => {
+        const os2Buf = Buffer.alloc(96);
+        os2Buf.write('FZ01', 58, 4, 'ascii');
+        os2Buf.writeInt16BE(750, 68); // sTypoAscender
+        os2Buf.writeInt16BE(-250, 70); // sTypoDescender
+        os2Buf.writeInt16BE(500, 86); // sxHeight
+        os2Buf.writeInt16BE(700, 88); // sCapHeight
+        const os2B64 = os2Buf.toString('base64');
+
+        const headBuf = Buffer.alloc(54);
+        headBuf.writeInt32BE(Math.round(1.0 * 65536), 4); // fontRevision = 1.000
+        headBuf.writeUInt16BE(1000, 18); // unitsPerEm = 1000
+        const headB64 = headBuf.toString('base64');
+
+        const parsedOs2 = parseOs2(os2B64);
+        expect(parsedOs2?.typoDescender).toBe(-250);
+        expect(parseHeadUnitsPerEm(headB64)).toBe(1000);
+
+        const makeFacts = (descender, upm) =>
+            rawFacts({
+                model: {
+                    glyphs: [],
+                    stations: [
+                        {
+                            id: 'M1',
+                            location: { wght: 100 },
+                            metrics: {
+                                XHeight: 500,
+                                CapHeight: 700,
+                                Ascender: 750,
+                                Descender: descender
+                            },
+                            kerning: {}
+                        }
+                    ],
+                    vendor: 'FZ01',
+                    upm
+                },
+                binary: {
+                    glyphNames: ['.notdef'],
+                    unicodes: [],
+                    cmap: {},
+                    tables: {
+                        'OS/2': os2B64,
+                        'head': headB64
+                    }
+                }
+            });
+
+        expect(
+            compareBinaryWithModel(makeFacts(-250, 1000), {}).problems
+        ).toEqual([]);
+        const mismatchProblems = compareBinaryWithModel(
+            makeFacts(-220, 2048),
+            {}
+        ).problems;
+        expect(mismatchProblems).toEqual(
+            expect.arrayContaining([
+                'Descender at M1: -250 in the compiled font, model -220',
+                'head unitsPerEm 1000, model 2048'
+            ])
+        );
     });
 });

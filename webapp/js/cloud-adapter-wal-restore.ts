@@ -12,6 +12,7 @@
  * does not fit once the room’s complete state is in is a real gap.
  */
 import * as Y from 'yjs';
+import { recordCollabTrace } from './collab-trace';
 import {
     ClockGapError,
     assertUpdateIntegrates,
@@ -241,6 +242,45 @@ export function applyUnsentRowsInOrder<T>(
         }
         options.apply(row, update);
         result.applied.push(row);
+    }
+    return result;
+}
+
+/**
+ * Apply unsent rows in order, record the `unsent-rows-await-room-state`
+ * trace when requested, and let the engine's gate refuse & throw on a final
+ * clock gap.
+ */
+export function applyUnsentRowsWithTrace<T>(
+    rows: readonly T[],
+    options: {
+        documentId: string;
+        doc: () => Y.Doc | null;
+        inspectable?: boolean;
+        update: (row: T) => Uint8Array;
+        apply: (row: T, update: Uint8Array) => void;
+        stage: string;
+        final: boolean;
+        traceIf?: boolean;
+        onWaiting?: (waiting: T[]) => void;
+    }
+): UnsentRowsResult<T> {
+    const result = applyUnsentRowsInOrder(rows, options);
+    options.onWaiting?.(result.waiting);
+    if (result.waiting.length || options.traceIf) {
+        recordCollabTrace('unsent-rows-await-room-state', [], {
+            document: options.documentId,
+            stage: options.stage,
+            final: options.final,
+            applied: result.applied.length,
+            skipped: result.skipped.length,
+            waiting: result.waiting.length,
+            gap: result.gap?.message ?? null
+        });
+    }
+    if (options.final && result.gap && result.waiting.length) {
+        const first = result.waiting[0];
+        options.apply(first, options.update(first));
     }
     return result;
 }

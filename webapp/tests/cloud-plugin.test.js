@@ -5257,19 +5257,22 @@ describe('CloudPlugin Phase B hardening', () => {
         const clearGlyphCatchUps = jest.fn();
         window.patchSyncEngine = { clearGlyphCatchUps };
         const plugin = new CloudPlugin();
-        plugin._pendingCatalogProjection = {
-            catalogDirty: true,
-            deletedGlyphIds: ['id-a'],
-            catalogGlyphs: ['B'],
-            addedGlyphIds: {},
-            depsGlyphs: new Set(['B'])
+        plugin._catalogProjection = {
+            kind: 'flushing',
+            pending: {
+                catalogDirty: true,
+                catalogFullRebuild: false,
+                deletedGlyphIds: new Set(['id-a']),
+                catalogGlyphs: new Set(['B']),
+                addedGlyphIds: {},
+                addedGlyphRecords: {},
+                depsGlyphs: new Set(['B'])
+            }
         };
-        plugin._isSyncingCatalog = true;
 
         plugin._stopTrackingActiveAssetSize();
 
-        expect(plugin._pendingCatalogProjection).toBeNull();
-        expect(plugin._isSyncingCatalog).toBe(false);
+        expect(plugin.catalogProjectionState).toEqual({ kind: 'idle' });
         expect(clearGlyphCatchUps).toHaveBeenCalled();
     });
 
@@ -5292,12 +5295,17 @@ describe('CloudPlugin Phase B hardening', () => {
         const plugin = new CloudPlugin();
         plugin._currentFontJson = () => fontJson;
         plugin._refreshAssetLimitsAfterCatalogChange = jest.fn();
-        plugin._pendingCatalogProjection = {
-            catalogDirty: true,
-            deletedGlyphIds: ['id-a'],
-            catalogGlyphs: ['A', 'B'],
-            addedGlyphIds: {},
-            depsGlyphs: new Set()
+        plugin._catalogProjection = {
+            kind: 'queued',
+            pending: {
+                catalogDirty: true,
+                catalogFullRebuild: false,
+                deletedGlyphIds: new Set(['id-a']),
+                catalogGlyphs: new Set(['A', 'B']),
+                addedGlyphIds: {},
+                addedGlyphRecords: {},
+                depsGlyphs: new Set()
+            }
         };
 
         plugin._flushCatalogProjection();

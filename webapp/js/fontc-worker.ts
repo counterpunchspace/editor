@@ -121,12 +121,58 @@ export type PrimedClosure = {
     closureGlyphCount: number;
 };
 
+export type WorkerPreviewOverlayState =
+    | { kind: 'idle'; closure: PrimedClosure | null }
+    | {
+          kind: 'staged';
+          lanes: 'drawing' | 'kerning' | 'both';
+          closure: PrimedClosure | null;
+      };
+
+export function transitionWorkerPreviewOverlayState(
+    current: WorkerPreviewOverlayState,
+    action:
+        | { type: 'stage'; lane: 'drawing' | 'kerning' }
+        | { type: 'clear-lane'; lane: 'drawing' | 'kerning' }
+        | { type: 'set-closure'; closure: PrimedClosure | null }
+        | { type: 'reset' }
+): WorkerPreviewOverlayState {
+    switch (action.type) {
+        case 'reset':
+            return { kind: 'idle', closure: null };
+        case 'set-closure':
+            return { ...current, closure: action.closure };
+        case 'stage':
+            return {
+                kind: 'staged',
+                lanes:
+                    current.kind === 'staged' && current.lanes !== action.lane
+                        ? 'both'
+                        : action.lane,
+                closure: current.closure
+            };
+        case 'clear-lane':
+            if (current.kind !== 'staged') {
+                return current;
+            }
+            if (current.lanes === action.lane) {
+                return { kind: 'idle', closure: current.closure };
+            }
+            if (current.lanes === 'both') {
+                return {
+                    kind: 'staged',
+                    lanes: action.lane === 'drawing' ? 'kerning' : 'drawing',
+                    closure: current.closure
+                };
+            }
+            return current;
+    }
+}
+
 type WorkerCacheState = {
     cachedBabelfontJsonFingerprint: string | null;
     mainClosure: PrimedClosure | null;
-    previewClosure: PrimedClosure | null;
-    hasStagedPreviewDrawingOverlay: boolean;
-    hasStagedPreviewKerningOverlay: boolean;
+    previewOverlay: WorkerPreviewOverlayState;
     fontCacheEpoch: number;
     lastAppliedCompileFeatureOverlay: string | null;
 };
@@ -135,9 +181,7 @@ let wasmInitState: WasmInitState = { kind: 'uninitialized' };
 const workerCacheState: WorkerCacheState = {
     cachedBabelfontJsonFingerprint: null, // Compact fingerprint for storeFontJson dedup
     mainClosure: null,
-    previewClosure: null,
-    hasStagedPreviewDrawingOverlay: false,
-    hasStagedPreviewKerningOverlay: false,
+    previewOverlay: { kind: 'idle', closure: null },
     fontCacheEpoch: 0,
     lastAppliedCompileFeatureOverlay: null
 };
@@ -145,13 +189,25 @@ const PERF_TRACE_CONTEXT_GLOBAL_KEY = '__cpPerfTraceContext';
 const PERF_TRACE_SUFFIX_GLOBAL_KEY = '__cpPerfTraceSuffix';
 const MAX_DUMP_DRAWING_TARGETS = 256;
 
+export function getWorkerPreviewOverlayState(): Readonly<WorkerPreviewOverlayState> {
+    return Object.freeze({ ...workerCacheState.previewOverlay });
+}
+
+function hasStagedPreviewLane(lane: 'drawing' | 'kerning'): boolean {
+    const state = workerCacheState.previewOverlay;
+    return (
+        state.kind === 'staged' &&
+        (state.lanes === lane || state.lanes === 'both')
+    );
+}
+
 function isWasmInitialized(): boolean {
     return wasmInitState.kind === 'ready';
 }
 
 function getPrimedClosure(isPreview: boolean): PrimedClosure | null {
     return isPreview
-        ? workerCacheState.previewClosure
+        ? workerCacheState.previewOverlay.closure
         : workerCacheState.mainClosure;
 }
 
@@ -162,7 +218,10 @@ function setPrimedClosure(
 ): void {
     const entry: PrimedClosure = { baseSubsetKey, closureGlyphCount };
     if (isPreview) {
-        workerCacheState.previewClosure = entry;
+        workerCacheState.previewOverlay = transitionWorkerPreviewOverlayState(
+            workerCacheState.previewOverlay,
+            { type: 'set-closure', closure: entry }
+        );
     } else {
         workerCacheState.mainClosure = entry;
     }
@@ -186,9 +245,10 @@ const SOURCE_WASM_OPS: Record<string, (...opArgs: string[]) => string> = {
 };
 
 function resetPreviewOverlaySentinels(): void {
-    workerCacheState.previewClosure = null;
-    workerCacheState.hasStagedPreviewDrawingOverlay = false;
-    workerCacheState.hasStagedPreviewKerningOverlay = false;
+    workerCacheState.previewOverlay = transitionWorkerPreviewOverlayState(
+        workerCacheState.previewOverlay,
+        { type: 'reset' }
+    );
 }
 
 function resetWorkerClosureSentinels(
@@ -365,7 +425,12 @@ function stagePreviewKerningOverlayInWorker(kerningOverlay: unknown): string {
         resultJson,
         'set_preview_kerning_overlay'
     );
-    workerCacheState.hasStagedPreviewKerningOverlay = entries.length > 0;
+    workerCacheState.previewOverlay = transitionWorkerPreviewOverlayState(
+        workerCacheState.previewOverlay,
+        entries.length > 0
+            ? { type: 'stage', lane: 'kerning' }
+            : { type: 'clear-lane', lane: 'kerning' }
+    );
     return resultJson;
 }
 
@@ -399,10 +464,18 @@ function stagePreviewDrawingOverlayInWorker(overlay: {
     } | null>(resultJson, 'apply_preview_layer_overlay');
     const wasSkipped = parsedResult?.skipped != null;
     if (!wasSkipped) {
-        workerCacheState.hasStagedPreviewDrawingOverlay =
-            layerUpdates.length > 0;
+        workerCacheState.previewOverlay = transitionWorkerPreviewOverlayState(
+            workerCacheState.previewOverlay,
+            layerUpdates.length > 0
+                ? { type: 'stage', lane: 'drawing' }
+                : { type: 'clear-lane', lane: 'drawing' }
+        );
         if (overlay.invalidateLayoutClosure !== false) {
-            workerCacheState.previewClosure = null;
+            workerCacheState.previewOverlay =
+                transitionWorkerPreviewOverlayState(
+                    workerCacheState.previewOverlay,
+                    { type: 'set-closure', closure: null }
+                );
         }
     }
     return {
@@ -1084,9 +1157,13 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
         if (isFusedPreview) {
             if (kerningOverlay) {
                 stagePreviewKerningOverlayInWorker(kerningOverlay);
-            } else if (workerCacheState.hasStagedPreviewKerningOverlay) {
+            } else if (hasStagedPreviewLane('kerning')) {
                 clear_preview_kerning_overlay();
-                workerCacheState.hasStagedPreviewKerningOverlay = false;
+                workerCacheState.previewOverlay =
+                    transitionWorkerPreviewOverlayState(
+                        workerCacheState.previewOverlay,
+                        { type: 'clear-lane', lane: 'kerning' }
+                    );
             }
 
             if (
@@ -1095,7 +1172,7 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
                 data.overlayLayers.layerUpdates.length > 0
             ) {
                 stagePreviewDrawingOverlayInWorker(data.overlayLayers);
-            } else if (workerCacheState.hasStagedPreviewDrawingOverlay) {
+            } else if (hasStagedPreviewLane('drawing')) {
                 // Clear only the drawing overlay lane so a kerning-only
                 // fused preview never inherits stale layer overrides
                 // while preserving PREVIEW_KERNING_OVERLAY. Skip the
@@ -1203,9 +1280,14 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
                     effectiveSubsetKey &&
                 adopt_preview_layout_closure_from_last()
             ) {
-                workerCacheState.previewClosure = {
-                    ...workerCacheState.mainClosure
-                };
+                workerCacheState.previewOverlay =
+                    transitionWorkerPreviewOverlayState(
+                        workerCacheState.previewOverlay,
+                        {
+                            type: 'set-closure',
+                            closure: { ...workerCacheState.mainClosure }
+                        }
+                    );
                 needsPrimeClosure = false;
                 timelineMark(
                     'font.worker.compileEditingCached.primeLayoutClosure.adoptedAuthoritative'
@@ -1546,6 +1628,53 @@ function runWithWasmInitialized(
     }
 }
 
+function resetRustYdocBestEffort(): void {
+    if (!isWasmInitialized()) {
+        return;
+    }
+    try {
+        reset_ydoc_set();
+    } catch {
+        // Preserve the primary error.
+    }
+}
+
+function runWasmInitHandler(
+    ctx: WorkerMessageContext,
+    options: {
+        messageType: string;
+        spanName?: string;
+        errorLogLabel?: string;
+        errorExtra?: Record<string, unknown>;
+        onErrorBeforePost?: () => void;
+    },
+    fn: () => void
+): Promise<void> | void {
+    const { id } = ctx.data;
+    const spanId = options.spanName
+        ? timelineSpanStart(options.spanName)
+        : null;
+    if (options.spanName) {
+        timelineMark(`${options.spanName}.started`);
+    }
+    const onError = (e: unknown) => {
+        if (options.spanName) {
+            timelineMark(`${options.spanName}.failed`);
+        }
+        options.onErrorBeforePost?.();
+        console.error(
+            `[Fontc Worker] ${options.errorLogLabel ?? `${options.messageType} error`}:`,
+            e
+        );
+        postTypedWorkerError(id, options.messageType, e, options.errorExtra);
+    };
+    return runWithWasmInitialized(
+        fn,
+        onError,
+        spanId !== null ? () => timelineSpanEnd(spanId) : undefined
+    );
+}
+
 function handleStoreFontJsonMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
@@ -1559,80 +1688,136 @@ function handleStoreFontJsonMessage(
         });
         return;
     }
-
-    const storeSpanId = timelineSpanStart('font.worker.storeFontJson');
-    const finishError = (e: unknown) => {
-        timelineMark('font.worker.storeFontJson.failed');
-        console.error(`[Fontc Worker] Error storing font JSON:`, e);
-        postTypedWorkerError(id, 'storeFontJson', e);
-    };
-    const run = () => {
-        const incomingFingerprint = fingerprintFontJson(babelfontJson);
-        if (
-            !data.forceStore &&
-            workerCacheState.cachedBabelfontJsonFingerprint ===
-                incomingFingerprint
-        ) {
+    return runWasmInitHandler(
+        ctx,
+        {
+            messageType: 'storeFontJson',
+            spanName: 'font.worker.storeFontJson',
+            errorLogLabel: 'Error storing font JSON'
+        },
+        () => {
+            const incomingFingerprint = fingerprintFontJson(babelfontJson);
+            if (
+                !data.forceStore &&
+                workerCacheState.cachedBabelfontJsonFingerprint ===
+                    incomingFingerprint
+            ) {
+                self.postMessage({
+                    id,
+                    type: 'storeFontJson',
+                    success: true,
+                    skipped: 'cached',
+                    cachedSize: babelfontJson.length,
+                    message: `Font already cached: ${babelfontJson.length} bytes`
+                });
+                timelineMark('font.worker.storeFontJson.skippedCached');
+                return;
+            }
+            // Clear JS-side closure sentinels BEFORE mutating Rust state so
+            // a mid-way failure never leaves stale priming keys behind.
+            resetWorkerClosureSentinels('bump');
+            store_font(babelfontJson);
+            workerCacheState.cachedBabelfontJsonFingerprint =
+                incomingFingerprint;
             self.postMessage({
                 id,
                 type: 'storeFontJson',
                 success: true,
-                skipped: 'cached',
                 cachedSize: babelfontJson.length,
-                message: `Font already cached: ${babelfontJson.length} bytes`
+                message: `Font cached: ${babelfontJson.length} bytes`
             });
-            timelineMark('font.worker.storeFontJson.skippedCached');
-            return;
+            timelineMark('font.worker.storeFontJson.success');
         }
-
-        // Clear JS-side closure sentinels BEFORE mutating Rust state so
-        // a mid-way failure never leaves stale priming keys behind.
-        resetWorkerClosureSentinels('bump');
-
-        // Store in cache (both in WASM and compact fingerprint in worker)
-        store_font(babelfontJson);
-        workerCacheState.cachedBabelfontJsonFingerprint = incomingFingerprint;
-
-        self.postMessage({
-            id,
-            type: 'storeFontJson',
-            success: true,
-            cachedSize: babelfontJson.length,
-            message: `Font cached: ${babelfontJson.length} bytes`
-        });
-        timelineMark('font.worker.storeFontJson.success');
-    };
-
-    timelineMark('font.worker.storeFontJson.started');
-    return runWithWasmInitialized(run, finishError, () => {
-        timelineSpanEnd(storeSpanId);
-    });
+    );
 }
 
 function handleSeedYdocMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
     const { id, state, documents, preserveLocalFont } = ctx.data;
-    const onError = (e: unknown) => {
-        if (isWasmInitialized()) {
-            try {
-                reset_ydoc_set();
-            } catch {
-                // Preserve the primary seed error.
-            }
-        }
-        console.error('[Fontc Worker] seedYdoc error:', e);
-        postTypedWorkerError(id, 'seedYdoc', e, { success: false });
-    };
-    const run = () => {
-        // Clear JS-side closure sentinels BEFORE mutating Rust state so
-        // a mid-way failure never leaves stale priming keys behind.
-        resetWorkerClosureSentinels('bump');
-        if (Array.isArray(documents) && documents.length) {
-            if (preserveLocalFont === true) {
-                reset_ydoc_set_preserving_font_cache();
+    return runWasmInitHandler(
+        ctx,
+        {
+            messageType: 'seedYdoc',
+            errorExtra: { success: false },
+            onErrorBeforePost: resetRustYdocBestEffort
+        },
+        () => {
+            resetWorkerClosureSentinels('bump');
+            if (Array.isArray(documents) && documents.length) {
+                if (preserveLocalFont === true) {
+                    reset_ydoc_set_preserving_font_cache();
+                } else {
+                    reset_ydoc_set();
+                }
+                for (const document of documents) {
+                    seed_ydoc_document(
+                        document.documentId,
+                        normalizeSeedDocumentBytes(
+                            document.documentId,
+                            document.state
+                        )
+                    );
+                }
+                if (preserveLocalFont === true) {
+                    merge_ydoc_set_into_font_cache();
+                } else {
+                    rebuild_caches_from_ydoc_set();
+                }
             } else {
-                reset_ydoc_set();
+                const raw =
+                    state instanceof Uint8Array ? state : new Uint8Array(state);
+                init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
+            }
+            self.postMessage({ id, type: 'seedYdoc', success: true });
+        }
+    );
+}
+
+function handleReplaceYdocDocumentsMessage(
+    ctx: WorkerMessageContext
+): Promise<void> | void {
+    const { id, documents, preserveLocalFont } = ctx.data;
+    return runWasmInitHandler(
+        ctx,
+        {
+            messageType: 'replaceYdocDocuments',
+            errorExtra: { success: false },
+            onErrorBeforePost: () => {
+                resetWorkerClosureSentinels('bump');
+                resetRustYdocBestEffort();
+            }
+        },
+        () => {
+            if (!Array.isArray(documents) || !documents.length) {
+                throw new Error(
+                    'replaceYdocDocuments requires at least one shard'
+                );
+            }
+            const seededGlyphIds: string[] = [];
+            let hasNonGlyphShard = false;
+            for (const document of documents) {
+                if (
+                    typeof document.documentId === 'string' &&
+                    document.documentId.startsWith('glyph:')
+                ) {
+                    seededGlyphIds.push(
+                        document.documentId.slice('glyph:'.length)
+                    );
+                } else {
+                    hasNonGlyphShard = true;
+                }
+            }
+            // Glyph-only shard replaces keep `mainClosure` warm so steady-state
+            // outline shard catch-up skips re-priming (enforced by
+            // `fontc-worker-layout-closure.test.js`); if Rust cleared
+            // `LAST_LAYOUT_CLOSURE_CACHE_KEY`, `compileFromLastLayoutClosureWithReprime`
+            // recovers cleanly.
+            if (hasNonGlyphShard) {
+                resetWorkerClosureSentinels('bump');
+            } else {
+                workerCacheState.cachedBabelfontJsonFingerprint = null;
+                resetPreviewOverlaySentinels();
             }
             for (const document of documents) {
                 seed_ydoc_document(
@@ -1643,128 +1828,59 @@ function handleSeedYdocMessage(
                     )
                 );
             }
-            if (preserveLocalFont === true) {
-                merge_ydoc_set_into_font_cache();
-            } else {
-                rebuild_caches_from_ydoc_set();
+            if (hasNonGlyphShard) {
+                if (preserveLocalFont === true) {
+                    merge_ydoc_set_into_font_cache();
+                } else {
+                    rebuild_caches_from_ydoc_set();
+                }
+            } else if (seededGlyphIds.length > 0) {
+                patch_seeded_glyph_shards_into_font_cache(
+                    JSON.stringify(seededGlyphIds)
+                );
             }
-        } else {
-            const raw =
-                state instanceof Uint8Array ? state : new Uint8Array(state);
-            init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
+            self.postMessage({
+                id,
+                type: 'replaceYdocDocuments',
+                success: true
+            });
         }
-        self.postMessage({ id, type: 'seedYdoc', success: true });
-    };
-    return runWithWasmInitialized(run, onError);
-}
-
-function handleReplaceYdocDocumentsMessage(
-    ctx: WorkerMessageContext
-): Promise<void> | void {
-    const { id, documents, preserveLocalFont } = ctx.data;
-    const onError = (e: unknown) => {
-        resetWorkerClosureSentinels('bump');
-        if (isWasmInitialized()) {
-            try {
-                reset_ydoc_set();
-            } catch {
-                // Preserve the primary replace error.
-            }
-        }
-        console.error('[Fontc Worker] replaceYdocDocuments error:', e);
-        postTypedWorkerError(id, 'replaceYdocDocuments', e, {
-            success: false
-        });
-    };
-    const run = () => {
-        if (!Array.isArray(documents) || !documents.length) {
-            throw new Error('replaceYdocDocuments requires at least one shard');
-        }
-        const seededGlyphIds: string[] = [];
-        let hasNonGlyphShard = false;
-        for (const document of documents) {
-            if (
-                typeof document.documentId === 'string' &&
-                document.documentId.startsWith('glyph:')
-            ) {
-                seededGlyphIds.push(document.documentId.slice('glyph:'.length));
-            } else {
-                hasNonGlyphShard = true;
-            }
-        }
-        // Clear JS-side closure sentinels BEFORE mutating Rust state so
-        // a mid-way failure never leaves stale priming keys behind.
-        // Glyph-only shard replaces keep `mainClosure` warm so steady-state
-        // outline shard catch-up skips re-priming (enforced by
-        // `fontc-worker-layout-closure.test.js`); if Rust cleared
-        // `LAST_LAYOUT_CLOSURE_CACHE_KEY`, `compileFromLastLayoutClosureWithReprime`
-        // recovers cleanly.
-        if (hasNonGlyphShard) {
-            resetWorkerClosureSentinels('bump');
-        } else {
-            workerCacheState.cachedBabelfontJsonFingerprint = null;
-            resetPreviewOverlaySentinels();
-        }
-        for (const document of documents) {
-            seed_ydoc_document(
-                document.documentId,
-                normalizeSeedDocumentBytes(document.documentId, document.state)
-            );
-        }
-        if (hasNonGlyphShard) {
-            if (preserveLocalFont === true) {
-                merge_ydoc_set_into_font_cache();
-            } else {
-                rebuild_caches_from_ydoc_set();
-            }
-        } else if (seededGlyphIds.length > 0) {
-            patch_seeded_glyph_shards_into_font_cache(
-                JSON.stringify(seededGlyphIds)
-            );
-        }
-        self.postMessage({
-            id,
-            type: 'replaceYdocDocuments',
-            success: true
-        });
-    };
-    return runWithWasmInitialized(run, onError);
+    );
 }
 
 function handleUnloadYdocDocumentsMessage(ctx: WorkerMessageContext): void {
-    const { id, documentIds } = ctx.data;
-    try {
-        const ids = Array.isArray(documentIds)
-            ? documentIds.filter(
-                  (docId): docId is string =>
-                      typeof docId === 'string' && docId.startsWith('glyph:')
-              )
-            : [];
-        if (!isWasmInitialized() || !ids.length) {
+    runWorkerHandler(
+        ctx,
+        {
+            spanName: 'font.worker.unloadYdocDocuments',
+            errorMode: 'typed',
+            errorExtra: { success: false },
+            errorLogLabel: 'unloadYdocDocuments error'
+        },
+        () => {
+            const { id, documentIds } = ctx.data;
+            const ids = Array.isArray(documentIds)
+                ? documentIds.filter(
+                      (docId): docId is string =>
+                          typeof docId === 'string' &&
+                          docId.startsWith('glyph:')
+                  )
+                : [];
+            const removedCount =
+                isWasmInitialized() && ids.length
+                    ? unload_ydoc_documents(JSON.stringify(ids))
+                    : 0;
+            if (removedCount > 0) {
+                resetWorkerClosureSentinels('bump');
+            }
             self.postMessage({
                 id,
                 type: 'unloadYdocDocuments',
                 success: true,
-                removedCount: 0
+                removedCount
             });
-            return;
         }
-        const removedCount = unload_ydoc_documents(JSON.stringify(ids));
-        if (removedCount > 0) {
-            resetWorkerClosureSentinels('bump');
-        }
-        self.postMessage({
-            id,
-            type: 'unloadYdocDocuments',
-            success: true,
-            removedCount
-        });
-    } catch (e: unknown) {
-        console.error('[Fontc Worker] unloadYdocDocuments error:', e);
-        postTypedWorkerError(id, 'unloadYdocDocuments', e, {
-            success: false
-        });
-    }
+    );
 }
 
 function handleApplyYjsUpdateMessage(
@@ -1780,70 +1896,70 @@ function handleApplyYjsUpdateMessage(
         invalidateLayoutClosure,
         documentId
     } = ctx.data;
-    const onError = (e: unknown) => {
-        // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
-        // dropping closure and preview caches; mirror that reset here.
-        resetWorkerClosureSentinels('bump');
-        console.error('[Fontc Worker] applyYjsUpdate error:', e);
-        postTypedWorkerError(id, 'applyYjsUpdate', e, {
-            success: false
-        });
-    };
-    const run = () => {
-        const startTime = performance.now();
-        const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
-            changedGlyphs,
-            nonGlyphChangeHints,
-            layerTargets: drawingTargets,
-            glyphRenames,
-            invalidateLayoutClosure,
-            documentId
-        });
-        const resultJson = apply_yjs_update(
-            update instanceof Uint8Array ? update : new Uint8Array(update),
-            updateMetadataJson
-        );
-        const parsedResult = parseRustResultJson<{
-            skipped?: string;
-            changedGlyphs?: unknown;
-            workerCacheStatus?: {
-                layoutClosureCleared?: boolean;
-                cacheNeutral?: boolean;
-                [key: string]: unknown;
-            };
-        } | null>(resultJson, 'apply_yjs_update');
-        const wasSkipped = parsedResult?.skipped != null;
-        if (!wasSkipped) {
-            workerCacheState.cachedBabelfontJsonFingerprint = null;
-            const isCacheNeutral =
-                parsedResult?.workerCacheStatus?.cacheNeutral === true;
-            if (!isCacheNeutral) {
-                resetPreviewOverlaySentinels();
+    return runWasmInitHandler(
+        ctx,
+        {
+            messageType: 'applyYjsUpdate',
+            errorExtra: { success: false },
+            // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
+            // dropping closure and preview caches; mirror that reset here.
+            onErrorBeforePost: () => resetWorkerClosureSentinels('bump')
+        },
+        () => {
+            const startTime = performance.now();
+            const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
+                changedGlyphs,
+                nonGlyphChangeHints,
+                layerTargets: drawingTargets,
+                glyphRenames,
+                invalidateLayoutClosure,
+                documentId
+            });
+            const resultJson = apply_yjs_update(
+                update instanceof Uint8Array ? update : new Uint8Array(update),
+                updateMetadataJson
+            );
+            const parsedResult = parseRustResultJson<{
+                skipped?: string;
+                changedGlyphs?: unknown;
+                workerCacheStatus?: {
+                    layoutClosureCleared?: boolean;
+                    cacheNeutral?: boolean;
+                    [key: string]: unknown;
+                };
+            } | null>(resultJson, 'apply_yjs_update');
+            const wasSkipped = parsedResult?.skipped != null;
+            if (!wasSkipped) {
+                workerCacheState.cachedBabelfontJsonFingerprint = null;
+                if (parsedResult?.workerCacheStatus?.cacheNeutral !== true) {
+                    resetPreviewOverlaySentinels();
+                }
+                if (
+                    invalidateLayoutClosure !== false ||
+                    parsedResult?.workerCacheStatus?.layoutClosureCleared ===
+                        true
+                ) {
+                    workerCacheState.mainClosure = null;
+                    workerCacheState.fontCacheEpoch += 1;
+                }
             }
-            const rustClearedClosure =
-                parsedResult?.workerCacheStatus?.layoutClosureCleared === true;
-            if (invalidateLayoutClosure !== false || rustClearedClosure) {
-                workerCacheState.mainClosure = null;
-                workerCacheState.fontCacheEpoch += 1;
-            }
+            self.postMessage({
+                id,
+                type: 'applyYjsUpdate',
+                success: true,
+                result: resultJson,
+                time_taken: performance.now() - startTime,
+                workerCacheStatus:
+                    parsedResult &&
+                    typeof parsedResult === 'object' &&
+                    parsedResult.workerCacheStatus &&
+                    typeof parsedResult.workerCacheStatus === 'object'
+                        ? parsedResult.workerCacheStatus
+                        : undefined,
+                skipped: wasSkipped ? parsedResult!.skipped : undefined
+            });
         }
-        self.postMessage({
-            id,
-            type: 'applyYjsUpdate',
-            success: true,
-            result: resultJson,
-            time_taken: performance.now() - startTime,
-            workerCacheStatus:
-                parsedResult &&
-                typeof parsedResult === 'object' &&
-                parsedResult.workerCacheStatus &&
-                typeof parsedResult.workerCacheStatus === 'object'
-                    ? parsedResult.workerCacheStatus
-                    : undefined,
-            skipped: wasSkipped ? parsedResult!.skipped : undefined
-        });
-    };
-    return runWithWasmInitialized(run, onError);
+    );
 }
 
 function handleApplyPreviewDrawingOverlayMessage(
@@ -1857,31 +1973,31 @@ function handleApplyPreviewDrawingOverlayMessage(
         nonGlyphChangeHints,
         invalidateLayoutClosure
     } = ctx.data;
-    const onError = (e: unknown) => {
-        console.error('[Fontc Worker] applyPreviewDrawingOverlay error:', e);
-        postTypedWorkerError(id, 'applyPreviewDrawingOverlay', e, {
-            success: false
-        });
-    };
-    const run = () => {
-        const startTime = performance.now();
-        const { resultJson, skipped } = stagePreviewDrawingOverlayInWorker({
-            layerUpdates: drawingUpdates,
-            changedGlyphs,
-            layerTargets: drawingTargets,
-            nonGlyphChangeHints,
-            invalidateLayoutClosure
-        });
-        self.postMessage({
-            id,
-            type: 'applyPreviewDrawingOverlay',
-            success: true,
-            result: resultJson,
-            time_taken: performance.now() - startTime,
-            skipped
-        });
-    };
-    return runWithWasmInitialized(run, onError);
+    return runWasmInitHandler(
+        ctx,
+        {
+            messageType: 'applyPreviewDrawingOverlay',
+            errorExtra: { success: false }
+        },
+        () => {
+            const startTime = performance.now();
+            const { resultJson, skipped } = stagePreviewDrawingOverlayInWorker({
+                layerUpdates: drawingUpdates,
+                changedGlyphs,
+                layerTargets: drawingTargets,
+                nonGlyphChangeHints,
+                invalidateLayoutClosure
+            });
+            self.postMessage({
+                id,
+                type: 'applyPreviewDrawingOverlay',
+                success: true,
+                result: resultJson,
+                time_taken: performance.now() - startTime,
+                skipped
+            });
+        }
+    );
 }
 
 function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {

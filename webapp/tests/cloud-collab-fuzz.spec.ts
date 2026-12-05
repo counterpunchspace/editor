@@ -742,7 +742,10 @@ test.describe('cloud collaboration fuzz', () => {
             const converge = async (
                 label: string,
                 timeout = 90000,
-                convergeOptions?: { expectChange?: boolean }
+                convergeOptions?: {
+                    expectChange?: boolean;
+                    expectedHash?: string | null;
+                }
             ) => {
                 const convergeStarted = performance.now();
                 const reference = windows[0];
@@ -826,15 +829,22 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                         needFinalFullVerify = true;
                     } else {
+                        const initialExpectedHash =
+                            attempt === 0 && convergeOptions?.expectedHash
+                                ? convergeOptions.expectedHash
+                                : null;
                         const awaitOpt =
                             !needFinalFullVerify &&
                             (attempt > 0 ||
                                 (attempt === 0 &&
-                                    convergeOptions?.expectChange === true &&
-                                    Boolean(lastMainHash)))
-                                ? targetHashForLagging
+                                    (Boolean(initialExpectedHash) ||
+                                        (convergeOptions?.expectChange ===
+                                            true &&
+                                            Boolean(lastMainHash)))))
+                                ? (targetHashForLagging ?? initialExpectedHash)
                                     ? {
-                                          expectedHash: targetHashForLagging,
+                                          expectedHash: (targetHashForLagging ??
+                                              initialExpectedHash)!,
                                           timeoutMs: awaitTimeoutMs
                                       }
                                     : lastMainHash
@@ -1224,12 +1234,14 @@ test.describe('cloud collaboration fuzz', () => {
                     convergeTimeout?: number;
                     convergedSnapshot?: FuzzSnapshot;
                     expectChange?: boolean;
+                    expectedHash?: string | null;
                 }
             ) => {
                 const snapshot =
                     options?.convergedSnapshot ??
                     (await converge(label, options?.convergeTimeout, {
-                        expectChange: options?.expectChange
+                        expectChange: options?.expectChange,
+                        expectedHash: options?.expectedHash
                     }));
                 for (const window of windows) {
                     if (window.errors.length) {
@@ -2030,7 +2042,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -3367,6 +3379,7 @@ test.describe('cloud collaboration fuzz', () => {
                 rooms: Record<string, RoomCounters>;
                 mark: number[][];
                 signature: string;
+                liveByWindow: Record<string, string[]> | null;
             } | null = null;
             // FG-6: shared helper to map intercepted `roomTraffic` URLs since
             // `sinceCounts` to shard document IDs in `roomDocSet`. Returns
@@ -3657,7 +3670,80 @@ test.describe('cloud collaboration fuzz', () => {
                 let windowSnapshots: Array<
                     Awaited<ReturnType<typeof prepOneWindow>>
                 >;
-                if (linkedOpenMainName && openTargetWindow) {
+                // FG-6: when `settledTrafficBaseline` is valid and zero room
+                // traffic arrived since the previous step's verified-idle
+                // checkAll + 1000ms quiet window, only prep `openTargetWindow`
+                // (plus `mainOf(openTargetWindow)` when `openTarget` is L1/L2)
+                // and reuse cached per-window `liveGlyphs` + `lastConvergedMainRoomMeta`
+                // for the untouched windows. Falls back to prepping the
+                // remaining windows if any prepped window reports unsettled work.
+                const canUseTargetedPrep =
+                    !!baseline &&
+                    baseline.liveByWindow !== null &&
+                    beforePrepSig === baseline.signature &&
+                    !!openTargetWindow &&
+                    !!lastConvergedMainRoomMeta;
+                if (canUseTargetedPrep && openTargetWindow) {
+                    const targetIndex = windows.indexOf(openTargetWindow);
+                    const deferredIndex = linkedOpenMainName
+                        ? windows.findIndex(
+                              (w) => w.name === linkedOpenMainName
+                          )
+                        : -1;
+                    const results = new Array<
+                        Awaited<ReturnType<typeof prepOneWindow>>
+                    >(windows.length);
+                    const preppedIndices = new Set<number>();
+                    if (targetIndex >= 0) {
+                        results[targetIndex] = await prepOneWindow(
+                            windows[targetIndex]
+                        );
+                        preppedIndices.add(targetIndex);
+                        if (
+                            deferredIndex >= 0 &&
+                            deferredIndex !== targetIndex
+                        ) {
+                            results[deferredIndex] = await prepOneWindow(
+                                windows[deferredIndex]
+                            );
+                            preppedIndices.add(deferredIndex);
+                        }
+                    }
+                    const preppedHasUnsettled = [...preppedIndices].some(
+                        (idx) => results[idx].unsettledWork.length > 0
+                    );
+                    if (preppedHasUnsettled) {
+                        await Promise.all(
+                            windows.map(async (w, idx) => {
+                                if (!preppedIndices.has(idx)) {
+                                    results[idx] = await prepOneWindow(w);
+                                }
+                            })
+                        );
+                    } else {
+                        for (let idx = 0; idx < windows.length; idx += 1) {
+                            if (preppedIndices.has(idx)) {
+                                continue;
+                            }
+                            const w = windows[idx];
+                            const isMain = w.page === mainPage;
+                            results[idx] = {
+                                name: w.name,
+                                liveGlyphs:
+                                    baseline.liveByWindow![w.name] ?? [],
+                                unsettledWork: [],
+                                glyphNameEntries: isMain
+                                    ? lastConvergedMainRoomMeta!
+                                          .glyphNameEntries
+                                    : null,
+                                layoutIds: isMain
+                                    ? lastConvergedMainRoomMeta!.layoutIds
+                                    : null
+                            };
+                        }
+                    }
+                    windowSnapshots = results;
+                } else if (linkedOpenMainName && openTargetWindow) {
                     const childIndex = windows.indexOf(openTargetWindow);
                     const deferredIndex = windows.findIndex(
                         (w) => w.name === linkedOpenMainName
@@ -4165,10 +4251,23 @@ test.describe('cloud collaboration fuzz', () => {
                     throw error;
                 }
                 if (afterReadSig === beforeReadSig) {
+                    const noSocketsOpened = roomTraffic.every(
+                        (t, idx) =>
+                            t.sockets.length === (measured.mark[idx]?.[2] ?? 0)
+                    );
+                    const namesUnchanged =
+                        namesAfter.size === measured.names.size &&
+                        [...namesAfter].every(
+                            ([id, name]) => measured.names.get(id) === name
+                        );
                     settledTrafficBaseline = {
                         rooms: afterRooms,
                         mark: afterMark,
-                        signature: afterReadSig
+                        signature: afterReadSig,
+                        liveByWindow:
+                            noSocketsOpened && namesUnchanged
+                                ? measured.live
+                                : null
                     };
                 }
             };
@@ -4351,15 +4450,27 @@ test.describe('cloud collaboration fuzz', () => {
                         performance.now() - tBegin
                     );
                 const tApply = performance.now();
+                const isUndoOrRedo =
+                    edit.kind === 'undo' || edit.kind === 'redo';
                 const appliedHistoryMeta = await applyFuzzEdit(
                     window.page,
                     edit,
-                    { skipOpen: true }
+                    {
+                        skipOpen: true,
+                        readPostCommitHash: !isUndoOrRedo
+                    }
                 );
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
+                const senderExpectedHash =
+                    !isUndoOrRedo &&
+                    appliedHistoryMeta.postCommitHash &&
+                    appliedHistoryMeta.postCommitHash !== lastConvergedMainHash
+                        ? appliedHistoryMeta.postCommitHash
+                        : null;
                 snapshot = await checkAll(`step ${step} (${description})`, {
-                    expectChange: edit.kind !== 'undo' && edit.kind !== 'redo'
+                    expectChange: !isUndoOrRedo,
+                    expectedHash: senderExpectedHash
                 });
                 if (prof)
                     prof.checkAllMs = Math.round(performance.now() - tCheck);
@@ -11036,6 +11147,59 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'role demotion (FG-4): O2 refuses new local edits while demoted to viewer'
                     ).rejects.toThrow(/read-only/i);
+                    // FG-5 / FG-2: a second write-access-lost signal once
+                    // `writeAccess === 'read-only'` must be a strict no-op
+                    // (no regression to `losing-write-access`, no duplicate
+                    // `onWriteAccessLost` / `onReadOnly` callbacks).
+                    const reentryResult = await o2Page.evaluate(async () => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        if (!session) {
+                            return null;
+                        }
+                        const opts = session._options;
+                        const origOnLost = opts?.onWriteAccessLost;
+                        const origOnReadOnly = opts?.onReadOnly;
+                        let lostCalls = 0;
+                        let readOnlyCalls = 0;
+                        if (opts) {
+                            opts.onWriteAccessLost = (...args: unknown[]) => {
+                                lostCalls += 1;
+                                return origOnLost?.(...args);
+                            };
+                            opts.onReadOnly = (...args: unknown[]) => {
+                                readOnlyCalls += 1;
+                                return origOnReadOnly?.(...args);
+                            };
+                        }
+                        try {
+                            await session.keepUnsentEditsAfterWriteAccessLost();
+                            const lc = session.sessionLifecycleState;
+                            return {
+                                lifecycleKind: lc?.kind ?? null,
+                                writeAccess:
+                                    lc?.kind === 'active'
+                                        ? lc.writeAccess
+                                        : null,
+                                lostCalls,
+                                readOnlyCalls
+                            };
+                        } finally {
+                            if (opts) {
+                                opts.onWriteAccessLost = origOnLost;
+                                opts.onReadOnly = origOnReadOnly;
+                            }
+                        }
+                    });
+                    expect(
+                        reentryResult,
+                        'role demotion (FG-5/FG-2): second keepUnsentEditsAfterWriteAccessLost while read-only is a strict no-op'
+                    ).toEqual({
+                        lifecycleKind: 'active',
+                        writeAccess: 'read-only',
+                        lostCalls: 0,
+                        readOnlyCalls: 0
+                    });
                 } finally {
                     await o2Page
                         .unroute('**/live*', o2Live403Handler)
@@ -11071,6 +11235,179 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
                     'role demotion (FG-4): O2 pre-demotion WAL edit replayed and converged across all 5 windows'
                 ).toBe(demotionWidthBefore + 4);
+                step++;
+            }
+
+            // ── Phase 3g-offline-pause (FG-5 / FG-1): OfflineEditLimit pause locks both main (I) and linked (L2) ─
+            {
+                const iPage = windows[3].page;
+                const l2Page = windows[4].page;
+                record(
+                    'offline pause (FG-5/FG-1): I enters OfflineEditLimit paused → both I and linked L2 lock patchSyncEngine and refuse edits → reset restores writability'
+                );
+                await openFuzzGlyph(iPage, 'p', FUZZ_STATIONS[0].id);
+                await openFuzzGlyph(l2Page, 'p', FUZZ_STATIONS[0].id);
+                const pauseWidthBefore = Number(
+                    (snapshot.glyphs.p as any)?.M1?.width ?? 0
+                );
+                try {
+                    await iPage.evaluate(() => {
+                        const plugin = (window as any).cloudPlugin;
+                        if (!plugin?._offlineEditLimit) {
+                            throw new Error(
+                                'cloudPlugin._offlineEditLimit missing'
+                            );
+                        }
+                        (window as any).__fuzzOrigReloadWindow =
+                            plugin._reloadWindow;
+                        plugin._reloadWindow = () => {};
+                        plugin._offlineEditLimit.noteStatus('disconnected');
+                        plugin._offlineEditLimit._pause();
+                    });
+                    await expect
+                        .poll(
+                            async () => {
+                                const [iState, l2State] = await Promise.all([
+                                    iPage.evaluate(() => {
+                                        const w = window as any;
+                                        return {
+                                            offlineLevel:
+                                                w.cloudPlugin?._offlineEditLimit
+                                                    ?.level ?? null,
+                                            isReadOnly:
+                                                w.patchSyncEngine?.isReadOnly?.() ===
+                                                true
+                                        };
+                                    }),
+                                    l2Page.evaluate(() => {
+                                        const w = window as any;
+                                        const relayed =
+                                            w.cloudPlugin?.relayedCloudState;
+                                        return {
+                                            offlineLevel:
+                                                relayed?.kind === 'active'
+                                                    ? relayed.offlineLevel
+                                                    : null,
+                                            isReadOnly:
+                                                w.patchSyncEngine?.isReadOnly?.() ===
+                                                true
+                                        };
+                                    })
+                                ]);
+                                return { iState, l2State };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'offline pause (FG-5/FG-1): both I and linked L2 must report paused and read-only'
+                            }
+                        )
+                        .toEqual({
+                            iState: {
+                                offlineLevel: 'paused',
+                                isReadOnly: true
+                            },
+                            l2State: {
+                                offlineLevel: 'paused',
+                                isReadOnly: true
+                            }
+                        });
+                    await expect(
+                        applyFuzzEdit(
+                            iPage,
+                            { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                            { skipOpen: true, awaitCloud: false }
+                        ),
+                        'offline pause (FG-5/FG-1): main window I refuses local edit while offline-paused'
+                    ).rejects.toThrow(/paused|read-only/i);
+                    await expect(
+                        applyFuzzEdit(
+                            l2Page,
+                            { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                            { skipOpen: true, awaitCloud: false }
+                        ),
+                        'offline pause (FG-5/FG-1): linked window L2 refuses local edit while main is offline-paused'
+                    ).rejects.toThrow(/paused|read-only/i);
+                } finally {
+                    await iPage
+                        .evaluate(() => {
+                            const w = window as any;
+                            const plugin = w.cloudPlugin;
+                            if (plugin?._offlineEditLimit) {
+                                plugin._offlineEditLimit.reset();
+                                plugin._offlineEditLimit.noteStatus(
+                                    'connected'
+                                );
+                            }
+                            if (w.__fuzzOrigReloadWindow) {
+                                plugin._reloadWindow = w.__fuzzOrigReloadWindow;
+                                delete w.__fuzzOrigReloadWindow;
+                            }
+                        })
+                        .catch(() => {});
+                }
+                await expect
+                    .poll(
+                        async () => {
+                            const [iState, l2State] = await Promise.all([
+                                iPage.evaluate(() => {
+                                    const w = window as any;
+                                    return {
+                                        offlineLevel:
+                                            w.cloudPlugin?._offlineEditLimit
+                                                ?.level ?? null,
+                                        isReadOnly:
+                                            w.patchSyncEngine?.isReadOnly?.() ===
+                                            true
+                                    };
+                                }),
+                                l2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const relayed =
+                                        w.cloudPlugin?.relayedCloudState;
+                                    return {
+                                        offlineLevel:
+                                            relayed?.kind === 'active'
+                                                ? relayed.offlineLevel
+                                                : null,
+                                        isReadOnly:
+                                            w.patchSyncEngine?.isReadOnly?.() ===
+                                            true
+                                    };
+                                })
+                            ]);
+                            return { iState, l2State };
+                        },
+                        {
+                            timeout: 15000,
+                            intervals: [25, 50, 100],
+                            message:
+                                'offline pause (FG-5/FG-1): both I and linked L2 must return to none and writable after reset'
+                        }
+                    )
+                    .toEqual({
+                        iState: {
+                            offlineLevel: 'none',
+                            isReadOnly: false
+                        },
+                        l2State: {
+                            offlineLevel: 'none',
+                            isReadOnly: false
+                        }
+                    });
+                await applyFuzzEdit(
+                    l2Page,
+                    { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                    { skipOpen: true }
+                );
+                snapshot = await checkAll('after I/L2 offline-pause recovery', {
+                    convergeTimeout: 180000
+                });
+                expect(
+                    (snapshot.glyphs.p as any)?.M1?.width,
+                    'offline pause (FG-5/FG-1): L2 edit after recovery converged across all 5 windows'
+                ).toBe(pauseWidthBefore + 3);
                 step++;
             }
 

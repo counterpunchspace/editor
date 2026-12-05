@@ -93,7 +93,6 @@ export function compile_debug_cached_font_from_last_layout_closure(options: any)
 export function compile_glyphs(_glyphs_json: string): Uint8Array;
 
 /**
- * Compile the transient live-drag preview cached font using the last primed
  * preview layout closure subset.
  */
 export function compile_preview_cached_font_from_last_layout_closure(options: any): Uint8Array;
@@ -110,19 +109,6 @@ export function designspace_glyph_files_for_paths(document: string, layout_entri
  */
 export function designspace_source_files(document: string): string;
 
-/**
- * Dump Rust-side layer state for one or more glyph/layer targets.
- *
- * This is a debug/introspection facility for comparing the Rust caches against
- * the JavaScript state during live editing. For each requested target it
- * returns:
- * - `canonicalLayer`: the layer JSON currently stored in CANONICAL_JSON_CACHE
- * - `subsetLayer`: the layer JSON currently stored in SUBSET_JSON_CACHE, if any
- * - `fontCacheLayer`: the typed layer currently stored in FONT_CACHE, if any
- * - `ydocLayer`: the layer JSON currently readable from the Rust Y.Doc, if any
- *
- * The payload also includes the current `fontCacheEpoch` and subset metadata.
- */
 export function dump_layer_state_json(layer_targets_json: string): string;
 
 /**

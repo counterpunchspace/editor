@@ -49,6 +49,8 @@ export type CloudOutboxHost = {
     enqueuePendingDurabilityMessages(
         messages: CollaborationMessageEnvelope[]
     ): void;
+    /** True while this transaction is already queued in the pending outbox (O(1) fast path). */
+    isQueued?(clientTransactionId: string): boolean;
     /** True while this transaction is sent and not acknowledged yet. */
     isInFlight?(clientTransactionId: string): boolean;
     /** Stop this document's queue for good and mark the document broken. */
@@ -119,12 +121,12 @@ export function enqueueOutboundPacket(
     const clientTransactionId =
         getCloudClientTransactionId(collaborationMessage);
     const pending = host.getPendingPackets();
-    if (
-        pending.some(
-            (packet) => packet.clientTransactionId === clientTransactionId
-        ) ||
-        host.isInFlight?.(clientTransactionId) === true
-    ) {
+    const alreadyQueued = host.isQueued
+        ? host.isQueued(clientTransactionId)
+        : pending.some(
+              (packet) => packet.clientTransactionId === clientTransactionId
+          );
+    if (alreadyQueued || host.isInFlight?.(clientTransactionId) === true) {
         return;
     }
     const packet: CloudOutboundUpdatePacket = {

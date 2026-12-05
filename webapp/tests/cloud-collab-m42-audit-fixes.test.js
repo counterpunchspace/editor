@@ -4,7 +4,9 @@
  */
 
 const { CloudAdapter } = require('../js/cloud-adapter');
-const { cloudAdapterLivenessMethods } = require('../js/cloud-adapter-liveness');
+const {
+    cloudAdapterTimeoutMethods: cloudAdapterLivenessMethods
+} = require('../js/cloud-adapter-timeouts');
 const { CloudLiveSession } = require('../js/cloud-live-session');
 const {
     CloudPlugin
@@ -326,23 +328,20 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 attestations: []
             });
             const supportMod = require('../js/filesystem-plugins/plugins/cloud-plugin-support');
-            jest.spyOn(supportMod, 'createPendingCloudAsset').mockResolvedValue(
-                {
-                    id: 'new-asset',
-                    role: 'owner'
-                }
-            );
             jest.spyOn(
                 supportMod,
-                'captureCloudSaveSeedState'
+                'prepareAndCreatePendingCloudAsset'
             ).mockResolvedValue({
-                bridge: {},
-                shards: [
-                    { documentId: 'font-core', bytes: new Uint8Array([1]) }
-                ],
-                byteLength: 100,
-                glyphCount: 1,
-                captureEncodeMs: 1
+                asset: { id: 'new-asset', role: 'owner' },
+                seed: {
+                    bridge: {},
+                    shards: [
+                        { documentId: 'font-core', bytes: new Uint8Array([1]) }
+                    ],
+                    byteLength: 100,
+                    glyphCount: 1,
+                    captureEncodeMs: 1
+                }
             });
             jest.spyOn(
                 supportMod,

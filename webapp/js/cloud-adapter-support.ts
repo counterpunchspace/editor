@@ -307,35 +307,23 @@ export function isTransientRoomHttpAnswer(answer: {
 export async function readRoomErrorBodyWithRaw(
     response: Response
 ): Promise<{ body: Record<string, unknown> | null; rawText: string }> {
-    if (typeof response.text !== 'function') {
-        const parsed: unknown = await response.json().catch(() => null);
-        const body =
-            parsed && typeof parsed === 'object'
-                ? (parsed as Record<string, unknown>)
-                : null;
-        return { body, rawText: '' };
-    }
-    const rawText = (await response.text().catch(() => '')).trim();
+    const parseObject = (value: unknown): Record<string, unknown> | null =>
+        value && typeof value === 'object'
+            ? (value as Record<string, unknown>)
+            : null;
+    const rawText =
+        typeof response.text === 'function'
+            ? (await response.text().catch(() => '')).trim()
+            : '';
     if (!rawText) {
-        if (typeof response.json === 'function') {
-            const parsed: unknown = await response.json().catch(() => null);
-            const body =
-                parsed && typeof parsed === 'object'
-                    ? (parsed as Record<string, unknown>)
-                    : null;
-            return { body, rawText: '' };
-        }
-        return { body: null, rawText: '' };
+        const parsed: unknown =
+            typeof response.json === 'function'
+                ? await response.json().catch(() => null)
+                : null;
+        return { body: parseObject(parsed), rawText: '' };
     }
     try {
-        const parsed: unknown = JSON.parse(rawText);
-        return {
-            body:
-                parsed && typeof parsed === 'object'
-                    ? (parsed as Record<string, unknown>)
-                    : null,
-            rawText
-        };
+        return { body: parseObject(JSON.parse(rawText)), rawText };
     } catch {
         return { body: null, rawText };
     }

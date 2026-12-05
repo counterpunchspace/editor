@@ -3457,23 +3457,26 @@ export class GlyphCanvasRenderer {
             );
 
             if (!this.glyphCanvas.outlineEditor.isPreviewMode) {
+                const isInterpolated =
+                    this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
+                const selectedComponentSet = isInterpolated
+                    ? null
+                    : new Set(
+                          this.glyphCanvas.outlineEditor.selectedComponents
+                      );
                 currentDrawingData.shapes.forEach((shape, index: number) => {
                     if (!('reference' in shape)) {
                         return; // Not a component
                     }
 
                     // Disable selection/hover highlighting for interpolated data
-                    const isInterpolated =
-                        this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
                     const isHovered =
                         !isInterpolated &&
                         this.glyphCanvas.outlineEditor.hoveredComponentIndex ===
                             index;
                     const isSelected =
-                        !isInterpolated &&
-                        this.glyphCanvas.outlineEditor.selectedComponents.includes(
-                            index
-                        );
+                        selectedComponentSet !== null &&
+                        selectedComponentSet.has(index);
 
                     // Get full transform matrix [a, b, c, d, tx, ty]
                     const transformRaw =
@@ -3535,19 +3538,19 @@ export class GlyphCanvasRenderer {
             currentDrawingData.anchors.length > 0
         ) {
             const fontSize = 12 * invScale;
+            const isInterpolated =
+                this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
+            const selectedAnchorSet = isInterpolated
+                ? null
+                : new Set(this.glyphCanvas.outlineEditor.selectedAnchors);
 
             currentDrawingData.anchors.forEach((anchor: any, index: number) => {
                 const { x, y, name } = anchor;
-                const isInterpolated =
-                    this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
                 const isHovered =
                     !isInterpolated &&
                     this.glyphCanvas.outlineEditor.hoveredAnchorIndex === index;
                 const isSelected =
-                    !isInterpolated &&
-                    this.glyphCanvas.outlineEditor.selectedAnchors.includes(
-                        index
-                    );
+                    selectedAnchorSet !== null && selectedAnchorSet.has(index);
                 const coincidentWithNode =
                     this.glyphCanvas.outlineEditor.anchorSharesLocationWithNode(
                         x,

@@ -93,6 +93,65 @@ type CompileFilterPyodide = {
     };
 };
 
+type CompileFilterFontDrawing = {
+    id?: string;
+    is_background?: boolean;
+    station?: { type?: string; master?: string };
+    location?: Record<string, number>;
+    anchors?: Array<{ name?: string; x?: number; y?: number }>;
+    format_specific?: Record<string, unknown>;
+    data?: { shapes?: RawShape[] };
+    toCompileJSON?: () => Record<string, unknown>;
+    toJSON?: () => Record<string, unknown>;
+    computedAnchors?: () => Record<string, { x: number; y: number }>;
+    setPluginSetting?: (
+        pluginId: string,
+        settingId: string,
+        value: unknown
+    ) => void;
+};
+
+interface CompileFilterFontGlyph {
+    name: string;
+    exported?: boolean;
+    category?: string;
+    codepoints?: number[];
+    drawings?: CompileFilterFontDrawing[];
+}
+
+interface CompileFilterFontModel {
+    upm?: number;
+    axes?: unknown[];
+    features?: unknown;
+    format_specific?: Record<string, unknown>;
+    stations?: Array<{
+        id?: string;
+        guides?: Array<{ name?: string }>;
+        removeGuide?: (index: number) => void;
+    }>;
+    glyphs?: CompileFilterFontGlyph[];
+    getPluginSetting?: (pluginId: string, settingId: string) => unknown;
+    toJSON?: () => Record<string, unknown>;
+}
+
+interface CompileFilterPatchSyncBridge {
+    beginTransaction: (
+        label: string,
+        glyph: null,
+        meta: {
+            compileChangeSource: string;
+            compileEditType: string | null;
+        }
+    ) => void;
+    endTransaction: () => void;
+}
+
+interface CompileFilterRunResult {
+    drawings: Record<string, unknown>;
+    features: string;
+    anchorShifts?: CachedAnchorShift[];
+}
+
 function pyodide(): CompileFilterPyodide | null {
     return (
         (
@@ -101,6 +160,45 @@ function pyodide(): CompileFilterPyodide | null {
             }
         ).pyodide ?? null
     );
+}
+
+function currentFontModel(): CompileFilterFontModel | undefined {
+    return (window as unknown as { currentFontModel?: CompileFilterFontModel })
+        .currentFontModel;
+}
+
+function patchSyncBridge(): CompileFilterPatchSyncBridge | undefined {
+    return (
+        window as unknown as {
+            patchSyncEngine?: CompileFilterPatchSyncBridge;
+        }
+    ).patchSyncEngine;
+}
+
+async function withPatchSyncTransaction<T>(
+    label: string,
+    compileEditType: string | null,
+    fn: () => Promise<T> | T
+): Promise<{ result: T; hadBridge: boolean }> {
+    const bridge = patchSyncBridge();
+    bridge?.beginTransaction(label, null, {
+        compileChangeSource: 'compile-filter',
+        compileEditType
+    });
+    try {
+        return { result: await fn(), hadBridge: Boolean(bridge) };
+    } finally {
+        bridge?.endTransaction();
+    }
+}
+
+async function runCompileFiltersPython(
+    payloadJson: string
+): Promise<CompileFilterRunResult> {
+    const raw = await runHostPythonAsync(
+        `_cp_compile_filters_run(${pythonString(payloadJson)})`
+    );
+    return JSON.parse(String(raw)) as CompileFilterRunResult;
 }
 
 function hasPythonGlobal(
@@ -376,16 +474,7 @@ export function ensureHarakatMinimums(font: {
 }
 
 export async function retireLegacyCompileFilterGuides(): Promise<void> {
-    const font = (
-        window as unknown as {
-            currentFontModel?: {
-                stations?: Array<{
-                    guides?: Array<{ name?: string }>;
-                    removeGuide?: (index: number) => void;
-                }>;
-            };
-        }
-    ).currentFontModel;
+    const font = currentFontModel();
     if (!font || legacyGuidesRetiredFor === font) {
         return;
     }
@@ -398,30 +487,9 @@ export async function retireLegacyCompileFilterGuides(): Promise<void> {
     if (!hasLegacyGuide) {
         return;
     }
-    const bridge = (
-        window as unknown as {
-            patchSyncEngine?: {
-                beginTransaction: (
-                    label: string,
-                    glyph: null,
-                    meta: {
-                        compileChangeSource: string;
-                        compileEditType: null;
-                    }
-                ) => void;
-                endTransaction: () => void;
-            };
-        }
-    ).patchSyncEngine;
-    bridge?.beginTransaction('Remove Harakat guides', null, {
-        compileChangeSource: 'compile-filter',
-        compileEditType: null
-    });
-    try {
+    await withPatchSyncTransaction('Remove Harakat guides', null, () => {
         retireHarakatGuides(font);
-    } finally {
-        bridge?.endTransaction();
-    }
+    });
 }
 
 async function runCompileFilterLifecycleHook(
@@ -471,11 +539,7 @@ async function recompileAfterCompileFilterChange(): Promise<void> {
 export async function onCompileFilterGuideChange(
     change: GuideChange
 ): Promise<boolean> {
-    const font = (
-        window as unknown as {
-            currentFontModel?: { format_specific?: Record<string, unknown> };
-        }
-    ).currentFontModel;
+    const font = currentFontModel();
     const ids = activeCompileFilterIds(font);
     const python = pyodide();
     if (
@@ -486,43 +550,27 @@ export async function onCompileFilterGuideChange(
         return false;
     }
     const filters = await ensureCompileFiltersDiscovered();
-    const bridge = (
-        window as unknown as {
-            patchSyncEngine?: {
-                beginTransaction: (
-                    label: string,
-                    glyph: null,
-                    meta: {
-                        compileChangeSource: string;
-                        compileEditType: string | null;
-                    }
-                ) => void;
-                endTransaction: () => void;
-            };
-        }
-    ).patchSyncEngine;
     // The setting write is nested in here. A guide stamp does not compile,
     // so this commit does not stack a second compile on the one below.
-    bridge?.beginTransaction('Compile filter guide', null, {
-        compileChangeSource: 'compile-filter',
-        compileEditType: 'guide'
-    });
-    let wrote = false;
-    try {
-        for (const info of filters) {
-            if (!ids.includes(info.id) || !info.hasGuide) {
-                continue;
+    const { result: wrote } = await withPatchSyncTransaction(
+        'Compile filter guide',
+        'guide',
+        async () => {
+            let changed = false;
+            for (const info of filters) {
+                if (!ids.includes(info.id) || !info.hasGuide) {
+                    continue;
+                }
+                const raw = await runHostPythonAsync(
+                    `_cp_compile_filter_guide(${pythonString(info.id)}, ${pythonString(JSON.stringify(change))})`
+                );
+                if (raw === true || String(raw) === 'True') {
+                    changed = true;
+                }
             }
-            const raw = await runHostPythonAsync(
-                `_cp_compile_filter_guide(${pythonString(info.id)}, ${pythonString(JSON.stringify(change))})`
-            );
-            if (raw === true || String(raw) === 'True') {
-                wrote = true;
-            }
+            return changed;
         }
-    } finally {
-        bridge?.endTransaction();
-    }
+    );
     if (wrote) {
         await recompileAfterCompileFilterChange();
     }
@@ -967,29 +1015,7 @@ function applyTransientAnchorDecision(
         stationId?: string;
     }
 ): void {
-    const font = (
-        window as unknown as {
-            currentFontModel?: {
-                glyphs?: Array<{
-                    name?: string;
-                    drawings?: Array<{
-                        id?: string;
-                        format_specific?: Record<string, unknown>;
-                        setPluginSetting?: (
-                            pluginId: string,
-                            settingId: string,
-                            value: unknown
-                        ) => void;
-                    }>;
-                }>;
-                getPluginSetting?: (
-                    pluginId: string,
-                    settingId: string
-                ) => unknown;
-                format_specific?: Record<string, unknown>;
-            };
-        }
-    ).currentFontModel;
+    const font = currentFontModel();
     if (!font) {
         return;
     }
@@ -1041,46 +1067,29 @@ export async function commitTransientAnchor(change: {
     if (!hasPythonGlobal(pyodide(), '_cp_compile_filter_transient_anchor')) {
         return false;
     }
-    const bridge = (
-        window as unknown as {
-            patchSyncEngine?: {
-                beginTransaction: (
-                    label: string,
-                    glyph: null,
-                    meta: {
-                        compileChangeSource: string;
-                        compileEditType: null;
-                    }
-                ) => void;
-                endTransaction: () => void;
+    const { result: wroteResult, hadBridge } = await withPatchSyncTransaction(
+        'Move Harakat anchor',
+        null,
+        async () => {
+            const wrote = await runHostPythonAsync(
+                `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`
+            );
+            const decision = JSON.parse(String(wrote)) as {
+                ok?: boolean;
+                y?: number;
+                x?: number;
+                clearX?: boolean;
+                stationId?: string;
             };
+            const ok = decision.ok !== false;
+            applyTransientAnchorDecision(change, decision);
+            if (ok) {
+                invalidateCompileFilterCache();
+            }
+            return ok;
         }
-    ).patchSyncEngine;
-    bridge?.beginTransaction('Move Harakat anchor', null, {
-        compileChangeSource: 'compile-filter',
-        compileEditType: null
-    });
-    let wroteResult = false;
-    try {
-        const wrote = await runHostPythonAsync(
-            `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`
-        );
-        const decision = JSON.parse(String(wrote)) as {
-            ok?: boolean;
-            y?: number;
-            x?: number;
-            clearX?: boolean;
-            stationId?: string;
-        };
-        wroteResult = decision.ok !== false;
-        applyTransientAnchorDecision(change, decision);
-        if (wroteResult) {
-            invalidateCompileFilterCache();
-        }
-    } finally {
-        bridge?.endTransaction();
-    }
-    if (!bridge && wroteResult) {
+    );
+    if (!hadBridge && wroteResult) {
         await recompileAfterCompileFilterChange();
     }
     return wroteResult;
@@ -1255,7 +1264,8 @@ function drawingRecord(drawing: {
 }
 
 export async function prepareCompileFilters(
-    glyphNames: string[] | null
+    glyphNames: string[] | null,
+    options?: { bypassChangeVersionCache?: boolean }
 ): Promise<{
     drawingUpdates: Array<{
         glyphName: string;
@@ -1264,33 +1274,7 @@ export async function prepareCompileFilters(
     }>;
     features: string;
 }> {
-    const font = (
-        window as unknown as {
-            currentFontModel?: {
-                format_specific?: Record<string, unknown>;
-                glyphs?: Array<{
-                    name: string;
-                    exported?: boolean;
-                    category?: string;
-                    codepoints?: number[];
-                    drawings?: Array<{
-                        id?: string;
-                        is_background?: boolean;
-                        toJSON?: () => Record<string, unknown>;
-                        computedAnchors?: () => Record<
-                            string,
-                            { x: number; y: number }
-                        >;
-                    }>;
-                }>;
-                stations?: unknown[];
-                axes?: unknown[];
-                features?: unknown;
-                upm?: number;
-                toJSON?: () => Record<string, unknown>;
-            };
-        }
-    ).currentFontModel;
+    const font = currentFontModel();
     const ids = activeCompileFilterIds(font);
     if (!font || ids.length === 0) {
         return { drawingUpdates: [], features: '' };
@@ -1321,19 +1305,23 @@ export async function prepareCompileFilters(
         glyphNames && glyphNames.length > 0
             ? Array.from(new Set(glyphNames)).sort().join('\u001f')
             : '*';
-    const openedFont = (
-        window as unknown as {
-            fontManager?: {
-                currentFont?: { fontModel?: unknown; changeVersion?: number };
-            };
-        }
-    ).fontManager?.currentFont;
+    const openedFont = window.fontManager?.currentFont;
     const currentChangeVersion =
         openedFont?.fontModel === font &&
         typeof openedFont.changeVersion === 'number'
             ? openedFont.changeVersion
             : null;
+    // Uncommitted live previews mutate the in-memory model before changeVersion
+    // increments on commit; bypass the O(1) changeVersion shortcut so live
+    // frames hash live anchors/ink bounds and stay 100% point-identical to commit.
+    const hasUncommittedPreview =
+        options?.bypassChangeVersionCache === true ||
+        Boolean(
+            window.glyphCanvas?.outlineEditor?.draggingSomething ||
+            window.glyphCanvas?.outlineEditor?.hasPendingKeyboardPreviewCommit?.()
+        );
     if (
+        !hasUncommittedPreview &&
         !needsDrawingData &&
         currentChangeVersion !== null &&
         compileFilterCacheState.kind === 'warm' &&
@@ -1491,7 +1479,7 @@ export async function prepareCompileFilters(
             fontJsonStr
         ]);
         const fastPathMeta =
-            currentChangeVersion !== null
+            !hasUncommittedPreview && currentChangeVersion !== null
                 ? {
                       fontRef: new WeakRef(font),
                       changeVersion: currentChangeVersion,
@@ -1520,14 +1508,7 @@ export async function prepareCompileFilters(
         }
         const startEpoch = compileFilterCacheState.epoch;
         const payloadJson = `{"ids":${JSON.stringify(activeIds)},"font":${fontJsonStr},"drawings":[]}`;
-        const raw = await runHostPythonAsync(
-            `_cp_compile_filters_run(${pythonString(payloadJson)})`
-        );
-        const parsed = JSON.parse(String(raw)) as {
-            drawings: Record<string, unknown>;
-            features: string;
-            anchorShifts?: CachedAnchorShift[];
-        };
+        const parsed = await runCompileFiltersPython(payloadJson);
         const features = parsed.features || '';
         if (compileFilterCacheState.epoch === startEpoch) {
             compileFilterCacheState = {
@@ -1548,27 +1529,17 @@ export async function prepareCompileFilters(
             features
         };
     }
-    const payload = {
-        ids: activeIds,
-        font: fontJson,
-        drawings: jobs.map((job) => ({
-            glyphName: job.glyphName,
-            drawing: job.drawing,
-            inherited: job.inherited
-        }))
-    };
-    const raw = await runHostPythonAsync(
-        `_cp_compile_filters_run(${pythonString(JSON.stringify(payload))})`
+    const parsed = await runCompileFiltersPython(
+        JSON.stringify({
+            ids: activeIds,
+            font: fontJson,
+            drawings: jobs.map((job) => ({
+                glyphName: job.glyphName,
+                drawing: job.drawing,
+                inherited: job.inherited
+            }))
+        })
     );
-    const parsed = JSON.parse(String(raw)) as {
-        drawings: Record<string, unknown>;
-        features: string;
-        anchorShifts?: Array<{
-            glyph: string;
-            drawingId: string;
-            dx: number;
-        }>;
-    };
 
     const drawingUpdates: Array<{
         glyphName: string;

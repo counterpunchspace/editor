@@ -2075,9 +2075,11 @@ export class WindowSync {
                         lastError = err;
                         names = [];
                     }
-                    let existingNames: Set<string> | null = null;
+                    let existingOrder: Set<string> | null = null;
                     let inventoryChecked = false;
                     let hasFontInventory = false;
+                    let catalogIndex: { idByName: Map<string, string> } | null =
+                        null;
                     const glyphExistsInFont = (name: string): boolean => {
                         if (!inventoryChecked) {
                             inventoryChecked = true;
@@ -2094,46 +2096,25 @@ export class WindowSync {
                                 catalog
                             );
                             if (hasFontInventory) {
-                                existingNames = new Set<string>();
+                                catalogIndex = this._getGlyphCatalogIndex();
                                 if (Array.isArray(snapshot?.glyphOrder)) {
-                                    for (const entry of snapshot.glyphOrder) {
-                                        if (
-                                            typeof entry === 'string' &&
-                                            entry
-                                        ) {
-                                            existingNames.add(entry);
-                                        }
-                                    }
-                                }
-                                const glyphs = snapshot
-                                    ? listGlyphRecords(snapshot)
-                                    : [];
-                                for (const glyph of glyphs) {
-                                    if (
-                                        typeof glyph.name === 'string' &&
-                                        glyph.name
-                                    ) {
-                                        existingNames.add(glyph.name);
-                                    }
-                                }
-                                if (catalog) {
-                                    for (const entry of Object.values(
-                                        catalog
-                                    )) {
-                                        if (
-                                            entry.name &&
-                                            entry.deleted !== true
-                                        ) {
-                                            existingNames.add(entry.name);
-                                        }
-                                    }
+                                    existingOrder = new Set(
+                                        snapshot.glyphOrder.filter(
+                                            (entry): entry is string =>
+                                                typeof entry === 'string' &&
+                                                entry.length > 0
+                                        )
+                                    );
                                 }
                             }
                         }
                         if (!hasFontInventory) {
                             return true;
                         }
-                        return existingNames!.has(name);
+                        return (
+                            catalogIndex!.idByName.has(name) ||
+                            existingOrder?.has(name) === true
+                        );
                     };
                     const hydratedNameSet = new Set(names);
                     const unresolved = requested.filter((name) => {
@@ -3193,15 +3174,7 @@ export class WindowSync {
                     this._fullStateBootstrap.glyphCount = 0;
                     this._fullStateBootstrap.seedDocuments = [];
                 }
-                this._rememberSnapshotDocuments(msg.documents);
-                try {
-                    this._applySnapshotDocuments(msg.documents);
-                } catch (error) {
-                    this._failFullStateTransfer(
-                        error instanceof Error
-                            ? error
-                            : new Error(String(error))
-                    );
+                if (!this._applyInboundSnapshotBatch(msg.documents)) {
                     return;
                 }
                 this._applySparseResidency(msg.residency, { unload: false });
@@ -3223,17 +3196,7 @@ export class WindowSync {
                     return;
                 }
                 this._armFullStateTimeout();
-                this._rememberSnapshotDocuments(msg.documents);
-                try {
-                    this._applySnapshotDocuments(msg.documents);
-                } catch (error) {
-                    this._failFullStateTransfer(
-                        error instanceof Error
-                            ? error
-                            : new Error(String(error))
-                    );
-                    return;
-                }
+                this._applyInboundSnapshotBatch(msg.documents);
                 break;
 
             case 'full-state-end': {
@@ -3406,6 +3369,19 @@ export class WindowSync {
                     })
                 );
                 break;
+        }
+    }
+
+    private _applyInboundSnapshotBatch(documents: SnapshotDocument[]): boolean {
+        this._rememberSnapshotDocuments(documents);
+        try {
+            this._applySnapshotDocuments(documents);
+            return true;
+        } catch (error) {
+            this._failFullStateTransfer(
+                error instanceof Error ? error : new Error(String(error))
+            );
+            return false;
         }
     }
 

@@ -243,6 +243,9 @@ const WRITE_ACCESS_LOST_NOTICE = 'write-access-lost';
 /** Shown with every edit the engine refuses while this user may only view. */
 export const WRITE_ACCESS_READ_ONLY_REASON =
     'You no longer have write access to this font.';
+/** Shown with every edit the engine refuses while editing is paused offline. */
+export const OFFLINE_PAUSED_READ_ONLY_REASON =
+    'Editing is paused while offline. Reconnect to keep editing.';
 const SUBSCRIPTION_LAPSE_NOTICE = 'subscription-lapse';
 
 const console = new Logger('CloudPlugin');
@@ -336,6 +339,21 @@ export type CatalogSyncState =
           orphanState: GlyphOrphanSyncState | null;
       };
 
+export type PendingCatalogProjection = {
+    catalogDirty: boolean;
+    catalogFullRebuild: boolean;
+    deletedGlyphIds: Set<string>;
+    catalogGlyphs: Set<string>;
+    addedGlyphIds: Record<string, string>;
+    addedGlyphRecords: Record<string, Record<string, unknown>>;
+    depsGlyphs: Set<string>;
+};
+
+export type CatalogProjectionState =
+    | { kind: 'idle' }
+    | { kind: 'queued'; pending: PendingCatalogProjection }
+    | { kind: 'flushing'; pending: PendingCatalogProjection | null };
+
 export type RelayedCloudState =
     | { kind: 'none' }
     | {
@@ -367,16 +385,12 @@ export class CloudPlugin extends FilesystemPlugin {
      */
     private _readOnlyEngine: PatchSyncEngine | null = null;
     private _editingSubsetListener: (() => void) | null = null;
-    private _isSyncingCatalog = false;
-    private _pendingCatalogProjection: {
-        catalogDirty: boolean;
-        catalogFullRebuild: boolean;
-        deletedGlyphIds: Set<string>;
-        catalogGlyphs: Set<string>;
-        addedGlyphIds: Record<string, string>;
-        addedGlyphRecords: Record<string, Record<string, unknown>>;
-        depsGlyphs: Set<string>;
-    } | null = null;
+    private _catalogProjection: CatalogProjectionState = { kind: 'idle' };
+
+    /** Read-only view of the local catalog/deps projection lifecycle. */
+    get catalogProjectionState(): CatalogProjectionState {
+        return this._catalogProjection;
+    }
     private _activeAssetId: string | null = null;
     private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
     private get _openGeneration(): number {
@@ -722,6 +736,9 @@ export class CloudPlugin extends FilesystemPlugin {
      * lack of write access in this session.
      */
     private _engineReadOnlyReason(): string | null {
+        if (this._offlineEditLimit.paused) {
+            return OFFLINE_PAUSED_READ_ONLY_REASON;
+        }
         const session = this._liveSession ?? this._attachingSession;
         if (session?.readOnly === true) {
             return WRITE_ACCESS_READ_ONLY_REASON;
@@ -1276,6 +1293,7 @@ export class CloudPlugin extends FilesystemPlugin {
         window.dispatchEvent(
             new CustomEvent(OFFLINE_LEVEL_EVENT, { detail: { assetId, level } })
         );
+        this._syncEngineReadOnly();
         if (!assetId) return;
         // Editing may have paused or resumed: let the UI check again.
         this._emitConnectionStatus(assetId);
@@ -1824,8 +1842,7 @@ export class CloudPlugin extends FilesystemPlugin {
             window.clearTimeout(this._assetLimitsRefreshTimer);
             this._assetLimitsRefreshTimer = null;
         }
-        this._pendingCatalogProjection = null;
-        this._isSyncingCatalog = false;
+        this._catalogProjection = { kind: 'idle' };
     }
 
     private _recomputeActiveAssetSize(): void {
@@ -3750,8 +3767,12 @@ export class CloudPlugin extends FilesystemPlugin {
             initialFontJson?: Record<string, unknown>;
         }
     ): void {
-        if (this._pendingCatalogProjection) {
-            const pending = this._pendingCatalogProjection;
+        const existing =
+            this._catalogProjection.kind === 'idle'
+                ? null
+                : this._catalogProjection.pending;
+        if (existing) {
+            const pending = existing;
             pending.catalogDirty = pending.catalogDirty || update.catalogDirty;
             pending.catalogFullRebuild =
                 pending.catalogFullRebuild || update.catalogFullRebuild;
@@ -3787,7 +3808,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 pending.depsGlyphs.add(glyph);
             }
         } else {
-            this._pendingCatalogProjection = {
+            const pending: PendingCatalogProjection = {
                 catalogDirty: update.catalogDirty,
                 catalogFullRebuild: update.catalogFullRebuild,
                 deletedGlyphIds: new Set(update.deletedGlyphIds),
@@ -3796,8 +3817,12 @@ export class CloudPlugin extends FilesystemPlugin {
                 addedGlyphRecords: { ...update.addedGlyphRecords },
                 depsGlyphs: new Set(update.depsGlyphs)
             };
+            this._catalogProjection =
+                this._catalogProjection.kind === 'flushing'
+                    ? { kind: 'flushing', pending }
+                    : { kind: 'queued', pending };
         }
-        if (this._isSyncingCatalog) {
+        if (this._catalogProjection.kind === 'flushing') {
             return;
         }
         if (window.patchSyncEngine?.deferCatalogProjection) {
@@ -3812,7 +3837,10 @@ export class CloudPlugin extends FilesystemPlugin {
 
     /** Writes the catalog queued while a multi-glyph commit was emitting. */
     flushDeferredCatalogProjection(): void {
-        if (window.patchSyncEngine?.deferCatalogProjection) {
+        if (
+            this._catalogProjection.kind === 'flushing' ||
+            window.patchSyncEngine?.deferCatalogProjection
+        ) {
             return;
         }
         this._flushCatalogProjection();
@@ -3821,31 +3849,36 @@ export class CloudPlugin extends FilesystemPlugin {
     private _flushCatalogProjection(
         initialFontJson?: Record<string, unknown>
     ): void {
+        if (this._catalogProjection.kind !== 'queued') {
+            return;
+        }
         let cachedFontJson = initialFontJson;
-        while (this._pendingCatalogProjection) {
-            const pending = this._pendingCatalogProjection;
-            this._pendingCatalogProjection = null;
-            const canUseShallowFontJson =
-                !cachedFontJson &&
-                !pending.catalogFullRebuild &&
-                pending.deletedGlyphIds.size === 0 &&
-                Object.keys(pending.addedGlyphIds).length === 0 &&
-                (!pending.catalogDirty || pending.catalogGlyphs.size > 0);
-            const fontJson =
-                cachedFontJson ??
-                (canUseShallowFontJson
-                    ? this._shallowFontJsonForGlyphs([
-                          ...pending.catalogGlyphs,
-                          ...pending.depsGlyphs
-                      ])
-                    : null) ??
-                this._currentFontJson();
-            cachedFontJson = undefined;
-            if (!fontJson) {
-                break;
-            }
-            this._isSyncingCatalog = true;
-            try {
+        let nextPending: PendingCatalogProjection | null =
+            this._catalogProjection.pending;
+        this._catalogProjection = { kind: 'flushing', pending: null };
+        try {
+            while (nextPending) {
+                const pending = nextPending;
+                nextPending = null;
+                const canUseShallowFontJson =
+                    !cachedFontJson &&
+                    !pending.catalogFullRebuild &&
+                    pending.deletedGlyphIds.size === 0 &&
+                    Object.keys(pending.addedGlyphIds).length === 0 &&
+                    (!pending.catalogDirty || pending.catalogGlyphs.size > 0);
+                const fontJson =
+                    cachedFontJson ??
+                    (canUseShallowFontJson
+                        ? this._shallowFontJsonForGlyphs([
+                              ...pending.catalogGlyphs,
+                              ...pending.depsGlyphs
+                          ])
+                        : null) ??
+                    this._currentFontJson();
+                cachedFontJson = undefined;
+                if (!fontJson) {
+                    break;
+                }
                 if (pending.catalogDirty) {
                     const deletedGlyphIds = [...pending.deletedGlyphIds];
                     const catalogGlyphs = [...pending.catalogGlyphs];
@@ -3971,8 +4004,21 @@ export class CloudPlugin extends FilesystemPlugin {
                 ) {
                     void this._refreshAssetLimitsAfterCatalogChange();
                 }
-            } finally {
-                this._isSyncingCatalog = false;
+                if (this._catalogProjection.kind !== 'flushing') {
+                    // `_stopTrackingActiveAssetSize()` reset state mid-flush.
+                    return;
+                }
+                nextPending = this._catalogProjection.pending;
+                this._catalogProjection.pending = null;
+            }
+        } finally {
+            if (this._catalogProjection.kind === 'flushing') {
+                this._catalogProjection = this._catalogProjection.pending
+                    ? {
+                          kind: 'queued',
+                          pending: this._catalogProjection.pending
+                      }
+                    : { kind: 'idle' };
             }
         }
     }
@@ -4480,7 +4526,11 @@ export class CloudPlugin extends FilesystemPlugin {
             this._overviewHydrationState.queued.length = 0;
         }
         this._overviewHydrationState = { kind: 'idle' };
-        window.windowSync?.notifyCloudBootstrapPending?.();
+        if (preserveOpeningState) {
+            window.windowSync?.notifyCloudBootstrapPending?.();
+        } else {
+            window.windowSync?.notifyCloudBootstrapReady?.();
+        }
         // A linked window keeps the state main relayed: main owns the cloud
         // session and relays every change. A reloaded linked window opens
         // its font after main's relay arrived, and wiping it here left the
@@ -4500,7 +4550,10 @@ export class CloudPlugin extends FilesystemPlugin {
     }): Promise<void> {
         window.windowSync?.notifyCloudBootstrapPending?.();
         this.clearAssetNotice(options.assetId, WRITE_ACCESS_LOST_NOTICE);
-        const session = new CloudLiveSession({
+        let session: CloudLiveSession;
+        const isCurrentSession = (): boolean =>
+            this._liveSession === session || this._attachingSession === session;
+        session = new CloudLiveSession({
             assetId: options.assetId,
             websiteBaseUrl: this._websiteBaseUrl,
             token: options.token,
@@ -4512,12 +4565,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 : {}),
             connectedTimeoutMs: options.connectedTimeoutMs,
             onConnectionStatus: (status, detail) => {
-                if (
-                    this._liveSession !== session &&
-                    this._attachingSession !== session
-                ) {
-                    return;
-                }
+                if (!isCurrentSession()) return;
                 console.log(
                     `[${options.assetId}] ${status}${detail ? ` (${detail})` : ''}`
                 );
@@ -4532,8 +4580,7 @@ export class CloudPlugin extends FilesystemPlugin {
             onCoreTransportStatus: (status) => {
                 if (
                     options.assetId === this._activeAssetId &&
-                    (this._liveSession === session ||
-                        this._attachingSession === session) &&
+                    isCurrentSession() &&
                     !window.windowRole?.isLinkedWindow?.()
                 ) {
                     this._offlineEditLimit.noteStatus(status);
@@ -4543,21 +4590,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 }
             },
             onPendingSyncCountChange: (count) => {
-                if (
-                    this._liveSession !== session &&
-                    this._attachingSession !== session
-                ) {
-                    return;
-                }
+                if (!isCurrentSession()) return;
                 this._updatePendingSyncCount(options.assetId, count);
             },
             onTransferActivityChange: (activity) => {
-                if (
-                    this._liveSession !== session &&
-                    this._attachingSession !== session
-                ) {
-                    return;
-                }
+                if (!isCurrentSession()) return;
                 this._updateTransferActivity(options.assetId, activity);
             },
             refreshCredentials: async () => {
@@ -4569,21 +4606,11 @@ export class CloudPlugin extends FilesystemPlugin {
             // a socket per text glyph kept dozens of rooms awake per viewer.
             keepRequestedGlyphSockets: false,
             onReadOnly: () => {
-                if (
-                    this._liveSession !== session &&
-                    this._attachingSession !== session
-                ) {
-                    return;
-                }
+                if (!isCurrentSession()) return;
                 this._noteSessionReadOnly(options.assetId);
             },
             onWriteAccessLost: (kept) => {
-                if (
-                    this._liveSession !== session &&
-                    this._attachingSession !== session
-                ) {
-                    return;
-                }
+                if (!isCurrentSession()) return;
                 this._cacheAssetRole(options.assetId, 'viewer');
                 this.setAssetNotice(options.assetId, {
                     kind: WRITE_ACCESS_LOST_NOTICE,
@@ -4617,10 +4644,7 @@ export class CloudPlugin extends FilesystemPlugin {
             options.bridge,
             activeEditorGlyphNames()
         );
-        try {
-            await session.syncLiveDocumentIds(glyphDocumentIds);
-        } catch (error) {
-            session.disconnect();
+        const clearAttachedSession = (): void => {
             if (this._liveSession === session) {
                 this._liveSession = null;
                 this._cloudAdapter = null;
@@ -4628,13 +4652,19 @@ export class CloudPlugin extends FilesystemPlugin {
             if (this._attachingSession === session) {
                 this._attachingSession = null;
             }
+            if (!this._attachingSession && !this._liveSession) {
+                window.windowSync?.notifyCloudBootstrapReady?.();
+            }
+        };
+        try {
+            await session.syncLiveDocumentIds(glyphDocumentIds);
+        } catch (error) {
+            session.disconnect();
+            clearAttachedSession();
             throw error;
         }
         if (this._attachingSession !== session) {
-            if (this._liveSession === session) {
-                this._liveSession = null;
-                this._cloudAdapter = null;
-            }
+            clearAttachedSession();
             session.disconnect();
             return;
         }

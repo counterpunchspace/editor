@@ -1602,10 +1602,18 @@ export class FontCompilation {
     }
 
     async awaitWorkerDocumentSync(): Promise<void> {
-        if (this._docSyncChainState.kind === 'idle') {
-            return;
+        while (true) {
+            const state = this._docSyncChainState;
+            if (state.kind === 'idle') {
+                return;
+            }
+            const { tail } = state;
+            await tail;
+            const nextState = this._docSyncChainState;
+            if (nextState.kind === 'idle' || nextState.tail === tail) {
+                return;
+            }
         }
-        await this._docSyncChainState.tail;
     }
 
     /**

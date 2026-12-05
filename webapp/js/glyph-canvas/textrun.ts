@@ -92,6 +92,16 @@ interface ExplicitGlyphOutlineData {
     };
 }
 
+export type SpaceKeyPreviewState =
+    | { kind: 'idle' }
+    | { kind: 'pending'; timer: number }
+    | { kind: 'preview-active' }
+    | { kind: 'typed-before-release' };
+
+export type ShapingDeferralState =
+    | { kind: 'idle' }
+    | { kind: 'deferred'; since: number; timer: number | null };
+
 export class TextRunEditor {
     featuresManager: FeaturesManager;
     axesManager: AxesManager;
@@ -110,9 +120,8 @@ export class TextRunEditor {
     glyphNameBuffer: string[];
     /** Codepoints typed on the keyboard whose editing compile is pending. */
     typedCodepointsAwaitingCompile: Set<number> = new Set();
-    /** When reshaping started waiting for a typed character's compile. */
-    private shapingDeferredSince: number | null = null;
-    private shapingDeferralTimer: number | null = null;
+    /** Shaping deferral gate while waiting for a typed character’s compile. */
+    private _shapingDeferral: ShapingDeferralState = { kind: 'idle' };
     intrinsicGlyphAdvances: Map<string, number>;
     // GID→name map for the editing font (rebuilt when editing font changes)
     editingFontNameToGid: Map<string, number>;
@@ -149,13 +158,13 @@ export class TextRunEditor {
     fontBlob: Uint8Array | null;
     shapingFontBlob: Uint8Array | null;
     selectedStationId: string | null; // Currently selected station ID for text mode rendering
-    spaceKeyTimer: number | null; // Timer for space key delay
-    spaceKeyPressTime: number | null; // Timestamp when space was pressed
-    spaceActivatedPreview: boolean; // Whether space key activated preview mode
-    /** The held space was already typed because another key came first. */
-    spaceTypedBeforeRelease = false;
+    private _spaceKeyPreview: SpaceKeyPreviewState = { kind: 'idle' };
     saveTextBufferToFontTimer: any; // Debounce timer for saveTextBufferToFont()
     cursorStyleBeforePreview: string | null; // Cursor style before entering preview mode
+
+    get spaceActivatedPreview(): boolean {
+        return this._spaceKeyPreview.kind === 'preview-active';
+    }
 
     constructor(featuresManager: FeaturesManager, axesManager: AxesManager) {
         this.featuresManager = featuresManager;
@@ -214,10 +223,6 @@ export class TextRunEditor {
         this.selectionEnd = null; // End of selection
 
         // Station selection for text mode
-        // Space key delay for preview mode in text mode
-        this.spaceKeyTimer = null;
-        this.spaceKeyPressTime = null;
-        this.spaceActivatedPreview = false;
         this.saveTextBufferToFontTimer = null;
         this.cursorStyleBeforePreview = null;
 
@@ -996,28 +1001,24 @@ export class TextRunEditor {
         // If clusterValue points beyond or the glyph is additional (like a ligature component),
         // it's shaped
 
-        // Get all glyphs in this cluster
-        const glyphsInCluster = this.shapedGlyphs.filter(
-            (g) => (g.cl || 0) === clusterValue
-        );
-
-        // Count how many characters this cluster represents
-        // Find the next cluster value to determine the range
+        // Single pass: count glyphs in this cluster, find the glyph’s position
+        // within the cluster, and find the next cluster boundary.
         let nextClusterValue = this.textBuffer.length;
-        for (const g of this.shapedGlyphs) {
-            const cl = g.cl || 0;
-            if (cl > clusterValue && cl < nextClusterValue) {
+        let glyphCount = 0;
+        let positionInCluster = -1;
+        for (let i = 0; i < this.shapedGlyphs.length; i++) {
+            const cl = this.shapedGlyphs[i].cl || 0;
+            if (cl === clusterValue) {
+                if (i === glyphIndex) {
+                    positionInCluster = glyphCount;
+                }
+                glyphCount++;
+            } else if (cl > clusterValue && cl < nextClusterValue) {
                 nextClusterValue = cl;
             }
         }
 
         const characterCount = nextClusterValue - clusterValue;
-        const glyphCount = glyphsInCluster.length;
-
-        // Find which position this glyph is within the cluster
-        const positionInCluster = glyphsInCluster.findIndex(
-            (g) => this.shapedGlyphs.indexOf(g) === glyphIndex
-        );
 
         console.log(
             '[TextRun]',
@@ -1608,18 +1609,33 @@ export class TextRunEditor {
             return false;
         }
         const now = performance.now();
-        this.shapingDeferredSince ??= now;
-        const remaining =
-            TYPED_SHAPING_WAIT_MS - (now - this.shapingDeferredSince);
+        const since =
+            this._shapingDeferral.kind === 'deferred'
+                ? this._shapingDeferral.since
+                : now;
+        const remaining = TYPED_SHAPING_WAIT_MS - (now - since);
         if (remaining <= 0) {
             this.stopWaitingForTypedCharacterCompile();
             return false;
         }
-        if (this.shapingDeferralTimer === null) {
-            this.shapingDeferralTimer = window.setTimeout(() => {
-                this.shapingDeferralTimer = null;
+        if (this._shapingDeferral.kind === 'idle') {
+            this._shapingDeferral = { kind: 'deferred', since, timer: null };
+        }
+        if (this._shapingDeferral.timer === null) {
+            const timer = window.setTimeout(() => {
+                if (
+                    this._shapingDeferral.kind === 'deferred' &&
+                    this._shapingDeferral.timer === timer
+                ) {
+                    this._shapingDeferral = {
+                        kind: 'deferred',
+                        since: this._shapingDeferral.since,
+                        timer: null
+                    };
+                }
                 this.shapeText();
             }, remaining);
+            this._shapingDeferral = { kind: 'deferred', since, timer };
         }
         return true;
     }
@@ -1653,11 +1669,13 @@ export class TextRunEditor {
 
     private stopWaitingForTypedCharacterCompile(): void {
         this.typedCodepointsAwaitingCompile.clear();
-        this.shapingDeferredSince = null;
-        if (this.shapingDeferralTimer !== null) {
-            window.clearTimeout(this.shapingDeferralTimer);
-            this.shapingDeferralTimer = null;
+        if (
+            this._shapingDeferral.kind === 'deferred' &&
+            this._shapingDeferral.timer !== null
+        ) {
+            window.clearTimeout(this._shapingDeferral.timer);
         }
+        this._shapingDeferral = { kind: 'idle' };
     }
 
     reshapeAndRender(cursorMoveReason?: 'backspace') {
@@ -1673,7 +1691,7 @@ export class TextRunEditor {
 
         // While shaping waits for a typed character's compile, the caret
         // stays where it is drawn; the reshape after the compile moves it.
-        if (this.shapingDeferredSince === null) {
+        if (this._shapingDeferral.kind === 'idle') {
             this.updateCursorVisualPosition();
         }
 
@@ -1694,7 +1712,11 @@ export class TextRunEditor {
         const lines = splitTextLines(this.textBuffer || '');
         const usedLineHeight = this.getUsedLineHeight();
         const glyphsByLine = new Map<number, ShapedGlyph[]>();
-        for (const glyph of this.shapedGlyphs || []) {
+        const glyphIndexByRef = new Map<ShapedGlyph, number>();
+        const shapedGlyphs = this.shapedGlyphs || [];
+        for (let i = 0; i < shapedGlyphs.length; i++) {
+            const glyph = shapedGlyphs[i];
+            glyphIndexByRef.set(glyph, i);
             const lineIndex = glyph.lineIndex ?? 0;
             const lineGlyphs = glyphsByLine.get(lineIndex) || [];
             lineGlyphs.push(glyph);
@@ -1768,7 +1790,7 @@ export class TextRunEditor {
                 clusterEnd = Math.min(clusterEnd, line.end);
 
                 const isRTL = this.isPositionRTL(clusterStart);
-                const globalGlyphIndex = this.shapedGlyphs.indexOf(glyph);
+                const globalGlyphIndex = glyphIndexByRef.get(glyph) ?? -1;
                 this.clusterMap.push({
                     glyphIndex: globalGlyphIndex,
                     glyphCount: j - glyphOffset,
@@ -1997,26 +2019,28 @@ export class TextRunEditor {
         if (e.code === 'Space' && !e.metaKey && !e.ctrlKey) {
             e.preventDefault();
 
-            // Ignore key repeats - only handle the first press
+            // Ignore repeats while a hold timer, preview, or flushed space is active.
             if (
-                this.spaceKeyTimer !== null ||
-                (this.spaceTypedBeforeRelease && e.repeat)
+                this._spaceKeyPreview.kind === 'pending' ||
+                this._spaceKeyPreview.kind === 'preview-active' ||
+                (this._spaceKeyPreview.kind === 'typed-before-release' &&
+                    e.repeat)
             ) {
                 return;
             }
-            this.spaceTypedBeforeRelease = false;
 
-            // Record press time
-            this.spaceKeyPressTime = Date.now();
-
-            // Start timer for preview mode activation
             const delay = APP_SETTINGS.OUTLINE_EDITOR.PREVIEW_MODE_DELAY;
-            this.spaceActivatedPreview = false;
-            this.spaceKeyTimer = window.setTimeout(() => {
-                // Timer expired - activate preview mode via outline editor
-                this.spaceActivatedPreview = true;
+            const timer = window.setTimeout(() => {
+                if (
+                    this._spaceKeyPreview.kind !== 'pending' ||
+                    this._spaceKeyPreview.timer !== timer
+                ) {
+                    return;
+                }
+                this._spaceKeyPreview = { kind: 'preview-active' };
                 this.call('activatePreviewMode');
             }, delay);
+            this._spaceKeyPreview = { kind: 'pending', timer };
 
             return;
         }
@@ -2160,16 +2184,13 @@ export class TextRunEditor {
      */
     private typeHeldSpaceBeforeNextKey(e: KeyboardEvent): void {
         if (
-            this.spaceKeyTimer === null ||
-            this.spaceActivatedPreview ||
+            this._spaceKeyPreview.kind !== 'pending' ||
             ['Shift', 'Alt', 'Control', 'Meta', 'CapsLock'].includes(e.key)
         ) {
             return;
         }
-        clearTimeout(this.spaceKeyTimer);
-        this.spaceKeyTimer = null;
-        this.spaceKeyPressTime = null;
-        this.spaceTypedBeforeRelease = true;
+        window.clearTimeout(this._spaceKeyPreview.timer);
+        this._spaceKeyPreview = { kind: 'typed-before-release' };
         this.insertText(' ');
     }
 
@@ -2177,41 +2198,21 @@ export class TextRunEditor {
         // Space bar release - either insert space or exit preview mode
         if (e.code === 'Space') {
             e.preventDefault();
-            console.log(
-                '[TextRun] Space key released, spaceActivatedPreview:',
-                this.spaceActivatedPreview
-            );
+            const state = this._spaceKeyPreview;
+            this._spaceKeyPreview = { kind: 'idle' };
 
-            // Clear the timer if it hasn't fired yet
-            if (this.spaceKeyTimer !== null) {
-                clearTimeout(this.spaceKeyTimer);
-                this.spaceKeyTimer = null;
+            switch (state.kind) {
+                case 'idle':
+                case 'typed-before-release':
+                    return;
+                case 'pending':
+                    window.clearTimeout(state.timer);
+                    this.insertText(' ');
+                    return;
+                case 'preview-active':
+                    this.call('deactivatePreviewMode');
+                    return;
             }
-
-            this.spaceKeyPressTime = null;
-
-            if (this.spaceTypedBeforeRelease) {
-                // Already typed when the next key went down.
-                this.spaceTypedBeforeRelease = false;
-                return;
-            }
-
-            // Check if preview mode was activated
-            if (this.spaceActivatedPreview) {
-                // Long press - deactivate preview mode
-                console.log('[TextRun] Long press - deactivating preview mode');
-                this.call('deactivatePreviewMode');
-                // Reset flag after a short delay to ensure it doesn't get inserted
-                setTimeout(() => {
-                    this.spaceActivatedPreview = false;
-                }, 10);
-            } else {
-                // Quick press - insert space character
-                console.log('[TextRun] Quick press - inserting space');
-                this.insertText(' ');
-            }
-
-            return;
         }
     }
 

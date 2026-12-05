@@ -7249,43 +7249,63 @@ class FontInfoManager {
         };
     }
 
-    private applyLocalStationsList(nextStations: Babelfont.Master[]) {
-        const font = window.currentFontModel as any;
+    private commitRecordListChange<
+        T extends Babelfont.Master | Babelfont.Instance
+    >(options: {
+        kind: 'station' | 'instance';
+        label: string;
+        nextRecords: T[];
+        cloneRecord: (record: T) => T;
+        refresh: () => void;
+    }) {
+        const font = window.currentFontModel ?? undefined;
         if (!font) {
             return;
         }
+        const isStation = options.kind === 'station';
+        const currentList = (isStation ? font.stations : font.instances) as
+            T[] | undefined;
+        const previousRecords = plainRecords<T>(currentList).map(
+            options.cloneRecord
+        );
+        const clonedNextRecords = plainRecords<T>(options.nextRecords).map(
+            options.cloneRecord
+        );
 
-        font.stations = nextStations;
+        this.commitFontPathChange({
+            label: options.label,
+            path: [isStation ? 'masters' : 'instances'],
+            oldValue: previousRecords.length > 0 ? previousRecords : undefined,
+            newValue: clonedNextRecords,
+            applyLocal: () => {
+                const liveFont = window.currentFontModel as any;
+                if (!liveFont) {
+                    return;
+                }
+                if (isStation) {
+                    liveFont.stations = clonedNextRecords.map(
+                        options.cloneRecord
+                    );
+                } else {
+                    liveFont.instances = clonedNextRecords;
+                }
+            },
+            markDirtyKey: isStation
+                ? 'font-info-stations-list'
+                : 'font-info-instances-list',
+            refresh: options.refresh
+        });
     }
 
     private commitStationsListChange(
         label: string,
         nextStations: Babelfont.Master[]
     ) {
-        const font = window.currentFontModel ?? undefined;
-        if (!font) {
-            return;
-        }
-
-        const previousStations = plainRecords<Babelfont.Master>(
-            font.stations
-        ).map(cloneStationRecord);
-        const clonedNextStations =
-            plainRecords<Babelfont.Master>(nextStations).map(
-                cloneStationRecord
-            );
-
-        this.commitFontPathChange({
+        this.commitRecordListChange({
+            kind: 'station',
             label,
-            path: ['masters'],
-            oldValue:
-                previousStations.length > 0 ? previousStations : undefined,
-            newValue: clonedNextStations,
-            applyLocal: () =>
-                this.applyLocalStationsList(
-                    clonedNextStations.map(cloneStationRecord)
-                ),
-            markDirtyKey: 'font-info-stations-list',
+            nextRecords: nextStations,
+            cloneRecord: cloneStationRecord,
             refresh: () => {
                 this.forceRefreshVisibleStationsContent();
                 void (
@@ -7627,40 +7647,15 @@ class FontInfoManager {
         );
     }
 
-    private applyLocalInstancesList(nextInstances: Babelfont.Instance[]) {
-        const font = window.currentFontModel as any;
-        if (!font) {
-            return;
-        }
-
-        font.instances = nextInstances;
-    }
-
     private commitInstancesListChange(
         label: string,
         nextInstances: Babelfont.Instance[]
     ) {
-        const font = window.currentFontModel ?? undefined;
-        if (!font) {
-            return;
-        }
-
-        const previousInstances = plainRecords<Babelfont.Instance>(
-            font.instances
-        ).map(cloneInstanceRecord);
-        const clonedNextInstances =
-            plainRecords<Babelfont.Instance>(nextInstances).map(
-                cloneInstanceRecord
-            );
-
-        this.commitFontPathChange({
+        this.commitRecordListChange({
+            kind: 'instance',
             label,
-            path: ['instances'],
-            oldValue:
-                previousInstances.length > 0 ? previousInstances : undefined,
-            newValue: clonedNextInstances,
-            applyLocal: () => this.applyLocalInstancesList(clonedNextInstances),
-            markDirtyKey: 'font-info-instances-list',
+            nextRecords: nextInstances,
+            cloneRecord: cloneInstanceRecord,
             refresh: () => this.forceRefreshVisibleInstancesContent()
         });
     }
@@ -9221,128 +9216,62 @@ class FontInfoManager {
         };
 
         // Add features by category
-        if (categorized.usedByShaper.length > 0) {
-            const shaperDisplayName =
-                this.selectedShaper.charAt(0).toUpperCase() +
-                this.selectedShaper.slice(1);
-            addSectionHeader(`Used by ${shaperDisplayName} shaper`);
-            categorized.usedByShaper.forEach(
-                ({
-                    tag,
-                    codeData,
-                    index,
-                    isDiscretionary: isDisc,
-                    isUserFeature
-                }) => {
-                    const item = this.createListItem(
-                        'feature',
-                        index,
-                        codeData,
-                        tag,
-                        isDisc,
-                        isUserFeature
-                    );
-                    this.featureListItems.set(index, item);
-                    this.featureCodeData.set(index, {
-                        tag,
-                        code: codeData.code || ''
-                    });
-                    listContainer.appendChild(item);
-                }
-            );
-        }
+        const shaperDisplayName =
+            this.selectedShaper.charAt(0).toUpperCase() +
+            this.selectedShaper.slice(1);
+        const featureSections = [
+            {
+                items: categorized.usedByShaper,
+                header: `Used by ${shaperDisplayName} shaper`,
+                dimmed: false
+            },
+            {
+                items: categorized.discretionary,
+                header: 'Discretionary (sortable)',
+                dimmed: false
+            },
+            {
+                items: categorized.postUserFeatures,
+                header: `Used by ${shaperDisplayName} shaper, continued`,
+                dimmed: false
+            },
+            {
+                items: categorized.notUsedByShaper,
+                header: `Inactive for ${shaperDisplayName} shaper`,
+                dimmed: true
+            }
+        ];
 
-        if (categorized.discretionary.length > 0) {
-            addSectionHeader('Discretionary (sortable)');
-            categorized.discretionary.forEach(
-                ({
-                    tag,
-                    codeData,
+        for (const section of featureSections) {
+            if (section.items.length === 0) {
+                continue;
+            }
+            addSectionHeader(section.header);
+            for (const {
+                tag,
+                codeData,
+                index,
+                isDiscretionary: isDisc,
+                isUserFeature
+            } of section.items) {
+                const item = this.createListItem(
+                    'feature',
                     index,
-                    isDiscretionary: isDisc,
-                    isUserFeature
-                }) => {
-                    const item = this.createListItem(
-                        'feature',
-                        index,
-                        codeData,
-                        tag,
-                        isDisc,
-                        isUserFeature
-                    );
-                    this.featureListItems.set(index, item);
-                    this.featureCodeData.set(index, {
-                        tag,
-                        code: codeData.code || ''
-                    });
-                    listContainer.appendChild(item);
-                }
-            );
-        }
-
-        // Post-USER FEATURES section (features that come after '--- USER FEATURES ---' marker)
-        if (categorized.postUserFeatures.length > 0) {
-            const shaperDisplayName =
-                this.selectedShaper.charAt(0).toUpperCase() +
-                this.selectedShaper.slice(1);
-            addSectionHeader(`Used by ${shaperDisplayName} shaper, continued`);
-            categorized.postUserFeatures.forEach(
-                ({
-                    tag,
                     codeData,
-                    index,
-                    isDiscretionary: isDisc,
-                    isUserFeature
-                }) => {
-                    const item = this.createListItem(
-                        'feature',
-                        index,
-                        codeData,
-                        tag,
-                        isDisc,
-                        isUserFeature
-                    );
-                    this.featureListItems.set(index, item);
-                    this.featureCodeData.set(index, {
-                        tag,
-                        code: codeData.code || ''
-                    });
-                    listContainer.appendChild(item);
-                }
-            );
-        }
-
-        // "Used by other shapers" section - moved to bottom with 70% opacity
-        if (categorized.notUsedByShaper.length > 0) {
-            const shaperDisplayName =
-                this.selectedShaper.charAt(0).toUpperCase() +
-                this.selectedShaper.slice(1);
-            addSectionHeader(`Inactive for ${shaperDisplayName} shaper`);
-            categorized.notUsedByShaper.forEach(
-                ({
                     tag,
-                    codeData,
-                    index,
-                    isDiscretionary: isDisc,
+                    isDisc,
                     isUserFeature
-                }) => {
-                    const item = this.createListItem(
-                        'feature',
-                        index,
-                        codeData,
-                        tag,
-                        isDisc,
-                        isUserFeature
-                    );
+                );
+                if (section.dimmed) {
                     item.style.opacity = '0.6';
-                    this.featureListItems.set(index, item);
-                    this.featureCodeData.set(index, {
-                        tag,
-                        code: codeData.code || ''
-                    });
-                    listContainer.appendChild(item);
                 }
-            );
+                this.featureListItems.set(index, item);
+                this.featureCodeData.set(index, {
+                    tag,
+                    code: codeData.code || ''
+                });
+                listContainer.appendChild(item);
+            }
         }
 
         // Apply search filter if there are active search terms

@@ -8360,4 +8360,103 @@ describe('automatic composite recomposition on removeShape and component.referen
             window.patchSyncEngine = prevBridge;
         }
     });
+
+    test('rolls back Node._setCoordinate, Path.closed, Drawing.lsb/rsb, and Glyph.name on patchSyncEngine refusal (SY-1)', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            anchors: [{ name: 'top', x: 250, y: 700 }],
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        {
+                                            id: 'n1',
+                                            x: 50,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        {
+                                            id: 'n2',
+                                            x: 450,
+                                            y: 0,
+                                            nodetype: 'Line'
+                                        },
+                                        { x: 250, y: 700, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        const glyph = font.findGlyph('A');
+        const drawing = glyph.findDrawingById('M1');
+        const path = drawing.paths[0];
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            recordChange: jest.fn(() => {
+                throw new Error('refused by server');
+            })
+        };
+        try {
+            // Node with id (nodePositionsById fast path)
+            expect(() => {
+                path.nodes[0].x = 123;
+            }).toThrow(/refused by server/);
+            expect(path.nodes[0].x).toBe(50);
+
+            // Node without id (granular nodes path)
+            expect(() => {
+                path.nodes[2].y = 600;
+            }).toThrow(/refused by server/);
+            expect(path.nodes[2].y).toBe(700);
+
+            // Path.closed
+            expect(() => {
+                path.closed = false;
+            }).toThrow(/refused by server/);
+            expect(path.closed).toBe(true);
+            expect(path.nodes.map((n) => [n.x, n.y])).toEqual([
+                [50, 0],
+                [450, 0],
+                [250, 700]
+            ]);
+
+            // Drawing.rsb
+            expect(() => {
+                drawing.rsb = 120;
+            }).toThrow(/refused by server/);
+            expect(drawing.width).toBe(500);
+
+            // Drawing.lsb (shapes, anchors, and width must all roll back)
+            expect(() => {
+                drawing.lsb = 100;
+            }).toThrow(/refused by server/);
+            expect(drawing.width).toBe(500);
+            expect(drawing.paths[0].nodes[0].x).toBe(50);
+            expect(drawing.anchors[0].x).toBe(250);
+
+            // Glyph.name
+            expect(() => {
+                glyph.name = 'A.alt';
+            }).toThrow(/refused by server/);
+            expect(glyph.name).toBe('A');
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
 });

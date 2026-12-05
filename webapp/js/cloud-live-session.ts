@@ -2,7 +2,7 @@ import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { subscribeDocumentLoaded } from './cloud-adapter-held-deltas';
 import type { CloudOutboundUpdatePacket } from './cloud-adapter-outbox';
 import {
-    applyUnsentRowsInOrder,
+    applyUnsentRowsWithTrace,
     documentInstanceOf
 } from './cloud-adapter-wal-restore';
 /**
@@ -1444,7 +1444,10 @@ export class CloudLiveSession {
      * through the integrity gate.
      */
     keepUnsentEditsAfterWriteAccessLost(): Promise<void> {
-        if (this._sessionLifecycle.kind !== 'active') {
+        if (
+            this._sessionLifecycle.kind !== 'active' ||
+            this._sessionLifecycle.writeAccess === 'read-only'
+        ) {
             return Promise.resolve();
         }
         if (
@@ -3994,7 +3997,9 @@ export class CloudLiveSession {
                 this._emitTransferActivity();
             },
             onWriteAccessLost: () => {
-                void this.keepUnsentEditsAfterWriteAccessLost();
+                if (!this._isWriteAccessLost()) {
+                    void this.keepUnsentEditsAfterWriteAccessLost();
+                }
             },
             isReadOnly: () => this._isReadOnly(),
             routesOutboundElsewhere: () =>
@@ -5031,7 +5036,7 @@ export class CloudLiveSession {
                 { captureInUndo: false }
             );
         };
-        const result = applyUnsentRowsInOrder(rows, {
+        applyUnsentRowsWithTrace(rows, {
             documentId,
             doc: () =>
                 bridge.hasResidentGlyphDocument?.(documentId) === false
@@ -5039,27 +5044,18 @@ export class CloudLiveSession {
                     : documentInstanceOf(bridge, documentId),
             inspectable,
             update: (record) => walUpdateBytes(record),
-            apply
+            apply,
+            stage: options.stage,
+            final: options.final,
+            traceIf: options.final,
+            onWaiting: (waiting) => {
+                if (waiting.length) {
+                    this._walRowsAwaitingState.set(documentId, waiting);
+                } else {
+                    this._walRowsAwaitingState.delete(documentId);
+                }
+            }
         });
-        if (result.waiting.length) {
-            this._walRowsAwaitingState.set(documentId, result.waiting);
-        } else {
-            this._walRowsAwaitingState.delete(documentId);
-        }
-        if (result.waiting.length || options.final) {
-            recordCollabTrace('unsent-rows-await-room-state', [], {
-                document: documentId,
-                stage: options.stage,
-                final: options.final,
-                applied: result.applied.length,
-                skipped: result.skipped.length,
-                waiting: result.waiting.length,
-                gap: result.gap?.message ?? null
-            });
-        }
-        if (options.final && result.gap && result.waiting.length) {
-            apply(result.waiting[0]);
-        }
     }
 
     /**

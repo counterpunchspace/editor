@@ -5606,24 +5606,40 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
             if (nodeId && shapesIndex >= 0) {
                 const oldX = this.data.x;
                 const oldY = this.data.y;
+                const oldCoord = this.data[axis];
                 this.data[axis] = value;
-                recordPathChangeAndMarkDirty(
-                    [
-                        ...basePath.slice(0, shapesIndex),
-                        'nodePositionsById',
-                        nodeId
-                    ],
-                    `${oldX} ${oldY}`,
-                    `${this.data.x} ${this.data.y}`
-                );
+                try {
+                    recordPathChangeAndMarkDirty(
+                        [
+                            ...basePath.slice(0, shapesIndex),
+                            'nodePositionsById',
+                            nodeId
+                        ],
+                        `${oldX} ${oldY}`,
+                        `${this.data.x} ${this.data.y}`
+                    );
+                } catch (error) {
+                    this.data[axis] = oldCoord;
+                    throw error;
+                }
                 recomputeMetricsKeysForSelectableObject(this);
                 return;
             }
+            const oldCoord = this.data[axis];
             const oldNodes = path
                 .toJSON()
                 .nodes.map((node) => cloneNodeData(node));
             this.data[axis] = value;
-            recordGranularNodesChange(basePath, oldNodes, path.toJSON().nodes);
+            try {
+                recordGranularNodesChange(
+                    basePath,
+                    oldNodes,
+                    path.toJSON().nodes
+                );
+            } catch (error) {
+                this.data[axis] = oldCoord;
+                throw error;
+            }
         } else {
             this.data[axis] = value;
             markFontDirty();
@@ -5820,17 +5836,26 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 'keyboard-outline',
                 'outline',
                 () => {
-                    if (nodesChanged) {
-                        this.data.nodes = normalizedNodes;
-                        this._nodeWrappers = null;
-                        recordGranularNodesChange(
-                            this.getPath(),
-                            oldNodes,
-                            normalizedNodes
-                        );
+                    try {
+                        if (nodesChanged) {
+                            this.data.nodes = normalizedNodes;
+                            this._nodeWrappers = null;
+                            recordGranularNodesChange(
+                                this.getPath(),
+                                oldNodes,
+                                normalizedNodes
+                            );
+                        }
+                        this.data.closed = nextClosed;
+                        recordAndMarkDirty(this, 'closed', old, nextClosed);
+                    } catch (error) {
+                        if (nodesChanged) {
+                            this.data.nodes = oldNodes;
+                            this._nodeWrappers = null;
+                        }
+                        this.data.closed = old;
+                        throw error;
                     }
-                    this.data.closed = nextClosed;
-                    recordAndMarkDirty(this, 'closed', old, nextClosed);
                 }
             );
         });
@@ -7899,52 +7924,99 @@ export class Drawing extends ArrayElementBase {
             }
 
             const drawingData = this.data;
+            const hadShapes = Object.prototype.hasOwnProperty.call(
+                drawingData,
+                'shapes'
+            );
+            const hadAnchors = Object.prototype.hasOwnProperty.call(
+                drawingData,
+                'anchors'
+            );
             const oldShapes = cloneForHistory(drawingData.shapes || []);
             const oldAnchors = cloneForHistory(drawingData.anchors || []);
             const oldWidth = drawingData.width;
+            const background =
+                !this.is_background && this.background_drawing_id
+                    ? (this.parent() as Glyph | null)?.findDrawingById(
+                          this.background_drawing_id
+                      )
+                    : undefined;
+            const bgData = background?.is_background
+                ? background.toJSON()
+                : undefined;
+            const bgOldShapes = bgData
+                ? cloneForHistory(bgData.shapes || [])
+                : undefined;
+            const bgOldAnchors = bgData
+                ? cloneForHistory(bgData.anchors || [])
+                : undefined;
 
             withSuppressedMetricsKeyRecompute(() => {
-                withSuppressedModelRecording(() => {
-                    this._translateContentsX(offset);
+                try {
+                    withSuppressedModelRecording(() => {
+                        this._translateContentsX(offset);
 
-                    const bbox = this.getBoundingBox(false);
-                    this.width = bbox
-                        ? roundMetricValue(
-                              roundMetricValue(bbox.maxX) + currentRsb
-                          )
-                        : roundMetricValue(value + currentRsb);
-                });
+                        const bbox = this.getBoundingBox(false);
+                        this.width = bbox
+                            ? roundMetricValue(
+                                  roundMetricValue(bbox.maxX) + currentRsb
+                              )
+                            : roundMetricValue(value + currentRsb);
+                    });
 
-                this.translateMaterializedBackgroundDrawingContentsX(offset);
+                    this.translateMaterializedBackgroundDrawingContentsX(
+                        offset
+                    );
 
-                recordDrawingShapesGeometryChange(
-                    this.getPath(),
-                    oldShapes,
-                    cloneForHistory(drawingData.shapes || [])
-                );
-                if (oldAnchors.length || (drawingData.anchors || []).length) {
+                    recordDrawingShapesGeometryChange(
+                        this.getPath(),
+                        oldShapes,
+                        cloneForHistory(drawingData.shapes || [])
+                    );
+                    if (
+                        oldAnchors.length ||
+                        (drawingData.anchors || []).length
+                    ) {
+                        recordAndMarkDirty(
+                            this,
+                            'anchors',
+                            oldAnchors,
+                            cloneForHistory(drawingData.anchors || [])
+                        );
+                    }
                     recordAndMarkDirty(
                         this,
-                        'anchors',
-                        oldAnchors,
-                        cloneForHistory(drawingData.anchors || [])
+                        'width',
+                        oldWidth,
+                        drawingData.width
                     );
+                } catch (error) {
+                    if (hadShapes) {
+                        drawingData.shapes = oldShapes;
+                    } else {
+                        delete drawingData.shapes;
+                    }
+                    if (hadAnchors) {
+                        drawingData.anchors = oldAnchors;
+                    } else {
+                        delete drawingData.anchors;
+                    }
+                    drawingData.width = oldWidth;
+                    if (bgData && bgOldShapes && bgOldAnchors) {
+                        bgData.shapes = bgOldShapes;
+                        bgData.anchors = bgOldAnchors;
+                    }
+                    throw error;
                 }
-                recordAndMarkDirty(this, 'width', oldWidth, drawingData.width);
             });
             return;
         }
 
         const bbox = this.getBoundingBox(false);
-        const oldWidth = this.data.width;
-        if (!bbox) {
-            this.data.width = roundMetricValue(value);
-        } else {
-            this.data.width = roundMetricValue(
-                roundMetricValue(bbox.maxX) + value
-            );
-        }
-        recordAndMarkDirty(this, 'width', oldWidth, this.data.width);
+        const nextWidth = !bbox
+            ? roundMetricValue(value)
+            : roundMetricValue(roundMetricValue(bbox.maxX) + value);
+        this._setDataProp('width', nextWidth);
     }
 
     private _translateContentsX(deltaX: number): void {
@@ -8007,18 +8079,24 @@ export class Drawing extends ArrayElementBase {
             background._translateContentsX(deltaX);
         });
 
-        recordDrawingShapesGeometryChange(
-            background.getPath(),
-            oldShapes,
-            cloneForHistory(backgroundData.shapes || [])
-        );
-        if (oldAnchors.length || (backgroundData.anchors || []).length) {
-            recordAndMarkDirty(
-                background,
-                'anchors',
-                oldAnchors,
-                cloneForHistory(backgroundData.anchors || [])
+        try {
+            recordDrawingShapesGeometryChange(
+                background.getPath(),
+                oldShapes,
+                cloneForHistory(backgroundData.shapes || [])
             );
+            if (oldAnchors.length || (backgroundData.anchors || []).length) {
+                recordAndMarkDirty(
+                    background,
+                    'anchors',
+                    oldAnchors,
+                    cloneForHistory(backgroundData.anchors || [])
+                );
+            }
+        } catch (error) {
+            backgroundData.shapes = oldShapes;
+            backgroundData.anchors = oldAnchors;
+            throw error;
         }
     }
 
@@ -9819,25 +9897,32 @@ export class Drawing extends ArrayElementBase {
         return this.getDirectSidebearing('left');
     }
 
+    private _setSidebearingProperty(
+        side: SidebearingSide,
+        value: number
+    ): void {
+        assertModelMutationAllowed();
+        assertFiniteDrawingMetric(side, value);
+        withBridgeTransaction(
+            getSidebearingTransactionLabel(side),
+            'keyboard-sidebearing',
+            null,
+            () => {
+                this.setDirectSidebearing(side, value);
+                this.getFont()?.recomputeMetricsKeys(
+                    new Set([(this.parent() as Glyph)?.name].filter(Boolean))
+                );
+            }
+        );
+    }
+
     /**
      * Set the left sidebearing (LSB) by translating all geometry horizontally
      * This updates the position of all paths, components, and anchors, and adjusts width accordingly
      * @param value - The new left sidebearing value
      */
     set lsb(value: number) {
-        assertModelMutationAllowed();
-        assertFiniteDrawingMetric('left', value);
-        withBridgeTransaction(
-            getSidebearingTransactionLabel('left'),
-            'keyboard-sidebearing',
-            null,
-            () => {
-                this.setDirectSidebearing('left', value);
-                this.getFont()?.recomputeMetricsKeys(
-                    new Set([(this.parent() as Glyph)?.name].filter(Boolean))
-                );
-            }
-        );
+        this._setSidebearingProperty('left', value);
     }
 
     /**
@@ -9854,19 +9939,7 @@ export class Drawing extends ArrayElementBase {
      * @param value - The new right sidebearing value
      */
     set rsb(value: number) {
-        assertModelMutationAllowed();
-        assertFiniteDrawingMetric('right', value);
-        withBridgeTransaction(
-            getSidebearingTransactionLabel('right'),
-            'keyboard-sidebearing',
-            null,
-            () => {
-                this.setDirectSidebearing('right', value);
-                this.getFont()?.recomputeMetricsKeys(
-                    new Set([(this.parent() as Glyph)?.name].filter(Boolean))
-                );
-            }
-        );
+        this._setSidebearingProperty('right', value);
     }
 
     /**
@@ -12316,7 +12389,18 @@ export class Glyph extends ArrayElementBase {
         ) {
             font.invalidateReverseComponentIndex();
         }
-        recordAndMarkDirty(this, 'name', old, value);
+        try {
+            recordAndMarkDirty(this, 'name', old, value);
+        } catch (error) {
+            this.data.name = old;
+            if (
+                font &&
+                typeof font.invalidateReverseComponentIndex === 'function'
+            ) {
+                font.invalidateReverseComponentIndex();
+            }
+            throw error;
+        }
     }
 
     get production_name(): string | undefined {
@@ -15750,7 +15834,12 @@ export class Font extends ModelBase {
             }
         }
         this._data.features = features;
-        recordAndMarkDirty(this, 'features', oldFeatures, features);
+        try {
+            recordAndMarkDirty(this, 'features', oldFeatures, features);
+        } catch (error) {
+            this._data.features = oldFeatures;
+            throw error;
+        }
     }
 
     /**
@@ -17539,67 +17628,67 @@ export class Font extends ModelBase {
         const emptyValues = (): Array<number | null> =>
             stations.map(() => null);
 
+        const collectKerningHits = (
+            kerning: Parameters<typeof forEachKerningPair>[0],
+            stationIndex: number,
+            relatedFirst: Set<string>,
+            relatedSecond: Set<string>,
+            removedFirst: Set<string>,
+            removedSecond: Set<string>,
+            hits: typeof ltrHits
+        ) => {
+            forEachKerningPair(kerning, (left, right, value) => {
+                if (
+                    !kerningPairIsAffected(
+                        left,
+                        right,
+                        relatedFirst,
+                        relatedSecond
+                    )
+                ) {
+                    return;
+                }
+                const key = `${left}\0${right}`;
+                let hit = hits.get(key);
+                if (!hit) {
+                    hit = {
+                        left,
+                        right,
+                        values: emptyValues(),
+                        willRemove: kerningPairIsAffected(
+                            left,
+                            right,
+                            removedFirst,
+                            removedSecond
+                        )
+                    };
+                    hits.set(key, hit);
+                }
+                hit.values[stationIndex] = value;
+            });
+        };
+
         stations.forEach((station, stationIndex) => {
-            forEachKerningPair(station.kerning, (left, right, value) => {
-                if (
-                    !kerningPairIsAffected(
-                        left,
-                        right,
-                        relatedLeftKeys,
-                        relatedRightKeys
-                    )
-                ) {
-                    return;
-                }
-                const key = `${left}\0${right}`;
-                let hit = ltrHits.get(key);
-                if (!hit) {
-                    hit = {
-                        left,
-                        right,
-                        values: emptyValues(),
-                        willRemove: kerningPairIsAffected(
-                            left,
-                            right,
-                            removedLeftKeys,
-                            removedRightKeys
-                        )
-                    };
-                    ltrHits.set(key, hit);
-                }
-                hit.values[stationIndex] = value;
-            });
-            forEachKerningPair(station.kerning_rtl, (left, right, value) => {
-                // RTL kerning pairs use second_kern_groups on the first side
-                // and first_kern_groups on the second side.
-                if (
-                    !kerningPairIsAffected(
-                        left,
-                        right,
-                        relatedRightKeys,
-                        relatedLeftKeys
-                    )
-                ) {
-                    return;
-                }
-                const key = `${left}\0${right}`;
-                let hit = rtlHits.get(key);
-                if (!hit) {
-                    hit = {
-                        left,
-                        right,
-                        values: emptyValues(),
-                        willRemove: kerningPairIsAffected(
-                            left,
-                            right,
-                            removedRightKeys,
-                            removedLeftKeys
-                        )
-                    };
-                    rtlHits.set(key, hit);
-                }
-                hit.values[stationIndex] = value;
-            });
+            collectKerningHits(
+                station.kerning,
+                stationIndex,
+                relatedLeftKeys,
+                relatedRightKeys,
+                removedLeftKeys,
+                removedRightKeys,
+                ltrHits
+            );
+            // RTL kerning pairs use second_kern_groups on the first side
+            // and first_kern_groups on the second side.
+            collectKerningHits(
+                station.kerning_rtl,
+                stationIndex,
+                relatedRightKeys,
+                relatedLeftKeys,
+                removedRightKeys,
+                removedLeftKeys,
+                rtlHits
+            );
         });
 
         const sortKernHits = (

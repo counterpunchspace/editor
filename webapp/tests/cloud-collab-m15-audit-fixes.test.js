@@ -251,13 +251,17 @@ describe('Mega-Round 15 cloud-collab audit fixes (#1028)', () => {
         };
 
         // Pure deps edit: must not schedule limits fetch.
-        plugin._pendingCatalogProjection = {
-            catalogDirty: false,
-            deletedGlyphIds: [],
-            catalogGlyphs: [],
-            addedGlyphIds: {},
-            addedGlyphRecords: {},
-            depsGlyphs: new Set(['A'])
+        plugin._catalogProjection = {
+            kind: 'queued',
+            pending: {
+                catalogDirty: false,
+                catalogFullRebuild: false,
+                deletedGlyphIds: new Set(),
+                catalogGlyphs: new Set(),
+                addedGlyphIds: {},
+                addedGlyphRecords: {},
+                depsGlyphs: new Set(['A'])
+            }
         };
         plugin._flushCatalogProjection();
         jest.advanceTimersByTime(1000);

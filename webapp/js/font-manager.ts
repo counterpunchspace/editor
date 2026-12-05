@@ -5512,7 +5512,12 @@ class FontManager {
                           }>,
                           features: ''
                       }
-                    : await prepareCompileFilters(subsetForCompile ?? null);
+                    : await prepareCompileFilters(subsetForCompile ?? null, {
+                          bypassChangeVersionCache:
+                              dragActiveAtRequest ||
+                              dataFreshnessModeAtRequest ===
+                                  'live-drag-worker-preview'
+                      });
                 if (!optionOverrides?.skip_features) {
                     fontCompilation.setCompileFeatureOverlay(
                         compileFilters.features || ''
@@ -7786,11 +7791,17 @@ class FontManager {
     }
 
     async awaitWorkerCacheUpdate(): Promise<void> {
-        if (this._workerCacheSyncState.kind !== 'syncing') {
-            return;
+        while (this._workerCacheSyncState.kind === 'syncing') {
+            const { tail } = this._workerCacheSyncState;
+            // A failed worker update is surfaced to the caller.
+            await tail;
+            if (
+                this._workerCacheSyncState.kind !== 'syncing' ||
+                this._workerCacheSyncState.tail === tail
+            ) {
+                return;
+            }
         }
-        // A failed worker update is surfaced to the caller.
-        await this._workerCacheSyncState.tail;
     }
 
     async refreshGlyphsAfterModelBatch(
