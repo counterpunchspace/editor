@@ -15686,40 +15686,47 @@ export class Font extends ModelBase {
                 names.add(glyph.name);
             }
         }
-        if (Array.isArray(data.glyphOrder)) {
-            for (const name of data.glyphOrder) {
-                if (typeof name === 'string' && name.length > 0) {
-                    names.add(name);
-                }
-            }
-        }
-        if (data.glyphCatalog && typeof data.glyphCatalog === 'object') {
-            for (const entry of Object.values(
-                data.glyphCatalog as Record<string, Unsafe>
-            )) {
-                if (
-                    entry &&
-                    typeof entry === 'object' &&
-                    entry.deleted !== true &&
-                    typeof entry.name === 'string' &&
-                    entry.name.length > 0
-                ) {
-                    names.add(entry.name);
-                }
-            }
-        }
         const activeFontModel =
             typeof window !== 'undefined'
                 ? (window as unknown as { currentFontModel?: unknown })
                       .currentFontModel
                 : undefined;
+        let usedLiveBridgeCatalog = false;
         if (!activeFontModel || activeFontModel === this) {
             const bridge = getPatchSyncEngine();
             const liveCatalogNames = bridge?.listLiveCatalogGlyphNames?.();
-            if (Array.isArray(liveCatalogNames)) {
+            if (
+                Array.isArray(liveCatalogNames) &&
+                liveCatalogNames.length > 0
+            ) {
+                usedLiveBridgeCatalog = true;
                 for (const name of liveCatalogNames) {
                     if (typeof name === 'string' && name.length > 0) {
                         names.add(name);
+                    }
+                }
+            }
+        }
+        if (!usedLiveBridgeCatalog) {
+            if (Array.isArray(data.glyphOrder)) {
+                for (const name of data.glyphOrder) {
+                    if (typeof name === 'string' && name.length > 0) {
+                        names.add(name);
+                    }
+                }
+            }
+            if (data.glyphCatalog && typeof data.glyphCatalog === 'object') {
+                for (const entry of Object.values(
+                    data.glyphCatalog as Record<string, Unsafe>
+                )) {
+                    if (
+                        entry &&
+                        typeof entry === 'object' &&
+                        entry.deleted !== true &&
+                        typeof entry.name === 'string' &&
+                        entry.name.length > 0
+                    ) {
+                        names.add(entry.name);
                     }
                 }
             }
