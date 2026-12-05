@@ -12210,9 +12210,12 @@ test.describe('cloud collaboration fuzz', () => {
                 const bridge = w.patchSyncEngine;
                 const pGlyph = font.findGlyph('p');
                 if (pGlyph) {
-                    const freeDrawing = (pGlyph.drawings ?? []).find(
-                        (d: any) => d.data?.master?.type === 'FreeFloating'
+                    const freeRaw = (pGlyph.data?.layers ?? []).find(
+                        (l: any) => l?.master?.type === 'FreeFloating'
                     );
+                    const freeDrawing = freeRaw?.id
+                        ? pGlyph.findDrawingById(freeRaw.id)
+                        : undefined;
                     if (
                         freeDrawing &&
                         freeDrawing.location?.wdth === undefined
@@ -12365,9 +12368,12 @@ test.describe('cloud collaboration fuzz', () => {
                     const bridge = w.patchSyncEngine;
                     const pGlyph = font.findGlyph('p');
                     if (pGlyph) {
-                        const freeDrawing = (pGlyph.drawings ?? []).find(
-                            (d: any) => d.data?.master?.type === 'FreeFloating'
+                        const freeRaw = (pGlyph.data?.layers ?? []).find(
+                            (l: any) => l?.master?.type === 'FreeFloating'
                         );
+                        const freeDrawing = freeRaw?.id
+                            ? pGlyph.findDrawingById(freeRaw.id)
+                            : undefined;
                         if (!freeDrawing) {
                             throw new Error(
                                 'FG-2: expected a FreeFloating drawing on p'
