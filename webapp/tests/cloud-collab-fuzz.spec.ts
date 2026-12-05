@@ -13880,7 +13880,11 @@ test.describe('cloud collaboration fuzz', () => {
                 //    `resolveCommitOriginatingDrawing` attributes the burst to
                 //    `beh-ar/M1` via its paths rather than an unrelated active
                 //    canvas glyph.
-                await focusView(linkedPage, 'overview');
+                await focusView(
+                    linkedPage,
+                    'ControlOrMeta+Shift+O',
+                    'view-overview'
+                );
                 await linkedPage.evaluate(
                     ({ glyphName, baseWidth }) => {
                         const w = window as any;
