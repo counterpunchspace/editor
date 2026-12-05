@@ -406,7 +406,9 @@ export async function serializeCachedLocalFontForSourceSave(
     glyphsVersion: GlyphsFormatVersion | null = null
 ): Promise<string> {
     const extension = path.split('.').pop()?.toLowerCase();
-    await fontCompilation.awaitWorkerDocumentReadyForCompile();
+    await fontCompilation.requireWorkerDocumentReadyForCompile(
+        'Cannot save font: the compile worker document cache is not ready.'
+    );
     if (extension === 'babelfont') {
         return callSourceWasmOp('export_cached_font_as_babelfont_json', []);
     }
@@ -1130,7 +1132,9 @@ export class OpenedFont {
                 ? { glyphsSaveVersion: this.glyphsSaveVersion }
                 : {};
         if (useCachedLocalSparse) {
-            await fontCompilation.awaitWorkerDocumentReadyForCompile();
+            await fontCompilation.requireWorkerDocumentReadyForCompile(
+                'Cannot save font: the compile worker document cache is not ready.'
+            );
         }
         if (!plan.full) {
             if (useCachedLocalSparse) {

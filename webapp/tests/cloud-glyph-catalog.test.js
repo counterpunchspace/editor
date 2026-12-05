@@ -3670,13 +3670,25 @@ describe('section 2 catalog packets and freshness', () => {
         bridge.destroy();
     });
 
-    it('drops a glyph removed from glyph order', () => {
+    it('drops a glyph removed from glyph order once its shard is emptied while preserving live shards per PM-174', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-drop');
         bridge.initFromJson(fontJson);
+        const glyphIdA = bridge._fontJson.glyphs[0].id;
         const order = bridge.fontMap.get('glyphOrder');
         const index = order.toArray().indexOf('A');
         order.delete(index, 1);
+        // PM-174: a live non-tombstoned resident shard omitted from glyphOrder
+        // stays preserved until its shard is emptied or tombstoned.
+        bridge._syncAllGlyphsFromYDoc();
+        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+            'B',
+            'A'
+        ]);
+        const shardA = bridge._glyphShards.get(glyphIdA);
+        if (shardA?.kind === 'live') {
+            shardA.doc.getMap('glyph').clear();
+        }
         bridge._syncAllGlyphsFromYDoc();
         expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
             'B'

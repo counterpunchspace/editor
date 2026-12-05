@@ -7073,6 +7073,7 @@ function addGuideToOwner(
     color?: Babelfont.Color
 ): Guide {
     assertModelMutationAllowed();
+    const hadGuides = Array.isArray(data.guides);
     if (!data.guides) {
         data.guides = [];
     }
@@ -7086,7 +7087,16 @@ function addGuideToOwner(
     data.guides.push(guideData);
     invalidateWrappers();
     const index = data.guides.length - 1;
-    recordAddAndMarkDirty([...owner.getPath(), 'guides', index], guideData);
+    try {
+        recordAddAndMarkDirty([...owner.getPath(), 'guides', index], guideData);
+    } catch (error) {
+        data.guides.splice(index, 1);
+        if (!hadGuides) {
+            delete data.guides;
+        }
+        invalidateWrappers();
+        throw error;
+    }
     return new Guide(data.guides, index, owner);
 }
 
@@ -7128,10 +7138,16 @@ function removeGuideFromOwner(
     }
     data.guides.splice(index, 1);
     invalidateWrappers();
-    recordRemoveAndMarkDirty(
-        [...owner.getPath(), 'guides', index],
-        removedGuide
-    );
+    try {
+        recordRemoveAndMarkDirty(
+            [...owner.getPath(), 'guides', index],
+            removedGuide
+        );
+    } catch (error) {
+        data.guides.splice(index, 0, removedGuide);
+        invalidateWrappers();
+        throw error;
+    }
 }
 
 export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
@@ -10356,6 +10372,7 @@ export class Drawing extends ArrayElementBase {
                 );
             }
             this.ensureMaterializedBackgroundDrawing();
+            const hadShapes = Array.isArray(this.data.shapes);
             if (!this.data.shapes) {
                 this.data.shapes = [];
             }
@@ -10367,10 +10384,19 @@ export class Drawing extends ArrayElementBase {
                 string,
                 unknown
             >;
-            recordAddAndMarkDirty(
-                [...this.getPath(), 'shapes', index],
-                storedShape
-            );
+            try {
+                recordAddAndMarkDirty(
+                    [...this.getPath(), 'shapes', index],
+                    storedShape
+                );
+            } catch (error) {
+                this.data.shapes.splice(index, 1);
+                if (!hadShapes) {
+                    delete this.data.shapes;
+                }
+                this._shapeWrappers = null;
+                throw error;
+            }
             return new Shape(this.data.shapes, index, this);
         });
     }
@@ -10524,6 +10550,7 @@ export class Drawing extends ArrayElementBase {
         assertModelMutationAllowed();
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
+            const hadShapes = Array.isArray(this.data.shapes);
             if (!this.data.shapes) {
                 this.data.shapes = [];
             }
@@ -10535,10 +10562,19 @@ export class Drawing extends ArrayElementBase {
             assertModelMutationAllowed();
             this.data.shapes.splice(boundedIndex, 0, shape);
             this._shapeWrappers = null;
-            recordAddAndMarkDirty(
-                [...this.getPath(), 'shapes', boundedIndex],
-                shape
-            );
+            try {
+                recordAddAndMarkDirty(
+                    [...this.getPath(), 'shapes', boundedIndex],
+                    shape
+                );
+            } catch (error) {
+                this.data.shapes.splice(boundedIndex, 1);
+                if (!hadShapes) {
+                    delete this.data.shapes;
+                }
+                this._shapeWrappers = null;
+                throw error;
+            }
             return new Shape(this.data.shapes, boundedIndex, this);
         });
     }
@@ -10703,6 +10739,11 @@ export class Drawing extends ArrayElementBase {
                 return null;
             }
 
+            const rawSourcePath = this.data.shapes?.[shapeIndex] as
+                Babelfont.Path | undefined;
+            const previousSourceNodes = Array.isArray(rawSourcePath?.nodes)
+                ? rawSourcePath.nodes.map((node) => cloneNodeData(node))
+                : null;
             const splitPath = path._splitOpenPathAtNode(nodeIndex);
             if (!splitPath) {
                 return null;
@@ -10710,16 +10751,29 @@ export class Drawing extends ArrayElementBase {
 
             const insertedShapeIndex = shapeIndex + 1;
             const insertedShape: Babelfont.Shape = splitPath;
+            const hadShapes = Array.isArray(this.data.shapes);
             if (!this.data.shapes) {
                 this.data.shapes = [];
             }
             assertModelMutationAllowed();
             this.data.shapes.splice(insertedShapeIndex, 0, insertedShape);
             this._shapeWrappers = null;
-            recordAddAndMarkDirty(
-                [...this.getPath(), 'shapes', insertedShapeIndex],
-                insertedShape
-            );
+            try {
+                recordAddAndMarkDirty(
+                    [...this.getPath(), 'shapes', insertedShapeIndex],
+                    insertedShape
+                );
+            } catch (error) {
+                this.data.shapes.splice(insertedShapeIndex, 1);
+                if (rawSourcePath && previousSourceNodes) {
+                    rawSourcePath.nodes = previousSourceNodes;
+                }
+                if (!hadShapes) {
+                    delete this.data.shapes;
+                }
+                this._shapeWrappers = null;
+                throw error;
+            }
 
             return { shapeIndex, insertedShapeIndex };
         });
@@ -10827,27 +10881,36 @@ export class Drawing extends ArrayElementBase {
                 return null;
             }
 
-            for (const shapeIndex of removeShapeIndexes) {
-                const removedShape = this.data.shapes[shapeIndex];
-                if (removedShape === undefined) {
-                    return null;
+            const previousShapes = [...this.data.shapes];
+            try {
+                for (const shapeIndex of removeShapeIndexes) {
+                    const removedShape = this.data.shapes[shapeIndex];
+                    if (removedShape === undefined) {
+                        this.data.shapes = previousShapes;
+                        this._shapeWrappers = null;
+                        return null;
+                    }
+                    assertModelMutationAllowed();
+                    this.data.shapes.splice(shapeIndex, 1);
+                    recordRemoveAndMarkDirty(
+                        [...this.getPath(), 'shapes', shapeIndex],
+                        removedShape
+                    );
                 }
+
                 assertModelMutationAllowed();
-                this.data.shapes.splice(shapeIndex, 1);
-                recordRemoveAndMarkDirty(
-                    [...this.getPath(), 'shapes', shapeIndex],
-                    removedShape
+
+                this.data.shapes.splice(insertedShapeIndex, 0, connectedShape);
+                this._shapeWrappers = null;
+                recordAddAndMarkDirty(
+                    [...this.getPath(), 'shapes', insertedShapeIndex],
+                    connectedShape
                 );
+            } catch (error) {
+                this.data.shapes = previousShapes;
+                this._shapeWrappers = null;
+                throw error;
             }
-
-            assertModelMutationAllowed();
-
-            this.data.shapes.splice(insertedShapeIndex, 0, connectedShape);
-            this._shapeWrappers = null;
-            recordAddAndMarkDirty(
-                [...this.getPath(), 'shapes', insertedShapeIndex],
-                connectedShape
-            );
 
             return {
                 shapeIndex: insertedShapeIndex,
@@ -10884,10 +10947,16 @@ export class Drawing extends ArrayElementBase {
 
             this.data.shapes.splice(index, 1);
             this._shapeWrappers = null; // Invalidate cache
-            recordRemoveAndMarkDirty(
-                [...this.getPath(), 'shapes', index],
-                removedShape
-            );
+            try {
+                recordRemoveAndMarkDirty(
+                    [...this.getPath(), 'shapes', index],
+                    removedShape
+                );
+            } catch (error) {
+                this.data.shapes.splice(index, 0, removedShape);
+                this._shapeWrappers = null;
+                throw error;
+            }
             if (
                 removedShape &&
                 typeof removedShape === 'object' &&
@@ -10922,6 +10991,7 @@ export class Drawing extends ArrayElementBase {
         if (this.is_background) {
             throw new Error('Background drawings cannot contain anchors');
         }
+        const hadAnchors = Array.isArray(this.data.anchors);
         if (!this.data.anchors) {
             this.data.anchors = [];
         }
@@ -10933,10 +11003,19 @@ export class Drawing extends ArrayElementBase {
         this.data.anchors.push(anchorData);
         this._anchorWrappers = null; // Invalidate cache
         const index = this.data.anchors.length - 1;
-        recordAddAndMarkDirty(
-            [...this.getPath(), 'anchors', index],
-            anchorData
-        );
+        try {
+            recordAddAndMarkDirty(
+                [...this.getPath(), 'anchors', index],
+                anchorData
+            );
+        } catch (error) {
+            this.data.anchors.splice(index, 1);
+            if (!hadAnchors) {
+                delete this.data.anchors;
+            }
+            this._anchorWrappers = null;
+            throw error;
+        }
         return new Anchor(this.data.anchors, index, this);
     }
 
@@ -10974,10 +11053,16 @@ export class Drawing extends ArrayElementBase {
 
             this.data.anchors.splice(index, 1);
             this._anchorWrappers = null; // Invalidate cache
-            recordRemoveAndMarkDirty(
-                [...this.getPath(), 'anchors', index],
-                removedAnchor
-            );
+            try {
+                recordRemoveAndMarkDirty(
+                    [...this.getPath(), 'anchors', index],
+                    removedAnchor
+                );
+            } catch (error) {
+                this.data.anchors.splice(index, 0, removedAnchor);
+                this._anchorWrappers = null;
+                throw error;
+            }
         }
     }
 
@@ -12131,21 +12216,28 @@ export class Glyph extends ArrayElementBase {
             drawingData,
             `adding a drawing to glyph “${this.data.name}”`
         );
+        const hadLayers = Array.isArray(this.data.layers);
         if (!this.data.layers) {
             this.data.layers = [];
         }
         assertModelMutationAllowed();
         this.data.layers.push(drawingData);
         this._drawingWrappers = null;
-        recordAddAndMarkDirty(
-            [
-                ...this.getPath(),
-                'layers',
-                drawingData.id || this.data.layers.length - 1
-            ],
-            drawingData
-        );
-        return new Drawing(this.data.layers, this.data.layers.length - 1, this);
+        const index = this.data.layers.length - 1;
+        try {
+            recordAddAndMarkDirty(
+                [...this.getPath(), 'layers', drawingData.id || index],
+                drawingData
+            );
+        } catch (error) {
+            this.data.layers.splice(index, 1);
+            if (!hadLayers) {
+                delete this.data.layers;
+            }
+            this._drawingWrappers = null;
+            throw error;
+        }
+        return new Drawing(this.data.layers, index, this);
     }
 
     getFeatureVariationDrawingEntries(
@@ -12896,10 +12988,16 @@ export class Glyph extends ArrayElementBase {
             this.data.layers.splice(index, 1);
             this._drawingWrappers = null; // Invalidate cache
             const drawingKey = removedDrawing.id ?? index;
-            recordRemoveAndMarkDirty(
-                [...this.getPath(), 'layers', drawingKey],
-                removedDrawing
-            );
+            try {
+                recordRemoveAndMarkDirty(
+                    [...this.getPath(), 'layers', drawingKey],
+                    removedDrawing
+                );
+            } catch (error) {
+                this.data.layers.splice(index, 0, removedDrawing);
+                this._drawingWrappers = null;
+                throw error;
+            }
         }
     }
 
@@ -12932,12 +13030,24 @@ export class Glyph extends ArrayElementBase {
         }
         const removed = layers[index];
         const path = [...this.getPath(), 'layers', id];
-        layers.splice(index, 1);
-        this._drawingWrappers = null;
-        recordRemoveAndMarkDirty(path, removed);
-        layers.splice(index, 0, drawingData);
-        this._drawingWrappers = null;
-        recordAddAndMarkDirty(path, drawingData);
+        let insertedReplacement = false;
+        try {
+            layers.splice(index, 1);
+            this._drawingWrappers = null;
+            recordRemoveAndMarkDirty(path, removed);
+            layers.splice(index, 0, drawingData);
+            insertedReplacement = true;
+            this._drawingWrappers = null;
+            recordAddAndMarkDirty(path, drawingData);
+        } catch (error) {
+            if (insertedReplacement) {
+                layers.splice(index, 1, removed);
+            } else {
+                layers.splice(index, 0, removed);
+            }
+            this._drawingWrappers = null;
+            throw error;
+        }
         return new Drawing(layers, index, this);
     }
 
@@ -17983,15 +18093,24 @@ export class Font extends ModelBase {
                         survivingGlyphs.push(glyph);
                     }
                 }
+                const previousGlyphs = this._data.glyphs;
                 this._data.glyphs = survivingGlyphs;
-                for (const name of deletedNames) {
-                    const removedGlyph = removedByName.get(name);
-                    if (removedGlyph !== undefined) {
-                        recordRemoveAndMarkDirty(
-                            ['glyphs', name],
-                            removedGlyph
-                        );
+                try {
+                    for (const name of deletedNames) {
+                        const removedGlyph = removedByName.get(name);
+                        if (removedGlyph !== undefined) {
+                            recordRemoveAndMarkDirty(
+                                ['glyphs', name],
+                                removedGlyph
+                            );
+                        }
                     }
+                } catch (error) {
+                    this._data.glyphs = previousGlyphs;
+                    this._glyphWrappers = null;
+                    this.invalidateGlyphNameIndex();
+                    this.invalidateReverseComponentIndex();
+                    throw error;
                 }
 
                 this._glyphWrappers = null;
@@ -18021,7 +18140,15 @@ export class Font extends ModelBase {
             this._glyphWrappers = null; // Invalidate cache
             this.invalidateGlyphNameIndex();
             this.invalidateReverseComponentIndex();
-            recordRemoveAndMarkDirty(['glyphs', name], removedGlyph);
+            try {
+                recordRemoveAndMarkDirty(['glyphs', name], removedGlyph);
+            } catch (error) {
+                this._data.glyphs.splice(index, 0, removedGlyph);
+                this._glyphWrappers = null;
+                this.invalidateGlyphNameIndex();
+                this.invalidateReverseComponentIndex();
+                throw error;
+            }
             notifyCatalogGlyphCount();
             return true;
         }

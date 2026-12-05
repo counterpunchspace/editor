@@ -355,12 +355,16 @@ export const cloudPluginCatchUpMethods = {
         if (!glyphIds.length) {
             return;
         }
-        // Catalog additions and revision stamps name glyphs this window may
-        // never have opened. Fetch those shards and materialize them; a sparse
-        // working-set filter would leave the peer without the owner's new glyph.
+        // Full sessions fetch unloaded catalog glyphs and materialize them;
+        // sparse sessions leave unhydrated glyphs as catalog tiles until
+        // explicitly hydrated (CT-206).
         this._enqueueGlyphCatchUp(
             glyphIds,
-            { includeUnloaded: true },
+            {
+                includeUnloaded:
+                    this._activeAssetSizeBridge?.hasSparseWorkingSet?.() !==
+                    true
+            },
             prefetchedTokens
         );
     },

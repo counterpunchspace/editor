@@ -39,6 +39,7 @@ describe('Cycle 58 Compile Pipeline Audit Fixes (CM-2)', () => {
         origSendMessage = fontCompilation.sendMessage;
         origAwaitReady = fontCompilation.awaitWorkerDocumentReadyForCompile;
         window.fontCompilation = fontCompilation;
+        fontCompilation.setWorkerCacheDocumentReady(true);
     });
 
     afterEach(() => {
@@ -47,6 +48,7 @@ describe('Cycle 58 Compile Pipeline Audit Fixes (CM-2)', () => {
         fontCompilation.worker = origWorker;
         fontCompilation.sendMessage = origSendMessage;
         fontCompilation.awaitWorkerDocumentReadyForCompile = origAwaitReady;
+        fontCompilation.resetWorkerDocumentTracking();
     });
 
     test('CM-2: saveCurrentFontAs forwards glyphsVersion on local sparse .glyphs Save As', async () => {

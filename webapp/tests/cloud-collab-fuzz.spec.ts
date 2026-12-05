@@ -9298,10 +9298,13 @@ test.describe('cloud collaboration fuzz', () => {
             // re-hydrates O2 and verifies full 5-window convergence.
             {
                 const o2Page = windows[2].page;
+                const sparseTombName = 'fuzz.sparse_tomb';
+                const sparseRenFrom = 'fuzz.sparse_ren1';
+                const sparseRenTo = 'fuzz.sparse_ren2';
                 const qWidthBeforeSparse = (snapshot.glyphs['q'] as any)?.M1
                     ?.width as number | undefined;
                 record(
-                    'sparse eviction: O2 commits q/M1 width edit before entering sparse mode (history retention + sparse undo)'
+                    'sparse eviction: O2 commits q/M1 width edit and M adds temp glyphs for sparse tombstone/rename check'
                 );
                 await applyFuzzEdit(o2Page, {
                     kind: 'width',
@@ -9309,64 +9312,153 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     dw: 9
                 });
+                const sparseTempIds = await mainPage.evaluate(
+                    async ({ tombName, renFrom }) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const addWithBox = (name: string, width: number) => {
+                            font.addGlyph(name, 'Base');
+                            bridge.beginTransaction(
+                                `Setup ${name} for sparse tombstone/rename check`,
+                                null,
+                                {
+                                    compileChangeSource: 'outline-drag',
+                                    compileEditType: 'outline-only'
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph(name);
+                                for (const drawing of g?.drawings ?? []) {
+                                    drawing.width = width;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(40, 0, 'Line', false);
+                                    path.appendNode(
+                                        Math.max(120, width - 40),
+                                        0,
+                                        'Line',
+                                        false
+                                    );
+                                    path.appendNode(
+                                        Math.max(120, width - 40),
+                                        500,
+                                        'Line',
+                                        false
+                                    );
+                                    path.appendNode(40, 500, 'Line', false);
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                        };
+                        addWithBox(tombName, 410);
+                        addWithBox(renFrom, 420);
+                        await bridge.waitForPendingCloudCommits?.();
+                        const strip = (docId: unknown) =>
+                            typeof docId === 'string' &&
+                            docId.startsWith('glyph:')
+                                ? docId.slice('glyph:'.length)
+                                : null;
+                        return {
+                            tombGlyphId1: strip(
+                                bridge?.glyphDocumentIdForName?.(tombName)
+                            ),
+                            renGlyphId: strip(
+                                bridge?.glyphDocumentIdForName?.(renFrom)
+                            )
+                        };
+                    },
+                    { tombName: sparseTombName, renFrom: sparseRenFrom }
+                );
+                expect(
+                    sparseTempIds.tombGlyphId1,
+                    'sparse tombstone/rename (FG-1): resolved initial fuzz.sparse_tomb glyph id'
+                ).toBeTruthy();
+                expect(
+                    sparseTempIds.renGlyphId,
+                    'sparse tombstone/rename (FG-1): resolved initial fuzz.sparse_ren1 glyph id'
+                ).toBeTruthy();
                 await converge('before O2 sparse eviction', 90000);
                 record(
-                    'sparse eviction: O2 evicts idieresis and dieresiscomb in sparse mode'
+                    'sparse eviction: O2 evicts idieresis, dieresiscomb, fuzz.sparse_tomb, and fuzz.sparse_ren1 in sparse mode'
                 );
                 try {
                     await openFuzzGlyph(o2Page, 'reh-ar', FUZZ_STATIONS[0].id);
-                    const eviction = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const editor = w.glyphCanvas?.textRunEditor;
-                        if (editor) {
-                            editor.setTextBuffer?.('\u0631\u0627\u0628');
-                            await editor.shapeText?.(true);
-                            await editor.selectGlyphByIndex?.(0, true);
-                        }
-                        const bridge = w.patchSyncEngine;
-                        const keepNames = [
-                            '.notdef',
-                            'reh-ar',
-                            'alef-ar',
-                            'beh-ar'
-                        ];
-                        const keepIds = keepNames
-                            .map((name) =>
-                                bridge
-                                    ?.glyphDocumentIdForName?.(name)
-                                    ?.replace(/^glyph:/, '')
-                            )
-                            .filter(Boolean);
-                        const compDocId =
-                            bridge?.glyphDocumentIdForName?.('idieresis');
-                        const markDocId =
-                            bridge?.glyphDocumentIdForName?.('dieresiscomb');
-                        const qDocId = bridge?.glyphDocumentIdForName?.('q');
-                        bridge?.beginSparseWorkingSet?.(keepIds);
-                        const unloaded =
-                            bridge?.unloadCleanGlyphDocuments?.(keepIds) ?? [];
-                        const residency =
-                            w.fontManager?.getGlyphResidency?.() ?? null;
-                        return {
-                            sparse: bridge?.hasSparseWorkingSet?.() === true,
-                            unloadedCount: unloaded.length,
-                            residency,
-                            compResident: compDocId
-                                ? bridge?.hasResidentGlyphDocument?.(
-                                      compDocId
-                                  ) === true
-                                : null,
-                            markResident: markDocId
-                                ? bridge?.hasResidentGlyphDocument?.(
-                                      markDocId
-                                  ) === true
-                                : null,
-                            qResident: qDocId
-                                ? bridge?.hasResidentGlyphDocument?.(qDocId) ===
-                                  true
-                                : null
-                        };
-                    });
+                    const eviction = await o2Page.evaluate(
+                        async ({ tombName, renFrom }) => {
+                            const w = window as any;
+                            const editor = w.glyphCanvas?.textRunEditor;
+                            if (editor) {
+                                editor.setTextBuffer?.('\u0631\u0627\u0628');
+                                await editor.shapeText?.(true);
+                                await editor.selectGlyphByIndex?.(0, true);
+                            }
+                            const bridge = w.patchSyncEngine;
+                            const keepNames = [
+                                '.notdef',
+                                'reh-ar',
+                                'alef-ar',
+                                'beh-ar'
+                            ];
+                            const keepIds = keepNames
+                                .map((name) =>
+                                    bridge
+                                        ?.glyphDocumentIdForName?.(name)
+                                        ?.replace(/^glyph:/, '')
+                                )
+                                .filter(Boolean);
+                            const compDocId =
+                                bridge?.glyphDocumentIdForName?.('idieresis');
+                            const markDocId =
+                                bridge?.glyphDocumentIdForName?.(
+                                    'dieresiscomb'
+                                );
+                            const qDocId =
+                                bridge?.glyphDocumentIdForName?.('q');
+                            const tombDocId =
+                                bridge?.glyphDocumentIdForName?.(tombName);
+                            const renDocId =
+                                bridge?.glyphDocumentIdForName?.(renFrom);
+                            bridge?.beginSparseWorkingSet?.(keepIds);
+                            const unloaded =
+                                bridge?.unloadCleanGlyphDocuments?.(keepIds) ??
+                                [];
+                            const residency =
+                                w.fontManager?.getGlyphResidency?.() ?? null;
+                            return {
+                                sparse:
+                                    bridge?.hasSparseWorkingSet?.() === true,
+                                unloadedCount: unloaded.length,
+                                residency,
+                                compResident: compDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          compDocId
+                                      ) === true
+                                    : null,
+                                markResident: markDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          markDocId
+                                      ) === true
+                                    : null,
+                                qResident: qDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          qDocId
+                                      ) === true
+                                    : null,
+                                tombResident: tombDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          tombDocId
+                                      ) === true
+                                    : null,
+                                renResident: renDocId
+                                    ? bridge?.hasResidentGlyphDocument?.(
+                                          renDocId
+                                      ) === true
+                                    : null
+                            };
+                        },
+                        { tombName: sparseTombName, renFrom: sparseRenFrom }
+                    );
                     expect(
                         eviction.sparse,
                         'sparse eviction: O2 entered sparse working set'
@@ -9385,6 +9477,14 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         eviction.markResident,
                         'sparse eviction: dieresiscomb is non-resident on O2'
+                    ).toBe(false);
+                    expect(
+                        eviction.tombResident,
+                        'sparse tombstone/rename (FG-1): fuzz.sparse_tomb is non-resident on O2'
+                    ).toBe(false);
+                    expect(
+                        eviction.renResident,
+                        'sparse tombstone/rename (FG-1): fuzz.sparse_ren1 is non-resident on O2'
                     ).toBe(false);
                     expect(
                         eviction.qResident,
@@ -9582,6 +9682,290 @@ test.describe('cloud collaboration fuzz', () => {
                     } finally {
                         o2Page.off('request', onO2EvictedRequest);
                     }
+                    // Cycle 59 FG-1 (P0 sparse Rust FONT_CACHE merge coverage):
+                    // while fuzz.sparse_tomb and fuzz.sparse_ren1 are evicted on
+                    // O2 (still in O2's pre-eviction FONT_CACHE), M deletes &
+                    // re-adds fuzz.sparse_tomb under a new glyphId (leaving a
+                    // deleted tombstone for glyphId1 in glyphCatalog) and renames
+                    // fuzz.sparse_ren1 -> fuzz.sparse_ren2. O2 must observe the
+                    // catalog updates without eager hydration, then on-demand
+                    // hydration via ensureSparseHydrationForCompile must merge
+                    // into FONT_CACHE without masking the re-added glyph or
+                    // resurrecting fuzz.sparse_ren1.
+                    record(
+                        'sparse tombstone/rename (FG-1): M deletes+re-adds fuzz.sparse_tomb and renames fuzz.sparse_ren1 -> fuzz.sparse_ren2 while evicted on O2'
+                    );
+                    const sparseTombMutated = await mainPage.evaluate(
+                        async ({ tombName, renFrom, renTo }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.deleteGlyphs([tombName]);
+                            font.addGlyph(tombName, 'Base');
+                            bridge.beginTransaction(
+                                `Re-add ${tombName} outline and width`,
+                                null,
+                                {
+                                    compileChangeSource: 'outline-drag',
+                                    compileEditType: 'outline-only'
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph(tombName);
+                                for (const drawing of g?.drawings ?? []) {
+                                    drawing.width = 543;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(60, 0, 'Line', false);
+                                    path.appendNode(480, 0, 'Line', false);
+                                    path.appendNode(480, 560, 'Line', false);
+                                    path.appendNode(60, 560, 'Line', false);
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            font.renameGlyphs(new Map([[renFrom, renTo]]));
+                            bridge.beginTransaction(
+                                `Set ${renTo} width after rename`,
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const renM1 = font
+                                    .findGlyph(renTo)
+                                    ?.findDrawingById?.('M1');
+                                if (renM1) {
+                                    renM1.width = 612;
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                            const tombDocId2 =
+                                bridge?.glyphDocumentIdForName?.(tombName);
+                            return {
+                                tombGlyphId2:
+                                    typeof tombDocId2 === 'string' &&
+                                    tombDocId2.startsWith('glyph:')
+                                        ? tombDocId2.slice('glyph:'.length)
+                                        : null
+                            };
+                        },
+                        {
+                            tombName: sparseTombName,
+                            renFrom: sparseRenFrom,
+                            renTo: sparseRenTo
+                        }
+                    );
+                    expect(
+                        sparseTombMutated.tombGlyphId2,
+                        'sparse tombstone/rename (FG-1): re-added fuzz.sparse_tomb received a new glyphId'
+                    ).toBeTruthy();
+                    expect(
+                        sparseTombMutated.tombGlyphId2,
+                        'sparse tombstone/rename (FG-1): re-added glyphId2 differs from tombstoned glyphId1'
+                    ).not.toBe(sparseTempIds.tombGlyphId1);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    ({
+                                        tombId1,
+                                        tombId2,
+                                        tombName,
+                                        renFrom,
+                                        renTo
+                                    }) => {
+                                        const bridge = (window as any)
+                                            .patchSyncEngine;
+                                        const liveIds: string[] =
+                                            bridge?.listLiveCatalogGlyphIds?.() ??
+                                            [];
+                                        return {
+                                            hasTombId2:
+                                                liveIds.includes(tombId2),
+                                            hasTombId1:
+                                                liveIds.includes(tombId1),
+                                            hasTombName:
+                                                bridge?.hasLiveCatalogGlyphName?.(
+                                                    tombName
+                                                ) === true,
+                                            hasRenTo:
+                                                bridge?.hasLiveCatalogGlyphName?.(
+                                                    renTo
+                                                ) === true,
+                                            hasRenFrom:
+                                                bridge?.hasLiveCatalogGlyphName?.(
+                                                    renFrom
+                                                ) === true
+                                        };
+                                    },
+                                    {
+                                        tombId1: sparseTempIds.tombGlyphId1!,
+                                        tombId2:
+                                            sparseTombMutated.tombGlyphId2!,
+                                        tombName: sparseTombName,
+                                        renFrom: sparseRenFrom,
+                                        renTo: sparseRenTo
+                                    }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'sparse tombstone/rename (FG-1): O2 catalog observed live fuzz.sparse_tomb (glyphId2) and fuzz.sparse_ren2'
+                            }
+                        )
+                        .toEqual({
+                            hasTombId2: true,
+                            hasTombId1: false,
+                            hasTombName: true,
+                            hasRenTo: true,
+                            hasRenFrom: false
+                        });
+                    const sparseTombHydrated = await o2Page.evaluate(
+                        async ({
+                            tombId2,
+                            renId,
+                            tombName,
+                            renFrom,
+                            renTo,
+                            wght
+                        }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const fm = w.fontManager;
+                            const tombDocId2 = `glyph:${tombId2}`;
+                            const renDocId = `glyph:${renId}`;
+                            const tombResidentBefore =
+                                bridge?.hasResidentGlyphDocument?.(
+                                    tombDocId2
+                                ) === true;
+                            const renResidentBefore =
+                                bridge?.hasResidentGlyphDocument?.(renDocId) ===
+                                true;
+                            await fm?.ensureSparseHydrationForCompile?.('', [
+                                tombName,
+                                renTo
+                            ]);
+                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            const font = w.currentFontModel;
+                            const tombGlyph = font?.findGlyph?.(tombName);
+                            const renToGlyph = font?.findGlyph?.(renTo);
+                            const renFromGlyph = font?.findGlyph?.(renFrom);
+                            const glyphOrder: string[] =
+                                bridge?.getFontJsonSnapshot?.()?.glyphOrder ??
+                                [];
+                            const outlinesResp =
+                                await w.fontCompilation?.sendMessage?.({
+                                    type: 'getGlyphOutlines',
+                                    glyphNames: [tombName, renTo, renFrom],
+                                    location: { wght },
+                                    flattenComponents: false
+                                });
+                            const outlines: Array<{
+                                name: string;
+                                width?: number;
+                                shapes?: unknown[];
+                            }> = JSON.parse(
+                                String(outlinesResp?.outlinesJson || '[]')
+                            );
+                            const tombOutline = outlines.find(
+                                (o) => o?.name === tombName
+                            );
+                            const renToOutline = outlines.find(
+                                (o) => o?.name === renTo
+                            );
+                            const renFromOutline = outlines.find(
+                                (o) => o?.name === renFrom
+                            );
+                            return {
+                                tombResidentBefore,
+                                renResidentBefore,
+                                tombDocIdAfter:
+                                    bridge?.glyphDocumentIdForName?.(
+                                        tombName
+                                    ) ?? null,
+                                tombWidth:
+                                    tombGlyph?.findDrawingById?.('M1')?.width ??
+                                    null,
+                                renToWidth:
+                                    renToGlyph?.findDrawingById?.('M1')
+                                        ?.width ?? null,
+                                renFromPresentInModel: renFromGlyph != null,
+                                orderHasTomb: glyphOrder.includes(tombName),
+                                orderHasRenTo: glyphOrder.includes(renTo),
+                                orderHasRenFrom: glyphOrder.includes(renFrom),
+                                workerTombWidth: tombOutline?.width ?? null,
+                                workerTombShapes:
+                                    tombOutline?.shapes?.length ?? 0,
+                                workerRenToWidth: renToOutline?.width ?? null,
+                                workerRenToShapes:
+                                    renToOutline?.shapes?.length ?? 0,
+                                workerRenFromPresent: renFromOutline != null
+                            };
+                        },
+                        {
+                            tombId2: sparseTombMutated.tombGlyphId2!,
+                            renId: sparseTempIds.renGlyphId!,
+                            tombName: sparseTombName,
+                            renFrom: sparseRenFrom,
+                            renTo: sparseRenTo,
+                            wght: FUZZ_STATIONS[0].wght
+                        }
+                    );
+                    expect(
+                        sparseTombHydrated.tombResidentBefore,
+                        'sparse tombstone/rename (FG-1): re-added fuzz.sparse_tomb was not eagerly hydrated on O2'
+                    ).toBe(false);
+                    expect(
+                        sparseTombHydrated.renResidentBefore,
+                        'sparse tombstone/rename (FG-1): renamed fuzz.sparse_ren2 was not eagerly hydrated on O2'
+                    ).toBe(false);
+                    expect(
+                        sparseTombHydrated.tombDocIdAfter,
+                        'sparse tombstone/rename (FG-1): O2 hydrated re-added fuzz.sparse_tomb under glyphId2'
+                    ).toBe(`glyph:${sparseTombMutated.tombGlyphId2}`);
+                    expect(
+                        sparseTombHydrated.tombWidth,
+                        'sparse tombstone/rename (FG-1): O2 model sees re-added fuzz.sparse_tomb width 543'
+                    ).toBe(543);
+                    expect(
+                        sparseTombHydrated.renToWidth,
+                        'sparse tombstone/rename (FG-1): O2 model sees renamed fuzz.sparse_ren2 width 612'
+                    ).toBe(612);
+                    expect(
+                        sparseTombHydrated.renFromPresentInModel,
+                        'sparse tombstone/rename (FG-1): renamed-away fuzz.sparse_ren1 is absent from O2 model'
+                    ).toBe(false);
+                    expect(
+                        sparseTombHydrated.orderHasTomb &&
+                            sparseTombHydrated.orderHasRenTo &&
+                            !sparseTombHydrated.orderHasRenFrom,
+                        'sparse tombstone/rename (FG-1): O2 glyphOrder keeps fuzz.sparse_tomb + fuzz.sparse_ren2 and drops fuzz.sparse_ren1'
+                    ).toBe(true);
+                    expect(
+                        sparseTombHydrated.workerTombWidth,
+                        'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE has re-added fuzz.sparse_tomb width 543 (not masked by tombstone)'
+                    ).toBe(543);
+                    expect(
+                        sparseTombHydrated.workerTombShapes,
+                        'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE has re-added fuzz.sparse_tomb contour'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        sparseTombHydrated.workerRenToWidth,
+                        'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE has renamed fuzz.sparse_ren2 width 612'
+                    ).toBe(612);
+                    expect(
+                        sparseTombHydrated.workerRenToShapes,
+                        'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE has renamed fuzz.sparse_ren2 contour'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        sparseTombHydrated.workerRenFromPresent,
+                        'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE did not resurrect renamed-away fuzz.sparse_ren1'
+                    ).toBe(false);
                     // Exercise on-demand sparse hydration & sparse-rename
                     // FG-5 (part 1): while `idieresis` is evicted, hydrate base
                     // `idotless` (`purpose: 'compile'`, forward-only) and verify
@@ -10522,6 +10906,22 @@ test.describe('cloud collaboration fuzz', () => {
                                 window as any
                             ).patchSyncEngine?.setSparseResidency?.(false);
                         })
+                        .catch(() => {});
+                    await mainPage
+                        .evaluate(
+                            async (names) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const toDelete = names.filter((n: string) =>
+                                    Boolean(font?.findGlyph?.(n))
+                                );
+                                if (toDelete.length > 0) {
+                                    font.deleteGlyphs(toDelete);
+                                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                                }
+                            },
+                            [sparseTombName, sparseRenFrom, sparseRenTo]
+                        )
                         .catch(() => {});
                     await loadCatalogGlyphs(o2Page);
                     await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);

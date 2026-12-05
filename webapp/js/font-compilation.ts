@@ -1574,7 +1574,7 @@ export class FontCompilation {
         }
     }
 
-    private async requireWorkerDocumentReadyForCompile(
+    async requireWorkerDocumentReadyForCompile(
         errorMessage: string
     ): Promise<void> {
         await this.awaitWorkerDocumentReadyForCompile();

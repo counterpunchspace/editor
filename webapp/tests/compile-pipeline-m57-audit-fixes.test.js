@@ -57,6 +57,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         origSendMessage = fontCompilation.sendMessage;
         origAwaitReady = fontCompilation.awaitWorkerDocumentReadyForCompile;
         window.fontCompilation = fontCompilation;
+        fontCompilation.setWorkerCacheDocumentReady(true);
     });
 
     afterEach(() => {
@@ -65,6 +66,7 @@ describe('Cycle 57 Compile Pipeline Audit Fixes (CM-1, CM-2)', () => {
         fontCompilation.worker = origWorker;
         fontCompilation.sendMessage = origSendMessage;
         fontCompilation.awaitWorkerDocumentReadyForCompile = origAwaitReady;
+        fontCompilation.resetWorkerDocumentTracking();
     });
 
     test('CM-1: local sparse saveFolderSource awaits worker document readiness before save_cached_font_source_entries', async () => {
