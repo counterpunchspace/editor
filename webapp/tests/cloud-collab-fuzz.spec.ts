@@ -1147,37 +1147,51 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     // Track which windows are still lagging so the next poll
                     // re-evaluates only them (with event-driven awaitHashChange)
-                    // instead of re-polling already-converged windows.
-                    const movedHash =
-                        referenceHash !== null && referenceHash !== lastMainHash
-                            ? referenceHash
-                            : (states.find(
-                                  (s) =>
-                                      s.snapshotHash !== null &&
-                                      s.snapshotHash !== lastMainHash
-                              )?.snapshotHash ?? referenceHash);
-                    targetHashForLagging = movedHash ?? null;
-                    if (targetHashForLagging !== null) {
-                        const nextLagging: number[] = [];
-                        for (let index = 0; index < windows.length; index++) {
-                            const st = states[index];
-                            if (
-                                st.broken.length > 0 ||
-                                st.snapshotHash !== targetHashForLagging ||
-                                st.pendingTargets.length > 0 ||
-                                st.pendingChecks.length > 0 ||
-                                st.hasCatchUpInFlight
-                            ) {
-                                nextLagging.push(index);
-                            }
-                        }
-                        laggingIndices =
-                            nextLagging.length > 0 &&
-                            nextLagging.length < windows.length
-                                ? nextLagging
-                                : null;
-                    } else {
+                    // instead of re-polling already-converged windows. Never
+                    // loop back-to-back in partial-poll mode: if a partial poll
+                    // still sees differences (e.g. `states[0]` moved to a merged
+                    // hash during concurrent edits), force a full 5-window poll
+                    // on the next iteration.
+                    if (isPartialPoll) {
                         laggingIndices = null;
+                        targetHashForLagging = null;
+                    } else {
+                        const movedHash =
+                            referenceHash !== null &&
+                            referenceHash !== lastMainHash
+                                ? referenceHash
+                                : (states.find(
+                                      (s) =>
+                                          s.snapshotHash !== null &&
+                                          s.snapshotHash !== lastMainHash
+                                  )?.snapshotHash ?? referenceHash);
+                        targetHashForLagging = movedHash ?? null;
+                        if (targetHashForLagging !== null) {
+                            const nextLagging: number[] = [];
+                            for (
+                                let index = 0;
+                                index < windows.length;
+                                index++
+                            ) {
+                                const st = states[index];
+                                if (
+                                    st.broken.length > 0 ||
+                                    st.snapshotHash !== targetHashForLagging ||
+                                    st.pendingTargets.length > 0 ||
+                                    st.pendingChecks.length > 0 ||
+                                    st.hasCatchUpInFlight
+                                ) {
+                                    nextLagging.push(index);
+                                }
+                            }
+                            laggingIndices =
+                                nextLagging.length > 0 &&
+                                nextLagging.length < windows.length
+                                    ? nextLagging
+                                    : null;
+                        } else {
+                            laggingIndices = null;
+                        }
                     }
                     attempt++;
                     if (!usedEventWait) {
