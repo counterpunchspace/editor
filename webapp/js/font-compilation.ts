@@ -1612,7 +1612,9 @@ export class FontCompilation {
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
-        await this.ensureInitialized();
+        if (!this.isInitialized) {
+            await this.ensureInitialized();
+        }
 
         const seedResult = await this.sendMessage({
             type: 'seedYdoc',
@@ -1638,7 +1640,9 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        await this.ensureInitialized();
+        if (!this.isInitialized) {
+            await this.ensureInitialized();
+        }
 
         const seedWork = (async () => {
             const preserveLocalFont =
