@@ -13876,6 +13876,11 @@ test.describe('cloud collaboration fuzz', () => {
                 );
 
                 // 1. L1 commits 3 rapid ticks inside one edit burst key.
+                //    Ensure L1 is not focused on a different canvas glyph so
+                //    `resolveCommitOriginatingDrawing` attributes the burst to
+                //    `beh-ar/M1` via its paths rather than an unrelated active
+                //    canvas glyph.
+                await focusView(linkedPage, 'overview');
                 await linkedPage.evaluate(
                     ({ glyphName, baseWidth }) => {
                         const w = window as any;
