@@ -524,4 +524,42 @@ describe('PM-236 / PM-240: losing LWW __sync.revision token in incremental Yjs u
             remoteDoc.destroy();
         }
     });
+
+    test('PM-241: late-released revision already applied via live socket is not pinned in _lateGlyphRevisionsAwaitingFetch', () => {
+        const engine = Object.create(PatchSyncEngine.prototype);
+        engine._appliedGlyphRevisions = new Map([
+            ['id-a', new Set(['rev-late-applied', 'rev-newer'])]
+        ]);
+        engine._glyphRevisionsAwaitingFetch = new Map();
+        engine._lateGlyphRevisionsAwaitingFetch = new Map();
+        engine._glyphRevisionFeed = new Map([['id-a', 'rev-newer']]);
+        engine._glyphRevisionFeedArrival = new Map([['id-a', 10]]);
+        engine._glyphRevisionFeedListeners = new Set();
+        engine._isTombstonedGlyphDocument = () => false;
+        engine._hasHeldGlyphDoc = (id) => id === 'id-a';
+        engine._readGlyphSyncRevision = () => 'rev-newer';
+
+        // Late arrival (arrival 5 < 10) whose revision is already applied must NOT pin.
+        engine._applyReadyGlyphRevisions(
+            [{ glyphId: 'id-a', revision: 'rev-late-applied', arrival: 5 }],
+            false,
+            false,
+            true
+        );
+        expect(engine._lateGlyphRevisionsAwaitingFetch.has('id-a')).toBe(false);
+        expect(engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-newer')).toBe(
+            true
+        );
+
+        // Late arrival whose revision is genuinely missing MUST still pin.
+        engine._applyReadyGlyphRevisions(
+            [{ glyphId: 'id-a', revision: 'rev-late-missing', arrival: 6 }],
+            false,
+            false,
+            true
+        );
+        expect(engine._lateGlyphRevisionsAwaitingFetch.get('id-a')).toBe(
+            'rev-late-missing'
+        );
+    });
 });

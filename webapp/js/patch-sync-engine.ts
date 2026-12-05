@@ -6136,7 +6136,14 @@ export class PatchSyncEngine {
                             item.revision
                     ) {
                         if (trackAwaitingFetch) {
-                            if (skipDeletedFetch) {
+                            if (
+                                skipDeletedFetch ||
+                                (this._hasHeldGlyphDoc(item.glyphId) &&
+                                    this.glyphHasCatchUpRevision(
+                                        documentId,
+                                        item.revision
+                                    ))
+                            ) {
                                 this._lateGlyphRevisionsAwaitingFetch.delete(
                                     item.glyphId
                                 );
