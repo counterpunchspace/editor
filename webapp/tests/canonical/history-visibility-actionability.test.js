@@ -183,6 +183,59 @@ describe('history visibility vs undo actionability', () => {
         ).toBeNull();
     });
 
+    test('resolveUndoSurfaceAffinity keeps station-topology commits on the font surface even from canvas/overview context', () => {
+        expect(
+            resolveUndoSurfaceAffinity({
+                contextSurface: 'canvas',
+                compileChangeSource: 'station-topology',
+                transactionLabel: 'Remove station',
+                paths: ['masters', 'glyphs.A:layers.master-2']
+            })
+        ).toBeNull();
+        expect(
+            resolveUndoSurfaceAffinity({
+                contextSurface: 'overview',
+                compileChangeSource: 'station-topology',
+                transactionLabel: 'Add station',
+                paths: ['masters', 'glyphs.A:layers.master-2']
+            })
+        ).toBeNull();
+
+        focusEditorTextMode();
+        const bridge = new ChangeBridge('history-station-topology-surface');
+        bridge.initFromJson(makeFont());
+        window.patchSyncEngine = bridge;
+        window.changeBridge = bridge;
+
+        bridge.beginTransaction('Remove station', null, {
+            compileChangeSource: 'station-topology',
+            compileEditType: 'station-topology'
+        });
+        bridge.recordChange(
+            ['masters', 0],
+            'name',
+            { en: 'Regular' },
+            { en: 'Regular Renamed' }
+        );
+        bridge.endTransaction();
+
+        const fontItems = buildHistoryStackItems(bridge.getChangeLog(), {
+            surface: 'font',
+            includeUndone: true
+        });
+        expect(fontItems).toHaveLength(1);
+        expect(fontItems[0].undoSurfaceAffinity).toBeNull();
+        expect(bridge.canUndo(undefined, undefined, undefined, 'font')).toBe(
+            true
+        );
+        expect(
+            bridge.undo(undefined, undefined, undefined, 'font')
+        ).toBeTruthy();
+        expect(bridge.canUndo(undefined, undefined, undefined, 'font')).toBe(
+            false
+        );
+    });
+
     test('text-mode kerning is reachable and undoable on the Editing View surface', () => {
         focusEditorTextMode();
         const bridge = new ChangeBridge('history-kerning-align');

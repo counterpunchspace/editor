@@ -181,6 +181,7 @@ export function resolveUndoSurfaceAffinity(options: {
     }
     if (
         options.transactionLabel === 'Python script' ||
+        options.compileChangeSource === 'station-topology' ||
         isAutomationEditSource(options.editSource, options.compileChangeSource)
     ) {
         return null;

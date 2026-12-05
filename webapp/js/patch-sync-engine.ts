@@ -16131,6 +16131,7 @@ export class PatchSyncEngine {
     private _resolveCommitUndoSurfaceAffinity(options: {
         label?: string | null;
         historyTarget?: TransactionHistoryTarget | null;
+        compileChangeSource?: string | null;
         operations: Array<{
             path: (string | number)[];
             editSource?: string | null;
@@ -16147,7 +16148,10 @@ export class PatchSyncEngine {
         return resolveUndoSurfaceAffinity({
             contextSurface,
             editSource: primary?.editSource ?? null,
-            compileChangeSource: primary?.compileChangeSource ?? null,
+            compileChangeSource:
+                primary?.compileChangeSource ??
+                options.compileChangeSource ??
+                null,
             historyTargetKey: options.historyTarget?.key ?? null,
             transactionLabel: options.label ?? null,
             paths: options.operations.map((operation) =>
@@ -16678,6 +16682,7 @@ export class PatchSyncEngine {
         const undoSurfaceAffinity = this._resolveCommitUndoSurfaceAffinity({
             label,
             historyTarget: primaryHistoryTarget,
+            compileChangeSource: activeTx?.compileChangeSource ?? null,
             operations: effectiveOperations
         });
         const originatingDrawing =
