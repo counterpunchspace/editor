@@ -8284,4 +8284,80 @@ describe('automatic composite recomposition on removeShape and component.referen
         drawing.lsb = 100;
         expect(drawing.data.width).toBe(drawing.width);
     });
+
+    test('rolls back in-memory model mutation when patchSyncEngine.recordChange throws (PM-231)', () => {
+        const font = Font.fromData({
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
+            glyphs: [
+                {
+                    name: 'idotless',
+                    codepoints: [0x0131],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 280
+                        }
+                    ]
+                }
+            ]
+        });
+        const glyph = font.findGlyph('idotless');
+        const drawing = glyph.findDrawingById('M1');
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            recordChange: jest.fn(() => {
+                throw new Error(
+                    '“idotless” cannot be edited yet: glyphs that depend on it are still on the server (idieresis).'
+                );
+            })
+        };
+        try {
+            // Existing scalar property (`Drawing.set width`)
+            expect(() => {
+                drawing.width = 320;
+            }).toThrow(/still on the server/i);
+            expect(drawing.width).toBe(280);
+            expect(drawing.toJSON().width).toBe(280);
+
+            // Absent key via `_setDataProp` (`Drawing.set name`) must be deleted back out
+            expect(
+                Object.prototype.hasOwnProperty.call(drawing.toJSON(), 'name')
+            ).toBe(false);
+            expect(() => {
+                drawing.name = 'Regular';
+            }).toThrow(/still on the server/i);
+            expect(
+                Object.prototype.hasOwnProperty.call(drawing.toJSON(), 'name')
+            ).toBe(false);
+
+            // Absent `format_specific` must also be deleted back out
+            expect(
+                Object.prototype.hasOwnProperty.call(
+                    drawing.toJSON(),
+                    'format_specific'
+                )
+            ).toBe(false);
+            expect(() => {
+                drawing.format_specific = { custom: 1 };
+            }).toThrow(/still on the server/i);
+            expect(
+                Object.prototype.hasOwnProperty.call(
+                    drawing.toJSON(),
+                    'format_specific'
+                )
+            ).toBe(false);
+
+            // Existing `_setDataProp` property (`Glyph.set category`)
+            expect(() => {
+                glyph.category = 'Mark';
+            }).toThrow(/still on the server/i);
+            expect(glyph.category).toBe('Base');
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
 });

@@ -5361,9 +5361,22 @@ function setFormatSpecificValue(
     const record = owner.toJSON() as {
         format_specific?: Record<string, Unsafe>;
     };
+    const hadKey = Object.prototype.hasOwnProperty.call(
+        record,
+        'format_specific'
+    );
     const old = record.format_specific;
     record.format_specific = value;
-    recordAndMarkDirty(owner, 'format_specific', old, value);
+    try {
+        recordAndMarkDirty(owner, 'format_specific', old, value);
+    } catch (error) {
+        if (hadKey) {
+            record.format_specific = old;
+        } else {
+            delete record.format_specific;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -5387,10 +5400,20 @@ abstract class ModelBase<TData = Unsafe, TParent = Unsafe> {
         value: TData[K]
     ): TData[K] {
         assertModelMutationAllowed();
-        const data = this._currentData;
-        const old = data[key];
+        const data = this._currentData as Record<string, unknown>;
+        const hadKey = Object.prototype.hasOwnProperty.call(data, key);
+        const old = data[key] as TData[K];
         data[key] = value;
-        recordAndMarkDirty(this, key, old, value);
+        try {
+            recordAndMarkDirty(this, key, old, value);
+        } catch (error) {
+            if (hadKey) {
+                data[key] = old;
+            } else {
+                delete data[key];
+            }
+            throw error;
+        }
         return old;
     }
 
@@ -9785,10 +9808,7 @@ export class Drawing extends ArrayElementBase {
     set width(value: number) {
         assertModelMutationAllowed();
         assertFiniteDrawingMetric('width', value);
-        const old = this.data.width;
-        const roundedValue = roundMetricValue(value);
-        this.data.width = roundedValue;
-        recordAndMarkDirty(this, 'width', old, roundedValue);
+        this._setDataProp('width', roundMetricValue(value));
     }
 
     /**
@@ -9925,9 +9945,7 @@ export class Drawing extends ArrayElementBase {
         assertModelMutationAllowed();
         const drawingId = this.data.id || '[no-drawing-id]';
         assertTaggedDrawingStation(value, `Drawing#${drawingId}.station(set)`);
-        const old = this.data.master;
-        this.data.master = value;
-        recordAndMarkDirty(this, 'master', old, value);
+        this._setDataProp('master', value);
     }
 
     /**
@@ -12319,10 +12337,7 @@ export class Glyph extends ArrayElementBase {
     }
 
     set category(value: Babelfont.GlyphCategory | string) {
-        assertModelMutationAllowed();
-        const old = this.data.category;
-        this.data.category = Glyph.normalizeCategory(value);
-        recordAndMarkDirty(this, 'category', old, this.data.category);
+        this._setDataProp('category', Glyph.normalizeCategory(value));
     }
 
     get codepoints(): number[] | undefined {
@@ -12330,14 +12345,11 @@ export class Glyph extends ArrayElementBase {
     }
 
     set codepoints(value: number[] | undefined) {
-        assertModelMutationAllowed();
-        const old = this.data.codepoints;
-        this.data.codepoints = value;
+        this._setDataProp('codepoints', value);
         const font = this.parent() as Font | null;
         if (font) {
             glyphCodepointIndexCache.delete(font);
         }
-        recordAndMarkDirty(this, 'codepoints', old, value);
     }
 
     /**
@@ -13617,11 +13629,9 @@ export class Station extends ArrayElementBase {
 
     set kerning(value: Record<string, number>) {
         assertModelMutationAllowed();
-        const old = this.data.kerning;
-        const oldFlat = flattenKerningMap(old);
+        const oldFlat = flattenKerningMap(this.data.kerning);
         const nextFlat = flattenKerningMap(value);
-        this.data.kerning = nextFlat as Unsafe;
-        recordAndMarkDirty(this, 'kerning', old, this.data.kerning);
+        this._setDataProp('kerning', nextFlat as Unsafe);
         if (suppressModelRecordingDepth === 0) {
             const host = this.parent() as
                 | {
@@ -13668,10 +13678,7 @@ export class Station extends ArrayElementBase {
     }
 
     set kerning_rtl(value: Record<string, number>) {
-        assertModelMutationAllowed();
-        const old = this.data.kerning_rtl;
-        this.data.kerning_rtl = flattenKerningMap(value);
-        recordAndMarkDirty(this, 'kerning_rtl', old, this.data.kerning_rtl);
+        this._setDataProp('kerning_rtl', flattenKerningMap(value));
     }
 
     /**
@@ -14095,11 +14102,8 @@ export class Font extends ModelBase {
 
     set axes(value: Babelfont.Axis[] | Babelfont.Axis) {
         assertModelMutationAllowed();
-        const old = this._data.axes;
-        this._data.axes = value;
+        this._setDataProp('axes', value);
         this._axisWrappers = null;
-        // The whole list, as Font Info records it, so collaborators get it.
-        recordAndMarkDirty(this, 'axes', old, value);
     }
 
     get instances(): Instance[] | undefined {
@@ -14124,11 +14128,8 @@ export class Font extends ModelBase {
 
     set instances(value: Babelfont.Instance[] | Babelfont.Instance) {
         assertModelMutationAllowed();
-        const old = this._data.instances;
-        this._data.instances = value;
+        this._setDataProp('instances', value);
         this._instanceWrappers = null;
-        // The whole list, as Font Info records it, so collaborators get it.
-        recordAndMarkDirty(this, 'instances', old, value);
     }
 
     get stations(): Station[] | undefined {
@@ -14153,11 +14154,8 @@ export class Font extends ModelBase {
 
     set stations(value: Babelfont.Master[] | Babelfont.Master) {
         assertModelMutationAllowed();
-        const old = this._data.masters;
-        this._data.masters = value;
+        this._setDataProp('masters', value);
         this._stationWrappers = null;
-        // The whole list, as Font Info records it, so collaborators get it.
-        recordAndMarkDirty(this, 'masters', old, value);
     }
 
     get glyphs(): Glyph[] {
