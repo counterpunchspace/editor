@@ -9856,8 +9856,9 @@ test.describe('cloud collaboration fuzz', () => {
                             const renToGlyph = font?.findGlyph?.(renTo);
                             const renFromGlyph = font?.findGlyph?.(renFrom);
                             const glyphOrder: string[] =
-                                bridge?.getFontJsonSnapshot?.()?.glyphOrder ??
-                                [];
+                                bridge?.fontMap
+                                    ?.get?.('glyphOrder')
+                                    ?.toArray?.() ?? [];
                             const outlinesResp =
                                 await w.fontCompilation?.sendMessage?.({
                                     type: 'getGlyphOutlines',
