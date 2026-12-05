@@ -775,8 +775,7 @@ test.describe('cloud collaboration fuzz', () => {
                             fromHash?: string;
                             expectedHash?: string;
                             timeoutMs: number;
-                        },
-                        flushChecksHash?: string | null
+                        }
                     ) => {
                         const window = windows[index];
                         return withinTime(
@@ -791,24 +790,12 @@ test.describe('cloud collaboration fuzz', () => {
                                           : {}),
                                       ...(awaitChange
                                           ? { awaitHashChange: awaitChange }
-                                          : {}),
-                                      ...(flushChecksHash
-                                          ? {
-                                                flushPendingChecksIfHash:
-                                                    flushChecksHash
-                                            }
                                           : {})
                                   })
                                 : readFuzzConvergeState(window.page, {
                                       digestOnly: true,
                                       ...(awaitChange
                                           ? { awaitHashChange: awaitChange }
-                                          : {}),
-                                      ...(flushChecksHash
-                                          ? {
-                                                flushPendingChecksIfHash:
-                                                    flushChecksHash
-                                            }
                                           : {})
                                   }),
                             60000,
@@ -831,11 +818,7 @@ test.describe('cloud collaboration fuzz', () => {
                               : undefined;
                         const updated = await Promise.all(
                             laggingIndices.map((idx) =>
-                                readWindowState(
-                                    idx,
-                                    awaitOpt,
-                                    targetHashForLagging
-                                )
+                                readWindowState(idx, awaitOpt)
                             )
                         );
                         for (let i = 0; i < laggingIndices.length; i += 1) {
@@ -862,14 +845,9 @@ test.describe('cloud collaboration fuzz', () => {
                                       : undefined
                                 : undefined;
                         usedEventWait = Boolean(awaitOpt);
-                        const flushHash =
-                            targetHashForLagging ??
-                            (needFinalFullVerify
-                                ? states[0]?.snapshotHash
-                                : null);
                         states = await Promise.all(
                             windows.map((_, index) =>
-                                readWindowState(index, awaitOpt, flushHash)
+                                readWindowState(index, awaitOpt)
                             )
                         );
                         needFinalFullVerify = false;
