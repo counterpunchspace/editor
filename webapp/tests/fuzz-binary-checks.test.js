@@ -3025,4 +3025,179 @@ describe('Cycle 50 M49 state-machine oracle & compile-readiness checks (FG-3 / F
             ])
         );
     });
+
+    it('reads collapsed plain fields and new FG-4 leak checks (adapter flushes, earliestHeldLogId, partedOutboundProgress, catalogProjection, textRunEditor, fontManager)', async () => {
+        const dirtyWindow = {
+            fontManager: {
+                _stagedLinkedPreview: { glyph: 'a' },
+                _newFontInProgress: true,
+                workerCacheUpdatePromise: Promise.resolve(),
+                _cloudBadgeDelayTimer: 123,
+                _externalReloadInProgress: true
+            },
+            glyphCanvas: {
+                textRunEditor: {
+                    _shapingDeferral: { kind: 'deferred', since: 1, timer: 2 },
+                    _spaceKeyPreview: { kind: 'preview-active' }
+                }
+            },
+            cloudPlugin: {
+                catalogProjectionState: { kind: 'flushing', pending: null },
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:plain-1',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _outboundFlushScheduled: true,
+                                    _pendingOutboundPackets: [{}, {}],
+                                    _inboundFlushScheduled: true,
+                                    _pendingInboundUpdates: [{}],
+                                    _partedInbound: {
+                                        size: 0,
+                                        earliestHeldLogId: () => 77
+                                    },
+                                    _partedOutboundProgress: new Map([
+                                        ['tx-parted', 1]
+                                    ])
+                                }
+                            }
+                        ],
+                        [
+                            'glyph:plain-2',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _outboundFlushScheduled: true,
+                                    _pendingOutboundPackets: [],
+                                    _inboundFlushScheduled: false,
+                                    _pendingInboundUpdates: [{}, {}],
+                                    _partedInbound: {
+                                        size: 0,
+                                        earliestHeldLogId: () => null
+                                    },
+                                    _partedOutboundProgress: new Map()
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+
+        const dirtyResult = await withWindowState(dirtyWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(dirtyResult.stateMachineIssues).toEqual(
+            expect.arrayContaining([
+                'fontManager.stagedLinkedPreview=staged',
+                'fontManager.newFontCreation=creating',
+                'fontManager.workerCacheSync=syncing',
+                'fontManager.cloudBadgeDelay=armed',
+                'fontManager.externalReload=reloading',
+                'textRunEditor.shapingDeferral=deferred',
+                'textRunEditor.spaceKeyPreview=preview-active',
+                'cloudPlugin.catalogProjection=flushing',
+                'adapter[glyph:plain-1].pendingOutboundPackets=2',
+                'adapter[glyph:plain-1].outboundFlush=scheduled(2)',
+                'adapter[glyph:plain-1].inboundFlush=scheduled(1)',
+                'adapter[glyph:plain-1].partedHeldFromLogId=77',
+                'adapter[glyph:plain-1].partedOutboundProgress=1',
+                'adapter[glyph:plain-2].outboundFlush=scheduled(0)',
+                'adapter[glyph:plain-2].inboundFlush=idle(2)'
+            ])
+        );
+
+        const queuedProjectionResult = await withWindowState(
+            {
+                cloudPlugin: {
+                    catalogProjectionState: { kind: 'queued', pending: {} }
+                }
+            },
+            (page) =>
+                collectBinaryFacts(page, {
+                    skipBinary: true,
+                    onlyStateMachines: { expectLinked: false }
+                })
+        );
+        expect(queuedProjectionResult.stateMachineIssues).toEqual([
+            'cloudPlugin.catalogProjection=queued'
+        ]);
+
+        const cleanWindow = {
+            fontManager: {
+                _stagedLinkedPreview: null,
+                _newFontInProgress: false,
+                workerCacheUpdatePromise: null,
+                _cloudBadgeDelayTimer: null,
+                _externalReloadInProgress: false
+            },
+            glyphCanvas: {
+                textRunEditor: {
+                    _shapingDeferral: { kind: 'idle' },
+                    _spaceKeyPreview: { kind: 'idle' }
+                }
+            },
+            cloudPlugin: {
+                catalogProjectionState: { kind: 'idle' },
+                _liveSession: {
+                    _transportStates: new Map([
+                        [
+                            'glyph:plain-clean',
+                            {
+                                kind: 'socket',
+                                adapter: {
+                                    connectionLifecycleState: { kind: 'live' },
+                                    outboundQueueState: { kind: 'idle' },
+                                    initialSyncState: { kind: 'synced' },
+                                    transferActivityState: { kind: 'idle' },
+                                    workerRebaselineState: {
+                                        kind: 'idle',
+                                        needsVisibleRebaseline: false
+                                    },
+                                    _outboundFlushScheduled: false,
+                                    _pendingOutboundPackets: [],
+                                    _inboundFlushScheduled: false,
+                                    _pendingInboundUpdates: [],
+                                    _partedInbound: {
+                                        size: 0,
+                                        earliestHeldLogId: () => null
+                                    },
+                                    _partedOutboundProgress: new Map()
+                                }
+                            }
+                        ]
+                    ])
+                }
+            }
+        };
+
+        const cleanResult = await withWindowState(cleanWindow, (page) =>
+            collectBinaryFacts(page, {
+                skipBinary: true,
+                onlyStateMachines: { expectLinked: false }
+            })
+        );
+        expect(cleanResult.stateMachineIssues).toEqual([]);
+    });
 });

@@ -2721,7 +2721,7 @@ describe('CloudLiveSession', () => {
         }
 
         // Clear retry timer and verify resumeAfterSignIn reconnects font-deps.
-        session._clearConnectRetry('font-deps');
+        session._cancelConnectRetryTimer('font-deps');
         const resumeConnect = jest
             .spyOn(session, '_connectDocument')
             .mockResolvedValue(undefined);

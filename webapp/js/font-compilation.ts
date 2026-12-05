@@ -1064,40 +1064,35 @@ export class FontCompilation {
             };
             return;
         }
-        if (state.kind === 'poisoned') {
-            this._workerDocCacheState = {
-                ...state,
-                inFlight: state.inFlight + 1
-            };
-            return;
-        }
-        if (state.kind === 'unseeded') {
+        if (state.kind === 'unseeded' || state.kind === 'ready') {
             this._workerDocCacheState = {
                 kind: 'mutating',
                 epoch: state.epoch,
                 replaceEpoch: state.replaceEpoch,
-                seeded: false,
+                seeded: state.kind === 'ready' ? state.seeded : false,
                 inFlight: 1,
                 queuedMirrors: 0,
-                loadedIds: new Set()
-            };
-            return;
-        }
-        if (state.kind === 'ready') {
-            this._workerDocCacheState = {
-                kind: 'mutating',
-                epoch: state.epoch,
-                replaceEpoch: state.replaceEpoch,
-                seeded: state.seeded,
-                inFlight: 1,
-                queuedMirrors: 0,
-                loadedIds: state.loadedIds
+                loadedIds: state.kind === 'ready' ? state.loadedIds : new Set()
             };
             return;
         }
         this._workerDocCacheState = {
             ...state,
             inFlight: state.inFlight + 1
+        };
+    }
+
+    private poisonWorkerDocCacheState(
+        state: WorkerDocCacheState,
+        inFlight: number,
+        reason: unknown
+    ): void {
+        this._workerDocCacheState = {
+            kind: 'poisoned',
+            epoch: state.epoch,
+            replaceEpoch: state.replaceEpoch,
+            inFlight,
+            reason
         };
     }
 
@@ -1120,13 +1115,11 @@ export class FontCompilation {
 
         if (messageType === 'applyYjsUpdate') {
             if (value?.skipped === 'ydoc_not_initialized') {
-                this._workerDocCacheState = {
-                    kind: 'poisoned',
-                    epoch: state.epoch,
-                    replaceEpoch: state.replaceEpoch,
-                    inFlight: nextInFlight,
-                    reason: 'ydoc_not_initialized'
-                };
+                this.poisonWorkerDocCacheState(
+                    state,
+                    nextInFlight,
+                    'ydoc_not_initialized'
+                );
                 return;
             }
             if (!value?.skipped) {
@@ -1147,25 +1140,27 @@ export class FontCompilation {
             return;
         }
 
-        if (state.kind === 'seeding') {
-            const loadedIds =
-                messageType === 'seedYdoc' ||
-                messageType === 'replaceYdocDocuments'
-                    ? this.computeLoadedDocumentIds(
-                          messageType,
-                          data,
-                          state.loadedIds
-                      )
-                    : state.loadedIds;
+        if (state.kind === 'seeding' || state.kind === 'mutating') {
+            const updatesLoadedIds =
+                messageType === 'replaceYdocDocuments' ||
+                (state.kind === 'seeding' && messageType === 'seedYdoc');
+            const loadedIds = updatesLoadedIds
+                ? this.computeLoadedDocumentIds(
+                      messageType,
+                      data,
+                      state.loadedIds
+                  )
+                : state.loadedIds;
+            const seeded = state.kind === 'seeding' ? true : state.seeded;
             if (nextInFlight === 0 && state.queuedMirrors === 0) {
                 this._workerDocCacheState = {
                     kind: 'ready',
                     epoch: state.epoch,
                     replaceEpoch: state.replaceEpoch,
-                    seeded: true,
+                    seeded,
                     loadedIds
                 };
-            } else if (nextInFlight === 0) {
+            } else if (state.kind === 'seeding' && nextInFlight === 0) {
                 this._workerDocCacheState = {
                     kind: 'mutating',
                     epoch: state.epoch,
@@ -1173,33 +1168,6 @@ export class FontCompilation {
                     seeded: true,
                     inFlight: 0,
                     queuedMirrors: state.queuedMirrors,
-                    loadedIds
-                };
-            } else {
-                this._workerDocCacheState = {
-                    ...state,
-                    inFlight: nextInFlight,
-                    loadedIds
-                };
-            }
-            return;
-        }
-
-        if (state.kind === 'mutating') {
-            const loadedIds =
-                messageType === 'replaceYdocDocuments'
-                    ? this.computeLoadedDocumentIds(
-                          messageType,
-                          data,
-                          state.loadedIds
-                      )
-                    : state.loadedIds;
-            if (nextInFlight === 0 && state.queuedMirrors === 0) {
-                this._workerDocCacheState = {
-                    kind: 'ready',
-                    epoch: state.epoch,
-                    replaceEpoch: state.replaceEpoch,
-                    seeded: state.seeded,
                     loadedIds
                 };
             } else {
@@ -1225,13 +1193,7 @@ export class FontCompilation {
             return;
         }
         const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
-        this._workerDocCacheState = {
-            kind: 'poisoned',
-            epoch: state.epoch,
-            replaceEpoch: state.replaceEpoch,
-            inFlight: nextInFlight,
-            reason
-        };
+        this.poisonWorkerDocCacheState(state, nextInFlight, reason);
     }
 
     /** Current explicit state of the `storeFontJson` dedup/in-flight lifecycle. */

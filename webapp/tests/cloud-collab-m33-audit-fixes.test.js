@@ -184,14 +184,8 @@ describe('Mega-Round 33 cloud collab audit fixes', () => {
                 estimatedSeedBytes: 100,
                 estimatedGlyphCount: 1
             });
-            const adapter = new CloudAdapter({
-                assetId: 'asset-fs',
-                websiteBaseUrl: 'https://site.example.test'
-            });
-            await adapter.scanDirectory('/');
-            adapter.disconnect();
 
-            expect(captured).toHaveLength(4);
+            expect(captured).toHaveLength(3);
             for (const entry of captured) {
                 expect(entry.signal).toBeDefined();
                 expect(entry.signal.aborted).toBe(false);

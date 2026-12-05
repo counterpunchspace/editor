@@ -410,7 +410,7 @@ export async function ensureCompileFiltersDiscovered(): Promise<
     return discoverCompileFilters();
 }
 
-let legacyGuidesRetiredFor: unknown = null;
+const legacyGuidesRetiredFor = new WeakSet<object>();
 
 function retireHarakatGuides(font: {
     stations?: Array<{
@@ -475,10 +475,10 @@ export function ensureHarakatMinimums(font: {
 
 export async function retireLegacyCompileFilterGuides(): Promise<void> {
     const font = currentFontModel();
-    if (!font || legacyGuidesRetiredFor === font) {
+    if (!font || legacyGuidesRetiredFor.has(font)) {
         return;
     }
-    legacyGuidesRetiredFor = font;
+    legacyGuidesRetiredFor.add(font);
     const hasLegacyGuide = (font.stations || []).some((station) =>
         (station.guides || []).some(
             (guide) => guide?.name === 'min_top_harakat'
@@ -597,18 +597,28 @@ function componentDepth(
     seen.add(glyphName);
     let best = 0;
     for (const drawing of glyph.drawings || []) {
-        const shapes = [
-            ...((drawing.shapes as Array<{ reference?: string }> | undefined) ||
-                []),
-            ...((drawing.components as
-                Array<{ reference?: string }> | undefined) || [])
-        ];
-        for (const shape of shapes) {
-            if (shape.reference) {
-                best = Math.max(
-                    best,
-                    1 + componentDepth(shape.reference, glyphs, seen, memo)
-                );
+        const shapes = drawing.shapes as
+            Array<{ reference?: string }> | undefined;
+        if (shapes) {
+            for (const shape of shapes) {
+                if (shape.reference) {
+                    best = Math.max(
+                        best,
+                        1 + componentDepth(shape.reference, glyphs, seen, memo)
+                    );
+                }
+            }
+        }
+        const components = drawing.components as
+            Array<{ reference?: string }> | undefined;
+        if (components) {
+            for (const comp of components) {
+                if (comp.reference) {
+                    best = Math.max(
+                        best,
+                        1 + componentDepth(comp.reference, glyphs, seen, memo)
+                    );
+                }
             }
         }
     }
@@ -1354,12 +1364,18 @@ export async function prepareCompileFilters(
             selected.add(name);
         }
     }
-    const included = (font.glyphs || []).filter((glyph) => {
+    const included: NonNullable<typeof font.glyphs> = [];
+    const boundsOnly: NonNullable<typeof font.glyphs> = [];
+    for (const glyph of font.glyphs || []) {
         if (glyph.exported === false) {
-            return false;
+            continue;
         }
-        return selected.size === 0 || selected.has(glyph.name);
-    });
+        if (selected.size === 0 || selected.has(glyph.name)) {
+            included.push(glyph);
+        } else if (isAboveVowel(glyph as InkGlyph)) {
+            boundsOnly.push(glyph);
+        }
+    }
     const jobs: Array<{
         glyphName: string;
         depth: number;
@@ -1402,13 +1418,6 @@ export async function prepareCompileFilters(
         string,
         { yMin: number; yMax: number } | undefined
     >();
-    const includedNames = new Set(included.map((glyph) => glyph.name));
-    const boundsOnly = (font.glyphs || []).filter(
-        (glyph) =>
-            glyph.exported !== false &&
-            isAboveVowel(glyph as InkGlyph) &&
-            !includedNames.has(glyph.name)
-    );
     const drawingJson = (
         glyph: (typeof included)[number],
         boundsOnlyGlyph: boolean

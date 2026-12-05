@@ -3394,6 +3394,42 @@ function getPathIndex(modelObj: ModelBase, segmentName: string): number | null {
     return null;
 }
 
+function getSelectableObjectSelected(
+    target: Node | Component | Anchor,
+    isSelectedInEditor: (
+        outlineEditor: NonNullable<
+            ReturnType<typeof getOutlineEditorSelectionController>
+        >
+    ) => boolean
+): boolean {
+    const outlineEditor = getOutlineEditorSelectionController();
+    const drawing = getDrawingForSelectableObject(target);
+    if (
+        !outlineEditor ||
+        !drawing ||
+        !isDrawingActiveInOutlineEditor(drawing, outlineEditor)
+    ) {
+        return false;
+    }
+    return isSelectedInEditor(outlineEditor);
+}
+
+function setSelectableObjectSelected(
+    target: Node | Component | Anchor,
+    value: boolean
+): void {
+    assertModelMutationAllowed();
+    const drawing = getDrawingForSelectableObject(target);
+    if (!drawing) {
+        return;
+    }
+
+    const currentSelection = drawing.selection;
+    drawing.selection = value
+        ? [...currentSelection, target]
+        : currentSelection.filter((item) => !areSameModelObject(item, target));
+}
+
 function getDrawingForSelectableObject(value: unknown): Drawing | null {
     if (value instanceof Anchor) {
         const parent = value.parent();
@@ -5542,43 +5578,22 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
 
     /** Whether this node is selected in the active outline editor. */
     get selected(): boolean {
-        const outlineEditor = getOutlineEditorSelectionController();
-        const drawing = getDrawingForSelectableObject(this);
         const contourIndex = getPathIndex(this, 'shapes');
         const nodeIndex = getPathIndex(this, 'nodes');
-        if (
-            !outlineEditor ||
-            !drawing ||
-            contourIndex === null ||
-            nodeIndex === null ||
-            !isDrawingActiveInOutlineEditor(drawing, outlineEditor)
-        ) {
+        if (contourIndex === null || nodeIndex === null) {
             return false;
         }
-
-        return (outlineEditor.selectedPoints || []).some(
-            (point) =>
-                point.contourIndex === contourIndex &&
-                point.nodeIndex === nodeIndex
+        return getSelectableObjectSelected(this, (outlineEditor) =>
+            (outlineEditor.selectedPoints || []).some(
+                (point) =>
+                    point.contourIndex === contourIndex &&
+                    point.nodeIndex === nodeIndex
+            )
         );
     }
 
     set selected(value: boolean) {
-        assertModelMutationAllowed();
-        const drawing = getDrawingForSelectableObject(this);
-        if (!drawing) {
-            return;
-        }
-
-        const currentSelection = drawing.selection;
-        if (value) {
-            drawing.selection = [...currentSelection, this];
-            return;
-        }
-
-        drawing.selection = currentSelection.filter(
-            (item) => !areSameModelObject(item, this)
-        );
+        setSelectableObjectSelected(this, value);
     }
 
     private _setCoordinate(axis: 'x' | 'y', value: number): void {
@@ -6107,6 +6122,26 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         });
     }
 
+    private _commitNodesAndClosed(
+        oldNodes: Babelfont.Node[],
+        nextNodes: Babelfont.Node[],
+        oldClosed: boolean,
+        nextClosed: boolean
+    ): void {
+        this.data.nodes = nextNodes;
+        this.data.closed = nextClosed;
+        this._nodeWrappers = null;
+        try {
+            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+            recordAndMarkDirty(this, 'closed', oldClosed, nextClosed);
+        } catch (error) {
+            this.data.nodes = oldNodes;
+            this.data.closed = oldClosed;
+            this._nodeWrappers = null;
+            throw error;
+        }
+    }
+
     _closeOpenPath(): boolean {
         return this.withDrawingFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
@@ -6141,11 +6176,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         : Boolean(nextNodes[0].smooth)
             });
 
-            this.data.nodes = nextNodes;
-            this.data.closed = true;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
-            recordAndMarkDirty(this, 'closed', oldClosed, true);
+            this._commitNodesAndClosed(oldNodes, nextNodes, oldClosed, true);
             return true;
         });
     }
@@ -6196,11 +6227,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 true
             );
 
-            this.data.nodes = finalizedNodes;
-            this.data.closed = true;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, finalizedNodes);
-            recordAndMarkDirty(this, 'closed', oldClosed, true);
+            this._commitNodesAndClosed(
+                oldNodes,
+                finalizedNodes,
+                oldClosed,
+                true
+            );
             return true;
         });
     }
@@ -6251,11 +6283,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             ensureNodeId(duplicatedBoundaryNode);
             rotated.push(duplicatedBoundaryNode);
 
-            this.data.nodes = rotated;
-            this.data.closed = false;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, rotated);
-            recordAndMarkDirty(this, 'closed', oldClosed, false);
+            this._commitNodesAndClosed(oldNodes, rotated, oldClosed, false);
             return true;
         });
     }
@@ -6716,37 +6744,17 @@ export class Component extends ArrayElementBase<ComponentData, Shape> {
 
     /** Whether this component is selected in the active outline editor. */
     get selected(): boolean {
-        const outlineEditor = getOutlineEditorSelectionController();
-        const drawing = getDrawingForSelectableObject(this);
         const shapeIndex = getPathIndex(this, 'shapes');
-        if (
-            !outlineEditor ||
-            !drawing ||
-            shapeIndex === null ||
-            !isDrawingActiveInOutlineEditor(drawing, outlineEditor)
-        ) {
+        if (shapeIndex === null) {
             return false;
         }
-
-        return (outlineEditor.selectedComponents || []).includes(shapeIndex);
+        return getSelectableObjectSelected(this, (outlineEditor) =>
+            (outlineEditor.selectedComponents || []).includes(shapeIndex)
+        );
     }
 
     set selected(value: boolean) {
-        assertModelMutationAllowed();
-        const drawing = getDrawingForSelectableObject(this);
-        if (!drawing) {
-            return;
-        }
-
-        const currentSelection = drawing.selection;
-        if (value) {
-            drawing.selection = [...currentSelection, this];
-            return;
-        }
-
-        drawing.selection = currentSelection.filter(
-            (item) => !areSameModelObject(item, this)
-        );
+        setSelectableObjectSelected(this, value);
     }
 
     get reference(): string {
@@ -7002,37 +7010,17 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
 
     /** Whether this anchor is selected in the active outline editor. */
     get selected(): boolean {
-        const outlineEditor = getOutlineEditorSelectionController();
-        const drawing = this.parent();
         const anchorIndex = getPathIndex(this, 'anchors');
-        if (
-            !outlineEditor ||
-            !(drawing instanceof Drawing) ||
-            anchorIndex === null ||
-            !isDrawingActiveInOutlineEditor(drawing, outlineEditor)
-        ) {
+        if (anchorIndex === null) {
             return false;
         }
-
-        return (outlineEditor.selectedAnchors || []).includes(anchorIndex);
+        return getSelectableObjectSelected(this, (outlineEditor) =>
+            (outlineEditor.selectedAnchors || []).includes(anchorIndex)
+        );
     }
 
     set selected(value: boolean) {
-        assertModelMutationAllowed();
-        const drawing = this.parent();
-        if (!(drawing instanceof Drawing)) {
-            return;
-        }
-
-        const currentSelection = drawing.selection;
-        if (value) {
-            drawing.selection = [...currentSelection, this];
-            return;
-        }
-
-        drawing.selection = currentSelection.filter(
-            (item) => !areSameModelObject(item, this)
-        );
+        setSelectableObjectSelected(this, value);
     }
 
     get x(): number {
@@ -10674,11 +10662,19 @@ export class Drawing extends ArrayElementBase {
                 return mapping;
             }
 
+            const previousShapes = shapes;
             const oldShapes = cloneForHistory(shapes);
             this.data.shapes = order.map((oldIndex) => shapes[oldIndex]);
             this._shapeWrappers = null;
             this.invalidateLayoutCache();
-            recordAndMarkDirty(this, 'shapes', oldShapes, this.data.shapes);
+            try {
+                recordAndMarkDirty(this, 'shapes', oldShapes, this.data.shapes);
+            } catch (error) {
+                this.data.shapes = previousShapes;
+                this._shapeWrappers = null;
+                this.invalidateLayoutCache();
+                throw error;
+            }
             if (this.isAutomaticAlignedDrawing()) {
                 this.rebuildAutomaticComposition();
                 onAutomaticRebuilt?.();
@@ -16829,14 +16825,24 @@ export class Font extends ModelBase {
             getCurrentWindowFontModel() === this &&
             bridge?.applyLocalGeneratedYjsUpdate
         ) {
-            beginLoadingCursor();
-            beginStartupInteractionLock();
             // Until the worker's packet is applied, the extended axes above
             // are this window's alone: a refused batch puts them back.
             let applied = false;
-            try {
-                const batchResult = await awaitStationWorkerBatch(
-                    'add the station',
+            const restoreExtendedAxes = () => {
+                if (
+                    axisExtension.changed &&
+                    this._data.axes === axisExtension.axes
+                ) {
+                    this._data.axes = previousAxes;
+                }
+            };
+            let freeDrawings: ReturnType<
+                Font['collectFreeDrawingsAtNewStation']
+            > = [];
+            const outcome = await this.runStationTopologyWorkerBatch({
+                actionDescription: 'add the station',
+                bridge,
+                buildBatch: () =>
                     window.fontManager.buildWorkerAddStationWithInterpolatedDrawingsBatch(
                         clonedStation,
                         this.getAddStationInterpolationLocations(
@@ -16849,177 +16855,119 @@ export class Font extends ModelBase {
                         // then extrapolates with a stale avar map and
                         // produces frankenstein drawings.
                         this._data.axes ?? []
-                    )
-                );
-                if (
-                    getCurrentWindowFontModel() !== this ||
-                    getWorkerUpdateBridge() !== bridge
-                ) {
-                    if (
-                        axisExtension.changed &&
-                        this._data.axes === axisExtension.axes
-                    ) {
-                        this._data.axes = previousAxes;
+                    ),
+                onBeforeRefine: (metadata) => {
+                    if (axisExtension.changed && !metadata.axesOperation) {
+                        metadata.axesOperation = {
+                            oldValue: previousAxes,
+                            newValue: axisExtension.axes
+                        };
                     }
-                    return null;
-                }
-                if (!workerBatchHasEdits(batchResult)) {
-                    if (axisExtension.changed) {
-                        this._data.axes = previousAxes;
-                    }
-                    return this.findStation(clonedStation.id || '') || null;
-                }
-
-                let finalUpdate = batchResult.update;
-                let documentUpdates = batchResult.updates;
-                const metadata = batchResult.metadata;
-                if (axisExtension.changed && !metadata.axesOperation) {
-                    metadata.axesOperation = {
-                        oldValue: previousAxes,
-                        newValue: axisExtension.axes
-                    };
-                }
+                },
                 // A free drawing already at the new station's location becomes
                 // that station's drawing; an interpolated one beside it would
                 // put two drawings at one location, which no compile accepts.
-                const freeDrawings = this.collectFreeDrawingsAtNewStation(
-                    clonedStation,
-                    metadata
-                );
-                const overrides = [
-                    ...this.collectAutomaticNewDrawingOverrides(metadata),
-                    ...freeDrawings.map(
-                        ({ freeDrawingId: _, ...override }) => override
-                    )
-                ];
-                if (overrides.length) {
-                    const refined = await awaitStationWorkerBatch(
-                        'add the station',
-                        window.fontManager.buildWorkerRefineDrawingSnapshotsBatch(
-                            batchResult.update,
-                            overrides,
-                            batchResult.updates
+                collectOverrides: (metadata) => {
+                    freeDrawings = this.collectFreeDrawingsAtNewStation(
+                        clonedStation,
+                        metadata
+                    );
+                    return [
+                        ...this.collectAutomaticNewDrawingOverrides(metadata),
+                        ...freeDrawings.map(
+                            ({ freeDrawingId: _, ...override }) => override
                         )
-                    );
-                    if (
-                        getCurrentWindowFontModel() !== this ||
-                        getWorkerUpdateBridge() !== bridge
-                    ) {
-                        if (
-                            axisExtension.changed &&
-                            this._data.axes === axisExtension.axes
-                        ) {
-                            this._data.axes = previousAxes;
+                    ];
+                },
+                onAbort: restoreExtendedAxes,
+                onNoEdits: () => {
+                    if (axisExtension.changed) {
+                        this._data.axes = previousAxes;
+                    }
+                },
+                onError: () => {
+                    if (!applied) {
+                        restoreExtendedAxes();
+                    }
+                },
+                onApply: ({ finalUpdate, documentUpdates, metadata }) => {
+                    // Remove promoted free drawings inside the same atomic update
+                    // and Font-scoped history item as the station addition so a
+                    // single Undo restores the free drawing alongside removing the
+                    // station instead of splitting across Canvas and Font stacks.
+                    const freeDrawingRemoveOperations: TransactionBufferedOperation[] =
+                        [];
+                    if (freeDrawings.length > 0) {
+                        const glyphByName = new Map<string, Unsafe>();
+                        for (const candidate of this._data.glyphs ?? []) {
+                            if (
+                                typeof candidate?.name === 'string' &&
+                                !glyphByName.has(candidate.name)
+                            ) {
+                                glyphByName.set(candidate.name, candidate);
+                            }
                         }
-                        return null;
-                    }
-                    // The refined core packet carries the base batch's
-                    // transaction too, so it replaces the base packet even
-                    // when it is the empty update.
-                    finalUpdate = refined.update;
-                    if (refined.updates?.length) {
-                        documentUpdates = mergeDocumentUpdatePackets(
-                            documentUpdates,
-                            refined.updates
-                        );
-                    }
-                    const overrideByKey = new Map(
-                        overrides.map((override) => [
-                            `${override.glyphName}::${override.layerId}`,
-                            override.layer
-                        ])
-                    );
-                    for (const operation of metadata.layerOperations) {
-                        const key = `${operation.glyphName}::${operation.layerId}`;
-                        const overrideDrawing = overrideByKey.get(key);
-                        if (overrideDrawing !== undefined) {
-                            operation.newValue = overrideDrawing;
-                        }
-                    }
-                }
-
-                // Remove promoted free drawings inside the same atomic update
-                // and Font-scoped history item as the station addition so a
-                // single Undo restores the free drawing alongside removing the
-                // station instead of splitting across Canvas and Font stacks.
-                const freeDrawingRemoveOperations: TransactionBufferedOperation[] =
-                    [];
-                if (freeDrawings.length > 0) {
-                    const glyphByName = new Map<string, Unsafe>();
-                    for (const candidate of this._data.glyphs ?? []) {
-                        if (
-                            typeof candidate?.name === 'string' &&
-                            !glyphByName.has(candidate.name)
-                        ) {
-                            glyphByName.set(candidate.name, candidate);
-                        }
-                    }
-                    for (const { glyphName, freeDrawingId } of freeDrawings) {
-                        const glyphData = glyphByName.get(glyphName);
-                        const removedDrawing = glyphData?.layers?.find(
-                            (candidate: Unsafe) =>
-                                candidate?.id === freeDrawingId
-                        );
-                        if (!removedDrawing) {
-                            continue;
-                        }
-                        freeDrawingRemoveOperations.push({
-                            op: 'remove',
-                            path: [
-                                'glyphs',
-                                glyphName,
-                                'layers',
-                                freeDrawingId
-                            ],
-                            oldValue: cloneForHistory(removedDrawing),
-                            newValue: undefined,
-                            compileChangeSource: 'station-topology',
-                            compileEditType: 'station-topology'
-                        });
-                    }
-                }
-
-                applied = true;
-                applyWorkerGeneratedYjsUpdate(
-                    bridge,
-                    finalUpdate,
-                    buildInterpolationRustBatchOperations(metadata).map(
-                        (operation) => ({
-                            ...operation,
-                            compileChangeSource: 'station-topology',
-                            compileEditType: 'station-topology'
-                        })
-                    ),
-                    'Add station',
-                    documentUpdates?.length ? documentUpdates : undefined,
-                    freeDrawingRemoveOperations.length
-                        ? freeDrawingRemoveOperations
-                        : undefined
-                );
-                if (freeDrawingRemoveOperations.length) {
-                    withSuppressedModelRecording(() => {
                         for (const {
                             glyphName,
                             freeDrawingId
                         } of freeDrawings) {
-                            this.findGlyph(glyphName)?.removeDrawingById(
-                                freeDrawingId
+                            const glyphData = glyphByName.get(glyphName);
+                            const removedDrawing = glyphData?.layers?.find(
+                                (candidate: Unsafe) =>
+                                    candidate?.id === freeDrawingId
                             );
+                            if (!removedDrawing) {
+                                continue;
+                            }
+                            freeDrawingRemoveOperations.push({
+                                op: 'remove',
+                                path: [
+                                    'glyphs',
+                                    glyphName,
+                                    'layers',
+                                    freeDrawingId
+                                ],
+                                oldValue: cloneForHistory(removedDrawing),
+                                newValue: undefined,
+                                compileChangeSource: 'station-topology',
+                                compileEditType: 'station-topology'
+                            });
                         }
-                    });
+                    }
+
+                    applied = true;
+                    applyWorkerGeneratedYjsUpdate(
+                        bridge,
+                        finalUpdate,
+                        buildInterpolationRustBatchOperations(metadata).map(
+                            (operation) => ({
+                                ...operation,
+                                compileChangeSource: 'station-topology',
+                                compileEditType: 'station-topology'
+                            })
+                        ),
+                        'Add station',
+                        documentUpdates?.length ? documentUpdates : undefined,
+                        freeDrawingRemoveOperations.length
+                            ? freeDrawingRemoveOperations
+                            : undefined
+                    );
+                    if (freeDrawingRemoveOperations.length) {
+                        withSuppressedModelRecording(() => {
+                            for (const {
+                                glyphName,
+                                freeDrawingId
+                            } of freeDrawings) {
+                                this.findGlyph(glyphName)?.removeDrawingById(
+                                    freeDrawingId
+                                );
+                            }
+                        });
+                    }
                 }
-            } catch (error) {
-                if (
-                    !applied &&
-                    axisExtension.changed &&
-                    this._data.axes === axisExtension.axes
-                ) {
-                    this._data.axes = previousAxes;
-                }
-                throw error;
-            } finally {
-                endStartupInteractionLock();
-                endLoadingCursor();
+            });
+            if (outcome === 'aborted') {
+                return null;
             }
             return this.findStation(clonedStation.id || '') || null;
         }
@@ -17118,6 +17066,101 @@ export class Font extends ModelBase {
         }
     }
 
+    private async runStationTopologyWorkerBatch(options: {
+        actionDescription: string;
+        bridge: NonNullable<ReturnType<typeof getWorkerUpdateBridge>>;
+        buildBatch: () => Promise<Unsafe>;
+        collectOverrides: (
+            metadata: Unsafe
+        ) => Array<{ glyphName: string; layerId: string; layer: Unsafe }>;
+        onBeforeRefine?: (metadata: Unsafe) => void;
+        onApply: (resolved: {
+            finalUpdate: Uint8Array;
+            documentUpdates: Unsafe;
+            metadata: Unsafe;
+        }) => void;
+        onAbort?: () => void;
+        onNoEdits?: () => void;
+        onError?: (error: unknown) => void;
+    }): Promise<'applied' | 'aborted' | 'no-edits'> {
+        beginLoadingCursor();
+        beginStartupInteractionLock();
+        try {
+            const batchResult = await awaitStationWorkerBatch(
+                options.actionDescription,
+                options.buildBatch()
+            );
+            if (
+                getCurrentWindowFontModel() !== this ||
+                getWorkerUpdateBridge() !== options.bridge
+            ) {
+                options.onAbort?.();
+                return 'aborted';
+            }
+            if (!workerBatchHasEdits(batchResult)) {
+                options.onNoEdits?.();
+                return 'no-edits';
+            }
+
+            let finalUpdate = batchResult.update;
+            let documentUpdates = batchResult.updates;
+            const metadata = batchResult.metadata;
+            options.onBeforeRefine?.(metadata);
+
+            const overrides = options.collectOverrides(metadata);
+            if (overrides.length) {
+                const refined = await awaitStationWorkerBatch(
+                    options.actionDescription,
+                    window.fontManager.buildWorkerRefineDrawingSnapshotsBatch(
+                        batchResult.update,
+                        overrides,
+                        batchResult.updates
+                    )
+                );
+                if (
+                    getCurrentWindowFontModel() !== this ||
+                    getWorkerUpdateBridge() !== options.bridge
+                ) {
+                    options.onAbort?.();
+                    return 'aborted';
+                }
+                // The refined core packet carries the base batch's
+                // transaction too, so it replaces the base packet even
+                // when it is the empty update.
+                finalUpdate = refined.update;
+                if (refined.updates?.length) {
+                    documentUpdates = mergeDocumentUpdatePackets(
+                        documentUpdates,
+                        refined.updates
+                    );
+                }
+                const overrideByKey = new Map(
+                    overrides.map((override) => [
+                        `${override.glyphName}::${override.layerId}`,
+                        override.layer
+                    ])
+                );
+                for (const operation of metadata.layerOperations) {
+                    const overrideDrawing = overrideByKey.get(
+                        `${operation.glyphName}::${operation.layerId}`
+                    );
+                    if (overrideDrawing !== undefined) {
+                        operation.newValue = overrideDrawing;
+                    }
+                }
+            }
+
+            options.onApply({ finalUpdate, documentUpdates, metadata });
+            return 'applied';
+        } catch (error) {
+            options.onError?.(error);
+            throw error;
+        } finally {
+            endStartupInteractionLock();
+            endLoadingCursor();
+        }
+    }
+
     async removeStationsByIds(stationIds: string[]): Promise<boolean> {
         assertModelMutationAllowed();
         assertStationTopologyChangeAllowed(this);
@@ -17150,122 +17193,70 @@ export class Font extends ModelBase {
             getCurrentWindowFontModel() === this &&
             bridge?.applyLocalGeneratedYjsUpdate
         ) {
-            beginLoadingCursor();
-            beginStartupInteractionLock();
-            try {
-                const batchResult = await awaitStationWorkerBatch(
-                    'remove the station',
+            const outcome = await this.runStationTopologyWorkerBatch({
+                actionDescription: 'remove the station',
+                bridge,
+                buildBatch: () =>
                     window.fontManager.buildWorkerRemoveStationsBatch(
                         normalizedStationIds
-                    )
-                );
-                if (
-                    getCurrentWindowFontModel() !== this ||
-                    getWorkerUpdateBridge() !== bridge
-                ) {
-                    return false;
-                }
-                if (!workerBatchHasEdits(batchResult)) {
-                    return false;
-                }
-                let finalUpdate = batchResult.update;
-                let documentUpdates = batchResult.updates;
-                const metadata = batchResult.metadata;
+                    ),
                 // A drawing that was a free drawing before its station was
                 // added becomes that free drawing again, in the same packet
                 // and history item as the removal.
-                const restoredFreeDrawings =
+                collectOverrides: (metadata) =>
                     this.collectFormerFreeDrawingsAtStations(
                         normalizedStationIds,
                         metadata
-                    );
-                if (restoredFreeDrawings.length) {
-                    const refined = await awaitStationWorkerBatch(
-                        'remove the station',
-                        window.fontManager.buildWorkerRefineDrawingSnapshotsBatch(
-                            batchResult.update,
-                            restoredFreeDrawings,
-                            batchResult.updates
-                        )
-                    );
-                    if (
-                        getCurrentWindowFontModel() !== this ||
-                        getWorkerUpdateBridge() !== bridge
-                    ) {
-                        return false;
-                    }
-                    // The refined core packet carries the removal too.
-                    finalUpdate = refined.update;
-                    if (refined.updates?.length) {
-                        documentUpdates = mergeDocumentUpdatePackets(
-                            documentUpdates,
-                            refined.updates
-                        );
-                    }
-                    const restoredByKey = new Map(
-                        restoredFreeDrawings.map((restored) => [
-                            `${restored.glyphName}::${restored.layerId}`,
-                            restored.layer
-                        ])
-                    );
-                    for (const operation of metadata.layerOperations) {
-                        const restored = restoredByKey.get(
-                            `${operation.glyphName}::${operation.layerId}`
-                        );
-                        if (restored !== undefined) {
-                            operation.newValue = restored;
-                        }
-                    }
-                }
-                applyWorkerGeneratedYjsUpdate(
-                    bridge,
-                    finalUpdate,
-                    buildInterpolationRustBatchOperations(metadata).map(
-                        (operation) => {
-                            const stationOperation = {
-                                ...operation,
-                                compileChangeSource: 'station-topology',
-                                compileEditType: 'station-topology'
-                            };
-                            // A drawing the removal rewrites instead of
-                            // removing is a former free drawing coming
-                            // back, whether the worker batch restored it or
-                            // the refine above did.
-                            const isObject = (value: unknown) =>
-                                !!value &&
-                                typeof value === 'object' &&
-                                !Array.isArray(value);
-                            if (
-                                operation.op !== 'set' ||
-                                operation.applyMode !== 'drawing-snapshot' ||
-                                !isObject(operation.oldValue) ||
-                                !isObject(operation.newValue)
-                            ) {
-                                return stationOperation;
-                            }
-                            // Undo and redo replay these snapshots: the keys
-                            // one side drops are deleted, not kept.
-                            return {
-                                ...stationOperation,
-                                applyOldValue: withDroppedDrawingKeysAsNull(
-                                    operation.oldValue,
-                                    operation.newValue
-                                ),
-                                applyNewValue: withDroppedDrawingKeysAsNull(
-                                    operation.newValue,
-                                    operation.oldValue
-                                )
-                            };
-                        }
                     ),
-                    'Remove station',
-                    documentUpdates?.length ? documentUpdates : undefined
-                );
-            } finally {
-                endStartupInteractionLock();
-                endLoadingCursor();
-            }
-            return true;
+                onApply: ({ finalUpdate, documentUpdates, metadata }) => {
+                    applyWorkerGeneratedYjsUpdate(
+                        bridge,
+                        finalUpdate,
+                        buildInterpolationRustBatchOperations(metadata).map(
+                            (operation) => {
+                                const stationOperation = {
+                                    ...operation,
+                                    compileChangeSource: 'station-topology',
+                                    compileEditType: 'station-topology'
+                                };
+                                // A drawing the removal rewrites instead of
+                                // removing is a former free drawing coming
+                                // back, whether the worker batch restored it or
+                                // the refine above did.
+                                const isObject = (value: unknown) =>
+                                    !!value &&
+                                    typeof value === 'object' &&
+                                    !Array.isArray(value);
+                                if (
+                                    operation.op !== 'set' ||
+                                    operation.applyMode !==
+                                        'drawing-snapshot' ||
+                                    !isObject(operation.oldValue) ||
+                                    !isObject(operation.newValue)
+                                ) {
+                                    return stationOperation;
+                                }
+                                // Undo and redo replay these snapshots: the keys
+                                // one side drops are deleted, not kept.
+                                return {
+                                    ...stationOperation,
+                                    applyOldValue: withDroppedDrawingKeysAsNull(
+                                        operation.oldValue,
+                                        operation.newValue
+                                    ),
+                                    applyNewValue: withDroppedDrawingKeysAsNull(
+                                        operation.newValue,
+                                        operation.oldValue
+                                    )
+                                };
+                            }
+                        ),
+                        'Remove station',
+                        documentUpdates?.length ? documentUpdates : undefined
+                    );
+                }
+            });
+            return outcome === 'applied';
         }
 
         // Every glyph's plan is worked out, and refused, before anything

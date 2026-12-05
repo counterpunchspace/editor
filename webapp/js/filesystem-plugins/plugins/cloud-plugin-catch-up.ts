@@ -1293,6 +1293,7 @@ export const cloudPluginCatchUpMethods = {
             return;
         }
         const bridge = this._activeAssetSizeBridge ?? window.patchSyncEngine;
+        let scheduledAny = false;
         for (const glyphId of glyphIds) {
             if (glyphId) {
                 const docId = glyphDocumentId(glyphId);
@@ -1313,11 +1314,12 @@ export const cloudPluginCatchUpMethods = {
                             queuedForRetry: true
                         });
                     }
+                    bridge?.noteGlyphCatchUpPending?.(docId, true);
+                    scheduledAny = true;
                 }
-                bridge?.noteGlyphCatchUpPending?.(docId, true);
             }
         }
-        if (this._glyphCatchUpRetryTimer !== null) {
+        if (!scheduledAny || this._glyphCatchUpRetryTimer !== null) {
             return;
         }
         this._glyphCatchUpRetryTimer = window.setTimeout(() => {

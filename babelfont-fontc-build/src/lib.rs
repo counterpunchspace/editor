@@ -813,13 +813,14 @@ fn patch_filtered_font_cache_for_visual_commit(
     changed_glyph_snapshots: &[(String, Option<serde_json::Value>)],
     layer_target_glyphs: &HashSet<String>,
 ) -> Result<bool, JsValue> {
+    let borrowed: HashSet<&str> = layer_target_glyphs.iter().map(String::as_str).collect();
     patch_filtered_font_cache_for_visual_commit_for_subset(
         subset_key,
         None,
         changed_layer_snapshots,
         None,
         changed_glyph_snapshots,
-        layer_target_glyphs,
+        &borrowed,
     )
 }
 
@@ -829,7 +830,7 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     changed_layer_snapshots: &[(LayerTarget, Option<serde_json::Value>)],
     validated_layer_snapshots: Option<&[(LayerTarget, Option<babelfont::Layer>)]>,
     changed_glyph_snapshots: &[(String, Option<serde_json::Value>)],
-    layer_target_glyphs: &HashSet<String>,
+    layer_target_glyphs: &HashSet<&str>,
 ) -> Result<bool, JsValue> {
     let subset_glyph_set: Option<HashSet<&str>> =
         subset_glyphs.map(|glyphs| glyphs.iter().map(String::as_str).collect());
@@ -845,7 +846,7 @@ fn patch_filtered_font_cache_for_visual_commit_for_subset(
     // raw unfiltered glyphs. Off-subset glyphs do not affect the filtered subset.
     if changed_glyph_snapshots
         .iter()
-        .any(|(name, _)| in_subset(name.as_str()) && !layer_target_glyphs.contains(name))
+        .any(|(name, _)| in_subset(name.as_str()) && !layer_target_glyphs.contains(name.as_str()))
     {
         return Ok(false);
     }
@@ -1794,47 +1795,27 @@ fn apply_glyph_rename_transaction_native(
             candidate_native.masters = serde_path_to_error::deserialize(masters_val)
                 .map_err(|e| format!("glyph rename transaction: invalid masters: {e}"))?;
         }
-    } else if refresh_master_kerning {
-        if let Some(ref km_json) = kern_masters_json {
-            let incoming = deserialize_master_kerning_patches(km_json).ok_or_else(|| {
-                "glyph rename transaction: invalid kerning masters payload".to_string()
-            })?;
-            if candidate_native.masters.len() != incoming.len()
-                || candidate_native.masters.iter().zip(incoming.iter()).any(
-                    |(existing, (explicit_id, _))| {
-                        explicit_id
-                            .as_deref()
-                            .is_some_and(|id| id != existing.id.as_str())
-                    },
-                )
-            {
-                return Err("glyph rename transaction: kerning masters mismatch".to_string());
-            }
-            for (existing, (_, inc)) in candidate_native
-                .masters
-                .iter_mut()
-                .zip(incoming.into_iter())
-            {
-                existing.kerning = inc.kerning;
-                existing.kerning_rtl = inc.kerning_rtl;
-            }
+    }
+    if refresh_master_kerning || refresh_kern_groups {
+        let parsed = parse_kerning_fields_from_json(
+            refresh_master_kerning && !refresh_masters,
+            refresh_master_kerning,
+            refresh_kern_groups,
+            kern_masters_json.as_ref(),
+            format_specific_json.as_ref(),
+            first_kern_groups_json.as_ref(),
+            second_kern_groups_json.as_ref(),
+        )
+        .ok_or_else(|| "glyph rename transaction: invalid kerning payload".to_string())?;
+        if !apply_kerning_fields_to_font(
+            &mut candidate_native.masters,
+            &mut candidate_native.format_specific,
+            &mut candidate_native.first_kern_groups,
+            &mut candidate_native.second_kern_groups,
+            parsed,
+        ) {
+            return Err("glyph rename transaction: kerning masters mismatch".to_string());
         }
-    }
-    if refresh_master_kerning {
-        candidate_native.format_specific =
-            deserialize_optional_or_default(format_specific_json.as_ref()).ok_or_else(|| {
-                "glyph rename transaction: invalid format_specific payload".to_string()
-            })?;
-    }
-    if refresh_kern_groups {
-        candidate_native.first_kern_groups =
-            deserialize_optional_or_default(first_kern_groups_json.as_ref()).ok_or_else(|| {
-                "glyph rename transaction: invalid first_kern_groups payload".to_string()
-            })?;
-        candidate_native.second_kern_groups =
-            deserialize_optional_or_default(second_kern_groups_json.as_ref()).ok_or_else(|| {
-                "glyph rename transaction: invalid second_kern_groups payload".to_string()
-            })?;
     }
     if refresh_axes {
         if let Some(axes_val) = axes_json.as_ref() {
@@ -3992,17 +3973,21 @@ fn lookup_patchable_ttf_base(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn store_last_compiled_ttf_with_overlay(
-    subset_key: &str,
-    base_font_cache_epoch: u64,
-    options: &CompilationOptions,
-    ttf_bytes: &[u8],
+#[derive(Default)]
+struct CompiledTtfOverlayMeta {
     overlay_dirty_glyphs: Vec<SmolStr>,
     has_kerning_overlay: bool,
     compile_filter_overlay_hash: u64,
     compile_filter_dirty_glyphs: Vec<SmolStr>,
     compile_filter_anchor_glyphs: Vec<SmolStr>,
+}
+
+fn store_last_compiled_ttf_with_overlay(
+    subset_key: &str,
+    base_font_cache_epoch: u64,
+    options: &CompilationOptions,
+    ttf_bytes: &[u8],
+    meta: CompiledTtfOverlayMeta,
 ) {
     if options.skip_outlines {
         return;
@@ -4018,11 +4003,11 @@ fn store_last_compiled_ttf_with_overlay(
         glyph_order: Arc::new(glyph_order),
         name_to_gid: Arc::new(name_to_gid),
         ttf_bytes: Arc::new(ttf_bytes.to_vec()),
-        overlay_dirty_glyphs,
-        has_kerning_overlay,
-        compile_filter_overlay_hash,
-        compile_filter_dirty_glyphs,
-        compile_filter_anchor_glyphs,
+        overlay_dirty_glyphs: meta.overlay_dirty_glyphs,
+        has_kerning_overlay: meta.has_kerning_overlay,
+        compile_filter_overlay_hash: meta.compile_filter_overlay_hash,
+        compile_filter_dirty_glyphs: meta.compile_filter_dirty_glyphs,
+        compile_filter_anchor_glyphs: meta.compile_filter_anchor_glyphs,
     });
 }
 
@@ -4037,24 +4022,16 @@ fn store_last_compiled_ttf(
         base_font_cache_epoch,
         options,
         ttf_bytes,
-        Vec::new(),
-        false,
-        0,
-        Vec::new(),
-        Vec::new(),
+        CompiledTtfOverlayMeta::default(),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn store_preview_compiled_ttf_if_needed(
     subset_key: &str,
     base_font_cache_epoch: u64,
     options: &CompilationOptions,
     ttf_bytes: &[u8],
-    overlay_dirty_glyphs: Vec<SmolStr>,
-    has_kerning_overlay: bool,
-    compile_filter_overlay_hash: u64,
-    compile_filter_dirty_glyphs: Vec<SmolStr>,
+    meta: CompiledTtfOverlayMeta,
 ) {
     let requested_fp = options_compile_fingerprint(options);
     let should_store = {
@@ -4064,7 +4041,7 @@ fn store_preview_compiled_ttf_if_needed(
                 && e.base_font_cache_epoch == base_font_cache_epoch
                 && e.overlay_dirty_glyphs.is_empty()
                 && !e.has_kerning_overlay
-                && e.compile_filter_overlay_hash == compile_filter_overlay_hash
+                && e.compile_filter_overlay_hash == meta.compile_filter_overlay_hash
                 && compiled_ttf_options_compatible(e.options_compile_fp, requested_fp)
         })
     };
@@ -4074,11 +4051,7 @@ fn store_preview_compiled_ttf_if_needed(
             base_font_cache_epoch,
             options,
             ttf_bytes,
-            overlay_dirty_glyphs,
-            has_kerning_overlay,
-            compile_filter_overlay_hash,
-            compile_filter_dirty_glyphs,
-            Vec::new(),
+            meta,
         );
     }
 }
@@ -6138,6 +6111,7 @@ fn ydoc_get_layer_json_from_core_txn<T: ReadTxn>(
         .map_err(|error| format!("glyph {glyph_name}: {error}"))
 }
 
+#[cfg(test)]
 fn ydoc_get_layer_json_with_txn<T: ReadTxn>(
     glyph_name: &str,
     layer_id: &str,
@@ -8203,6 +8177,98 @@ fn deserialize_master_kerning_patches(
     Some(out)
 }
 
+struct ParsedKerningFields<G> {
+    masters: Option<Vec<(Option<String>, babelfont::Master)>>,
+    format_specific: Option<babelfont::FormatSpecific>,
+    first_kern_groups: Option<G>,
+    second_kern_groups: Option<G>,
+}
+
+fn parse_kerning_fields_from_json<G: Default + serde::de::DeserializeOwned>(
+    refresh_master_kerning: bool,
+    refresh_format_specific: bool,
+    refresh_kern_groups: bool,
+    masters_json: Option<&serde_json::Value>,
+    format_specific_json: Option<&serde_json::Value>,
+    first_kern_groups_json: Option<&serde_json::Value>,
+    second_kern_groups_json: Option<&serde_json::Value>,
+) -> Option<ParsedKerningFields<G>> {
+    let masters = if refresh_master_kerning {
+        match masters_json {
+            Some(masters_val) => Some(deserialize_master_kerning_patches(masters_val)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let format_specific = if refresh_format_specific {
+        Some(deserialize_optional_or_default(format_specific_json)?)
+    } else {
+        None
+    };
+    let first_kern_groups = if refresh_kern_groups {
+        Some(deserialize_optional_or_default(first_kern_groups_json)?)
+    } else {
+        None
+    };
+    let second_kern_groups = if refresh_kern_groups {
+        Some(deserialize_optional_or_default(second_kern_groups_json)?)
+    } else {
+        None
+    };
+    Some(ParsedKerningFields {
+        masters,
+        format_specific,
+        first_kern_groups,
+        second_kern_groups,
+    })
+}
+
+fn masters_kerning_patch_compatible(
+    existing_masters: &[babelfont::Master],
+    incoming: &[(Option<String>, babelfont::Master)],
+) -> bool {
+    existing_masters.len() == incoming.len()
+        && !existing_masters
+            .iter()
+            .zip(incoming.iter())
+            .any(|(existing, (explicit_id, _))| {
+                explicit_id
+                    .as_deref()
+                    .is_some_and(|id| id != existing.id.as_str())
+            })
+}
+
+fn apply_kerning_fields_to_font<G>(
+    masters: &mut [babelfont::Master],
+    format_specific: &mut babelfont::FormatSpecific,
+    first_kern_groups: &mut G,
+    second_kern_groups: &mut G,
+    parsed: ParsedKerningFields<G>,
+) -> bool {
+    if let Some(ref incoming) = parsed.masters {
+        if !masters_kerning_patch_compatible(masters, incoming) {
+            return false;
+        }
+    }
+    if let Some(incoming) = parsed.masters {
+        for (existing, (_, inc)) in masters.iter_mut().zip(incoming.into_iter()) {
+            existing.kerning = inc.kerning;
+            existing.kerning_rtl = inc.kerning_rtl;
+        }
+    }
+    if let Some(incoming_fs) = parsed.format_specific {
+        *format_specific = incoming_fs;
+    }
+    if let Some(first) = parsed.first_kern_groups {
+        *first_kern_groups = first;
+    }
+    if let Some(second) = parsed.second_kern_groups {
+        *second_kern_groups = second;
+    }
+    true
+}
+
 fn patch_native_font_kerning_from_json(
     refresh_master_kerning: bool,
     refresh_kern_groups: bool,
@@ -8214,64 +8280,32 @@ fn patch_native_font_kerning_from_json(
     // CW-05: perform all fallible JSON deserialization BEFORE acquiring
     // `FONT_CACHE.lock()` so a malformed payload never holds the lock or
     // leaves `FONT_CACHE` half-mutated.
-    let incoming_masters = if refresh_master_kerning {
-        match masters_json {
-            Some(masters_val) => Some(deserialize_master_kerning_patches(masters_val)?),
-            None => None,
-        }
-    } else {
-        None
-    };
-    let incoming_format_specific = if refresh_master_kerning {
-        Some(deserialize_optional_or_default(format_specific_json)?)
-    } else {
-        None
-    };
-    let incoming_first_kern_groups = if refresh_kern_groups {
-        Some(deserialize_optional_or_default(first_kern_groups_json)?)
-    } else {
-        None
-    };
-    let incoming_second_kern_groups = if refresh_kern_groups {
-        Some(deserialize_optional_or_default(second_kern_groups_json)?)
-    } else {
-        None
-    };
+    let parsed = parse_kerning_fields_from_json(
+        refresh_master_kerning,
+        refresh_master_kerning,
+        refresh_kern_groups,
+        masters_json,
+        format_specific_json,
+        first_kern_groups_json,
+        second_kern_groups_json,
+    )?;
 
     let mut font_lock = lock_unpoisoned(&FONT_CACHE);
     let font_arc = font_lock.as_mut()?;
-    if let Some(ref incoming) = incoming_masters {
-        if font_arc.masters.len() != incoming.len()
-            || font_arc
-                .masters
-                .iter()
-                .zip(incoming.iter())
-                .any(|(existing, (explicit_id, _))| {
-                    explicit_id
-                        .as_deref()
-                        .is_some_and(|id| id != existing.id.as_str())
-                })
-        {
+    if let Some(ref incoming) = parsed.masters {
+        if !masters_kerning_patch_compatible(&font_arc.masters, incoming) {
             return None;
         }
     }
     let font = Arc::make_mut(font_arc);
-    if let Some(incoming) = incoming_masters {
-        for (existing, (_, inc)) in font.masters.iter_mut().zip(incoming.into_iter()) {
-            existing.kerning = inc.kerning;
-            existing.kerning_rtl = inc.kerning_rtl;
-        }
-    }
-    if let Some(format_specific) = incoming_format_specific {
-        font.format_specific = format_specific;
-    }
-    if let Some(first_kern_groups) = incoming_first_kern_groups {
-        font.first_kern_groups = first_kern_groups;
-    }
-    if let Some(second_kern_groups) = incoming_second_kern_groups {
-        font.second_kern_groups = second_kern_groups;
-    }
-    Some(())
+    apply_kerning_fields_to_font(
+        &mut font.masters,
+        &mut font.format_specific,
+        &mut font.first_kern_groups,
+        &mut font.second_kern_groups,
+        parsed,
+    )
+    .then_some(())
 }
 
 #[cfg(test)]
@@ -8876,14 +8910,14 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             .iter()
             .map(|rename| ydoc_glyph_json_from_shards(&rename.new_name))
             .collect();
-        let renamed_glyph_names_pre: HashSet<String> = glyph_renames
+        let renamed_glyph_names_pre: HashSet<&str> = glyph_renames
             .iter()
-            .flat_map(|rename| [rename.old_name.clone(), rename.new_name.clone()])
+            .flat_map(|rename| [rename.old_name.as_str(), rename.new_name.as_str()])
             .collect();
         let shard_layer_snapshots: Vec<(LayerTarget, Result<Option<serde_json::Value>, String>)> =
             layer_targets
                 .iter()
-                .filter(|target| !renamed_glyph_names_pre.contains(&target.glyph_name))
+                .filter(|target| !renamed_glyph_names_pre.contains(target.glyph_name.as_str()))
                 .map(|target| {
                     (
                         target.clone(),
@@ -8898,7 +8932,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
         let mut shard_glyph_snapshots: HashMap<String, Result<Option<serde_json::Value>, String>> =
             HashMap::new();
         for name in &changed_glyphs {
-            if renamed_glyph_names_pre.contains(name)
+            if renamed_glyph_names_pre.contains(name.as_str())
                 || (pre_layer_target_glyphs.contains(name.as_str())
                     && known_glyph_names.contains(name))
             {
@@ -8908,6 +8942,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 shard_glyph_snapshots.insert(name.clone(), ydoc_glyph_json_from_shards(name));
             }
         }
+        drop(renamed_glyph_names_pre);
         // Only read `rename.old_name` when `rename.new_name` was absent from shards
         // (and never re-read `rename.new_name`, which `shard_rename_snapshots` already read).
         for (rename, rename_snapshot) in glyph_renames.iter().zip(shard_rename_snapshots.iter()) {
@@ -8933,7 +8968,6 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             axes_json,
             mut top_level_values,
             changed_layer_snapshots,
-            layer_target_glyphs,
             changed_glyph_snapshots,
         ) = {
             let ydoc_lock = lock_unpoisoned(&Y_DOC);
@@ -9042,9 +9076,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 .map(|key| top_level_core_json_or_js(key, &txn).map(|value| (key, value)))
                 .collect::<Result<_, _>>()?;
 
-            let renamed_glyph_names: HashSet<String> = glyph_renames
+            let renamed_glyph_names: HashSet<&str> = glyph_renames
                 .iter()
-                .flat_map(|rename| [rename.old_name.clone(), rename.new_name.clone()])
+                .flat_map(|rename| [rename.old_name.as_str(), rename.new_name.as_str()])
                 .collect();
             let mut changed_layer_snapshots: Vec<(LayerTarget, Option<serde_json::Value>)> =
                 Vec::new();
@@ -9066,27 +9100,30 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 };
                 changed_layer_snapshots.push((target, layer_json));
             }
-            let layer_target_glyphs: HashSet<String> = changed_layer_snapshots
-                .iter()
-                .map(|(target, _)| target.glyph_name.clone())
-                .collect();
-            let mut shard_glyph_snapshots = shard_glyph_snapshots;
-            let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = changed_glyphs
-                .iter()
-                .filter(|glyph_name| {
-                    !renamed_glyph_names.contains(*glyph_name)
-                        && (!layer_target_glyphs.contains(*glyph_name)
-                            || !known_glyph_names.contains(*glyph_name))
-                })
-                .map(|glyph_name| {
-                    let shard_result = shard_glyph_snapshots.remove(glyph_name).unwrap_or(Ok(None));
-                    resolve_shard_or_core(shard_result, || {
-                        ydoc_get_glyph_json_from_core_txn(glyph_name, &txn)
+            let changed_glyph_snapshots: Vec<(String, Option<serde_json::Value>)> = {
+                let block_layer_target_glyphs: HashSet<&str> = changed_layer_snapshots
+                    .iter()
+                    .map(|(target, _)| target.glyph_name.as_str())
+                    .collect();
+                let mut shard_glyph_snapshots = shard_glyph_snapshots;
+                changed_glyphs
+                    .iter()
+                    .filter(|glyph_name| {
+                        !renamed_glyph_names.contains(glyph_name.as_str())
+                            && (!block_layer_target_glyphs.contains(glyph_name.as_str())
+                                || !known_glyph_names.contains(*glyph_name))
                     })
-                    .map(|glyph_json| (glyph_name.clone(), glyph_json))
-                })
-                .collect::<Result<_, String>>()
-                .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?;
+                    .map(|glyph_name| {
+                        let shard_result =
+                            shard_glyph_snapshots.remove(glyph_name).unwrap_or(Ok(None));
+                        resolve_shard_or_core(shard_result, || {
+                            ydoc_get_glyph_json_from_core_txn(glyph_name, &txn)
+                        })
+                        .map(|glyph_json| (glyph_name.clone(), glyph_json))
+                    })
+                    .collect::<Result<_, String>>()
+                    .map_err(|error| JsValue::from_str(&format!("apply_yjs_update: {}", error)))?
+            };
 
             (
                 document_epoch,
@@ -9100,10 +9137,13 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                 axes_json,
                 top_level_values,
                 changed_layer_snapshots,
-                layer_target_glyphs,
                 changed_glyph_snapshots,
             )
         };
+        let layer_target_glyphs: HashSet<&str> = changed_layer_snapshots
+            .iter()
+            .map(|(target, _)| target.glyph_name.as_str())
+            .collect();
 
         // CW-05: merge layout 2 features / kerning documents strictly AFTER
         // dropping `Y_DOC` so `FEATURES_DOC` and `KERNING_DOCS` are never nested
@@ -9145,7 +9185,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
             }
         }
 
-        let validated_layer_snapshots: Vec<(LayerTarget, Option<babelfont::Layer>)> =
+        let mut validated_layer_snapshots: Vec<(LayerTarget, Option<babelfont::Layer>)> =
             changed_layer_snapshots
                 .iter()
                 .map(|(target, layer_json)| {
@@ -9163,7 +9203,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                     Ok((target.clone(), parsed))
                 })
                 .collect::<Result<_, JsValue>>()?;
-        let validated_glyph_snapshots: Vec<(String, Option<babelfont::Glyph>)> =
+        let mut validated_glyph_snapshots: Vec<(String, Option<babelfont::Glyph>)> =
             changed_glyph_snapshots
                 .iter()
                 .map(|(glyph_name, glyph_json)| {
@@ -9400,6 +9440,9 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 
                         // CW-05: take CANONICAL_GLYPH_INDEX_CACHE before locking
                         // FONT_CACHE so O(1) indexed patching never nests mutexes.
+                        // CM-5: move parsed glyphs/layers by value when no subset
+                        // cache refresh will read them afterwards.
+                        let move_into_font_cache = subset_cache_refresh.is_none();
                         let mut taken_native_glyph_index =
                             lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
                         {
@@ -9413,33 +9456,43 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                     font_cache.axes = axes;
                                 }
                                 let mut native_glyph_membership_changed = false;
-                                for (glyph_name, parsed_glyph) in &validated_glyph_snapshots {
+                                for (glyph_name, parsed_glyph) in &mut validated_glyph_snapshots {
                                     // Existing glyphs keep the sparse layer patch below.
                                     // Glyphs absent from the cache must be inserted whole,
                                     // even when this packet also carries layer targets.
-                                    if layer_target_glyphs.contains(glyph_name)
+                                    if layer_target_glyphs.contains(glyph_name.as_str())
                                         && known_glyph_names.contains(glyph_name)
                                     {
                                         continue;
                                     }
                                     let removed_or_added = parsed_glyph.is_none()
                                         || !known_glyph_names.contains(glyph_name);
+                                    let next_glyph = if move_into_font_cache {
+                                        parsed_glyph.take()
+                                    } else {
+                                        parsed_glyph.clone()
+                                    };
                                     if replace_parsed_glyph_in_font_cache_indexed(
                                         font_cache,
                                         glyph_name,
-                                        parsed_glyph.clone(),
+                                        next_glyph,
                                         taken_native_glyph_index.as_ref(),
                                     ) && removed_or_added
                                     {
                                         native_glyph_membership_changed = true;
                                     }
                                 }
-                                for (target, parsed_layer) in &validated_layer_snapshots {
+                                for (target, parsed_layer) in &mut validated_layer_snapshots {
+                                    let next_layer = if move_into_font_cache {
+                                        parsed_layer.take()
+                                    } else {
+                                        parsed_layer.clone()
+                                    };
                                     replace_parsed_layer_in_font_cache_indexed(
                                         font_cache,
                                         &target.glyph_name,
                                         &target.layer_id,
-                                        parsed_layer.clone(),
+                                        next_layer,
                                         taken_native_glyph_index.as_ref(),
                                     );
                                 }
@@ -9520,7 +9573,7 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                                         );
                                     }
                                     for glyph_name in subset_glyphs {
-                                        if layer_target_glyphs.contains(glyph_name)
+                                        if layer_target_glyphs.contains(glyph_name.as_str())
                                             && known_glyph_names.contains(glyph_name)
                                         {
                                             continue;
@@ -9590,8 +9643,8 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
                             glyph_outlines::clear_outline_cache_for_glyphs(
                                 changed_glyphs
                                     .iter()
-                                    .chain(layer_target_glyphs.iter())
-                                    .map(String::as_str),
+                                    .map(String::as_str)
+                                    .chain(layer_target_glyphs.iter().copied()),
                             );
                         }
                     } else {
@@ -10245,6 +10298,24 @@ fn find_layer_in_font<'a>(
         .find(|layer| layer.id.as_deref() == Some(layer_id))
 }
 
+struct CacheEpochsSnapshot {
+    document: u64,
+    font_cache: u64,
+    font_cache_built_at: u64,
+    subset_font_cache_built_at: u64,
+    filter: u64,
+}
+
+fn snapshot_cache_epochs() -> CacheEpochsSnapshot {
+    CacheEpochsSnapshot {
+        document: Y_DOC_EPOCH.load(Ordering::Relaxed),
+        font_cache: FONT_CACHE_EPOCH.load(Ordering::Relaxed),
+        font_cache_built_at: FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+        subset_font_cache_built_at: SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
+        filter: FILTER_EPOCH.load(Ordering::Relaxed),
+    }
+}
+
 #[wasm_bindgen]
 pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue> {
     let targets: Vec<LayerDumpRequest> = serde_json::from_str(layer_targets_json)
@@ -10400,13 +10471,14 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
         })
         .collect();
 
+    let epochs = snapshot_cache_epochs();
     let response = serde_json::json!({
         "targets": dumps,
-        "documentEpoch": Y_DOC_EPOCH.load(Ordering::Relaxed),
-        "fontCacheEpoch": FONT_CACHE_EPOCH.load(Ordering::Relaxed),
-        "fontCacheBuiltAtEpoch": FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
-        "subsetFontCacheBuiltAtEpoch": SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
-        "filterEpoch": FILTER_EPOCH.load(Ordering::Relaxed),
+        "documentEpoch": epochs.document,
+        "fontCacheEpoch": epochs.font_cache,
+        "fontCacheBuiltAtEpoch": epochs.font_cache_built_at,
+        "subsetFontCacheBuiltAtEpoch": epochs.subset_font_cache_built_at,
+        "filterEpoch": epochs.filter,
         "subset": subset_metadata,
         "layoutClosure": {
             "lastKey": last_layout_closure_key,
@@ -10473,16 +10545,16 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     };
 
     let font_cache_arc = lock_unpoisoned(&FONT_CACHE).as_ref().map(Arc::clone);
-    let canonical_glyph_names: Vec<String> = font_cache_arc
+    let canonical_glyph_names = font_cache_arc
         .as_deref()
-        .map(|font| font.glyphs.iter().map(|g| g.name.to_string()).collect())
+        .map(native_font_glyph_names)
         .unwrap_or_default();
     let canonical_features = font_cache_arc
         .as_deref()
         .and_then(|font| serde_json::to_value(&font.features).ok());
-    let font_cache_summary = font_cache_arc.as_deref().map(|font| {
+    let font_cache_summary = font_cache_arc.as_deref().map(|_| {
         serde_json::json!({
-            "glyphNames": native_font_glyph_names(font),
+            "glyphNames": &canonical_glyph_names,
         })
     });
 
@@ -10543,13 +10615,14 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
         last_layout_closure_glyphs,
     ) = snapshot_layout_closure_state();
 
+    let epochs = snapshot_cache_epochs();
     let response = serde_json::json!({
         "epochs": {
-            "document": Y_DOC_EPOCH.load(Ordering::Relaxed),
-            "fontCache": FONT_CACHE_EPOCH.load(Ordering::Relaxed),
-            "fontCacheBuiltAt": FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
-            "subsetFontCacheBuiltAt": SUBSET_FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed),
-            "filter": FILTER_EPOCH.load(Ordering::Relaxed),
+            "document": epochs.document,
+            "fontCache": epochs.font_cache,
+            "fontCacheBuiltAt": epochs.font_cache_built_at,
+            "subsetFontCacheBuiltAt": epochs.subset_font_cache_built_at,
+            "filter": epochs.filter,
         },
         "ydoc": {
             "present": ydoc_present,
@@ -11160,6 +11233,14 @@ fn inspect_overlay_layers(
 pub fn compile_preview_cached_font_from_last_layout_closure(
     options: &JsValue,
 ) -> Result<Vec<u8>, JsValue> {
+    compile_preview_cached_font_from_last_layout_closure_with_options(parse_compilation_options(
+        options,
+    ))
+}
+
+fn compile_preview_cached_font_from_last_layout_closure_with_options(
+    compilation_options: CompilationOptions,
+) -> Result<Vec<u8>, JsValue> {
     let _compile_span =
         PerfSpan::start("compile_preview_cached_font_from_last_layout_closure.total");
 
@@ -11180,8 +11261,6 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
         "Primed preview layout closure key not found in cache.",
     )?;
 
-    let compilation_options = parse_compilation_options(options);
-
     let current_base_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let current_filter_epoch = FILTER_EPOCH.load(Ordering::Relaxed);
     let kerning_overlay_entries = snapshot_active_preview_kerning_entries(current_base_epoch);
@@ -11201,7 +11280,7 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                     &overlay_layers,
                     !kerning_overlay_entries.is_empty(),
                 );
-            gpos_or_variation_mutated_by_preview =
+            gpos_or_variation_mutated_by_preview |=
                 anchors_changed_by_overlay || touches_feature_variation;
             match try_fast_patch_or_build_filtered_overlay(
                 &prepared_subset_key,
@@ -11308,10 +11387,12 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
                 current_base_epoch,
                 &fallback_compile_options,
                 &compiled,
-                dirty_glyphs,
-                false,
-                cf_hash,
-                cf_dirty,
+                CompiledTtfOverlayMeta {
+                    overlay_dirty_glyphs: dirty_glyphs,
+                    compile_filter_overlay_hash: cf_hash,
+                    compile_filter_dirty_glyphs: cf_dirty,
+                    ..Default::default()
+                },
             );
         }
     } else if preview_dirty_glyphs_for_cache.is_none() && !kerning_overlay_entries.is_empty() {
@@ -11320,10 +11401,10 @@ pub fn compile_preview_cached_font_from_last_layout_closure(
             current_base_epoch,
             &fallback_compile_options,
             &compiled,
-            Vec::new(),
-            true,
-            0,
-            Vec::new(),
+            CompiledTtfOverlayMeta {
+                has_kerning_overlay: true,
+                ..Default::default()
+            },
         );
     }
     Ok(compiled)
@@ -11725,11 +11806,12 @@ fn compile_cached_font_from_last_layout_closure_with_options(
             current_cache_epoch,
             &compilation_options,
             &compiled_font,
-            Vec::new(),
-            false,
-            compile_filter_overlay_hash,
-            compile_filter_dirty_glyphs,
-            compile_filter_anchor_glyphs,
+            CompiledTtfOverlayMeta {
+                compile_filter_overlay_hash,
+                compile_filter_dirty_glyphs,
+                compile_filter_anchor_glyphs,
+                ..Default::default()
+            },
         );
     } else if !overlay_mutates_anchors && !overlay_touches_feature_variation {
         if let Some(dirty_glyphs) = overlay_dirty_glyphs_for_cache {
@@ -11738,10 +11820,10 @@ fn compile_cached_font_from_last_layout_closure_with_options(
                 current_cache_epoch,
                 &compilation_options,
                 &compiled_font,
-                dirty_glyphs,
-                false,
-                0,
-                Vec::new(),
+                CompiledTtfOverlayMeta {
+                    overlay_dirty_glyphs: dirty_glyphs,
+                    ..Default::default()
+                },
             );
         }
     }
@@ -21560,10 +21642,10 @@ mod tests {
             epoch,
             &full_opts,
             &ttf,
-            vec![SmolStr::from("A")],
-            false,
-            0,
-            Vec::new(),
+            CompiledTtfOverlayMeta {
+                overlay_dirty_glyphs: vec![SmolStr::from("A")],
+                ..Default::default()
+            },
         );
         {
             let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
@@ -21583,10 +21665,10 @@ mod tests {
             epoch,
             &skip_feat_opts,
             &ttf,
-            vec![SmolStr::from("A")],
-            false,
-            0,
-            Vec::new(),
+            CompiledTtfOverlayMeta {
+                overlay_dirty_glyphs: vec![SmolStr::from("A")],
+                ..Default::default()
+            },
         );
         {
             let guard = LAST_COMPILED_TTF_CACHE.lock().unwrap();
@@ -23854,9 +23936,7 @@ mod tests {
             ),
         ];
         let subset_glyphs = vec!["a".to_string()];
-        let layer_target_glyphs: HashSet<String> = ["a".to_string(), "adieresis".to_string()]
-            .into_iter()
-            .collect();
+        let layer_target_glyphs: HashSet<&str> = ["a", "adieresis"].into_iter().collect();
 
         let patched = patch_filtered_font_cache_for_visual_commit_for_subset(
             subset_key,
@@ -27731,10 +27811,12 @@ mod tests {
             current_base_epoch,
             &opts,
             &compiled_1,
-            dirty_1.clone(),
-            false,
-            cf_hash_1,
-            dirty_1,
+            CompiledTtfOverlayMeta {
+                overlay_dirty_glyphs: dirty_1.clone(),
+                compile_filter_overlay_hash: cf_hash_1,
+                compile_filter_dirty_glyphs: dirty_1,
+                ..Default::default()
+            },
         );
 
         // Verify metadata is recorded (never hash=0) so non-filter previews reject it.
@@ -27900,5 +27982,96 @@ mod tests {
         assert_eq!(font.glyphs.get("A").unwrap().layers[0].width, 620.0);
         assert_eq!(font.glyphs.get("B").unwrap().layers[0].width, 550.0);
         assert_eq!(font.glyphs.get("C").unwrap().layers[0].width, 515.0);
+    }
+
+    #[test]
+    fn cm1_combined_drawing_and_kerning_preview_never_caches_without_kerning_flag() {
+        clear_font_cache();
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let master_id = font_json["masters"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let layer_id = font_json["glyphs"][0]["layers"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut glyph_x = font_json["glyphs"][0].clone();
+        glyph_x["name"] = serde_json::json!("X");
+        glyph_x["codepoints"] = serde_json::json!([88]);
+        glyph_x["layers"][0]["width"] = serde_json::json!(500.0);
+        font_json["glyphs"].as_array_mut().unwrap().push(glyph_x);
+        store_font(&font_json.to_string()).expect("store font");
+
+        let subset_glyphs = vec!["A".to_string(), "X".to_string()];
+        let subset_key = "cm1-combined-drawing-kerning";
+        prime_layout_closure_cache(subset_key, &serde_json::to_string(&subset_glyphs).unwrap())
+            .expect("prime main closure");
+        prime_preview_layout_closure_cache(
+            subset_key,
+            &serde_json::to_string(&subset_glyphs).unwrap(),
+        )
+        .expect("prime preview closure");
+
+        // Stage BOTH a drawing overlay on `A` (width 600 -> 640) AND a kerning overlay (A, X) = -80.
+        let mut edited_a_layer = font_json["glyphs"][0]["layers"][0].clone();
+        edited_a_layer["width"] = serde_json::json!(640.0);
+        let drawing_overlay = serde_json::json!([{
+            "glyphName": "A",
+            "layerId": layer_id,
+            "layerData": edited_a_layer
+        }]);
+        let drawing_meta = serde_json::json!({
+            "changedGlyphs": ["A"],
+            "nonGlyphChangeHints": [],
+            "layerTargets": [{ "glyphName": "A", "layerId": layer_id }]
+        })
+        .to_string();
+        apply_preview_layer_overlay_internal(&drawing_overlay.to_string(), &drawing_meta)
+            .expect("stage drawing overlay");
+        let kern_overlay = serde_json::json!([{
+            "masterId": master_id,
+            "isRtl": false,
+            "firstKey": "A",
+            "secondKey": "X",
+            "value": -80
+        }]);
+        set_preview_kerning_overlay(&kern_overlay.to_string()).expect("stage kerning overlay");
+
+        let opts = CompilationOptions::default();
+        let preview_ttf = compile_preview_cached_font_from_last_layout_closure_with_options(
+            opts.clone(),
+        )
+        .expect("combined drawing + kerning preview compile");
+
+        // Must never cache a kerning-mutated TTF with `has_kerning_overlay: false`.
+        {
+            let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
+            if let Some(entry) = guard.as_ref() {
+                assert!(
+                    entry.has_kerning_overlay,
+                    "CM-1: combined drawing + kerning preview must never cache TTF with has_kerning_overlay: false"
+                );
+            }
+        }
+
+        // Parity check: full compile of the exact same font with A.width=640 and kerning (A, X)=-80
+        // must produce identical TTF bytes.
+        let mut committed_font: babelfont::Font = serde_json::from_value(font_json).unwrap();
+        committed_font.glyphs.get_mut("A").unwrap().layers[0].width = 640.0;
+        committed_font.masters[0]
+            .kerning
+            .insert((SmolStr::from("A"), SmolStr::from("X")), -80);
+        clear_font_cache();
+        store_font(&serde_json::to_string(&committed_font).unwrap()).expect("store committed font");
+        prime_layout_closure_cache(subset_key, &serde_json::to_string(&subset_glyphs).unwrap())
+            .expect("prime committed closure");
+        let committed_ttf =
+            compile_cached_font_from_last_layout_closure_with_options(opts).expect("full compile");
+        assert_eq!(
+            preview_ttf, committed_ttf,
+            "CM-1: combined drawing + kerning preview must match authoritative full compile byte-for-byte"
+        );
+        clear_font_cache();
     }
 }

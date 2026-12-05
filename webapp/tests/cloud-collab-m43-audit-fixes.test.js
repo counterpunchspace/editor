@@ -145,7 +145,7 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
 
             // Leading part is still held; only peer-B's independent row applied.
             expect(adapter._partedInbound.size).toBe(1);
-            expect(adapter._partedHeldFromLogId).toBe(10);
+            expect(adapter._partedInbound.earliestHeldLogId()).toBe(10);
             expect(adapter._appliedLogId).toBe(12);
             expect(applied).toHaveLength(1);
             expect(applied[0].msgs[0].transactionId).toBe('tx-b');
@@ -153,7 +153,7 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             // Socket drop rewinds _appliedLogId to 9 (before logId 10).
             adapter._abandonSocketState();
             expect(adapter._appliedLogId).toBe(9);
-            expect(adapter._partedHeldFromLogId).toBeNull();
+            expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
             expect(adapter._partedInbound.size).toBe(0);
 
             // Re-hold part1 then complete with part2 -> merged atomic apply.
@@ -179,7 +179,7 @@ describe('Cycle 43 cloud-collab audit fixes', () => {
             adapter._inboundFlushScheduled = true;
             adapter._flushPendingInboundUpdates();
             expect(adapter._partedInbound.size).toBe(0);
-            expect(adapter._partedHeldFromLogId).toBeNull();
+            expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
             expect(applied).toHaveLength(2);
             expect(applied[1].msgs[0].transactionId).toBe('tx-big');
 

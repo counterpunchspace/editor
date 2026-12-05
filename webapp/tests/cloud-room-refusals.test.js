@@ -10,7 +10,9 @@ const {
     publishCloudDocumentUpdate,
     shouldRetryHydrateTransport
 } = require('../js/cloud-adapter-support.ts');
-const { fetchCloudDocumentState } = require('../js/cloud-adapter-bootstrap.ts');
+const {
+    fetchCloudDocumentStateWithLogId
+} = require('../js/cloud-adapter-bootstrap.ts');
 const { CloudAdapter } = require('../js/cloud-adapter.ts');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
 
@@ -158,7 +160,7 @@ describe('state downloads', () => {
                 ...answer(200, null),
                 arrayBuffer: async () => bytes.buffer
             });
-        const loaded = await fetchCloudDocumentState({
+        const loaded = await fetchCloudDocumentStateWithLogId({
             token: 't',
             roomUrl: 'wss://rooms.example.com/room/asset-1',
             websiteBaseUrl: 'https://editor.counterpunch.space',
@@ -166,14 +168,14 @@ describe('state downloads', () => {
             documentId: 'kerning:0'
         });
         expect(global.fetch).toHaveBeenCalledTimes(2);
-        expect(Array.from(loaded)).toEqual([1, 2, 3, 4]);
+        expect(Array.from(loaded.bytes)).toEqual([1, 2, 3, 4]);
     });
 
     test('a broken journal is not asked for again', async () => {
         global.fetch = jest.fn(async () =>
             answer(500, { code: 'broken_journal' })
         );
-        const error = await fetchCloudDocumentState({
+        const error = await fetchCloudDocumentStateWithLogId({
             token: 't',
             roomUrl: 'wss://rooms.example.com/room/asset-1',
             websiteBaseUrl: 'https://editor.counterpunch.space',

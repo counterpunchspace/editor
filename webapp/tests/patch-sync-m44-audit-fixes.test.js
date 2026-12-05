@@ -461,11 +461,9 @@ describe('Cycle 44 sync audit fixes', () => {
                 // Quarantine → acknowledgeWorkerBridgeReseed transitions back to synced.
                 fm.quarantineWorkerMirror('test-quarantine');
                 expect(fm.workerMirrorState.kind).toBe('quarantined');
-                expect(fm.workerMirrorQuarantined).toBe(true);
 
                 fm.acknowledgeWorkerBridgeReseed();
                 expect(fm.workerMirrorState.kind).toBe('synced');
-                expect(fm.workerMirrorQuarantined).toBe(false);
                 expect(readySpy).toHaveBeenLastCalledWith(true);
 
                 // Broken → acknowledgeWorkerBridgeReseed MUST refuse and keep ready=false.
@@ -474,12 +472,10 @@ describe('Cycle 44 sync audit fixes', () => {
                     new Error('ClockGapError')
                 );
                 expect(fm.workerMirrorState.kind).toBe('broken');
-                expect(fm.workerMirrorQuarantined).toBe(true);
 
                 readySpy.mockClear();
                 fm.acknowledgeWorkerBridgeReseed();
                 expect(fm.workerMirrorState.kind).toBe('broken');
-                expect(fm.workerMirrorQuarantined).toBe(true);
                 expect(readySpy).toHaveBeenCalledWith(false);
                 expect(readySpy).not.toHaveBeenCalledWith(true);
             } finally {

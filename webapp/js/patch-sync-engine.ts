@@ -5488,30 +5488,13 @@ export class PatchSyncEngine {
                 this._popApplyKind();
             }
             if (hadGlyphDataBefore && !hasGlyphDataAfter) {
-                const workerState = this.encodeDocumentState(documentId);
-                if (workerState.length) {
-                    this._workerDocumentReplaceCallback?.(
-                        documentId,
-                        workerState
-                    );
-                }
-                const described = describedBefore
-                    ? this._emitCatchUpCommittedChange(
-                          documentId,
-                          update,
-                          describedBefore
-                      )
-                    : null;
-                if (described && described.length) {
-                    this._noteCollaboratorTouches(
-                        described.flatMap(conflictTouchPathsForEntry),
-                        described
-                    );
-                } else if (glyphNameBefore) {
-                    this._noteCollaboratorTouches([
-                        joinPathWithGlyphSeparator(['glyphs', glyphNameBefore])
-                    ]);
-                }
+                this._notifyCatchUpDocumentApplied(
+                    documentId,
+                    update,
+                    describedBefore,
+                    glyphNameBefore,
+                    true
+                );
             }
             return !hasGlyphDataAfter;
         }
@@ -5596,39 +5579,13 @@ export class PatchSyncEngine {
                           documentId.slice('glyph:'.length)
                       ) ?? null)
                     : null;
-            if (documentId !== FONT_DEPS_DOCUMENT_ID) {
-                // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
-                // Worker replace seeds an empty Yrs doc, so it must receive a
-                // full encodeStateAsUpdate of the merged JS shard.
-                const workerState = this.encodeDocumentState(documentId);
-                if (workerState.length) {
-                    this._workerDocumentReplaceCallback?.(
-                        documentId,
-                        workerState
-                    );
-                }
-            }
-            const described = describedBefore
-                ? this._emitCatchUpCommittedChange(
-                      documentId,
-                      update,
-                      describedBefore
-                  )
-                : null;
-            if (described !== null) {
-                if (described.length) {
-                    // Guard exactly what changed (glyph, core, or layout rooms).
-                    this._noteCollaboratorTouches(
-                        described.flatMap(conflictTouchPathsForEntry),
-                        described
-                    );
-                }
-            } else if (touchedGlyphName) {
-                // Whole-glyph fallback only when the change could not be described.
-                this._noteCollaboratorTouches([
-                    joinPathWithGlyphSeparator(['glyphs', touchedGlyphName])
-                ]);
-            }
+            this._notifyCatchUpDocumentApplied(
+                documentId,
+                update,
+                describedBefore,
+                touchedGlyphName,
+                false
+            );
         }
         if (
             expectedRevision &&
@@ -5637,6 +5594,46 @@ export class PatchSyncEngine {
             return false;
         }
         return true;
+    }
+
+    private _notifyCatchUpDocumentApplied(
+        documentId: string,
+        update: YjsUpdate,
+        describedBefore: CatchUpDescription | null,
+        fallbackGlyphName: string | null,
+        fallbackWhenEmptyDescribed: boolean
+    ): void {
+        if (documentId !== FONT_DEPS_DOCUMENT_ID) {
+            // Live WS catch-up is often a delta vs the HTTP-hydrated SV.
+            // Worker replace seeds an empty Yrs doc, so it must receive a
+            // full encodeStateAsUpdate of the merged JS shard.
+            const workerState = this.encodeDocumentState(documentId);
+            if (workerState.length) {
+                this._workerDocumentReplaceCallback?.(documentId, workerState);
+            }
+        }
+        const described = describedBefore
+            ? this._emitCatchUpCommittedChange(
+                  documentId,
+                  update,
+                  describedBefore
+              )
+            : null;
+        if (described && described.length) {
+            // Guard exactly what changed (glyph, core, or layout rooms).
+            this._noteCollaboratorTouches(
+                described.flatMap(conflictTouchPathsForEntry),
+                described
+            );
+        } else if (
+            fallbackGlyphName &&
+            (described === null || fallbackWhenEmptyDescribed)
+        ) {
+            // Whole-glyph fallback only when the change could not be described.
+            this._noteCollaboratorTouches([
+                joinPathWithGlyphSeparator(['glyphs', fallbackGlyphName])
+            ]);
+        }
     }
 
     /**
@@ -10894,6 +10891,127 @@ export class PatchSyncEngine {
         );
     }
 
+    private _commitDrawingSyncTargets(
+        resolvedTargets: DrawingSnapshotSyncTarget[],
+        label: string,
+        options: {
+            oldValue?: string;
+            newValue?: string;
+            visualAnchorSide?: 'left' | 'right' | null;
+            workerReplayTargets?: WorkerReplayTarget[];
+            editSource?: string | null;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+            preserveOmittedFields?: boolean;
+            notifyOnNoop?: boolean;
+            logPrefix: string;
+        }
+    ): void {
+        if (!resolvedTargets.length) {
+            return;
+        }
+
+        const operations: TransactionBufferedOperation[] = [];
+        for (const {
+            glyphName,
+            layerId: drawingId,
+            drawingJson,
+            authoritativeOptionalDrawingFields
+        } of resolvedTargets) {
+            const collected = this._collectDrawingSyncOperations(
+                glyphName,
+                drawingId,
+                drawingJson as Record<string, unknown>,
+                label,
+                options.oldValue,
+                options.newValue,
+                {
+                    editSource: options.editSource,
+                    compileChangeSource: options.compileChangeSource,
+                    compileEditType: options.compileEditType,
+                    visualAnchorSide: options.visualAnchorSide,
+                    workerReplayTargets: options.workerReplayTargets,
+                    ...(options.preserveOmittedFields
+                        ? { preserveOmittedFields: true }
+                        : { authoritativeOptionalDrawingFields }),
+                    throwOnMissingShard: true
+                }
+            );
+            if (collected?.length) {
+                operations.push(...collected);
+            }
+        }
+
+        if (!operations.length) {
+            if (options.notifyOnNoop) {
+                // Nothing to write: no packet goes to any room.
+                this._notifyLocalDrawingSnapshotNoop(
+                    resolvedTargets,
+                    label,
+                    options.oldValue,
+                    options.newValue,
+                    options.visualAnchorSide,
+                    options.workerReplayTargets,
+                    options.editSource,
+                    options.compileChangeSource,
+                    options.compileEditType
+                );
+            }
+            return;
+        }
+
+        const wasInTransaction = this._tx.kind === 'open';
+        const commitResult = this._queueOrCommitOperations(operations, label);
+
+        if (options.notifyOnNoop) {
+            // When the commit was reduced away or refused, read the written
+            // drawings back from Yjs so the model matches the documents. Successful
+            // commits already read back inside `_commitOperationsInner`.
+            if (!wasInTransaction && !commitResult && operations.length) {
+                const writtenDrawingTargets = normalizeWorkerReplayTargets(
+                    operations.map((operation) => {
+                        const applyPath = operation.applyPath ?? operation.path;
+                        return {
+                            glyphName: deriveGlyphName(applyPath) || '',
+                            layerId: deriveDrawingId(applyPath) || ''
+                        };
+                    })
+                );
+                if (writtenDrawingTargets.length) {
+                    this._withGlyphModelRebuild(
+                        'null-commit-read-back',
+                        writtenDrawingTargets.map((target) => target.glyphName),
+                        () =>
+                            this._syncPatchedDrawingTargetsFromYDoc(
+                                writtenDrawingTargets
+                            ),
+                        { silent: false, runBeforeListeners: false }
+                    );
+                }
+            }
+            if (!wasInTransaction && !commitResult) {
+                this._notifyLocalDrawingSnapshotNoop(
+                    resolvedTargets,
+                    label,
+                    options.oldValue,
+                    options.newValue,
+                    options.visualAnchorSide,
+                    options.workerReplayTargets,
+                    options.editSource,
+                    options.compileChangeSource,
+                    options.compileEditType
+                );
+                return;
+            }
+        }
+
+        console.log(
+            `${options.logPrefix} for ${resolvedTargets
+                .map((target) => `${target.glyphName}/${target.layerId}`)
+                .join(', ')} (${label}) [batched fast path]`
+        );
+    }
+
     syncDrawingsFromJson(
         drawingTargets: WorkerReplayTarget[],
         label: string,
@@ -10922,7 +11040,7 @@ export class PatchSyncEngine {
             return;
         }
 
-        const operations: TransactionBufferedOperation[] = [];
+        const resolvedTargets: DrawingSnapshotSyncTarget[] = [];
         for (const { glyphName, layerId: drawingId } of uniqueTargets) {
             const glyphJson = this._findFontJsonGlyphByName(
                 glyphs,
@@ -10940,39 +11058,25 @@ export class PatchSyncEngine {
             if (!drawingJson) {
                 continue;
             }
-            const collected = this._collectDrawingSyncOperations(
+            resolvedTargets.push({
                 glyphName,
-                drawingId,
-                drawingJson as Record<string, unknown>,
-                label,
-                oldValue,
-                newValue,
-                {
-                    editSource,
-                    compileChangeSource,
-                    compileEditType,
-                    visualAnchorSide,
-                    workerReplayTargets,
-                    preserveOmittedFields: true,
-                    throwOnMissingShard: true
-                }
-            );
-            if (collected?.length) {
-                operations.push(...collected);
-            }
+                layerId: drawingId,
+                drawingJson
+            });
         }
 
-        if (!operations.length) {
-            return;
-        }
-
-        this._queueOrCommitOperations(operations, label);
-
-        console.log(
-            `Drawing sync committed for ${uniqueTargets
-                .map((target) => `${target.glyphName}/${target.layerId}`)
-                .join(', ')} (${label}) [batched fast path]`
-        );
+        this._commitDrawingSyncTargets(resolvedTargets, label, {
+            oldValue,
+            newValue,
+            visualAnchorSide,
+            workerReplayTargets,
+            editSource,
+            compileChangeSource,
+            compileEditType,
+            preserveOmittedFields: true,
+            notifyOnNoop: false,
+            logPrefix: 'Drawing sync committed'
+        });
     }
 
     /**
@@ -11013,102 +11117,18 @@ export class PatchSyncEngine {
             uniqueTargets.push(target);
         }
 
-        if (!uniqueTargets.length) {
-            return;
-        }
-
-        const operations: TransactionBufferedOperation[] = [];
-        for (const {
-            glyphName,
-            layerId: drawingId,
-            drawingJson,
-            authoritativeOptionalDrawingFields
-        } of uniqueTargets) {
-            const collected = this._collectDrawingSyncOperations(
-                glyphName,
-                drawingId,
-                drawingJson as Record<string, unknown>,
-                label,
-                oldValue,
-                newValue,
-                {
-                    editSource,
-                    compileChangeSource,
-                    compileEditType,
-                    visualAnchorSide,
-                    workerReplayTargets,
-                    authoritativeOptionalDrawingFields,
-                    throwOnMissingShard: true
-                }
-            );
-            if (collected?.length) {
-                operations.push(...collected);
-            }
-        }
-
-        if (!operations.length) {
-            // Nothing to write: no packet goes to any room.
-            this._notifyLocalDrawingSnapshotNoop(
-                uniqueTargets,
-                label,
-                oldValue,
-                newValue,
-                visualAnchorSide,
-                workerReplayTargets,
-                editSource,
-                compileChangeSource,
-                compileEditType
-            );
-            return;
-        }
-
-        const wasInTransaction = this._tx.kind === 'open';
-        const commitResult = this._queueOrCommitOperations(operations, label);
-        // When the commit was reduced away or refused, read the written
-        // drawings back from Yjs so the model matches the documents. Successful
-        // commits already read back inside `_commitOperationsInner`.
-        if (!wasInTransaction && !commitResult && operations.length) {
-            const writtenDrawingTargets = normalizeWorkerReplayTargets(
-                operations.map((operation) => {
-                    const applyPath = operation.applyPath ?? operation.path;
-                    return {
-                        glyphName: deriveGlyphName(applyPath) || '',
-                        layerId: deriveDrawingId(applyPath) || ''
-                    };
-                })
-            );
-            if (writtenDrawingTargets.length) {
-                this._withGlyphModelRebuild(
-                    'null-commit-read-back',
-                    writtenDrawingTargets.map((target) => target.glyphName),
-                    () =>
-                        this._syncPatchedDrawingTargetsFromYDoc(
-                            writtenDrawingTargets
-                        ),
-                    { silent: false, runBeforeListeners: false }
-                );
-            }
-        }
-        if (!wasInTransaction && !commitResult) {
-            this._notifyLocalDrawingSnapshotNoop(
-                uniqueTargets,
-                label,
-                oldValue,
-                newValue,
-                visualAnchorSide,
-                workerReplayTargets,
-                editSource,
-                compileChangeSource,
-                compileEditType
-            );
-            return;
-        }
-
-        console.log(
-            `Drawing snapshot sync committed for ${uniqueTargets
-                .map((target) => `${target.glyphName}/${target.layerId}`)
-                .join(', ')} (${label}) [batched fast path]`
-        );
+        this._commitDrawingSyncTargets(uniqueTargets, label, {
+            oldValue,
+            newValue,
+            visualAnchorSide,
+            workerReplayTargets,
+            editSource,
+            compileChangeSource,
+            compileEditType,
+            preserveOmittedFields: false,
+            notifyOnNoop: true,
+            logPrefix: 'Drawing snapshot sync committed'
+        });
     }
 
     /**

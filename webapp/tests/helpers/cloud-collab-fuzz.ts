@@ -916,7 +916,8 @@ export async function readFuzzConvergeState(
                         'fontModelUpdated',
                         'fontInfoUpdated',
                         'kerningUpdated',
-                        'fontModelReady'
+                        'fontModelReady',
+                        'cloud-sparse-residency-changed'
                     ]) {
                         window.addEventListener(ev, bumpCurrent);
                     }
@@ -1575,6 +1576,9 @@ export async function readFuzzConvergeState(
                         return true;
                     }
                     if (r.pendingTargets.length > 0) {
+                        return false;
+                    }
+                    if (r.hasCatchUpInFlight) {
                         return false;
                     }
                     if (awaitHashChange.expectedHash) {
@@ -2498,7 +2502,7 @@ async function applyFuzzEditUnguarded(
                 } catch (error) {
                     await new Promise((resolve) => setTimeout(resolve, 15000));
                     throw new Error(
-                        `${error instanceof Error ? error.message : String(error)}; requested ${w.fontManager?.currentFont?.compileRequestVersion}; compiles seen: ${compiled.join(', ') || 'none'}; worker quarantined ${w.fontManager?.workerMirrorQuarantined}, compile in flight ${!!w.fontManager?.editingCompileInFlight}`
+                        `${error instanceof Error ? error.message : String(error)}; requested ${w.fontManager?.currentFont?.compileRequestVersion}; compiles seen: ${compiled.join(', ') || 'none'}; worker mirror ${w.fontManager?.workerMirrorState?.kind ?? 'unknown'}, compile in flight ${!!w.fontManager?.editingCompileInFlight}`
                     );
                 } finally {
                     window.removeEventListener(

@@ -6,7 +6,7 @@ use crate::interpolation::interpolate_glyph_layer;
 use crate::update_integrity::apply_update_with_integrity;
 use crate::{
     clone_master_without_kerning, decode_glyph_doc_from_bytes, get_or_rebuild_font_cache,
-    has_any_glyph_shards, ydoc_get_layer_json_with_txn, ydoc_get_top_level_json_with_txn,
+    has_any_glyph_shards, ydoc_get_layer_json_from_core_txn, ydoc_get_top_level_json_with_txn,
     DORMANT_GLYPH_STATES, FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
 };
 use babelfont::{Layer, LayerType, Master};
@@ -266,14 +266,13 @@ fn glyph_document_id(glyph_id: &str) -> String {
     format!("glyph:{}", glyph_id)
 }
 
-/// A drawing from the font-core Y.Doc (or its glyph shard); Err when the
-/// stored drawing is malformed.
+/// A drawing from the font-core Y.Doc; Err when the stored drawing is malformed.
 fn layer_json_from_core<T: ReadTxn>(
     glyph_name: &str,
     layer_id: &str,
     txn: &T,
 ) -> Result<Option<JsonValue>, JsValue> {
-    ydoc_get_layer_json_with_txn(glyph_name, layer_id, txn)
+    ydoc_get_layer_json_from_core_txn(glyph_name, layer_id, txn)
         .map_err(|error| JsValue::from_str(&error))
 }
 
@@ -1958,6 +1957,10 @@ fn encode_result(update: Vec<u8>, metadata: &BatchMetadata) -> Result<JsValue, J
     encode_result_packets(vec![(FONT_CORE_DOCUMENT_ID.to_string(), update)], metadata)
 }
 
+fn set_js_prop(target: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
+    Reflect::set(target, &JsValue::from_str(key), value).map(|_| ())
+}
+
 fn encode_result_packets(
     packets: Vec<(String, Vec<u8>)>,
     metadata: &BatchMetadata,
@@ -1991,30 +1994,18 @@ fn encode_result_packets(
         .map(|(_, bytes)| bytes.clone())
         .unwrap_or_default();
     let result = Object::new();
-    Reflect::set(
-        &result,
-        &JsValue::from_str("update"),
-        &Uint8Array::from(first_update.as_slice()),
-    )?;
+    set_js_prop(&result, "update", &Uint8Array::from(first_update.as_slice()))?;
     let updates = JsArray::new();
     for (document_id, bytes) in &packets {
         let packet = Object::new();
-        Reflect::set(
-            &packet,
-            &JsValue::from_str("documentId"),
-            &JsValue::from_str(document_id),
-        )?;
-        Reflect::set(
-            &packet,
-            &JsValue::from_str("update"),
-            &Uint8Array::from(bytes.as_slice()),
-        )?;
+        set_js_prop(&packet, "documentId", &JsValue::from_str(document_id))?;
+        set_js_prop(&packet, "update", &Uint8Array::from(bytes.as_slice()))?;
         updates.push(&packet);
     }
-    Reflect::set(&result, &JsValue::from_str("updates"), &updates)?;
-    Reflect::set(
+    set_js_prop(&result, "updates", &updates)?;
+    set_js_prop(
         &result,
-        &JsValue::from_str("metadataJson"),
+        "metadataJson",
         &JsValue::from_str(&metadata_json.to_string()),
     )?;
     Ok(result.into())
@@ -2192,6 +2183,19 @@ impl<'doc> GlyphWriteStore<'doc> {
         }
     }
 
+    fn upsert_and_record(
+        &mut self,
+        recorder: &mut BatchChangeRecorder,
+        glyph_name: String,
+        layer_id: String,
+        old_value: Option<JsonValue>,
+        new_value: JsonValue,
+    ) -> Result<(), JsValue> {
+        self.upsert_layer(&glyph_name, &layer_id, &new_value)?;
+        recorder.record(glyph_name, layer_id, old_value, Some(new_value));
+        Ok(())
+    }
+
     fn remove_layer(&mut self, glyph_name: &str, layer_id: &str) -> Result<(), JsValue> {
         match self {
             Self::Core { txn, font_map } => remove_layer_json(txn, font_map, glyph_name, layer_id),
@@ -2303,13 +2307,13 @@ fn reinterpolate_targets_yjs(
                 ))
             })?;
         let new_value = merge_reinterpolated_layer(&old_value, regenerated_value);
-        store.upsert_layer(&target.glyph_name, &target.layer_id, &new_value)?;
-        recorder.record(
+        store.upsert_and_record(
+            &mut recorder,
             target.glyph_name,
             target.layer_id,
             Some(old_value),
-            Some(new_value),
-        );
+            new_value,
+        )?;
     }
 
     let shard_clones = store.into_shard_clones();
@@ -2546,8 +2550,13 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
             &new_master,
             forced_location,
         )? {
-            store.upsert_layer(&glyph_name, &layer_id, &new_value)?;
-            recorder.record(glyph_name.clone(), layer_id, None, Some(new_value));
+            store.upsert_and_record(
+                &mut recorder,
+                glyph_name.clone(),
+                layer_id,
+                None,
+                new_value,
+            )?;
         }
     }
 
@@ -2618,17 +2627,13 @@ pub fn refine_layer_snapshots_yjs(
     let mut recorder = BatchChangeRecorder::default();
     for override_entry in overrides {
         let old_value = store.read_layer(&override_entry.glyph_name, &override_entry.layer_id)?;
-        store.upsert_layer(
-            &override_entry.glyph_name,
-            &override_entry.layer_id,
-            &override_entry.layer,
-        )?;
-        recorder.record(
+        store.upsert_and_record(
+            &mut recorder,
             override_entry.glyph_name,
             override_entry.layer_id,
             old_value,
-            Some(override_entry.layer),
-        );
+            override_entry.layer,
+        )?;
     }
 
     let shard_clones = store.into_shard_clones();
@@ -3433,16 +3438,14 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
             .collect::<Result<_, JsValue>>()?;
         let layer_edits = layer_copy_edits(&layers, &plan)
             .map_err(|error| JsValue::from_str(&format!("{}: {}", glyph_name, error)))?;
-        for edit in &layer_edits {
-            store.upsert_layer(glyph_name, &edit.layer_id, &edit.new_value)?;
-        }
         for edit in layer_edits {
-            recorder.record(
+            store.upsert_and_record(
+                &mut recorder,
                 glyph_name.to_string(),
                 edit.layer_id,
                 edit.old_value,
-                Some(edit.new_value),
-            );
+                edit.new_value,
+            )?;
         }
     }
 

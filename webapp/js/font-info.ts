@@ -1479,6 +1479,26 @@ class FontInfoManager {
         return this.tabSyncState.get(tab) === 'pending-sync';
     }
 
+    private schedulePendingTabRefresh(
+        tab:
+            | 'general'
+            | 'names'
+            | 'masters'
+            | 'instances'
+            | 'axes'
+            | 'custom_ot_values'
+            | 'features',
+        refresh: () => void,
+        options?: { requireCurrentTab?: boolean }
+    ): void {
+        if (
+            this.hasPendingModelSyncRefresh(tab) &&
+            (options?.requireCurrentTab === false || this.currentTab === tab)
+        ) {
+            requestAnimationFrame(refresh);
+        }
+    }
+
     private markTabFresh(
         tab:
             | 'general'
@@ -2550,6 +2570,34 @@ class FontInfoManager {
         this.highlightSearchTermsInEditor();
     }
 
+    private addSearchHighlightRange(
+        RangeCtor: new (
+            startRow: number,
+            startCol: number,
+            endRow: number,
+            endCol: number
+        ) => unknown,
+        startIndex: number,
+        length: number
+    ): void {
+        if (!this.featuresEditor) return;
+        const doc = this.featuresEditor.session.doc;
+        const startPos = doc.indexToPosition(startIndex);
+        const endPos = doc.indexToPosition(startIndex + length);
+        const range = new RangeCtor(
+            startPos.row,
+            startPos.column,
+            endPos.row,
+            endPos.column
+        );
+        const markerId = this.featuresEditor.session.addMarker(
+            range,
+            'ace_search_highlight',
+            'text'
+        );
+        this.searchMarkers.push(markerId);
+    }
+
     private highlightSearchTermsInEditor() {
         if (!this.featuresEditor) return;
 
@@ -2574,67 +2622,48 @@ class FontInfoManager {
             let match;
 
             while ((match = regex.exec(content)) !== null) {
-                const startPos =
-                    this.featuresEditor.session.doc.indexToPosition(
-                        match.index
-                    );
-                const endPos = this.featuresEditor.session.doc.indexToPosition(
-                    match.index + match[0].length
+                this.addSearchHighlightRange(
+                    Range,
+                    match.index,
+                    match[0].length
                 );
-                const range = new Range(
-                    startPos.row,
-                    startPos.column,
-                    endPos.row,
-                    endPos.column
-                );
-                const markerId = this.featuresEditor.session.addMarker(
-                    range,
-                    'ace_search_highlight',
-                    'text'
-                );
-                this.searchMarkers.push(markerId);
             }
         });
 
-        // Also highlight class names that contain matching glyphs
-        this.classGlyphMembers.forEach((members, className) => {
+        const matchedGlyphsByClass = new Map<string, string[]>();
+        const getMatchedGlyphsForClass = (className: string): string[] => {
+            const cached = matchedGlyphsByClass.get(className);
+            if (cached !== undefined) {
+                return cached;
+            }
             const allGlyphs = this.getAllGlyphsInClass(className);
-            const hasMatchingGlyph = Array.from(allGlyphs).some((glyph) => {
+            const matched = Array.from(allGlyphs).filter((glyph) => {
                 const glyphLower = glyph.toLowerCase();
                 return this.searchTerms.every((term) =>
                     glyphLower.includes(term)
                 );
             });
+            matchedGlyphsByClass.set(className, matched);
+            return matched;
+        };
 
-            if (hasMatchingGlyph) {
-                // Highlight class name references (@ClassName)
-                const classRefPattern = new RegExp(
-                    '@' + className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-                    'g'
+        // Also highlight class names that contain matching glyphs
+        this.classGlyphMembers.forEach((_members, className) => {
+            if (getMatchedGlyphsForClass(className).length === 0) {
+                return;
+            }
+            // Highlight class name references (@ClassName)
+            const classRefPattern = new RegExp(
+                '@' + className.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+                'g'
+            );
+            let match;
+            while ((match = classRefPattern.exec(content)) !== null) {
+                this.addSearchHighlightRange(
+                    Range,
+                    match.index,
+                    match[0].length
                 );
-                let match;
-                while ((match = classRefPattern.exec(content)) !== null) {
-                    const startPos =
-                        this.featuresEditor.session.doc.indexToPosition(
-                            match.index
-                        );
-                    const endPos =
-                        this.featuresEditor.session.doc.indexToPosition(
-                            match.index + match[0].length
-                        );
-                    const range = new Range(
-                        startPos.row,
-                        startPos.column,
-                        endPos.row,
-                        endPos.column
-                    );
-                    const markerId = this.featuresEditor.session.addMarker(
-                        range,
-                        'ace_search_highlight',
-                        'text'
-                    );
-                    this.searchMarkers.push(markerId);
-                }
             }
         });
 
@@ -2647,15 +2676,7 @@ class FontInfoManager {
             const classStartIndex =
                 classDefMatch.index + classDefMatch[0].indexOf('[') + 1;
 
-            // Check if this class contains matching glyphs
-            const allGlyphs = this.getAllGlyphsInClass(className);
-            const matchingGlyphs = Array.from(allGlyphs).filter((glyph) => {
-                const glyphLower = glyph.toLowerCase();
-                return this.searchTerms.every((term) =>
-                    glyphLower.includes(term)
-                );
-            });
-
+            const matchingGlyphs = getMatchedGlyphsForClass(className);
             if (matchingGlyphs.length > 0) {
                 // Highlight each matching glyph within the class definition
                 matchingGlyphs.forEach((glyph) => {
@@ -2669,28 +2690,11 @@ class FontInfoManager {
                     while (
                         (glyphMatch = glyphPattern.exec(classContent)) !== null
                     ) {
-                        const absoluteIndex =
-                            classStartIndex + glyphMatch.index;
-                        const startPos =
-                            this.featuresEditor.session.doc.indexToPosition(
-                                absoluteIndex
-                            );
-                        const endPos =
-                            this.featuresEditor.session.doc.indexToPosition(
-                                absoluteIndex + glyphMatch[0].length
-                            );
-                        const range = new Range(
-                            startPos.row,
-                            startPos.column,
-                            endPos.row,
-                            endPos.column
+                        this.addSearchHighlightRange(
+                            Range,
+                            classStartIndex + glyphMatch.index,
+                            glyphMatch[0].length
                         );
-                        const markerId = this.featuresEditor.session.addMarker(
-                            range,
-                            'ace_search_highlight',
-                            'text'
-                        );
-                        this.searchMarkers.push(markerId);
                     }
                 });
             }
@@ -6552,12 +6556,9 @@ class FontInfoManager {
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
 
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
-            if (
-                this.hasPendingModelSyncRefresh('names') &&
-                this.currentTab === 'names'
-            ) {
-                requestAnimationFrame(() => this.refreshVisibleNamesContent());
-            }
+            this.schedulePendingTabRefresh('names', () =>
+                this.refreshVisibleNamesContent()
+            );
             return;
         }
 
@@ -6576,16 +6577,10 @@ class FontInfoManager {
             markDirtyKey: 'font-info-name',
             stampOperations: true,
             omitCallOptions: true,
-            refresh: () => {
-                if (
-                    this.hasPendingModelSyncRefresh('names') &&
-                    this.currentTab === 'names'
-                ) {
-                    requestAnimationFrame(() =>
-                        this.refreshVisibleNamesContent()
-                    );
-                }
-            }
+            refresh: () =>
+                this.schedulePendingTabRefresh('names', () =>
+                    this.refreshVisibleNamesContent()
+                )
         });
     }
 
@@ -6779,20 +6774,12 @@ class FontInfoManager {
         const previousValue = normalizeLocalizedStringValue(record.name);
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
-            if (
-                kind === 'station' &&
-                this.hasPendingModelSyncRefresh('masters') &&
-                this.currentTab === 'masters'
-            ) {
-                requestAnimationFrame(() =>
+            if (kind === 'station') {
+                this.schedulePendingTabRefresh('masters', () =>
                     this.refreshVisibleStationsContent()
                 );
-            } else if (
-                kind === 'instance' &&
-                this.hasPendingModelSyncRefresh('instances') &&
-                this.currentTab === 'instances'
-            ) {
-                requestAnimationFrame(() =>
+            } else if (kind === 'instance') {
+                this.schedulePendingTabRefresh('instances', () =>
                     this.refreshVisibleInstancesContent()
                 );
             }
@@ -8242,6 +8229,35 @@ class FontInfoManager {
 
     // ── Axes individual field commits ────────────────────────────────────────
 
+    private commitAxisSingleField(
+        axisIndex: number,
+        field: 'name' | 'hidden',
+        options: {
+            label: string;
+            oldValue: unknown;
+            newValue: unknown;
+            markDirtyKey: string;
+            refresh?: () => void;
+        }
+    ) {
+        this.commitFontPathChange({
+            label: options.label,
+            path: ['axes', axisIndex, field],
+            oldValue: options.oldValue,
+            newValue: options.newValue,
+            applyLocal: () => {
+                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
+                    axisIndex
+                ] as any;
+                if (liveAxis) {
+                    liveAxis[field] = options.newValue;
+                }
+            },
+            markDirtyKey: options.markDirtyKey,
+            refresh: options.refresh
+        });
+    }
+
     private commitAxisNameFieldValue(
         axisIndex: number,
         nextValue: Babelfont.I18NDictionary
@@ -8255,28 +8271,16 @@ class FontInfoManager {
         const previousValue = normalizeLocalizedStringValue(axis.name);
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
-            if (
-                this.hasPendingModelSyncRefresh('axes') &&
-                this.currentTab === 'axes'
-            ) {
-                requestAnimationFrame(() => this.refreshVisibleAxesContent());
-            }
+            this.schedulePendingTabRefresh('axes', () =>
+                this.refreshVisibleAxesContent()
+            );
             return;
         }
 
-        this.commitFontPathChange({
+        this.commitAxisSingleField(axisIndex, 'name', {
             label: 'Edit axis name',
-            path: ['axes', axisIndex, 'name'],
             oldValue: previousValue,
             newValue: normalizedNextValue,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (liveAxis) {
-                    liveAxis.name = normalizedNextValue;
-                }
-            },
             markDirtyKey: 'font-info-axis-name',
             refresh: () => this.refreshAxisSidebarItemSummary(axisIndex)
         });
@@ -8447,19 +8451,10 @@ class FontInfoManager {
             return;
         }
 
-        this.commitFontPathChange({
+        this.commitAxisSingleField(axisIndex, 'hidden', {
             label: 'Edit axis hidden',
-            path: ['axes', axisIndex, 'hidden'],
             oldValue: previousValue,
             newValue: nextValue,
-            applyLocal: () => {
-                const liveAxis = (window.currentFontModel ?? undefined)?.axes?.[
-                    axisIndex
-                ] as any;
-                if (liveAxis) {
-                    liveAxis.hidden = nextValue;
-                }
-            },
             markDirtyKey: 'font-info-axis-hidden'
         });
     }
@@ -8652,14 +8647,9 @@ class FontInfoManager {
                   : previousValue === nextValue;
 
         if (isEqual) {
-            if (
-                this.hasPendingModelSyncRefresh('general') &&
-                this.currentTab === 'general'
-            ) {
-                requestAnimationFrame(() =>
-                    this.refreshVisibleGeneralContent()
-                );
-            }
+            this.schedulePendingTabRefresh('general', () =>
+                this.refreshVisibleGeneralContent()
+            );
             return;
         }
 
@@ -8684,16 +8674,10 @@ class FontInfoManager {
             newValue: normalizedNextValue,
             applyLocal: () => this.applyLocalRootFontFieldValue(key, nextValue),
             markDirtyKey: 'font-info-root',
-            refresh: () => {
-                if (
-                    this.hasPendingModelSyncRefresh('general') &&
-                    this.currentTab === 'general'
-                ) {
-                    requestAnimationFrame(() =>
-                        this.refreshVisibleGeneralContent()
-                    );
-                }
-            }
+            refresh: () =>
+                this.schedulePendingTabRefresh('general', () =>
+                    this.refreshVisibleGeneralContent()
+                )
         });
     }
 
@@ -8735,14 +8719,9 @@ class FontInfoManager {
                 Partial<Babelfont.CustomOTValues> | undefined
         )?.[key];
         if (areCustomOTFieldValuesEqual(previousValue, nextValue)) {
-            if (
-                this.hasPendingModelSyncRefresh('custom_ot_values') &&
-                this.currentTab === 'custom_ot_values'
-            ) {
-                requestAnimationFrame(() =>
-                    this.refreshVisibleCustomOTValuesContent()
-                );
-            }
+            this.schedulePendingTabRefresh('custom_ot_values', () =>
+                this.refreshVisibleCustomOTValuesContent()
+            );
             return;
         }
 
@@ -8755,16 +8734,10 @@ class FontInfoManager {
             applyLocal: () => this.applyLocalCustomOTValue(key, nextValue),
             markDirtyKey: 'font-info-custom-ot',
             stampOperations: true,
-            refresh: () => {
-                if (
-                    this.hasPendingModelSyncRefresh('custom_ot_values') &&
-                    this.currentTab === 'custom_ot_values'
-                ) {
-                    requestAnimationFrame(() =>
-                        this.refreshVisibleCustomOTValuesContent()
-                    );
-                }
-            }
+            refresh: () =>
+                this.schedulePendingTabRefresh('custom_ot_values', () =>
+                    this.refreshVisibleCustomOTValuesContent()
+                )
         });
     }
 
@@ -10063,11 +10036,11 @@ class FontInfoManager {
 
         if (newCode === previousCode) {
             this.markFeatureCodeClean();
-            if (this.hasPendingModelSyncRefresh('features')) {
-                requestAnimationFrame(() =>
-                    this.refreshVisibleFeatureContent()
-                );
-            }
+            this.schedulePendingTabRefresh(
+                'features',
+                () => this.refreshVisibleFeatureContent(),
+                { requireCurrentTab: false }
+            );
             return;
         }
 
@@ -10196,46 +10169,35 @@ class FontInfoManager {
         return null;
     }
 
-    private getSelectedAutomaticFlagPath(): (string | number)[] | null {
+    private getSelectedFeatureFieldPath(
+        field: 'automatic' | 'code'
+    ): (string | number)[] | null {
         if (this._featureCodeEdit.kind === 'unselected') {
             return null;
         }
 
         const { type, key } = this._featureCodeEdit.item;
         if (type === 'prefix' && typeof key === 'string') {
-            return ['features', 'prefixes', key, 'automatic'];
+            return ['features', 'prefixes', key, field];
         }
 
         if (type === 'class' && typeof key === 'string') {
-            return ['features', 'classes', key, 'automatic'];
+            return ['features', 'classes', key, field];
         }
 
         if (type === 'feature' && typeof key === 'number') {
-            return ['features', 'features', key, 1, 'automatic'];
+            return ['features', 'features', key, 1, field];
         }
 
         return null;
     }
 
+    private getSelectedAutomaticFlagPath(): (string | number)[] | null {
+        return this.getSelectedFeatureFieldPath('automatic');
+    }
+
     private getSelectedCodePath(): (string | number)[] | null {
-        if (this._featureCodeEdit.kind === 'unselected') {
-            return null;
-        }
-
-        const { type, key } = this._featureCodeEdit.item;
-        if (type === 'prefix' && typeof key === 'string') {
-            return ['features', 'prefixes', key, 'code'];
-        }
-
-        if (type === 'class' && typeof key === 'string') {
-            return ['features', 'classes', key, 'code'];
-        }
-
-        if (type === 'feature' && typeof key === 'number') {
-            return ['features', 'features', key, 1, 'code'];
-        }
-
-        return null;
+        return this.getSelectedFeatureFieldPath('code');
     }
 
     private onAutomaticCheckboxChanged() {
@@ -10924,9 +10886,10 @@ class FontInfoManager {
         oldName: string,
         newName: string
     ): Promise<void> {
-        const features = window.currentFontModel?.features;
+        const fontBefore = window.currentFontModel;
+        const features = fontBefore?.features;
         const codeData = this.codeDataFor(type, oldName);
-        if (!features || !codeData) return;
+        if (!fontBefore || !features || !codeData) return;
         if (
             validateFeaName(newName, type, this.featureItemNames(type), oldName)
         ) {
@@ -10959,6 +10922,7 @@ class FontInfoManager {
                     ]
                 );
                 if (choice !== 'keep' && choice !== 'update') return;
+                if (window.currentFontModel !== fontBefore) return;
                 updateReferences = choice === 'update';
             }
         }

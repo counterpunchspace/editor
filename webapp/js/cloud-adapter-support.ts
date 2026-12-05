@@ -329,13 +329,6 @@ export async function readRoomErrorBodyWithRaw(
     }
 }
 
-/** The JSON body of a room error answer, or null. */
-export async function readRoomErrorBody(
-    response: Response
-): Promise<Record<string, unknown> | null> {
-    return (await readRoomErrorBodyWithRaw(response)).body;
-}
-
 export class CloudRefusalError extends Error {
     readonly code: string;
     readonly seq: number | null;
@@ -1821,7 +1814,7 @@ export async function catchUpCloudDocument(options: {
             if (!response.ok) {
                 let body: Record<string, unknown> | null | undefined;
                 if (response.status === 409) {
-                    body = await readRoomErrorBody(response);
+                    body = (await readRoomErrorBodyWithRaw(response)).body;
                     if (body?.code === 'rebaseline_required') {
                         // The cursor is behind the retained checkpoint. Fetch the
                         // shard's folded state; only advance `afterLogId` once

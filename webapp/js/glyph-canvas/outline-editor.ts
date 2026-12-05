@@ -1442,13 +1442,54 @@ export type KeyboardPreviewCommitState =
           inFlight: Promise<void> | null;
       };
 
+export type OutlineInteractionKind =
+    | 'idle'
+    | 'dragging-point'
+    | 'dragging-component'
+    | 'dragging-anchor'
+    | 'dragging-sidebearing'
+    | 'dragging-guide'
+    | 'dragging-transient-anchor'
+    | 'resizing-selection'
+    | 'marquee-selecting';
+
+export type OutlineInteractionState = { kind: OutlineInteractionKind };
+
+export type TransientAnchor = {
+    pluginId: string;
+    name: string;
+    x: number;
+    y: number;
+    defaultX: number;
+};
+
+export type PendingTransientKeyboardCommit = TransientAnchor & {
+    glyphName: string;
+    drawingId: string;
+    stationId: string;
+};
+
+export type TransientKeyboardCommitState =
+    | { kind: 'idle'; generation: number }
+    | {
+          kind: 'scheduled';
+          generation: number;
+          timer: number;
+          pending: PendingTransientKeyboardCommit;
+      }
+    | {
+          kind: 'committing';
+          generation: number;
+          pending: PendingTransientKeyboardCommit;
+      };
+
 export class OutlineEditor {
     active: boolean = false;
     isPreviewMode: boolean = false;
     previewModeBeforeSlider: boolean = false;
     spaceKeyPressed: boolean = false;
     cursorStyleBeforePreview: string | null = null;
-    isDraggingPoint: boolean = false;
+    private _interactionState: OutlineInteractionState = { kind: 'idle' };
     isSlidingSmoothPointAlongCurve: boolean = false;
     /** Set when a remote change arrives during an active drag. After the drag ends, a full Rust cache + canvas refresh is triggered. */
     pendingRemoteRefreshAfterDrag: boolean = false;
@@ -1637,56 +1678,92 @@ export class OutlineEditor {
         directionX: number;
         directionY: number;
     } | null = null;
-    isDraggingComponent: boolean = false;
-    isDraggingAnchor: boolean = false;
-    isDraggingSidebearing: boolean = false;
-    isDraggingGuide: boolean = false;
-    isDraggingTransientAnchor: boolean = false;
-    hoveredTransientAnchor: {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    } | null = null;
-    selectedTransientAnchor: {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    } | null = null;
-    private _transientAnchors: Array<{
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    }> = [];
+    hoveredTransientAnchor: TransientAnchor | null = null;
+    selectedTransientAnchor: TransientAnchor | null = null;
+    private _transientAnchors: TransientAnchor[] = [];
     private _transientAnchorKey = '';
     private _transientAnchorQueryGeneration = 0;
-    private _transientDrag: {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    } | null = null;
-    private _transientKeyboardCommitTimer: number | null = null;
-    private _transientKeyboardCommitGeneration = 0;
-    private _pendingTransientKeyboardCommit: {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-        glyphName: string;
-        drawingId: string;
-        stationId: string;
-    } | null = null;
-    isResizingSelection: boolean = false;
-    isMarqueeSelecting: boolean = false;
+    private _transientDrag: TransientAnchor | null = null;
+    private _transientKeyboardCommitState: TransientKeyboardCommitState = {
+        kind: 'idle',
+        generation: 0
+    };
     _hasMoved: boolean = false;
+
+    private setInteractionFlag(
+        kind: Exclude<OutlineInteractionKind, 'idle'>,
+        active: boolean
+    ): void {
+        if (active) {
+            this._interactionState = { kind };
+        } else if (this._interactionState?.kind === kind) {
+            this._interactionState = { kind: 'idle' };
+        }
+    }
+
+    private resetInteractionState(): void {
+        this._interactionState = { kind: 'idle' };
+    }
+
+    get interactionState(): OutlineInteractionState {
+        return this._interactionState ?? { kind: 'idle' };
+    }
+
+    get isDraggingPoint(): boolean {
+        return this._interactionState?.kind === 'dragging-point';
+    }
+    set isDraggingPoint(value: boolean) {
+        this.setInteractionFlag('dragging-point', value);
+    }
+
+    get isDraggingComponent(): boolean {
+        return this._interactionState?.kind === 'dragging-component';
+    }
+    set isDraggingComponent(value: boolean) {
+        this.setInteractionFlag('dragging-component', value);
+    }
+
+    get isDraggingAnchor(): boolean {
+        return this._interactionState?.kind === 'dragging-anchor';
+    }
+    set isDraggingAnchor(value: boolean) {
+        this.setInteractionFlag('dragging-anchor', value);
+    }
+
+    get isDraggingSidebearing(): boolean {
+        return this._interactionState?.kind === 'dragging-sidebearing';
+    }
+    set isDraggingSidebearing(value: boolean) {
+        this.setInteractionFlag('dragging-sidebearing', value);
+    }
+
+    get isDraggingGuide(): boolean {
+        return this._interactionState?.kind === 'dragging-guide';
+    }
+    set isDraggingGuide(value: boolean) {
+        this.setInteractionFlag('dragging-guide', value);
+    }
+
+    get isDraggingTransientAnchor(): boolean {
+        return this._interactionState?.kind === 'dragging-transient-anchor';
+    }
+    set isDraggingTransientAnchor(value: boolean) {
+        this.setInteractionFlag('dragging-transient-anchor', value);
+    }
+
+    get isResizingSelection(): boolean {
+        return this._interactionState?.kind === 'resizing-selection';
+    }
+    set isResizingSelection(value: boolean) {
+        this.setInteractionFlag('resizing-selection', value);
+    }
+
+    get isMarqueeSelecting(): boolean {
+        return this._interactionState?.kind === 'marquee-selecting';
+    }
+    set isMarqueeSelecting(value: boolean) {
+        this.setInteractionFlag('marquee-selecting', value);
+    }
     _preDragDesc: string | null = null;
     _metricsKeyEditedSide: SidebearingSide | null = null;
     _metricsKeyInteractionSide: SidebearingSide | null = null;
@@ -4415,9 +4492,90 @@ export class OutlineEditor {
         return false;
     }
 
+    private armCascadePreviewFallbackTimer<T>(
+        gate: CascadePreviewGate<T>,
+        onFallback: (coalesced: {
+            wasDirty: boolean;
+            latestEvent: T | null;
+        }) => void
+    ): void {
+        gate.arm(OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS, onFallback);
+    }
+
+    private drainCoalescedDragGate<T>(
+        gate: CascadePreviewGate<T>,
+        coalesced: { wasDirty: boolean; latestEvent: T | null },
+        isActive: () => boolean,
+        onDrain: (latestEvent: T | null) => void,
+        requireEvent: boolean = true
+    ): void {
+        if (
+            !coalesced.wasDirty ||
+            (requireEvent && !coalesced.latestEvent) ||
+            !isActive()
+        ) {
+            return;
+        }
+        const latestEvent = coalesced.latestEvent;
+        queueMicrotask(() => {
+            if (isActive() && !gate.isPending) {
+                onDrain(latestEvent);
+            }
+        });
+    }
+
+    private collectDownstreamGlyphNames(
+        glyphName: string | null | undefined,
+        affectedGlyphNames: Set<string> | null | undefined
+    ): string[] {
+        return Array.from(
+            new Set(
+                Array.from(affectedGlyphNames || []).filter(
+                    (affectedGlyphName): affectedGlyphName is string =>
+                        typeof affectedGlyphName === 'string' &&
+                        affectedGlyphName.length > 0 &&
+                        affectedGlyphName !== glyphName
+                )
+            )
+        );
+    }
+
+    private async stageLivePreviewTargets(
+        targetsOrGlyphNames:
+            string[] | Array<{ glyphName: string; layerId: string }>,
+        currentDrawingId: string | null,
+        explicitDrawingInput?: ExplicitDrawingCacheInput | null
+    ): Promise<void> {
+        const isExplicitTargets =
+            targetsOrGlyphNames.length > 0 &&
+            typeof targetsOrGlyphNames[0] !== 'string';
+        const drawingTargets = isExplicitTargets
+            ? (targetsOrGlyphNames as Array<{
+                  glyphName: string;
+                  layerId: string;
+              }>)
+            : this.collectMatchingDrawingWorkerReplayTargets(
+                  targetsOrGlyphNames as string[],
+                  currentDrawingId
+              );
+        await fontManager.stageLiveDragPreviewFromModel(
+            drawingTargets.length > 0 ? drawingTargets : targetsOrGlyphNames,
+            currentDrawingId,
+            {
+                dispatchGlyphChanged: false,
+                ...(drawingTargets.length > 0
+                    ? { layerTargets: drawingTargets }
+                    : undefined),
+                ...(explicitDrawingInput
+                    ? { explicitDrawingData: [explicitDrawingInput] }
+                    : undefined)
+            }
+        );
+    }
+
     private armOutlinePreviewFallbackTimer(): void {
-        this._outlinePreviewGate.arm(
-            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+        this.armCascadePreviewFallbackTimer(
+            this._outlinePreviewGate,
             (coalesced) => {
                 this.applyPendingLiveOutlineAdvanceSync();
                 this.glyphCanvas.render();
@@ -4430,22 +4588,16 @@ export class OutlineEditor {
         wasDirty: boolean;
         latestEvent: MouseEvent | null;
     }): void {
-        if (
-            !coalesced.wasDirty ||
-            !coalesced.latestEvent ||
-            !(this.isDraggingPoint || this.isDraggingComponent)
-        ) {
-            return;
-        }
-        const latestEvent = coalesced.latestEvent;
-        queueMicrotask(() => {
-            if (
-                (this.isDraggingPoint || this.isDraggingComponent) &&
-                !this._outlinePreviewGate.isPending
-            ) {
-                this.onMouseMove(latestEvent);
+        this.drainCoalescedDragGate(
+            this._outlinePreviewGate,
+            coalesced,
+            () => this.isDraggingPoint || this.isDraggingComponent,
+            (latestEvent) => {
+                if (latestEvent) {
+                    this.onMouseMove(latestEvent);
+                }
             }
-        });
+        );
     }
 
     markLiveOutlinePreviewPresented(): void {
@@ -4511,25 +4663,10 @@ export class OutlineEditor {
                     return false;
                 }
 
-                const explicitDrawingInput =
-                    this.getCurrentExplicitDrawingCacheInput();
-                const drawingTargets =
-                    this.collectMatchingDrawingWorkerReplayTargets(
-                        glyphNames,
-                        currentDrawingId
-                    );
-                await fontManager.stageLiveDragPreviewFromModel(
-                    drawingTargets.length > 0 ? drawingTargets : glyphNames,
+                await this.stageLivePreviewTargets(
+                    glyphNames,
                     currentDrawingId,
-                    {
-                        dispatchGlyphChanged: false,
-                        ...(drawingTargets.length > 0
-                            ? { layerTargets: drawingTargets }
-                            : undefined),
-                        ...(explicitDrawingInput
-                            ? { explicitDrawingData: [explicitDrawingInput] }
-                            : undefined)
-                    }
+                    this.getCurrentExplicitDrawingCacheInput()
                 );
 
                 return true;
@@ -4555,15 +4692,9 @@ export class OutlineEditor {
             };
         }
     ): Promise<void> {
-        const downstreamGlyphNames = Array.from(
-            new Set(
-                Array.from(affectedGlyphNames || []).filter(
-                    (affectedGlyphName): affectedGlyphName is string =>
-                        typeof affectedGlyphName === 'string' &&
-                        affectedGlyphName.length > 0 &&
-                        affectedGlyphName !== glyphName
-                )
-            )
+        const downstreamGlyphNames = this.collectDownstreamGlyphNames(
+            glyphName,
+            affectedGlyphNames
         );
 
         const currentFont = fontManager.currentFont;
@@ -4583,27 +4714,10 @@ export class OutlineEditor {
             if (allGlyphNames.length === 0) {
                 return;
             }
-            const drawingTargets =
-                this.collectMatchingDrawingWorkerReplayTargets(
-                    allGlyphNames,
-                    currentDrawingId
-                );
-            await fontManager.stageLiveDragPreviewFromModel(
-                drawingTargets.length > 0 ? drawingTargets : allGlyphNames,
+            await this.stageLivePreviewTargets(
+                allGlyphNames,
                 currentDrawingId,
-                {
-                    dispatchGlyphChanged: false,
-                    ...(drawingTargets.length > 0
-                        ? { layerTargets: drawingTargets }
-                        : undefined),
-                    ...(options.explicitDrawingInput
-                        ? {
-                              explicitDrawingData: [
-                                  options.explicitDrawingInput
-                              ]
-                          }
-                        : undefined)
-                }
+                options.explicitDrawingInput
             );
             return;
         }
@@ -4687,23 +4801,10 @@ export class OutlineEditor {
             return false;
         }
 
-        const explicitDrawingInput = this.getCurrentExplicitDrawingCacheInput();
-        const drawingTargets = this.collectMatchingDrawingWorkerReplayTargets(
+        await this.stageLivePreviewTargets(
             previewGlyphNames,
-            currentDrawingId
-        );
-        await fontManager.stageLiveDragPreviewFromModel(
-            drawingTargets.length > 0 ? drawingTargets : previewGlyphNames,
             currentDrawingId,
-            {
-                dispatchGlyphChanged: false,
-                ...(drawingTargets.length > 0
-                    ? { layerTargets: drawingTargets }
-                    : undefined),
-                ...(explicitDrawingInput
-                    ? { explicitDrawingData: [explicitDrawingInput] }
-                    : undefined)
-            }
+            this.getCurrentExplicitDrawingCacheInput()
         );
 
         return true;
@@ -4849,6 +4950,48 @@ export class OutlineEditor {
         });
     }
 
+    private runKeyboardPreviewCommitTransaction<T>(
+        committedChangeSource: string,
+        reason: string,
+        execute: (markWrote: () => void) => T
+    ): T {
+        const bridge = window.patchSyncEngine;
+        const hasTransaction =
+            committedChangeSource === 'keyboard-sidebearing' &&
+            typeof bridge?.beginTransaction === 'function';
+        if (hasTransaction) {
+            bridge.beginTransaction('Arrow key', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+        }
+
+        let wrote = false;
+        const finish = () => {
+            if (hasTransaction) {
+                bridge.endTransaction();
+            }
+            if (wrote) {
+                this.verifyPreviewEditCommitted(reason);
+            }
+            this.finishKeyboardPreviewCommit({ discardPending: !wrote });
+        };
+
+        try {
+            const result = execute(() => {
+                wrote = true;
+            });
+            if (result instanceof Promise) {
+                return result.finally(finish) as T;
+            }
+            finish();
+            return result;
+        } catch (error) {
+            finish();
+            throw error;
+        }
+    }
+
     private async commitPendingKeyboardPreviewCommit(): Promise<void> {
         const existingInFlight = this._keyboardPreviewInFlightPromise();
         if (existingInFlight) {
@@ -4879,66 +5022,47 @@ export class OutlineEditor {
             inFlight: commitPromise
         };
 
-        void (async () => {
-            const committedChangeSource =
-                this.getCommittedKeyboardSelectionChangeSource();
-            const bridge = window.patchSyncEngine;
-            const hasTransaction =
-                committedChangeSource === 'keyboard-sidebearing' &&
-                typeof bridge?.beginTransaction === 'function';
+        const committedChangeSource =
+            this.getCommittedKeyboardSelectionChangeSource();
+        void this.runKeyboardPreviewCommitTransaction(
+            committedChangeSource,
+            'debounced-commit',
+            async (markWrote) => {
+                try {
+                    if (committedChangeSource === 'keyboard-sidebearing') {
+                        await this.refreshFinalSidebearingWorkerStateBeforeCommit();
+                    }
 
-            if (hasTransaction) {
-                bridge.beginTransaction('Arrow key', null, {
-                    compileChangeSource: 'keyboard-outline',
-                    compileEditType: null
-                });
-            }
+                    const guard = this._keyboardPreviewCommitState.guard;
+                    if (guard && this.previewEditConflicts(guard)) {
+                        // The documents changed this drawing under the pending
+                        // edit; writing the editor's drawing would undo that.
+                        this.reportPreviewEditLost(
+                            guard,
+                            'conflict',
+                            'debounced-commit'
+                        );
+                        resolveCommit();
+                        return;
+                    }
 
-            let wrote = false;
-            try {
-                const isKeyboardSidebearing =
-                    committedChangeSource === 'keyboard-sidebearing';
-                if (isKeyboardSidebearing) {
-                    await this.refreshFinalSidebearingWorkerStateBeforeCommit();
-                }
-
-                const guard = this._keyboardPreviewCommitState.guard;
-                if (guard && this.previewEditConflicts(guard)) {
-                    // The documents changed this drawing under the pending
-                    // edit; writing the editor's drawing would undo that.
-                    this.reportPreviewEditLost(
-                        guard,
-                        'conflict',
-                        'debounced-commit'
+                    // No await between saving and the document write: every
+                    // write of saveDrawingData happens before its first await,
+                    // so a model rebuild cannot land between the two and leave
+                    // the edit on a detached model object.
+                    const saved = this.saveDrawingData(committedChangeSource);
+                    this.writeKeyboardPreviewCommit(
+                        pendingCommit,
+                        committedChangeSource
                     );
+                    markWrote();
+                    await saved;
                     resolveCommit();
-                    return;
+                } catch (error) {
+                    rejectCommit(error);
                 }
-
-                // No await between saving and the document write: every
-                // write of saveDrawingData happens before its first await,
-                // so a model rebuild cannot land between the two and leave
-                // the edit on a detached model object.
-                const saved = this.saveDrawingData(committedChangeSource);
-                this.writeKeyboardPreviewCommit(
-                    pendingCommit,
-                    committedChangeSource
-                );
-                wrote = true;
-                await saved;
-                resolveCommit();
-            } catch (error) {
-                rejectCommit(error);
-            } finally {
-                if (hasTransaction) {
-                    bridge.endTransaction();
-                }
-                if (wrote) {
-                    this.verifyPreviewEditCommitted('debounced-commit');
-                }
-                this.finishKeyboardPreviewCommit({ discardPending: !wrote });
             }
-        })();
+        );
 
         await commitPromise;
     }
@@ -4977,43 +5101,27 @@ export class OutlineEditor {
         this.keyboardPreviewEditFunnel.cancelPendingCommit();
         const committedChangeSource =
             this.getCommittedKeyboardSelectionChangeSource();
-        const bridge = window.patchSyncEngine;
-        const hasTransaction =
-            committedChangeSource === 'keyboard-sidebearing' &&
-            typeof bridge?.beginTransaction === 'function';
-        if (hasTransaction) {
-            bridge.beginTransaction('Arrow key', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        }
-
-        let wrote = false;
-        try {
-            // Every write of saveDrawingData happens before its first await
-            // (the dirty indicator), so the stored font and the model hold
-            // the edit when this call returns.
-            this.saveDrawingData(committedChangeSource).catch((error) => {
-                console.error(
-                    '[OutlineEditor] Saving the arrow-key edit failed:',
-                    error
+        return this.runKeyboardPreviewCommitTransaction(
+            committedChangeSource,
+            reason,
+            (markWrote) => {
+                // Every write of saveDrawingData happens before its first await
+                // (the dirty indicator), so the stored font and the model hold
+                // the edit when this call returns.
+                this.saveDrawingData(committedChangeSource).catch((error) => {
+                    console.error(
+                        '[OutlineEditor] Saving the arrow-key edit failed:',
+                        error
+                    );
+                });
+                this.writeKeyboardPreviewCommit(
+                    pendingCommit,
+                    committedChangeSource
                 );
-            });
-            this.writeKeyboardPreviewCommit(
-                pendingCommit,
-                committedChangeSource
-            );
-            wrote = true;
-        } finally {
-            if (hasTransaction) {
-                bridge.endTransaction();
+                markWrote();
+                return true;
             }
-            if (wrote) {
-                this.verifyPreviewEditCommitted(reason);
-            }
-            this.finishKeyboardPreviewCommit({ discardPending: !wrote });
-        }
-        return wrote;
+        );
     }
 
     /** The synchronous part of a keyboard preview commit. */
@@ -5868,15 +5976,9 @@ export class OutlineEditor {
         }
     ): Promise<void> {
         const currentDrawingId = this.getCurrentDrawingId();
-        const downstreamGlyphNames = Array.from(
-            new Set(
-                Array.from(affectedGlyphNames || []).filter(
-                    (affectedGlyphName): affectedGlyphName is string =>
-                        typeof affectedGlyphName === 'string' &&
-                        affectedGlyphName.length > 0 &&
-                        affectedGlyphName !== glyphName
-                )
-            )
+        const downstreamGlyphNames = this.collectDownstreamGlyphNames(
+            glyphName,
+            affectedGlyphNames
         );
         const currentFont = fontManager.currentFont;
         if (!currentFont) {
@@ -5889,29 +5991,10 @@ export class OutlineEditor {
                 ...downstreamGlyphNames
             ];
             if (previewGlyphNames.length > 0) {
-                const drawingTargets =
-                    this.collectMatchingDrawingWorkerReplayTargets(
-                        previewGlyphNames,
-                        currentDrawingId
-                    );
-                await fontManager.stageLiveDragPreviewFromModel(
-                    drawingTargets.length > 0
-                        ? drawingTargets
-                        : previewGlyphNames,
+                await this.stageLivePreviewTargets(
+                    previewGlyphNames,
                     currentDrawingId,
-                    {
-                        dispatchGlyphChanged: false,
-                        ...(drawingTargets.length > 0
-                            ? { layerTargets: drawingTargets }
-                            : undefined),
-                        ...(options.explicitDrawingInput
-                            ? {
-                                  explicitDrawingData: [
-                                      options.explicitDrawingInput
-                                  ]
-                              }
-                            : undefined)
-                    }
+                    options.explicitDrawingInput
                 );
             }
             return;
@@ -5978,8 +6061,8 @@ export class OutlineEditor {
     }
 
     private armAnchorPreviewFallbackTimer(): void {
-        this._anchorPreviewGate.arm(
-            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+        this.armCascadePreviewFallbackTimer(
+            this._anchorPreviewGate,
             (coalesced) => {
                 this.glyphCanvas.render();
                 this.drainCoalescedAnchorDragEvent(coalesced);
@@ -5991,19 +6074,16 @@ export class OutlineEditor {
         wasDirty: boolean;
         latestEvent: MouseEvent | null;
     }): void {
-        if (
-            !coalesced.wasDirty ||
-            !coalesced.latestEvent ||
-            !this.isDraggingAnchor
-        ) {
-            return;
-        }
-        const latestEvent = coalesced.latestEvent;
-        queueMicrotask(() => {
-            if (this.isDraggingAnchor && !this._anchorPreviewGate.isPending) {
-                this.onMouseMove(latestEvent);
+        this.drainCoalescedDragGate(
+            this._anchorPreviewGate,
+            coalesced,
+            () => this.isDraggingAnchor,
+            (latestEvent) => {
+                if (latestEvent) {
+                    this.onMouseMove(latestEvent);
+                }
             }
-        });
+        );
     }
 
     markLiveAnchorPreviewPresented(): void {
@@ -6125,14 +6205,7 @@ export class OutlineEditor {
                 if (latestTargets.length === 0) {
                     return false;
                 }
-                await fontManager.stageLiveDragPreviewFromModel(
-                    latestTargets,
-                    drawingId,
-                    {
-                        dispatchGlyphChanged: false,
-                        layerTargets: latestTargets
-                    }
-                );
+                await this.stageLivePreviewTargets(latestTargets, drawingId);
                 return true;
             },
             onError: (error) => {
@@ -6538,8 +6611,8 @@ export class OutlineEditor {
     }
 
     private armSidebearingPreviewFallbackTimer(): void {
-        this._sidebearingPreviewGate.arm(
-            OutlineEditor.CASCADE_PREVIEW_FALLBACK_TIMEOUT_MS,
+        this.armCascadePreviewFallbackTimer(
+            this._sidebearingPreviewGate,
             (coalesced) => {
                 this.reapplyLastLiveSidebearingAdvances();
                 this.reapplyPendingSidebearingBboxCenterAnchor();
@@ -6550,18 +6623,13 @@ export class OutlineEditor {
     }
 
     private drainCoalescedSidebearingDragFrame(wasDirty: boolean): void {
-        if (!wasDirty || !this.isDraggingSidebearing || !this.drawingData) {
-            return;
-        }
-        queueMicrotask(() => {
-            if (
-                this.isDraggingSidebearing &&
-                this.drawingData &&
-                !this._sidebearingPreviewGate.isPending
-            ) {
-                this.processSidebearingDragFrame();
-            }
-        });
+        this.drainCoalescedDragGate(
+            this._sidebearingPreviewGate,
+            { wasDirty, latestEvent: null },
+            () => Boolean(this.isDraggingSidebearing && this.drawingData),
+            () => this.processSidebearingDragFrame(),
+            false
+        );
     }
 
     private queueLiveVisibleSidebearingDependentRefresh(): void {
@@ -6601,20 +6669,10 @@ export class OutlineEditor {
                 if (latestTargets.length === 0) {
                     return false;
                 }
-                const explicitDrawingInput =
-                    this.getCurrentExplicitDrawingCacheInput();
-                await fontManager.stageLiveDragPreviewFromModel(
+                await this.stageLivePreviewTargets(
                     latestTargets,
                     drawingId,
-                    {
-                        dispatchGlyphChanged: false,
-                        layerTargets: latestTargets,
-                        ...(explicitDrawingInput
-                            ? {
-                                  explicitDrawingData: [explicitDrawingInput]
-                              }
-                            : undefined)
-                    }
+                    this.getCurrentExplicitDrawingCacheInput()
                 );
                 return true;
             },
@@ -10915,11 +10973,9 @@ export class OutlineEditor {
         this.altKeyPressed = false;
         this.cmdKeyPressed = false;
         this.hoveredSidebearingHandle = null;
-        this.isDraggingPoint = false;
+        this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
-        this.isDraggingSidebearing = false;
-        this.isDraggingGuide = false;
         this.selectedGuideHandle = null;
         this.hoveredGuideHandle = null;
         this.activeSnapTarget = null;
@@ -14816,22 +14872,15 @@ export class OutlineEditor {
             dragTransactionEnded = true;
         };
 
-        this.isDraggingPoint = false;
+        if (!endingAnchorDrag && !endingSidebearingDrag) {
+            this.resetInteractionState();
+        }
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
         this._snappedOpenPathEndpointTarget = null;
         this._dragConnectionSourcePoint = null;
         this._dragStartPointPosition = null;
         this._dragSeparatedFromCoincidentEndpointPair = false;
-        if (!endingAnchorDrag) {
-            this.isDraggingAnchor = false;
-        }
-        this.isDraggingComponent = false;
-        if (!endingSidebearingDrag) {
-            this.isDraggingSidebearing = false;
-        }
-        this.isDraggingGuide = false;
-        this.isResizingSelection = false;
         this.lastPointDragShiftKey = null;
         this._pointDragPreserveHandlePositions = false;
         this._offCurveAltDragConstraint = null;
@@ -15287,15 +15336,7 @@ export class OutlineEditor {
 
     get draggingSomething() {
         return (
-            this.active &&
-            (this.isMarqueeSelecting ||
-                this.isResizingSelection ||
-                this.isDraggingPoint ||
-                this.isDraggingAnchor ||
-                this.isDraggingComponent ||
-                this.isDraggingSidebearing ||
-                this.isDraggingGuide ||
-                this.isDraggingTransientAnchor)
+            this.active && (this._interactionState?.kind ?? 'idle') !== 'idle'
         );
     }
 
@@ -16024,6 +16065,15 @@ export class OutlineEditor {
         return null;
     }
 
+    private getTransientKeyboardCommitState(): TransientKeyboardCommitState {
+        return (
+            this._transientKeyboardCommitState ?? {
+                kind: 'idle',
+                generation: 0
+            }
+        );
+    }
+
     private scheduleTransientAnchorKeyboardCommit(): void {
         const selected = this.selectedTransientAnchor;
         const drawing = this.getCurrentDrawingModel();
@@ -16032,7 +16082,7 @@ export class OutlineEditor {
         if (!selected || !glyph?.name || !drawing?.id || !stationId) {
             return;
         }
-        this._pendingTransientKeyboardCommit = {
+        const pending: PendingTransientKeyboardCommit = {
             pluginId: selected.pluginId,
             name: selected.name,
             x: selected.x,
@@ -16042,48 +16092,83 @@ export class OutlineEditor {
             drawingId: drawing.id,
             stationId
         };
-        if (this._transientKeyboardCommitTimer !== null) {
-            window.clearTimeout(this._transientKeyboardCommitTimer);
+        const state = this.getTransientKeyboardCommitState();
+        if (state.kind === 'scheduled') {
+            window.clearTimeout(state.timer);
         }
-        const generation = ++this._transientKeyboardCommitGeneration;
-        this._transientKeyboardCommitTimer = window.setTimeout(() => {
-            this._transientKeyboardCommitTimer = null;
+        const generation = state.generation + 1;
+        const timer = window.setTimeout(() => {
             void this.commitPendingTransientAnchor(generation);
         }, APP_SETTINGS.KEYBOARD_PREVIEW_COMMIT_DEBOUNCE);
+        this._transientKeyboardCommitState = {
+            kind: 'scheduled',
+            generation,
+            timer,
+            pending
+        };
     }
 
     private flushTransientAnchorKeyboardCommit(): void {
-        if (this._transientKeyboardCommitTimer === null) {
+        const state = this.getTransientKeyboardCommitState();
+        if (state.kind !== 'scheduled') {
             return;
         }
-        window.clearTimeout(this._transientKeyboardCommitTimer);
-        this._transientKeyboardCommitTimer = null;
-        const generation = ++this._transientKeyboardCommitGeneration;
+        window.clearTimeout(state.timer);
+        const generation = state.generation + 1;
+        this._transientKeyboardCommitState = {
+            kind: 'committing',
+            generation,
+            pending: state.pending
+        };
         void this.commitPendingTransientAnchor(generation);
+    }
+
+    private cancelTransientAnchorKeyboardCommit(): void {
+        const state = this.getTransientKeyboardCommitState();
+        if (state.kind === 'scheduled') {
+            window.clearTimeout(state.timer);
+        }
+        this._transientKeyboardCommitState = {
+            kind: 'idle',
+            generation: state.generation + 1
+        };
     }
 
     private async commitPendingTransientAnchor(
         generation: number
     ): Promise<void> {
-        const pending = this._pendingTransientKeyboardCommit;
-        this._pendingTransientKeyboardCommit = null;
-        if (!pending) {
+        const state = this.getTransientKeyboardCommitState();
+        if (state.kind === 'idle' || state.generation !== generation) {
             return;
         }
-        await commitTransientAnchor(pending);
-        if (generation !== this._transientKeyboardCommitGeneration) {
+        const pending = state.pending;
+        this._transientKeyboardCommitState = {
+            kind: 'committing',
+            generation,
+            pending
+        };
+        try {
+            await commitTransientAnchor(pending);
+        } catch (error) {
+            console.warn('Failed to commit transient anchor:', error);
+            if (
+                this.getTransientKeyboardCommitState().generation === generation
+            ) {
+                this._transientKeyboardCommitState = {
+                    kind: 'idle',
+                    generation
+                };
+            }
             return;
         }
+        if (this.getTransientKeyboardCommitState().generation !== generation) {
+            return;
+        }
+        this._transientKeyboardCommitState = { kind: 'idle', generation };
         this.reloadTransientAnchors();
     }
 
-    private rememberTransientAnchor(anchor: {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    }): void {
+    private rememberTransientAnchor(anchor: TransientAnchor): void {
         const stored = this._transientAnchors.find(
             (item) =>
                 item.pluginId === anchor.pluginId && item.name === anchor.name
@@ -16096,24 +16181,8 @@ export class OutlineEditor {
         stored.y = anchor.y;
     }
 
-    private syncTransientAnchorChrome(
-        anchors: Array<{
-            pluginId: string;
-            name: string;
-            x: number;
-            y: number;
-            defaultX: number;
-        }>
-    ): void {
-        const sync = <
-            T extends {
-                pluginId: string;
-                name: string;
-                x: number;
-                y: number;
-                defaultX: number;
-            }
-        >(
+    private syncTransientAnchorChrome(anchors: TransientAnchor[]): void {
+        const sync = <T extends TransientAnchor>(
             current: T | null
         ): T | null => {
             if (!current) {
@@ -16149,13 +16218,7 @@ export class OutlineEditor {
         this.refreshTransientAnchors();
     }
 
-    visibleTransientAnchors(): Array<{
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    }> {
+    visibleTransientAnchors(): TransientAnchor[] {
         if (this._transientDrag) {
             return [this._transientDrag];
         }
@@ -16163,6 +16226,7 @@ export class OutlineEditor {
     }
 
     invalidateTransientAnchors(): void {
+        this.cancelTransientAnchorKeyboardCommit();
         this._transientAnchorKey = '';
         this._transientAnchors = [];
         this.hoveredTransientAnchor = null;
@@ -16218,20 +16282,8 @@ export class OutlineEditor {
         glyphX: number,
         glyphY: number,
         scale: number
-    ): {
-        pluginId: string;
-        name: string;
-        x: number;
-        y: number;
-        defaultX: number;
-    } | null {
-        let best: {
-            pluginId: string;
-            name: string;
-            x: number;
-            y: number;
-            defaultX: number;
-        } | null = null;
+    ): TransientAnchor | null {
+        let best: TransientAnchor | null = null;
         let bestDist = Infinity;
         for (const anchor of this.visibleTransientAnchors()) {
             const dist = Math.hypot(anchor.x - glyphX, anchor.y - glyphY);
@@ -20743,11 +20795,9 @@ export class OutlineEditor {
         this.cancelQueuedKeyboardPreviewMoves();
         this.setCommandKeyPressed(false);
         this.spaceKeyPressed = false;
-        this.isDraggingPoint = false;
+        this.resetInteractionState();
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
-        this.isDraggingAnchor = false;
-        this.isDraggingComponent = false;
         // Exit preview mode if active
         if (this.isPreviewMode) {
             this.glyphCanvas.setPreviewMode(false);

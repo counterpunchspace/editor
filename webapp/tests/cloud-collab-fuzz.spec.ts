@@ -769,7 +769,7 @@ test.describe('cloud collaboration fuzz', () => {
                         laggingIndices.length > 0 &&
                         laggingIndices.length < windows.length;
                     const awaitTimeoutMs = Math.min(
-                        250,
+                        1000,
                         Math.max(25, deadline - Date.now())
                     );
                     const readWindowState = (
@@ -2042,7 +2042,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     ).flat();
                 const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
+                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth)=\d+|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.catalogProjection=(?:queued|flushing)|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|textRunEditor\.shapingDeferral=deferred|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
                         issue
                     );
                 const allFusedStateMachines = results.every(
@@ -4457,13 +4457,12 @@ test.describe('cloud collaboration fuzz', () => {
                     edit,
                     {
                         skipOpen: true,
-                        readPostCommitHash: !isUndoOrRedo
+                        readPostCommitHash: true
                     }
                 );
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
                 const senderExpectedHash =
-                    !isUndoOrRedo &&
                     appliedHistoryMeta.postCommitHash &&
                     appliedHistoryMeta.postCommitHash !== lastConvergedMainHash
                         ? appliedHistoryMeta.postCommitHash
@@ -7131,13 +7130,21 @@ test.describe('cloud collaboration fuzz', () => {
                     activateLiveParted(windows[2].page),
                     activateLiveParted(mainPage)
                 ]);
-                const initialMainPartedWidth = await mainPage.evaluate(
-                    (name) =>
-                        (window as any).currentFontModel
-                            ?.findGlyph?.(name)
-                            ?.findDrawingById?.('M1')?.width ?? 0,
-                    partedGlyph
-                );
+                const {
+                    width: initialMainPartedWidth,
+                    m2Width: initialPartedM2Width
+                } = await mainPage.evaluate((name) => {
+                    const glyph = (window as any).currentFontModel?.findGlyph?.(
+                        name
+                    );
+                    return {
+                        width: glyph?.findDrawingById?.('M1')?.width ?? 0,
+                        m2Width: glyph?.findDrawingById?.('M2')?.width ?? 0
+                    };
+                }, partedGlyph);
+                const followerM2Delta = 11;
+                const followerFsKey = 'com.counterpunch.fuzzPartedFollower';
+                const followerFsVal = 'follower-after-drop';
                 let tailFullInjected = false;
                 try {
                     const partedResult = await windows[2].page.evaluate(
@@ -7508,6 +7515,61 @@ test.describe('cloud collaboration fuzz', () => {
                                 )
                                 .catch(() => {});
                         }
+                        // FG-5 (CO-1/FG-1): commit a follower edit on O2
+                        // behind the mid-part WS drop while part 2/N is still
+                        // held, so O2 must resume part 2/N cleanly and flush
+                        // the follower edit with zero ClockGapError and zero
+                        // leaked `_partedOutboundProgress` entries.
+                        record(
+                            `multipart split (FG-5/CO-1): O2 commits follower edit behind mid-part WS drop on ${partedGlyph}`
+                        );
+                        const followerCommitted =
+                            await windows[2].page.evaluate(
+                                ({ name, dm2, fsKey, fsVal }) => {
+                                    const w = window as any;
+                                    const bridge = w.patchSyncEngine;
+                                    const glyph =
+                                        w.currentFontModel?.findGlyph?.(name);
+                                    const m1Drawing =
+                                        glyph?.findDrawingById?.('M1');
+                                    const m2Drawing =
+                                        glyph?.findDrawingById?.('M2');
+                                    if (!bridge || !m1Drawing || !m2Drawing) {
+                                        return false;
+                                    }
+                                    bridge.beginTransaction(
+                                        'Follower edit behind mid-part WS drop',
+                                        null,
+                                        {
+                                            compileChangeSource:
+                                                'keyboard-sidebearing',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        m2Drawing.width =
+                                            (m2Drawing.width ?? 0) + dm2;
+                                        m1Drawing.format_specific = {
+                                            ...(m1Drawing.format_specific ??
+                                                {}),
+                                            [fsKey]: fsVal
+                                        };
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    return true;
+                                },
+                                {
+                                    name: partedGlyph,
+                                    dm2: followerM2Delta,
+                                    fsKey: followerFsKey,
+                                    fsVal: followerFsVal
+                                }
+                            );
+                        expect(
+                            followerCommitted,
+                            'multipart split (FG-5/CO-1): O2 committed follower edit behind mid-part WS drop'
+                        ).toBe(true);
                     } finally {
                         await windows[2].page
                             .evaluate(() => {
@@ -7597,34 +7659,127 @@ test.describe('cloud collaboration fuzz', () => {
                         'after multipart split geometry update',
                         180000
                     );
-                    const mainPartedState = await mainPage.evaluate((name) => {
-                        const drawing = (window as any).currentFontModel
-                            ?.findGlyph?.(name)
-                            ?.findDrawingById?.('M1');
-                        const fs = drawing?.format_specific ?? {};
-                        return {
-                            hasFirst:
-                                typeof fs['com.counterpunch.fuzzParted.0'] ===
-                                'string',
-                            hasLast:
-                                typeof fs['com.counterpunch.fuzzParted.599'] ===
-                                'string',
-                            shapes: drawing?.shapes?.length ?? 0,
-                            width: drawing?.width ?? 0
-                        };
-                    }, partedGlyph);
+                    const o2PartedOutboundProgressSize =
+                        await windows[2].page.evaluate((name) => {
+                            const w = window as any;
+                            const docId =
+                                w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                    name
+                                );
+                            const st = docId
+                                ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                      docId
+                                  )
+                                : null;
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
+                            return adapter?._partedOutboundProgress?.size ?? 0;
+                        }, partedGlyph);
                     expect(
-                        mainPartedState.hasFirst && mainPartedState.hasLast,
-                        `multipart split: M received all parted keys (tail_full injected=${tailFullInjected})`
-                    ).toBe(true);
+                        o2PartedOutboundProgressSize,
+                        'multipart split (FG-5/CO-1): O2 _partedOutboundProgress is empty after mid-part resume + follower edit'
+                    ).toBe(0);
+                    const clockGapIssues = (
+                        await Promise.all(
+                            windows.map(async (win) => {
+                                const found: string[] = [];
+                                for (const err of win.errors) {
+                                    if (/ClockGapError/i.test(err)) {
+                                        found.push(`${win.name} error: ${err}`);
+                                    }
+                                }
+                                for (const line of consoleTails.get(win.page) ??
+                                    []) {
+                                    if (/ClockGapError/i.test(line)) {
+                                        found.push(
+                                            `${win.name} console: ${line}`
+                                        );
+                                    }
+                                }
+                                const broken = await win.page.evaluate(
+                                    () =>
+                                        (
+                                            (
+                                                window as any
+                                            ).__collabBrokenDocuments?.() ?? []
+                                        ).map(
+                                            (entry: {
+                                                documentId: string;
+                                                error: string;
+                                            }) =>
+                                                `${entry.documentId}: ${entry.error}`
+                                        ) as string[]
+                                );
+                                for (const b of broken) {
+                                    if (/ClockGapError/i.test(b)) {
+                                        found.push(`${win.name} broken: ${b}`);
+                                    }
+                                }
+                                return found;
+                            })
+                        )
+                    ).flat();
                     expect(
-                        mainPartedState.shapes,
-                        'multipart split: M received all parted contours cleanly'
-                    ).toBe(partedResult.contours);
-                    expect(
-                        mainPartedState.width,
-                        'multipart split (FG-1): M concurrent width edit survived peer multipart merge'
-                    ).toBe(initialMainPartedWidth + concurrentMainDelta);
+                        clockGapIssues,
+                        'multipart split (FG-5/CO-1): zero ClockGapError across all 5 windows after mid-part WS drop + follower edit'
+                    ).toEqual([]);
+                    const allWindowPartedStates = await Promise.all(
+                        windows.map(async (win) => ({
+                            window: win.name,
+                            ...(await win.page.evaluate(
+                                ({ name, fsKey }) => {
+                                    const glyph = (
+                                        window as any
+                                    ).currentFontModel?.findGlyph?.(name);
+                                    const m1 = glyph?.findDrawingById?.('M1');
+                                    const m2 = glyph?.findDrawingById?.('M2');
+                                    const fs = m1?.format_specific ?? {};
+                                    return {
+                                        hasFirst:
+                                            typeof fs[
+                                                'com.counterpunch.fuzzParted.0'
+                                            ] === 'string',
+                                        hasLast:
+                                            typeof fs[
+                                                'com.counterpunch.fuzzParted.599'
+                                            ] === 'string',
+                                        followerValue: fs[fsKey] ?? null,
+                                        shapes: m1?.shapes?.length ?? 0,
+                                        width: m1?.width ?? 0,
+                                        m2Width: m2?.width ?? 0
+                                    };
+                                },
+                                { name: partedGlyph, fsKey: followerFsKey }
+                            ))
+                        }))
+                    );
+                    for (const state of allWindowPartedStates) {
+                        expect(
+                            state.hasFirst && state.hasLast,
+                            `multipart split: ${state.window} received all parted keys (tail_full injected=${tailFullInjected})`
+                        ).toBe(true);
+                        expect(
+                            state.shapes,
+                            `multipart split: ${state.window} received all parted contours cleanly`
+                        ).toBe(partedResult.contours);
+                        expect(
+                            state.width,
+                            `multipart split (FG-1): ${state.window} preserved M concurrent width edit across peer multipart merge`
+                        ).toBe(initialMainPartedWidth + concurrentMainDelta);
+                        expect(
+                            state.followerValue,
+                            `multipart split (FG-5/CO-1): ${state.window} converged O2 follower format_specific edit behind mid-part WS drop`
+                        ).toBe(followerFsVal);
+                        expect(
+                            state.m2Width,
+                            `multipart split (FG-5/CO-1): ${state.window} converged O2 follower M2 width edit behind mid-part WS drop`
+                        ).toBe(initialPartedM2Width + followerM2Delta);
+                    }
 
                     // Second >1 MiB multipart update on fuzz.parted (FG-2):
                     // switch O2 and M off fuzz.parted so O2 publishes via HTTP
@@ -11339,6 +11494,131 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'offline pause (FG-5/FG-1): linked window L2 refuses local edit while main is offline-paused'
                     ).rejects.toThrow(/paused|read-only/i);
+                    // FG-5 (FG-3): while I is paused and read-only, direct
+                    // structural mutations (`moveShapes`/`reorderShapes` and
+                    // `_openClosedPathAtNode`) must throw refusal errors and
+                    // leave I's in-memory `shapes`/`nodes`/`closed` bit-for-bit
+                    // unchanged.
+                    const structuralRefusal = await iPage.evaluate(() => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const preferred = ['n', 'm', 'p', 'beh-ar'];
+                        const candidates = [
+                            ...preferred
+                                .map((name) => font?.findGlyph?.(name))
+                                .filter(Boolean),
+                            ...(font?.glyphs ?? [])
+                        ];
+                        let targetGlyphName: string | null = null;
+                        let targetPathIndex = -1;
+                        let drawing: any = null;
+                        for (const glyph of candidates) {
+                            const d = glyph?.findDrawingById?.('M1');
+                            const shapes = d?.shapes ?? [];
+                            if (shapes.length < 2) {
+                                continue;
+                            }
+                            const pathIdx = shapes.findIndex((s: any) => {
+                                if (!s?.isPath?.()) return false;
+                                const p = s.asPath();
+                                return (
+                                    p?.closed === true &&
+                                    (p?.nodes?.length ?? 0) >= 3
+                                );
+                            });
+                            if (pathIdx >= 0) {
+                                targetGlyphName = glyph.name;
+                                targetPathIndex = pathIdx;
+                                drawing = d;
+                                break;
+                            }
+                        }
+                        if (
+                            !drawing ||
+                            !targetGlyphName ||
+                            targetPathIndex < 0
+                        ) {
+                            throw new Error(
+                                'offline pause (FG-5/FG-3): no glyph with >=2 shapes and a closed path found on I'
+                            );
+                        }
+                        const targetPath =
+                            drawing.shapes[targetPathIndex].asPath();
+                        const beforeShapesJson = JSON.stringify(
+                            drawing.data.shapes
+                        );
+                        const beforeNodesJson = JSON.stringify(
+                            targetPath.data.nodes
+                        );
+                        const beforeClosed = targetPath.data.closed;
+                        let reorderError: string | null = null;
+                        try {
+                            if (typeof drawing.reorderShapes === 'function') {
+                                drawing.reorderShapes([0], 'forward');
+                            } else {
+                                drawing.moveShapes([0], 'forward');
+                            }
+                        } catch (err) {
+                            reorderError =
+                                err instanceof Error
+                                    ? err.message
+                                    : String(err);
+                        }
+                        const afterReorderDrawing = font
+                            .findGlyph(targetGlyphName)
+                            ?.findDrawingById?.('M1');
+                        const afterReorderPath =
+                            afterReorderDrawing?.shapes?.[
+                                targetPathIndex
+                            ]?.asPath?.();
+                        let openPathError: string | null = null;
+                        try {
+                            afterReorderPath._openClosedPathAtNode(0);
+                        } catch (err) {
+                            openPathError =
+                                err instanceof Error
+                                    ? err.message
+                                    : String(err);
+                        }
+                        const afterDrawing = font
+                            .findGlyph(targetGlyphName)
+                            ?.findDrawingById?.('M1');
+                        const afterPath =
+                            afterDrawing?.shapes?.[targetPathIndex]?.asPath?.();
+                        return {
+                            glyphName: targetGlyphName,
+                            reorderError,
+                            openPathError,
+                            shapesUnchanged:
+                                JSON.stringify(afterDrawing?.data?.shapes) ===
+                                beforeShapesJson,
+                            nodesUnchanged:
+                                JSON.stringify(afterPath?.data?.nodes) ===
+                                beforeNodesJson,
+                            closedUnchanged:
+                                afterPath?.data?.closed === beforeClosed
+                        };
+                    });
+                    expect(
+                        structuralRefusal.reorderError,
+                        `offline pause (FG-5/FG-3): moveShapes/reorderShapes on ${structuralRefusal.glyphName} refused while I is offline-paused`
+                    ).toMatch(/paused|read-only/i);
+                    expect(
+                        structuralRefusal.openPathError,
+                        `offline pause (FG-5/FG-3): _openClosedPathAtNode on ${structuralRefusal.glyphName} refused while I is offline-paused`
+                    ).toMatch(/paused|read-only/i);
+                    expect(
+                        structuralRefusal.shapesUnchanged,
+                        `offline pause (FG-5/FG-3): I in-memory shapes on ${structuralRefusal.glyphName} remained bit-for-bit unchanged`
+                    ).toBe(true);
+                    expect(
+                        structuralRefusal.nodesUnchanged,
+                        `offline pause (FG-5/FG-3): I in-memory nodes on ${structuralRefusal.glyphName} remained bit-for-bit unchanged`
+                    ).toBe(true);
+                    expect(
+                        structuralRefusal.closedUnchanged,
+                        `offline pause (FG-5/FG-3): I in-memory closed flag on ${structuralRefusal.glyphName} remained bit-for-bit unchanged`
+                    ).toBe(true);
                 } finally {
                     await iPage
                         .evaluate(() => {

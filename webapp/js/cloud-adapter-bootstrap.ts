@@ -156,20 +156,6 @@ export function normalizeCloudShardWebSocketUrl(
     return url.toString();
 }
 
-/**
- * One room's whole state (checkpoint folded with its live tail) over HTTP,
- * or null when the room has none.
- */
-export async function fetchCloudDocumentState(options: {
-    token: string;
-    roomUrl: string;
-    websiteBaseUrl: string;
-    assetId: string;
-    documentId: string;
-}): Promise<Uint8Array | null> {
-    return (await fetchCloudDocumentStateWithLogId(options))?.bytes ?? null;
-}
-
 /** The log id an `X-Checkpoint-Log-Id` header names, or null without one. */
 export function checkpointLogIdFromHeaders(headers: Headers): number | null {
     const raw = headers.get('X-Checkpoint-Log-Id');
@@ -273,8 +259,9 @@ export async function fetchCloudShardStateBytes(
 }
 
 /**
- * Like `fetchCloudDocumentState`, with the log id the state holds every row
- * through (`X-Checkpoint-Log-Id`), or null when the room named none.
+ * One room’s whole state (checkpoint folded with its live tail) over HTTP,
+ * with the log id the state holds every row through (`X-Checkpoint-Log-Id`),
+ * or null when the room has none.
  */
 export async function fetchCloudDocumentStateWithLogId(options: {
     token: string;

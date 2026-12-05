@@ -40,7 +40,6 @@ export interface CloudAdapterTimeoutHost {
     >;
     _livenessTimer: ReturnType<typeof setInterval> | null;
     _livenessTimeoutCount: number;
-    _clearReconnectTimer?(): void;
     _startLiveness(): void;
     _stopLiveness(): void;
     _sendPing(): void;
@@ -58,6 +57,16 @@ export interface CloudAdapterTimeoutHost {
         reason: string
     ): void;
     _scheduleReconnect(): void;
+    _teardownSocketForReconnect(options: {
+        reason: string;
+        ws?: WebSocket;
+        status?: { status: CloudConnectionStatus; detail: string };
+    }): void;
+    _reconnectAfterTimeout(options: {
+        reason: string;
+        detail: string;
+        ws?: WebSocket;
+    }): void;
     _armInitialSyncTimeout(startedAt?: number, delayOverrideMs?: number): void;
     _handleInitialSyncTimeout(): void;
     _armOutboundAckTimeout(delayOverrideMs?: number): void;
@@ -82,18 +91,47 @@ function isInitialSyncStillPending(adapter: CloudAdapterTimeoutHost): boolean {
     return !(sync.kind === 'synced' && sync.serverStateApplied);
 }
 
+function armTwoStageTimeout(options: {
+    label: string;
+    startedAt: number;
+    delayMs: number;
+    maxWaitMs: number;
+    clearTimerSlot: (timer: ReturnType<typeof setTimeout>) => void;
+    storeTimer: (timer: ReturnType<typeof setTimeout>) => boolean;
+    isStillPending: () => boolean;
+    onTimeout: () => void;
+}): void {
+    const arm = (delayMs: number): void => {
+        const timer = setTimeout(() => {
+            options.clearTimerSlot(timer);
+            if (!options.isStillPending()) {
+                return;
+            }
+            const ageMs = Date.now() - options.startedAt;
+            if (ageMs < options.maxWaitMs) {
+                console.warn(
+                    `CloudAdapter: ${options.label} still pending after ${ageMs}ms; waiting before reconnect`
+                );
+                arm(options.maxWaitMs - ageMs);
+                return;
+            }
+            options.onTimeout();
+        }, delayMs);
+        if (!options.storeTimer(timer)) {
+            clearTimeout(timer);
+        }
+    };
+    arm(options.delayMs);
+}
+
 export function teardownSocketForReconnect(
     adapter: CloudAdapterTimeoutHost,
     options: {
         reason: string;
         ws?: WebSocket;
-        clearReconnectTimer?: boolean;
         status?: { status: CloudConnectionStatus; detail: string };
     }
 ): void {
-    if (options.clearReconnectTimer) {
-        adapter._clearReconnectTimer?.();
-    }
     adapter._stopLiveness();
     adapter._clearAuthenticationTimeout();
     adapter._clearInitialSyncTimeout();
@@ -140,55 +178,71 @@ export function reconnectAfterTimeout(
 }
 
 export const cloudAdapterTimeoutMethods = {
+    _teardownSocketForReconnect(
+        this: CloudAdapterTimeoutHost,
+        options: {
+            reason: string;
+            ws?: WebSocket;
+            status?: { status: CloudConnectionStatus; detail: string };
+        }
+    ): void {
+        teardownSocketForReconnect(this, options);
+    },
+
+    _reconnectAfterTimeout(
+        this: CloudAdapterTimeoutHost,
+        options: {
+            reason: string;
+            detail: string;
+            ws?: WebSocket;
+        }
+    ): void {
+        reconnectAfterTimeout(this, options);
+    },
+
     _armInitialSyncTimeout(
         this: CloudAdapterTimeoutHost,
         startedAt = Date.now(),
         delayOverrideMs = INITIAL_SYNC_TIMEOUT_MS
     ): void {
         this._clearInitialSyncTimeout();
-        const timer = setTimeout(() => {
-            const state = this._initialSyncState;
-            if (
-                (state.kind === 'awaiting-pages' ||
-                    state.kind === 'receiving-page') &&
-                state.timer === timer
-            ) {
-                state.timer = null;
-            }
-
-            if (!isInitialSyncStillPending(this)) {
-                return;
-            }
-
-            const syncAgeMs = Date.now() - startedAt;
-            if (syncAgeMs < INITIAL_SYNC_MAX_WAIT_MS) {
-                console.warn(
-                    `CloudAdapter: initial sync still pending after ${syncAgeMs}ms; waiting before reconnect`
-                );
-                this._armInitialSyncTimeout(
-                    startedAt,
-                    INITIAL_SYNC_MAX_WAIT_MS - syncAgeMs
-                );
-                return;
-            }
-
-            this._handleInitialSyncTimeout();
-        }, delayOverrideMs);
-        const state = this._initialSyncState;
-        if (
-            state.kind === 'awaiting-pages' ||
-            state.kind === 'receiving-page'
-        ) {
-            state.timer = timer;
-        } else if (state.kind === 'idle') {
-            this._transitionInitialSync({
-                kind: 'awaiting-pages',
-                timer,
-                serverStateApplied: false
-            });
-        } else {
-            clearTimeout(timer);
-        }
+        armTwoStageTimeout({
+            label: 'initial sync',
+            startedAt,
+            delayMs: delayOverrideMs,
+            maxWaitMs: INITIAL_SYNC_MAX_WAIT_MS,
+            clearTimerSlot: (timer) => {
+                const state = this._initialSyncState;
+                if (
+                    (state.kind === 'awaiting-pages' ||
+                        state.kind === 'receiving-page') &&
+                    state.timer === timer
+                ) {
+                    state.timer = null;
+                }
+            },
+            storeTimer: (timer) => {
+                const state = this._initialSyncState;
+                if (
+                    state.kind === 'awaiting-pages' ||
+                    state.kind === 'receiving-page'
+                ) {
+                    state.timer = timer;
+                    return true;
+                }
+                if (state.kind === 'idle') {
+                    this._transitionInitialSync({
+                        kind: 'awaiting-pages',
+                        timer,
+                        serverStateApplied: false
+                    });
+                    return true;
+                }
+                return false;
+            },
+            isStillPending: () => isInitialSyncStillPending(this),
+            onTimeout: () => this._handleInitialSyncTimeout()
+        });
     },
 
     _clearInitialSyncTimeout(this: CloudAdapterTimeoutHost): void {
@@ -309,38 +363,34 @@ export const cloudAdapterTimeoutMethods = {
         }
         const authState = this._lifecycleState;
         authState.authStartedAt = startedAt;
-        const timer = setTimeout(() => {
-            if (authState.authTimer === timer) {
-                authState.authTimer = null;
-            }
-            if (
-                this._isStopped() ||
-                this._ws !== ws ||
-                this.status !== 'authenticating'
-            ) {
-                return;
-            }
-
-            const authAgeMs = Date.now() - startedAt;
-            if (authAgeMs < AUTHENTICATION_MAX_WAIT_MS) {
-                console.warn(
-                    `CloudAdapter: authentication still pending after ${authAgeMs}ms; waiting before reconnect`
-                );
-                this._armAuthenticationTimeout(
-                    ws,
-                    startedAt,
-                    AUTHENTICATION_MAX_WAIT_MS - authAgeMs
-                );
-                return;
-            }
-
-            reconnectAfterTimeout(this, {
-                reason: 'auth-timeout',
-                detail: 'Cloud room authentication timed out',
-                ws
-            });
-        }, delayOverrideMs);
-        authState.authTimer = timer;
+        armTwoStageTimeout({
+            label: 'authentication',
+            startedAt,
+            delayMs: delayOverrideMs,
+            maxWaitMs: AUTHENTICATION_MAX_WAIT_MS,
+            clearTimerSlot: (timer) => {
+                if (authState.authTimer === timer) {
+                    authState.authTimer = null;
+                }
+            },
+            storeTimer: (timer) => {
+                if (this._lifecycleState !== authState) {
+                    return false;
+                }
+                authState.authTimer = timer;
+                return true;
+            },
+            isStillPending: () =>
+                !this._isStopped() &&
+                this._ws === ws &&
+                this.status === 'authenticating',
+            onTimeout: () =>
+                reconnectAfterTimeout(this, {
+                    reason: 'auth-timeout',
+                    detail: 'Cloud room authentication timed out',
+                    ws
+                })
+        });
     },
 
     _clearAuthenticationTimeout(this: CloudAdapterTimeoutHost): void {

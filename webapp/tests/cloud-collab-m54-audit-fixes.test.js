@@ -117,23 +117,27 @@ describe('Cycle 54 cloud/collab audit fixes', () => {
         expect(plugin.catalogProjectionState.kind).toBe('flushing');
     });
 
-    test('CO-2: CloudAdapter exposes explicit outboundFlushState and inboundFlushState unions', () => {
+    test('CO-2: CloudAdapter tracks outbound/inbound flush queues with plain fields and resets on disconnect', () => {
         const adapter = new CloudAdapter({
             assetId: 'asset-co2',
             websiteBaseUrl: 'https://site.example.test'
         });
 
-        expect(adapter.outboundFlushState).toEqual({ kind: 'idle', items: [] });
-        expect(adapter.inboundFlushState).toEqual({ kind: 'idle', items: [] });
+        expect(adapter._pendingOutboundPackets).toEqual([]);
+        expect(adapter._outboundFlushScheduled).toBe(false);
+        expect(adapter._pendingInboundUpdates).toEqual([]);
+        expect(adapter._inboundFlushScheduled).toBe(false);
 
         adapter._outboundFlushScheduled = true;
-        expect(adapter.outboundFlushState.kind).toBe('scheduled');
         adapter._inboundFlushScheduled = true;
-        expect(adapter.inboundFlushState.kind).toBe('scheduled');
+        expect(adapter._outboundFlushScheduled).toBe(true);
+        expect(adapter._inboundFlushScheduled).toBe(true);
 
         adapter.disconnect();
-        expect(adapter.outboundFlushState).toEqual({ kind: 'idle', items: [] });
-        expect(adapter.inboundFlushState).toEqual({ kind: 'idle', items: [] });
+        expect(adapter._pendingOutboundPackets).toEqual([]);
+        expect(adapter._outboundFlushScheduled).toBe(false);
+        expect(adapter._pendingInboundUpdates).toEqual([]);
+        expect(adapter._inboundFlushScheduled).toBe(false);
     });
 
     test('CO-3: liveness methods are folded into cloudAdapterTimeoutMethods', () => {

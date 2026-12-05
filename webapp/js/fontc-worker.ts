@@ -1026,42 +1026,56 @@ type WorkerMessageHandler = (ctx: WorkerMessageContext) => Promise<void> | void;
 function runWorkerHandler(
     ctx: WorkerMessageContext,
     config: {
-        spanName: string;
+        spanName?: string;
         requireInit?: boolean;
+        initWasm?: boolean;
         errorMode: 'worker' | 'typed';
         errorExtra?: Record<string, unknown>;
         errorLogLabel?: string;
         markStarted?: boolean;
+        markSuccess?: boolean;
         withTraceOnSpan?: boolean;
+        onErrorBeforePost?: () => void;
         suppressErrorLog?: (errorText: string) => boolean;
     },
-    body: (spanId: string) => Promise<void> | void
+    body: (spanId: string | null) => Promise<void> | void
 ): Promise<void> | void {
     const { data, messageType, messageTraceContext, messageSpanId } = ctx;
     if (config.requireInit && !requireInitialized(data.id)) {
         return;
     }
 
-    const spanId = config.withTraceOnSpan
-        ? timelineSpanStart(
-              config.spanName,
-              undefined,
-              withProcess(messageTraceContext, 'worker', messageSpanId)
-          )
-        : timelineSpanStart(config.spanName);
-    const markMeta = config.withTraceOnSpan
-        ? withProcess(messageTraceContext, 'worker', spanId)
-        : undefined;
+    const spanId = config.spanName
+        ? config.withTraceOnSpan
+            ? timelineSpanStart(
+                  config.spanName,
+                  undefined,
+                  withProcess(messageTraceContext, 'worker', messageSpanId)
+              )
+            : timelineSpanStart(config.spanName)
+        : null;
+    const markMeta =
+        config.spanName && config.withTraceOnSpan && spanId !== null
+            ? withProcess(messageTraceContext, 'worker', spanId)
+            : undefined;
 
     const onSuccess = () => {
-        timelineMark(`${config.spanName}.success`, markMeta);
+        if (config.spanName && config.markSuccess !== false) {
+            timelineMark(`${config.spanName}.success`, markMeta);
+        }
     };
     const onError = (error: unknown) => {
-        timelineMark(`${config.spanName}.failed`, markMeta);
-        if (config.errorLogLabel) {
+        if (config.spanName) {
+            timelineMark(`${config.spanName}.failed`, markMeta);
+        }
+        config.onErrorBeforePost?.();
+        const logLabel =
+            config.errorLogLabel ??
+            (config.initWasm ? `${messageType} error` : undefined);
+        if (logLabel) {
             const msg = normalizeWorkerError(error).message;
             if (!config.suppressErrorLog || !config.suppressErrorLog(msg)) {
-                console.error(`[Fontc Worker] ${config.errorLogLabel}:`, error);
+                console.error(`[Fontc Worker] ${logLabel}:`, error);
             }
         }
         if (config.errorMode === 'worker') {
@@ -1075,11 +1089,23 @@ function runWorkerHandler(
             );
         }
     };
+    const endSpan = spanId !== null ? () => timelineSpanEnd(spanId) : undefined;
+
+    if (config.spanName && config.markStarted) {
+        timelineMark(`${config.spanName}.started`, markMeta);
+    }
+    if (config.initWasm) {
+        return runWithWasmInitialized(
+            () => {
+                body(spanId);
+                onSuccess();
+            },
+            onError,
+            endSpan
+        );
+    }
 
     try {
-        if (config.markStarted) {
-            timelineMark(`${config.spanName}.started`, markMeta);
-        }
         const maybePromise = body(spanId);
         if (
             maybePromise &&
@@ -1088,14 +1114,14 @@ function runWorkerHandler(
             return (maybePromise as Promise<void>)
                 .then(onSuccess, onError)
                 .finally(() => {
-                    timelineSpanEnd(spanId);
+                    endSpan?.();
                 });
         }
         onSuccess();
-        timelineSpanEnd(spanId);
+        endSpan?.();
     } catch (error: unknown) {
         onError(error);
-        timelineSpanEnd(spanId);
+        endSpan?.();
     }
 }
 
@@ -1639,42 +1665,6 @@ function resetRustYdocBestEffort(): void {
     }
 }
 
-function runWasmInitHandler(
-    ctx: WorkerMessageContext,
-    options: {
-        messageType: string;
-        spanName?: string;
-        errorLogLabel?: string;
-        errorExtra?: Record<string, unknown>;
-        onErrorBeforePost?: () => void;
-    },
-    fn: () => void
-): Promise<void> | void {
-    const { id } = ctx.data;
-    const spanId = options.spanName
-        ? timelineSpanStart(options.spanName)
-        : null;
-    if (options.spanName) {
-        timelineMark(`${options.spanName}.started`);
-    }
-    const onError = (e: unknown) => {
-        if (options.spanName) {
-            timelineMark(`${options.spanName}.failed`);
-        }
-        options.onErrorBeforePost?.();
-        console.error(
-            `[Fontc Worker] ${options.errorLogLabel ?? `${options.messageType} error`}:`,
-            e
-        );
-        postTypedWorkerError(id, options.messageType, e, options.errorExtra);
-    };
-    return runWithWasmInitialized(
-        fn,
-        onError,
-        spanId !== null ? () => timelineSpanEnd(spanId) : undefined
-    );
-}
-
 function handleStoreFontJsonMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
@@ -1688,11 +1678,14 @@ function handleStoreFontJsonMessage(
         });
         return;
     }
-    return runWasmInitHandler(
+    return runWorkerHandler(
         ctx,
         {
-            messageType: 'storeFontJson',
+            initWasm: true,
+            errorMode: 'typed',
             spanName: 'font.worker.storeFontJson',
+            markStarted: true,
+            markSuccess: false,
             errorLogLabel: 'Error storing font JSON'
         },
         () => {
@@ -1735,10 +1728,11 @@ function handleSeedYdocMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
     const { id, state, documents, preserveLocalFont } = ctx.data;
-    return runWasmInitHandler(
+    return runWorkerHandler(
         ctx,
         {
-            messageType: 'seedYdoc',
+            initWasm: true,
+            errorMode: 'typed',
             errorExtra: { success: false },
             onErrorBeforePost: resetRustYdocBestEffort
         },
@@ -1778,10 +1772,11 @@ function handleReplaceYdocDocumentsMessage(
     ctx: WorkerMessageContext
 ): Promise<void> | void {
     const { id, documents, preserveLocalFont } = ctx.data;
-    return runWasmInitHandler(
+    return runWorkerHandler(
         ctx,
         {
-            messageType: 'replaceYdocDocuments',
+            initWasm: true,
+            errorMode: 'typed',
             errorExtra: { success: false },
             onErrorBeforePost: () => {
                 resetWorkerClosureSentinels('bump');
@@ -1896,10 +1891,11 @@ function handleApplyYjsUpdateMessage(
         invalidateLayoutClosure,
         documentId
     } = ctx.data;
-    return runWasmInitHandler(
+    return runWorkerHandler(
         ctx,
         {
-            messageType: 'applyYjsUpdate',
+            initWasm: true,
+            errorMode: 'typed',
             errorExtra: { success: false },
             // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
             // dropping closure and preview caches; mirror that reset here.
@@ -1973,10 +1969,11 @@ function handleApplyPreviewDrawingOverlayMessage(
         nonGlyphChangeHints,
         invalidateLayoutClosure
     } = ctx.data;
-    return runWasmInitHandler(
+    return runWorkerHandler(
         ctx,
         {
-            messageType: 'applyPreviewDrawingOverlay',
+            initWasm: true,
+            errorMode: 'typed',
             errorExtra: { success: false }
         },
         () => {

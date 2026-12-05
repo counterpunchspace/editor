@@ -96,13 +96,15 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 encodeBridgeState: jest.fn(),
                 applyYDocUpdateSilent: jest.fn()
             };
-            adapter._connectWebSocket = jest.fn().mockResolvedValue(undefined);
+            adapter._reconnectDirectConnection = jest
+                .fn()
+                .mockResolvedValue(undefined);
             adapter._scheduleReconnect();
             expect(adapter.connectionLifecycleState.kind).toBe('reconnecting');
 
             adapter._handleBrowserOnline();
             expect(adapter.connectionLifecycleState.kind).toBe('connecting');
-            expect(adapter._connectWebSocket).toHaveBeenCalledTimes(1);
+            expect(adapter._reconnectDirectConnection).toHaveBeenCalledTimes(1);
         });
     });
 

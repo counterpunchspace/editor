@@ -436,21 +436,17 @@ describe('Cycle 46 sync audit fixes', () => {
         });
     });
 
-    describe('SY-5: FontManager worker mirror cleanup & shared empty maps', () => {
-        test('clearWorkerBrokenDocuments resets broken state and detached projections ignore writes', () => {
+    describe('SY-5: FontManager worker mirror cleanup', () => {
+        test('clearWorkerBrokenDocuments resets broken state and obsolete projections are absent', () => {
             expect(
                 'pendingCommittedKeyboardDriftCheckAfterDrag' in fontManager
             ).toBe(false);
             expect('pendingDebugEditingFontSaveAfterDrag' in fontManager).toBe(
                 false
             );
-
-            fontManager.workerMirrorQuarantined = true;
-            const detachedA = fontManager.workerDrawingFingerprintCache;
-            const detachedB = fontManager.workerDrawingFingerprintCache;
-            expect(detachedA).toBe(detachedB);
-            detachedA.set('a::L1', 'ignored');
-            expect(detachedA.size).toBe(0);
+            expect('workerMirrorQuarantined' in fontManager).toBe(false);
+            expect('workerDrawingFingerprintCache' in fontManager).toBe(false);
+            expect('workerBrokenDocumentErrors' in fontManager).toBe(false);
 
             fontManager.markWorkerDocumentBroken(
                 'glyph:test-sy5',
@@ -458,12 +454,11 @@ describe('Cycle 46 sync audit fixes', () => {
             );
             expect(fontManager.workerMirrorState.kind).toBe('broken');
             expect(
-                fontManager.workerBrokenDocumentErrors.has('glyph:test-sy5')
+                fontManager.workerMirrorState.errors.has('glyph:test-sy5')
             ).toBe(true);
 
             fontManager.clearWorkerBrokenDocuments();
             expect(fontManager.workerMirrorState.kind).toBe('synced');
-            expect(fontManager.workerBrokenDocumentErrors.size).toBe(0);
         });
     });
 });

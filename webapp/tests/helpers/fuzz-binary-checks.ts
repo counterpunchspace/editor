@@ -881,6 +881,18 @@ export async function collectBinaryFacts(
                             );
                         }
                     }
+                    const catalogProjection =
+                        w.cloudPlugin.catalogProjectionState ??
+                        w.cloudPlugin._catalogProjection;
+                    if (
+                        catalogProjection &&
+                        (catalogProjection.kind === 'queued' ||
+                            catalogProjection.kind === 'flushing')
+                    ) {
+                        problems.push(
+                            `cloudPlugin.catalogProjection=${catalogProjection.kind}`
+                        );
+                    }
                     const residentClosure =
                         w.cloudPlugin.residentClosureState ??
                         w.cloudPlugin._residentClosureState;
@@ -1102,13 +1114,25 @@ export async function collectBinaryFacts(
                             }
                             const partedInboundSize: number =
                                 adapter?._partedInbound?.size ?? 0;
+                            const partedHeldFromLogId =
+                                typeof adapter?._partedInbound
+                                    ?.earliestHeldLogId === 'function'
+                                    ? adapter._partedInbound.earliestHeldLogId()
+                                    : adapter?._partedHeldFromLogId;
                             if (partedInboundSize > 0) {
                                 problems.push(
                                     `adapter[${docId}].partedInbound=${partedInboundSize}`
                                 );
-                            } else if (adapter?._partedHeldFromLogId != null) {
+                            } else if (partedHeldFromLogId != null) {
                                 problems.push(
-                                    `adapter[${docId}].partedHeldFromLogId=${String(adapter._partedHeldFromLogId)}`
+                                    `adapter[${docId}].partedHeldFromLogId=${String(partedHeldFromLogId)}`
+                                );
+                            }
+                            const partedOutboundProgressSize: number =
+                                adapter?._partedOutboundProgress?.size ?? 0;
+                            if (partedOutboundProgressSize > 0) {
+                                problems.push(
+                                    `adapter[${docId}].partedOutboundProgress=${partedOutboundProgressSize}`
                                 );
                             }
                             const unsentAwaiting: number =
@@ -1132,12 +1156,34 @@ export async function collectBinaryFacts(
                                 );
                             }
                             const pendingOutbound: number =
-                                adapter?.outboundFlushState?.items?.length ??
                                 adapter?._pendingOutboundPackets?.length ??
+                                adapter?.outboundFlushState?.items?.length ??
                                 0;
+                            const outboundFlushScheduled: boolean =
+                                adapter?._outboundFlushScheduled === true ||
+                                adapter?.outboundFlushState?.kind ===
+                                    'scheduled';
                             if (pendingOutbound > 0) {
                                 problems.push(
                                     `adapter[${docId}].pendingOutboundPackets=${pendingOutbound}`
+                                );
+                            }
+                            if (outboundFlushScheduled) {
+                                problems.push(
+                                    `adapter[${docId}].outboundFlush=scheduled(${pendingOutbound})`
+                                );
+                            }
+                            const pendingInbound: number =
+                                adapter?._pendingInboundUpdates?.length ??
+                                adapter?.inboundFlushState?.items?.length ??
+                                0;
+                            const inboundFlushScheduled: boolean =
+                                adapter?._inboundFlushScheduled === true ||
+                                adapter?.inboundFlushState?.kind ===
+                                    'scheduled';
+                            if (pendingInbound > 0 || inboundFlushScheduled) {
+                                problems.push(
+                                    `adapter[${docId}].inboundFlush=${inboundFlushScheduled ? 'scheduled' : 'idle'}(${pendingInbound})`
                                 );
                             }
                             const outboundAckPending: number =
@@ -1241,7 +1287,9 @@ export async function collectBinaryFacts(
                     }
                     const badgeDelay =
                         fm.cloudBadgeDelayState ?? fm._cloudBadgeDelayState;
-                    if (badgeDelay && badgeDelay.kind !== 'idle') {
+                    if (fm._cloudBadgeDelayTimer != null) {
+                        problems.push('fontManager.cloudBadgeDelay=armed');
+                    } else if (badgeDelay && badgeDelay.kind !== 'idle') {
                         problems.push(
                             `fontManager.cloudBadgeDelay=${badgeDelay.kind}`
                         );
@@ -1281,7 +1329,12 @@ export async function collectBinaryFacts(
                     }
                     const externalReload =
                         fm.externalReloadState ?? fm._externalReloadState;
-                    if (externalReload && externalReload.kind !== 'idle') {
+                    if (fm._externalReloadInProgress === true) {
+                        problems.push('fontManager.externalReload=reloading');
+                    } else if (
+                        externalReload &&
+                        externalReload.kind !== 'idle'
+                    ) {
                         problems.push(
                             `fontManager.externalReload=${externalReload.kind}`
                         );
@@ -1300,7 +1353,12 @@ export async function collectBinaryFacts(
                     }
                     const workerCacheSync =
                         fm.workerCacheSyncState ?? fm._workerCacheSyncState;
-                    if (workerCacheSync && workerCacheSync.kind !== 'idle') {
+                    if (fm.workerCacheUpdatePromise != null) {
+                        problems.push('fontManager.workerCacheSync=syncing');
+                    } else if (
+                        workerCacheSync &&
+                        workerCacheSync.kind !== 'idle'
+                    ) {
                         problems.push(
                             `fontManager.workerCacheSync=${workerCacheSync.kind}`
                         );
@@ -1308,7 +1366,9 @@ export async function collectBinaryFacts(
                     const stagedLinkedPreview =
                         fm.stagedLinkedPreviewState ??
                         fm._stagedLinkedPreviewState;
-                    if (
+                    if (fm._stagedLinkedPreview != null) {
+                        problems.push('fontManager.stagedLinkedPreview=staged');
+                    } else if (
                         stagedLinkedPreview &&
                         stagedLinkedPreview.kind !== 'empty'
                     ) {
@@ -1318,9 +1378,31 @@ export async function collectBinaryFacts(
                     }
                     const newFontCreation =
                         fm.newFontCreationState ?? fm._newFontCreationState;
-                    if (newFontCreation && newFontCreation.kind !== 'idle') {
+                    if (fm._newFontInProgress === true) {
+                        problems.push('fontManager.newFontCreation=creating');
+                    } else if (
+                        newFontCreation &&
+                        newFontCreation.kind !== 'idle'
+                    ) {
                         problems.push(
                             `fontManager.newFontCreation=${newFontCreation.kind}`
+                        );
+                    }
+                }
+                const tre = w.glyphCanvas?.textRunEditor;
+                if (tre) {
+                    const shapingDeferral =
+                        tre.shapingDeferralState ?? tre._shapingDeferral;
+                    if (shapingDeferral && shapingDeferral.kind !== 'idle') {
+                        problems.push(
+                            `textRunEditor.shapingDeferral=${shapingDeferral.kind}`
+                        );
+                    }
+                    const spaceKeyPreview =
+                        tre.spaceKeyPreviewState ?? tre._spaceKeyPreview;
+                    if (spaceKeyPreview && spaceKeyPreview.kind !== 'idle') {
+                        problems.push(
+                            `textRunEditor.spaceKeyPreview=${spaceKeyPreview.kind}`
                         );
                     }
                 }
@@ -2075,14 +2157,38 @@ export async function collectBinaryFacts(
                         tileSnap.staleNames.length > 0 &&
                         performance.now() < cleanDeadline
                     ) {
-                        const waitMs = Math.min(
-                            [25, 50, 100][Math.min(cleanAttempt, 2)],
-                            Math.max(1, cleanDeadline - performance.now())
-                        );
-                        cleanAttempt += 1;
-                        await new Promise<void>((resolve) =>
-                            setTimeout(resolve, waitMs)
-                        );
+                        if (
+                            cleanAttempt < 2 &&
+                            typeof requestAnimationFrame === 'function'
+                        ) {
+                            const fallbackMs = Math.min(
+                                25,
+                                Math.max(1, cleanDeadline - performance.now())
+                            );
+                            cleanAttempt += 1;
+                            await new Promise<void>((resolve) => {
+                                let settled = false;
+                                const finish = () => {
+                                    if (settled) return;
+                                    settled = true;
+                                    clearTimeout(timer);
+                                    resolve();
+                                };
+                                const timer = setTimeout(finish, fallbackMs);
+                                requestAnimationFrame(finish);
+                            });
+                        } else {
+                            const waitMs = Math.min(
+                                [25, 50, 100][
+                                    Math.min(Math.max(0, cleanAttempt - 2), 2)
+                                ],
+                                Math.max(1, cleanDeadline - performance.now())
+                            );
+                            cleanAttempt += 1;
+                            await new Promise<void>((resolve) =>
+                                setTimeout(resolve, waitMs)
+                            );
+                        }
                         if (
                             tileSnap.atTileBinaryDigests.size > 0 &&
                             performance.now() < cleanDeadline &&

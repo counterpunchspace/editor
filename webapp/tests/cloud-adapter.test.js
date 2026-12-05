@@ -343,24 +343,28 @@ async function seedAdapterWal(adapter, update, collaborationMessage) {
 
 describe('CloudAdapter room worker defaults', () => {
     it('defaults to localhost in development', () => {
+        const {
+            getDefaultRoomWorkerUrl
+        } = require('../js/cloud-adapter-support');
         const originalIsDevelopment = window.isDevelopment;
         window.isDevelopment = jest.fn(() => true);
 
         try {
-            const adapter = new CloudAdapter({ assetId: 'asset-123' });
-            expect(adapter._roomWorkerBaseUrl).toBe('ws://localhost:8787');
+            expect(getDefaultRoomWorkerUrl()).toBe('ws://localhost:8787');
         } finally {
             window.isDevelopment = originalIsDevelopment;
         }
     });
 
     it('defaults to the production worker in production', () => {
+        const {
+            getDefaultRoomWorkerUrl
+        } = require('../js/cloud-adapter-support');
         const originalIsDevelopment = window.isDevelopment;
         window.isDevelopment = jest.fn(() => false);
 
         try {
-            const adapter = new CloudAdapter({ assetId: 'asset-123' });
-            expect(adapter._roomWorkerBaseUrl).toBe(
+            expect(getDefaultRoomWorkerUrl()).toBe(
                 'https://room.fonteditor.workers.dev'
             );
         } finally {
@@ -482,88 +486,6 @@ describe('CloudAdapter room worker defaults', () => {
         expect(statuses).toEqual([]);
         expect(adapter._refreshCompactStatus).not.toHaveBeenCalled();
     });
-
-    it('keeps connectDirect disabled in production while connectWithCredentials works', async () => {
-        const originalIsDevelopment = window.isDevelopment;
-        window.isDevelopment = jest.fn(() => false);
-        const adapter = new CloudAdapter({
-            assetId: 'asset-123',
-            websiteBaseUrl: 'https://counterpunch.space'
-        });
-        adapter._openWebSocket = jest.fn().mockResolvedValue(undefined);
-        adapter._bootstrapFromR2 = jest.fn().mockResolvedValue(undefined);
-        const bridge = {
-            onLocalUpdate: jest.fn(),
-            offLocalUpdate: jest.fn()
-        };
-        try {
-            await expect(
-                adapter.connectDirect(
-                    bridge,
-                    'room-token',
-                    'wss://rooms.example.com/room/asset-123',
-                    { bootstrapMode: 'skip' }
-                )
-            ).rejects.toThrow('Direct room-token connections are disabled');
-            await expect(
-                adapter.connectWithCredentials(
-                    bridge,
-                    'room-token',
-                    'wss://rooms.example.com/room/asset-123',
-                    { bootstrapMode: 'skip' }
-                )
-            ).resolves.toBeUndefined();
-            expect(adapter._openWebSocket).toHaveBeenCalled();
-        } finally {
-            adapter.disconnect();
-            window.isDevelopment = originalIsDevelopment;
-        }
-    });
-
-    it('exposes cloud roles in scanDirectory results', async () => {
-        const originalFetch = global.fetch;
-        const adapter = new CloudAdapter({
-            assetId: 'asset-123',
-            websiteBaseUrl: 'https://counterpunch.space'
-        });
-
-        global.fetch = jest.fn().mockResolvedValue({
-            ok: true,
-            json: async () => ({
-                assets: [
-                    {
-                        id: 'asset-editor',
-                        name: 'Editor Font',
-                        updatedAt: 1,
-                        role: 'editor'
-                    },
-                    {
-                        id: 'asset-owner',
-                        name: 'Owner Font',
-                        updatedAt: 2,
-                        role: 'owner',
-                        connectedPeers: 3
-                    }
-                ]
-            })
-        });
-
-        try {
-            const items = await adapter.scanDirectory('/');
-            expect(items['Editor Font.babelfont']).toMatchObject({
-                path: 'cloud://asset-editor',
-                cloudRole: 'editor'
-            });
-            expect(items['Owner Font.babelfont']).toMatchObject({
-                path: 'cloud://asset-owner',
-                cloudRole: 'owner',
-                cloudConnectedPeers: 3
-            });
-            expect(adapter.getCachedAssetRole('asset-owner')).toBe('owner');
-        } finally {
-            global.fetch = originalFetch;
-        }
-    });
 });
 
 describe('normalizeCloudRoomWebSocketUrl', () => {
@@ -625,7 +547,7 @@ describe('CloudAdapter outbound updates', () => {
         });
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -643,41 +565,6 @@ describe('CloudAdapter outbound updates', () => {
             });
         } finally {
             global.WebSocket = originalWebSocket;
-        }
-    });
-
-    it('does not reconnect after a 403 room-token response', async () => {
-        jest.useFakeTimers();
-        const originalFetch = global.fetch;
-        const openWebSocket = jest.fn().mockResolvedValue(undefined);
-        const adapter = new CloudAdapter({
-            assetId: 'asset-123',
-            websiteBaseUrl: 'https://counterpunch.space'
-        });
-        adapter._openWebSocket = openWebSocket;
-        global.fetch = jest.fn().mockResolvedValue({
-            ok: false,
-            status: 403,
-            text: async () => '{"error":"Forbidden"}'
-        });
-
-        try {
-            await adapter._connectWebSocket();
-            const snapshot = adapter.getAccessSnapshot();
-            expect(snapshot.reconnectForbidden).toBe(true);
-            expect(snapshot.accessRevoked).toBe(true);
-            expect(openWebSocket).not.toHaveBeenCalled();
-            jest.advanceTimersByTime(120000);
-            expect(openWebSocket).not.toHaveBeenCalled();
-            expect(
-                adapter.connectionLifecycleState.kind === 'reconnecting'
-                    ? adapter.connectionLifecycleState.timer
-                    : null
-            ).toBeNull();
-        } finally {
-            adapter.disconnect();
-            global.fetch = originalFetch;
-            jest.useRealTimers();
         }
     });
 
@@ -704,96 +591,6 @@ describe('CloudAdapter outbound updates', () => {
         expect(snapshot.reconnectForbidden).toBe(true);
         expect(snapshot.accessRevoked).toBe(true);
         expect(openWebSocket).not.toHaveBeenCalled();
-    });
-
-    it('connect uses the room-token response room url', async () => {
-        const originalFetch = global.fetch;
-        const openWebSocket = jest.fn().mockResolvedValue(undefined);
-        const adapter = new CloudAdapter({
-            assetId: 'asset-123',
-            websiteBaseUrl: 'https://counterpunch.space'
-        });
-
-        // The room has no checkpoint yet: the shard state answers 404.
-        global.fetch = jest.fn().mockImplementation(async (url) =>
-            String(url).includes('/room-token')
-                ? {
-                      ok: true,
-                      headers: new Headers({
-                          'content-type': 'application/json'
-                      }),
-                      json: async () => ({
-                          token: 'room-token',
-                          roomUrl:
-                              'https://room.fonteditor.workers.dev/room/asset-123'
-                      }),
-                      text: async () => ''
-                  }
-                : { ok: false, status: 404, headers: new Headers() }
-        );
-        adapter._openWebSocket = openWebSocket;
-
-        try {
-            await adapter.connect({
-                onLocalUpdate: jest.fn(),
-                offLocalUpdate: jest.fn()
-            });
-
-            expect(openWebSocket).toHaveBeenCalledWith(
-                'room-token',
-                'wss://room.fonteditor.workers.dev/room/asset-123/shards/font-core'
-            );
-            expect(global.fetch).toHaveBeenCalledWith(
-                'https://counterpunch.space/api/cloud/assets/asset-123/room-token',
-                expect.objectContaining({
-                    method: 'POST',
-                    cache: 'no-store'
-                })
-            );
-        } finally {
-            global.fetch = originalFetch;
-        }
-    });
-
-    it('skips R2 bootstrap on routine reconnect after an established sync', async () => {
-        const originalFetch = global.fetch;
-        const openWebSocket = jest.fn().mockResolvedValue(undefined);
-        const bootstrapFromR2 = jest.fn().mockResolvedValue(undefined);
-        const adapter = new CloudAdapter({
-            assetId: 'asset-123',
-            websiteBaseUrl: 'https://counterpunch.space'
-        });
-
-        global.fetch = jest.fn().mockResolvedValue({
-            ok: true,
-            headers: new Headers({
-                'content-type': 'application/json'
-            }),
-            json: async () => ({
-                token: 'room-token',
-                roomUrl: 'https://room.fonteditor.workers.dev/room/asset-123'
-            }),
-            text: async () => ''
-        });
-        adapter._openWebSocket = openWebSocket;
-        adapter._bootstrapFromR2 = bootstrapFromR2;
-        adapter._bridge = {
-            onLocalUpdate: jest.fn(),
-            offLocalUpdate: jest.fn()
-        };
-        adapter._canSkipBootstrapOnReconnect = true;
-
-        try {
-            await adapter._connectWebSocket();
-
-            expect(bootstrapFromR2).not.toHaveBeenCalled();
-            expect(openWebSocket).toHaveBeenCalledWith(
-                'room-token',
-                'wss://room.fonteditor.workers.dev/room/asset-123/shards/font-core'
-            );
-        } finally {
-            global.fetch = originalFetch;
-        }
     });
 
     it('imports persisted mutation history from sync-response bootstrap as collaborator items, not undo history', () => {
@@ -1021,7 +818,7 @@ describe('CloudAdapter outbound updates', () => {
             .spyOn(adapter, '_bootstrapFromR2')
             .mockResolvedValue(undefined);
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 { onLocalUpdate: jest.fn(), offLocalUpdate: jest.fn() },
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -1071,7 +868,7 @@ describe('CloudAdapter outbound updates', () => {
             .spyOn(adapter, '_bootstrapFromR2')
             .mockResolvedValue(undefined);
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 { onLocalUpdate: jest.fn(), offLocalUpdate: jest.fn() },
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -3028,7 +2825,7 @@ describe('CloudAdapter durability failures', () => {
             });
             adapter.cacheAssetRole('asset-123', 'editor');
             const reconnect = jest
-                .spyOn(adapter, '_connectWebSocket')
+                .spyOn(adapter, '_reconnectDirectConnection')
                 .mockResolvedValue();
 
             adapter.markSignedOut();
@@ -3314,7 +3111,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -3390,7 +3187,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -3464,7 +3261,7 @@ describe('CloudAdapter durability failures', () => {
                 JSON.stringify({ type: 'glyph-revisions', ...fields })
             );
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn(),
@@ -3565,7 +3362,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn(),
@@ -3642,7 +3439,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -3885,7 +3682,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -3985,7 +3782,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4030,7 +3827,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4082,7 +3879,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4146,7 +3943,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4213,7 +4010,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4280,7 +4077,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4342,7 +4139,7 @@ describe('CloudAdapter durability failures', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 {
                     onLocalUpdate: jest.fn(),
                     offLocalUpdate: jest.fn()
@@ -4751,7 +4548,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
                 stateRequests
             });
 
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 adapter._bridge,
                 'room-token',
                 'wss://rooms.example.com/room/asset-123'
@@ -4824,7 +4621,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
             this.close = function () {};
         };
 
-        await adapter.connectDirect(
+        await adapter.connectWithCredentials(
             adapter._bridge,
             'room-token',
             'wss://rooms.example.com/room/asset-123',
@@ -4870,7 +4667,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
             snapshotSha256: 'deadbeef'
         });
         await expect(
-            adapter.connectDirect(
+            adapter.connectWithCredentials(
                 adapter._bridge,
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -4908,7 +4705,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
         mockFetchWithStateEndpoint({ status: 404 });
 
         await expect(
-            adapter.connectDirect(
+            adapter.connectWithCredentials(
                 adapter._bridge,
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -4947,7 +4744,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
 
         mockFetchWithStateEndpoint({ status: 404 });
 
-        await adapter.connectDirect(
+        await adapter.connectWithCredentials(
             adapter._bridge,
             'room-token',
             'wss://rooms.example.com/room/asset-123',
@@ -4986,7 +4783,7 @@ describe('R2 bootstrap (GET /state before WebSocket)', () => {
         mockFetchWithStateEndpoint({ status: 503 });
 
         await expect(
-            adapter.connectDirect(
+            adapter.connectWithCredentials(
                 adapter._bridge,
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -5080,7 +4877,7 @@ describe('HTTP seed (POST /state for new rooms)', () => {
             });
         });
 
-        await adapter.connectDirect(
+        await adapter.connectWithCredentials(
             adapter._bridge,
             'room-token',
             'wss://rooms.example.com/room/asset-123',
@@ -5217,7 +5014,7 @@ describe('HTTP seed (POST /state for new rooms)', () => {
             .mockImplementation(() => {});
 
         try {
-            await adapter.connectDirect(
+            await adapter.connectWithCredentials(
                 adapter._bridge,
                 'room-token',
                 'wss://rooms.example.com/room/asset-123',
@@ -6191,7 +5988,7 @@ describe('large updates sent as several room transactions', () => {
         // Row 10 is not in the document: the next sync asks from row 9.
         expect(adapter._appliedLogId).toBe(9);
         expect(adapter._partedInbound.size).toBe(0);
-        expect(adapter._partedHeldFromLogId).toBeNull();
+        expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
         adapter.disconnect();
     });
 
@@ -6226,7 +6023,7 @@ describe('large updates sent as several room transactions', () => {
         expect(order.map((entry) => entry.kind)).toEqual(['row']);
         expect(Array.from(order[0].bytes)).toEqual(Array.from(peerRow));
         expect(adapter._partedInbound.size).toBe(1);
-        expect(adapter._partedHeldFromLogId).toBe(10);
+        expect(adapter._partedInbound.earliestHeldLogId()).toBe(10);
         expect(adapter._appliedLogId).toBe(11);
         // Socket drop rewinds before the earliest held leading part.
         adapter._abandonSocketState();
@@ -6248,7 +6045,7 @@ describe('large updates sent as several room transactions', () => {
         adapter._noteOwnRowsAcked({ lastLogId: 12, firstLogId: 11 });
         expect(adapter._applyServerStateToBridge).not.toHaveBeenCalled();
         expect(adapter._partedInbound.size).toBe(1);
-        expect(adapter._partedHeldFromLogId).toBe(10);
+        expect(adapter._partedInbound.earliestHeldLogId()).toBe(10);
         expect(adapter._appliedLogId).toBe(12);
         adapter._abandonSocketState();
         expect(adapter._appliedLogId).toBe(9);
@@ -6293,7 +6090,7 @@ describe('large updates sent as several room transactions', () => {
         adapter._abandonSocketState();
         expect(adapter._appliedLogId).toBeNull();
         expect(adapter._partedInbound.size).toBe(0);
-        expect(adapter._partedHeldFromLogId).toBeNull();
+        expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
         adapter.disconnect();
     });
 
@@ -6326,7 +6123,7 @@ describe('large updates sent as several room transactions', () => {
         );
         expect(order.map((entry) => entry.kind)).toEqual(['held', 'page']);
         expect(adapter._partedInbound.size).toBe(0);
-        expect(adapter._partedHeldFromLogId).toBeNull();
+        expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
         expect(adapter._appliedLogId).toBe(12);
         adapter.disconnect();
     });
@@ -7414,7 +7211,6 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
                 adapter,
                 '_reconnectDirectConnection'
             );
-            const connectWs = jest.spyOn(adapter, '_connectWebSocket');
             setup(adapter);
             expect(adapter.status).toBe('error');
 
@@ -7424,7 +7220,6 @@ describe('CloudAdapter reconnect & rebind hardening', () => {
             adapter._handleBrowserOnline();
             expect(adapter.status).toBe('error');
             expect(reconnectDirect).not.toHaveBeenCalled();
-            expect(connectWs).not.toHaveBeenCalled();
             adapter.disconnect();
         }
     });

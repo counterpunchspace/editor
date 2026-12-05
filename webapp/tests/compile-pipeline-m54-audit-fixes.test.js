@@ -247,7 +247,7 @@ describe('Cycle 54 compile-pipeline fixes (CM-1, CM-2, FG-3)', () => {
             resolveSecond();
             await waiter;
             expect(done).toBe(true);
-            expect(fontManager.workerCacheSyncState.kind).toBe('idle');
+            expect(fontManager.workerCacheUpdatePromise).toBeNull();
         });
     });
 });

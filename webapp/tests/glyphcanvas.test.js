@@ -1839,7 +1839,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('sidebearing drag uses side-specific undo metadata', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -1856,7 +1855,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -1901,7 +1899,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(syncSpy).not.toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
         }
@@ -1909,7 +1906,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('sidebearing mouseup recomputes complete cascade before YDoc target collection', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const targets = [
@@ -1987,7 +1983,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -2051,7 +2046,6 @@ describe('GlyphCanvas onMouseUp', () => {
             );
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             glyphModelSpy.mockRestore();
@@ -2068,7 +2062,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('sidebearing mouseup waits for live dependent refresh before final YDoc sync', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         let resolveLiveRefresh;
@@ -2124,7 +2117,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -2188,7 +2180,6 @@ describe('GlyphCanvas onMouseUp', () => {
             );
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             drainLiveRefreshSpy.mockRestore();
@@ -2203,7 +2194,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('sidebearing mouseup keeps session through drain and clears preview overlay', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const originalClearLiveDragPreview = fontManager.clearLiveDragPreview;
@@ -2249,7 +2239,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
             fontManager.clearLiveDragPreview = clearLiveDragPreviewSpy;
 
@@ -2288,7 +2277,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(syncSpy).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             fontManager.clearLiveDragPreview = originalClearLiveDragPreview;
@@ -2304,7 +2292,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('anchor mouseup keeps session through drain and clears preview overlay', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const originalClearLiveDragPreview = fontManager.clearLiveDragPreview;
@@ -2350,7 +2337,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
             fontManager.clearLiveDragPreview = clearLiveDragPreviewSpy;
 
@@ -2379,7 +2365,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(syncSpy).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             fontManager.clearLiveDragPreview = originalClearLiveDragPreview;
@@ -2396,7 +2381,6 @@ describe('GlyphCanvas onMouseUp', () => {
     test('sidebearing mouseup discards queued live refresh frames before final YDoc sync', async () => {
         const originalWindowChangeBridge = window.changeBridge;
         const originalCurrentFont = fontManager.currentFont;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         let resolveLiveRefresh;
@@ -2507,7 +2491,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -2559,7 +2542,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(syncSpy).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             drainLiveRefreshSpy.mockRestore();
@@ -2858,7 +2840,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag that returns to original position does not sync to YDoc', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -2875,7 +2856,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -2964,7 +2944,6 @@ describe('GlyphCanvas onMouseUp', () => {
             pointerSpy.mockRestore();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
         }
@@ -3068,7 +3047,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with metrics-key side change still syncs even if point description matches', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3091,7 +3069,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3132,7 +3109,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3142,7 +3118,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag mouseup waits for final layer save before YDoc sync', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest
@@ -3168,7 +3143,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3213,7 +3187,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             syncSpy.mockRestore();
@@ -3224,7 +3197,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag mouseup rejection skips YDoc sync and resets drag bookkeeping', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const changeBridgeInit = require('../js/change-bridge-init');
@@ -3249,7 +3221,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3288,7 +3259,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             syncSpy.mockRestore();
@@ -3299,7 +3269,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with left metrics key syncs when recorded x delta changed', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3331,7 +3300,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3373,7 +3341,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3643,7 +3610,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with left metrics key keeps cumulative x delta across compensated straight-left moves', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3688,7 +3654,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3788,7 +3753,6 @@ describe('GlyphCanvas onMouseUp', () => {
             pointerSpy.mockRestore();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3800,7 +3764,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag throttles metrics-key recompute to live refresh frames and mouseup persistence', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const originalOpenedFonts = fontManager.openedFonts;
@@ -3875,7 +3838,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
             window.fontManager = fontManager;
             fontManager.openedFonts = new Map([
@@ -3984,7 +3946,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(canvas.viewportManager.panX).toBe(100);
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             fontManager.openedFonts = originalOpenedFonts;
@@ -4008,7 +3969,6 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag keeps the last non-null interaction side for undo metadata when the final frame clears _metricsKeyEditedSide', async () => {
         const originalWindowChangeBridge = window.changeBridge;
-        const originalUpdateWorkerFontCache = fontManager.updateWorkerFontCache;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -4031,7 +3991,6 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
-            fontManager.updateWorkerFontCache = jest.fn();
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -4074,7 +4033,6 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
-            fontManager.updateWorkerFontCache = originalUpdateWorkerFontCache;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -7717,9 +7675,6 @@ describe('GlyphCanvas sidebearing handle movement', () => {
             markDirty: jest.fn(),
             syncJsonFromModel: jest.fn()
         };
-        const updateWorkerFontCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const updateDirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
@@ -7802,7 +7757,6 @@ describe('GlyphCanvas sidebearing handle movement', () => {
             );
             expect(canvas.viewportManager.panX).toBe(beforePanX + 40);
         } finally {
-            updateWorkerFontCacheSpy.mockRestore();
             updateDirtyIndicatorSpy.mockRestore();
         }
     });
@@ -7917,9 +7871,6 @@ describe('GlyphCanvas sidebearing handle movement', () => {
         const currentFontSpy = jest
             .spyOn(fontManager, 'currentFont', 'get')
             .mockReturnValue(currentFont);
-        const updateWorkerFontCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const updateDirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
@@ -8003,7 +7954,6 @@ describe('GlyphCanvas sidebearing handle movement', () => {
         } finally {
             window.changeBridge = previousChangeBridge;
             refreshMetricsSpy.mockRestore();
-            updateWorkerFontCacheSpy.mockRestore();
             updateDirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -8559,9 +8509,6 @@ describe('GlyphCanvas measurement overlay', () => {
         fontManager.dirtyIndicator = document.createElement('div');
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
-            .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
             .mockResolvedValue();
         window.currentFontModel = font;
 
@@ -9356,9 +9303,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         window.currentFontModel = font;
 
         const glyph = font.findGlyph('A');
@@ -9390,7 +9334,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
                 linkedDrawing.paths[0].nodes.map((node) => node.nodetype)
             ).toEqual(['Move', 'Line']);
         } finally {
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             linkedDrawingsSpy.mockRestore();
             currentFontSpy.mockRestore();
@@ -9548,9 +9491,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -9597,7 +9537,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             );
         } finally {
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -9709,9 +9648,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const previousChangeBridge = window.changeBridge;
         window.changeBridge = {
             beginTransaction: jest.fn(),
@@ -9784,7 +9720,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalledTimes(1);
         } finally {
             window.changeBridge = previousChangeBridge;
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -9894,9 +9829,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const previousChangeBridge = window.changeBridge;
         window.changeBridge = {
             beginTransaction: jest.fn(),
@@ -9945,7 +9877,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             ]);
         } finally {
             window.changeBridge = previousChangeBridge;
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -10058,9 +9989,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const previousChangeBridge = window.changeBridge;
         window.changeBridge = {
             beginTransaction: jest.fn(),
@@ -10125,7 +10053,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalledTimes(1);
         } finally {
             window.changeBridge = previousChangeBridge;
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -10223,9 +10150,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const previousPatchSyncEngine = window.patchSyncEngine;
         const syncDrawingSnapshotsFromJson = jest.fn();
         window.patchSyncEngine = {
@@ -10286,7 +10210,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             );
         } finally {
             window.patchSyncEngine = previousPatchSyncEngine;
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -10403,9 +10326,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         window.currentFontModel = font;
 
         const glyph = font.findGlyph('A');
@@ -10430,7 +10350,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             expect(currentDrawing.shapes).toHaveLength(0);
             expect(linkedDrawing.shapes).toHaveLength(0);
         } finally {
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -10777,9 +10696,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -10882,7 +10798,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -10967,9 +10882,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             .mockReturnValue(currentFont);
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
-            .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
             .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
@@ -11081,7 +10993,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -11166,9 +11077,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             .mockReturnValue(currentFont);
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
-            .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
             .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
@@ -11328,7 +11236,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -11430,9 +11337,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const structuralDrawingSyncSpy = jest
             .spyOn(fontManager, 'syncDrawingFromModelToStorage')
             .mockReturnValue(true);
@@ -11526,7 +11430,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -11630,9 +11533,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -11722,7 +11622,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             fontManager.lastChangeSource = originalLastChangeSource;
             fontManager.lastEditType = originalLastEditType;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -11826,9 +11725,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -11904,7 +11800,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -12007,9 +11902,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -12105,7 +11997,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -12209,9 +12100,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -12304,7 +12192,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -12426,9 +12313,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const linkedDrawingsSpy = jest.spyOn(
             Drawing.prototype,
             '_getLinkedDrawings'
@@ -12523,7 +12407,6 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
             window.changeBridge = originalBridge;
             window.currentFontModel = originalFontModel;
             linkedDrawingsSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
             currentFontSpy.mockRestore();
         }
@@ -12557,9 +12440,6 @@ describe('OutlineEditor structural outline compile scheduling', () => {
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const structuralDrawingSyncSpy = jest
             .spyOn(fontManager, 'syncDrawingFromModelToStorage')
             .mockReturnValue(true);
@@ -12590,7 +12470,6 @@ describe('OutlineEditor structural outline compile scheduling', () => {
             currentFont,
             currentFontSpy,
             dirtyIndicatorSpy,
-            workerCacheSpy,
             structuralDrawingSyncSpy,
             linkedDrawingsSpy,
             bridge: window.changeBridge,
@@ -12602,7 +12481,6 @@ describe('OutlineEditor structural outline compile scheduling', () => {
                 fontManager.lastEditType = originalLastEditType;
                 linkedDrawingsSpy.mockRestore();
                 structuralDrawingSyncSpy.mockRestore();
-                workerCacheSpy.mockRestore();
                 dirtyIndicatorSpy.mockRestore();
                 currentFontSpy.mockRestore();
             }
@@ -19039,9 +18917,6 @@ describe('OutlineEditor exact selected layers', () => {
                 'queueStructuralOutlineCompileFromModel'
             )
             .mockImplementation(() => {});
-        const workerCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         const dirtyIndicatorSpy = jest
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
@@ -19114,7 +18989,6 @@ describe('OutlineEditor exact selected layers', () => {
             window.patchSyncEngine = originalPatchSyncEngine;
             transformSpy.mockRestore();
             dirtyIndicatorSpy.mockRestore();
-            workerCacheSpy.mockRestore();
             queueCompileSpy.mockRestore();
         }
     });

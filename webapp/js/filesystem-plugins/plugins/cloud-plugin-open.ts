@@ -87,7 +87,6 @@ export type OpenAssetState =
 export interface CloudPluginOpenHost {
     _websiteBaseUrl: string;
     _activeAssetId: string | null;
-    _openGeneration: number;
     _openAssetState: OpenAssetState;
     _cancelPendingBootstrap?: (() => void) | null;
     _pendingSparseHydration: boolean;
@@ -183,7 +182,7 @@ export const cloudPluginOpenMethods = {
             if (isOwnedRetryState()) {
                 this._openAssetState = {
                     kind: 'idle',
-                    generation: this._openGeneration ?? 0
+                    generation: this._openAssetState?.generation ?? 0
                 };
             }
         };
@@ -203,7 +202,7 @@ export const cloudPluginOpenMethods = {
             > = {
                 kind: 'retry-scheduled',
                 assetId,
-                generation: this._openGeneration ?? 0,
+                generation: this._openAssetState?.generation ?? 0,
                 sparseHydration,
                 attempt: attempt + 1,
                 deadline,
@@ -228,7 +227,7 @@ export const cloudPluginOpenMethods = {
             this._openAssetState = {
                 kind: 'retrying',
                 assetId,
-                generation: this._openGeneration ?? 0,
+                generation: this._openAssetState?.generation ?? 0,
                 sparseHydration,
                 attempt,
                 deadline,
@@ -291,7 +290,7 @@ export const cloudPluginOpenMethods = {
             if (this._openAssetState === state) {
                 this._openAssetState = {
                     kind: 'idle',
-                    generation: this._openGeneration ?? 0
+                    generation: this._openAssetState.generation
                 };
             }
         }
@@ -317,8 +316,13 @@ export const cloudPluginOpenMethods = {
         }
 
         beginLoadingCursor();
-        this._openGeneration = (this._openGeneration ?? 0) + 1;
-        const openGenerationRef = { current: this._openGeneration };
+        const nextGeneration = (this._openAssetState?.generation ?? 0) + 1;
+        if (this._openAssetState) {
+            this._openAssetState.generation = nextGeneration;
+        } else {
+            this._openAssetState = { kind: 'idle', generation: nextGeneration };
+        }
+        const openGenerationRef = { current: nextGeneration };
         const urlSparse = readUrlState().sparse === true;
         const requestedSparseHydration =
             this._pendingSparseHydration || urlSparse;
@@ -361,11 +365,11 @@ export const cloudPluginOpenMethods = {
             ).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
             if (
-                this._openGeneration === openGenerationRef.current &&
+                this._openAssetState.generation === openGenerationRef.current &&
                 !retryingState &&
                 (isCloudNetworkFailure(error) ||
                     (await this._authFailureIsUnreachableBackend(error))) &&
-                this._openGeneration === openGenerationRef.current
+                this._openAssetState.generation === openGenerationRef.current
             ) {
                 if (requestedSparseHydration) {
                     this._scheduleOpenRetry(assetId, {
@@ -383,7 +387,7 @@ export const cloudPluginOpenMethods = {
             ) {
                 this._openAssetState = {
                     kind: 'idle',
-                    generation: this._openGeneration ?? 0
+                    generation: this._openAssetState.generation
                 };
             } else if (
                 this._openAssetState?.kind === 'retrying' &&
@@ -408,10 +412,10 @@ export const cloudPluginOpenMethods = {
         let expectedGeneration =
             options?.openGenerationRef?.current ??
             options?.openGeneration ??
-            this._openGeneration ??
+            this._openAssetState?.generation ??
             0;
         const isSuperseded = (): boolean =>
-            (this._openGeneration ?? 0) !== expectedGeneration;
+            (this._openAssetState?.generation ?? 0) !== expectedGeneration;
 
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
@@ -428,7 +432,7 @@ export const cloudPluginOpenMethods = {
         });
 
         this._disconnectCurrent({ preserveOpeningState: true });
-        expectedGeneration = this._openGeneration ?? 0;
+        expectedGeneration = this._openAssetState?.generation ?? 0;
         if (options?.openGenerationRef) {
             options.openGenerationRef.current = expectedGeneration;
         }

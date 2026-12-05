@@ -3919,24 +3919,7 @@ class GlyphCanvas {
         // Keep an in-progress text selection alive outside the canvas; document
         // mouseup (via the drag listeners) finalizes it.
         if (this.isSelectingText) {
-            const hadHover =
-                this.outlineEditor.hoveredGlyphIndex >= 0 ||
-                this.outlineEditor.hoveredGuideHandle !== null ||
-                this.outlineEditor.hoveredComponentIndex !== null ||
-                this.outlineEditor.hoveredAnchorIndex !== null ||
-                this.outlineEditor.hoveredPointIndex !== null ||
-                this.outlineEditor.hoveredAddPointPreview !== null ||
-                this.outlineEditor.hoveredCommandCurvePreview !== null;
-
-            this.outlineEditor.hoveredGlyphIndex = -1;
-            this.outlineEditor.hoveredGuideHandle = null;
-            this.outlineEditor.hoveredComponentIndex = null;
-            this.outlineEditor.hoveredAnchorIndex = null;
-            this.outlineEditor.hoveredPointIndex = null;
-            this.outlineEditor.hoveredAddPointPreview = null;
-            this.outlineEditor.hoveredCommandCurvePreview = null;
-
-            if (hadHover) {
+            if (this.clearOutlineHoverState()) {
                 this.render();
             }
             return;
@@ -3946,6 +3929,22 @@ class GlyphCanvas {
         void this.onMouseUp(e);
 
         // Clear all hover states when mouse leaves the canvas
+        const hadHover = this.clearOutlineHoverState();
+
+        const hadKerningHandleHover =
+            !this.textModeKerningHandleDrag &&
+            this.textModeKerningHandleHovered;
+        if (hadKerningHandleHover) {
+            this.textModeKerningHandleHovered = false;
+        }
+
+        // Re-render only if there was a hover state to clear
+        if (hadHover || hadKerningHandleHover) {
+            this.render();
+        }
+    }
+
+    private clearOutlineHoverState(): boolean {
         const hadHover =
             this.outlineEditor.hoveredGlyphIndex >= 0 ||
             this.outlineEditor.hoveredGuideHandle !== null ||
@@ -3962,18 +3961,7 @@ class GlyphCanvas {
         this.outlineEditor.hoveredPointIndex = null;
         this.outlineEditor.hoveredAddPointPreview = null;
         this.outlineEditor.hoveredCommandCurvePreview = null;
-
-        const hadKerningHandleHover =
-            !this.textModeKerningHandleDrag &&
-            this.textModeKerningHandleHovered;
-        if (hadKerningHandleHover) {
-            this.textModeKerningHandleHovered = false;
-        }
-
-        // Re-render only if there was a hover state to clear
-        if (hadHover || hadKerningHandleHover) {
-            this.render();
-        }
+        return hadHover;
     }
 
     onWheel(e: WheelEvent): void {
@@ -7066,6 +7054,39 @@ class GlyphCanvas {
         await this.addAnchorAtPosition(drawing, name, position);
     }
 
+    private runDrawingPropertyPanelTransaction<T>(
+        label: string,
+        compileChangeSource: string,
+        compileEditType: 'guide' | null,
+        mutate: () => T,
+        options?: {
+            recomputeGlyphName?: string | null;
+            afterRecompute?: () => void;
+        }
+    ): { result: T; affectedGlyphNames: Set<string> } {
+        const affectedGlyphNames = new Set<string>(
+            options?.recomputeGlyphName ? [options.recomputeGlyphName] : []
+        );
+        window.patchSyncEngine?.beginTransaction(label, null, {
+            compileChangeSource,
+            compileEditType
+        });
+        try {
+            const result = mutate();
+            if (options?.recomputeGlyphName) {
+                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                    new Set([options.recomputeGlyphName])
+                ) || []) {
+                    affectedGlyphNames.add(affectedGlyphName);
+                }
+            }
+            options?.afterRecompute?.();
+            return { result, affectedGlyphNames };
+        } finally {
+            window.patchSyncEngine?.endTransaction();
+        }
+    }
+
     /**
      * Insert a local (drawing) guideline at the captured canvas position with no
      * name, select it, and ensure guidelines are visible.
@@ -7079,19 +7100,18 @@ class GlyphCanvas {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction('Add guide', null, {
-            compileChangeSource: 'keyboard-guide',
-            compileEditType: 'guide'
-        });
-        try {
-            drawing.addGuide({
-                x: Math.round(position.x),
-                y: Math.round(position.y),
-                angle: 0
-            });
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        this.runDrawingPropertyPanelTransaction(
+            'Add guide',
+            'keyboard-guide',
+            'guide',
+            () => {
+                drawing.addGuide({
+                    x: Math.round(position.x),
+                    y: Math.round(position.y),
+                    angle: 0
+                });
+            }
+        );
 
         const guideIndex = (drawing.guides?.length ?? 1) - 1;
         this.outlineEditor.selectedPoints = [];
@@ -7134,42 +7154,46 @@ class GlyphCanvas {
         }
 
         const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
-        const affectedGlyphNames = new Set<string>([glyphName]);
-        window.patchSyncEngine?.beginTransaction('Add component', null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
-        try {
-            for (const targetDrawing of [activeDrawing, ...linkedDrawings]) {
-                targetDrawing.addComponent(reference);
+        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+            'Add component',
+            'keyboard-outline',
+            null,
+            () => {
+                for (const targetDrawing of [
+                    activeDrawing,
+                    ...linkedDrawings
+                ]) {
+                    targetDrawing.addComponent(reference);
+                }
+                if (
+                    activeDrawing.is_background &&
+                    activeDrawing.id &&
+                    this.outlineEditor.selectedDrawingId !== activeDrawing.id
+                ) {
+                    this.outlineEditor.selectedDrawingId = activeDrawing.id;
+                    this.outlineEditor.rebuildGlyphStackWithNewDrawing(
+                        activeDrawing.id
+                    );
+                }
+            },
+            {
+                recomputeGlyphName: glyphName,
+                afterRecompute: () => {
+                    const structuralDrawingTargets = [
+                        activeDrawing,
+                        ...linkedDrawings
+                    ]
+                        .filter((targetDrawing) => !!targetDrawing.id)
+                        .map((targetDrawing) => ({
+                            glyphName,
+                            layerId: targetDrawing.id!
+                        }));
+                    this.outlineEditor.prepareComponentStructuralChange(
+                        structuralDrawingTargets
+                    );
+                }
             }
-            if (
-                activeDrawing.is_background &&
-                activeDrawing.id &&
-                this.outlineEditor.selectedDrawingId !== activeDrawing.id
-            ) {
-                this.outlineEditor.selectedDrawingId = activeDrawing.id;
-                this.outlineEditor.rebuildGlyphStackWithNewDrawing(
-                    activeDrawing.id
-                );
-            }
-            const structuralDrawingTargets = [activeDrawing, ...linkedDrawings]
-                .filter((targetDrawing) => !!targetDrawing.id)
-                .map((targetDrawing) => ({
-                    glyphName,
-                    layerId: targetDrawing.id!
-                }));
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyphName])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-            this.outlineEditor.prepareComponentStructuralChange(
-                structuralDrawingTargets
-            );
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        );
 
         const shapeIndex = (activeDrawing.shapes?.length ?? 1) - 1;
         if (shapeIndex >= 0) {
@@ -7229,28 +7253,26 @@ class GlyphCanvas {
                 glyphName,
                 layerId: targetDrawing.id!
             }));
-        const affectedGlyphNames = new Set<string>([glyphName]);
         const roundedX = Math.round(position.x);
         const roundedY = Math.round(position.y);
-        window.patchSyncEngine?.beginTransaction('Add anchor', null, {
-            compileChangeSource: 'keyboard-anchor',
-            compileEditType: null
-        });
-        try {
-            for (const targetDrawing of targetDrawings) {
-                targetDrawing.addAnchor(roundedX, roundedY, name);
+        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+            'Add anchor',
+            'keyboard-anchor',
+            null,
+            () => {
+                for (const targetDrawing of targetDrawings) {
+                    targetDrawing.addAnchor(roundedX, roundedY, name);
+                }
+            },
+            {
+                recomputeGlyphName: glyphName,
+                afterRecompute: () => {
+                    this.outlineEditor.prepareAnchorStructuralChange(
+                        structuralDrawingTargets
+                    );
+                }
             }
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyphName])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-            this.outlineEditor.prepareAnchorStructuralChange(
-                structuralDrawingTargets
-            );
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        );
 
         const anchorIndex = (activeDrawing.anchors?.length ?? 1) - 1;
         if (anchorIndex >= 0) {
@@ -7370,15 +7392,14 @@ class GlyphCanvas {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction('Rename guide', null, {
-            compileChangeSource: 'keyboard-guide',
-            compileEditType: 'guide'
-        });
-        try {
-            guide.name = nextName;
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        this.runDrawingPropertyPanelTransaction(
+            'Rename guide',
+            'keyboard-guide',
+            'guide',
+            () => {
+                guide.name = nextName;
+            }
+        );
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7411,21 +7432,18 @@ class GlyphCanvas {
             return;
         }
 
-        const transactionLabel =
-            field === 'angle' ? 'Set guide angle' : 'Set guide position';
-        window.patchSyncEngine?.beginTransaction(transactionLabel, null, {
-            compileChangeSource: 'keyboard-guide',
-            compileEditType: 'guide'
-        });
-        try {
-            if (field === 'angle') {
-                guide.pos.angle = numericValue;
-            } else {
-                guide.pos[field] = numericValue;
+        this.runDrawingPropertyPanelTransaction(
+            field === 'angle' ? 'Set guide angle' : 'Set guide position',
+            'keyboard-guide',
+            'guide',
+            () => {
+                if (field === 'angle') {
+                    guide.pos.angle = numericValue;
+                } else {
+                    guide.pos[field] = numericValue;
+                }
             }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        );
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7473,52 +7491,48 @@ class GlyphCanvas {
             : undefined;
 
         const selectedIndex = handle.index;
-        window.patchSyncEngine?.beginTransaction(
+        this.runDrawingPropertyPanelTransaction(
             isGlobal ? 'Make guide global' : 'Make guide local',
-            null,
-            {
-                compileChangeSource: 'keyboard-guide',
-                compileEditType: 'guide'
-            }
-        );
-        try {
-            let newIndex: number;
-            if (isGlobal) {
-                const selectedName = guide.name;
-                const linkedDrawings = drawing._getLinkedDrawings?.() || [];
-                drawing.removeGuide(selectedIndex);
-                if (selectedName) {
-                    for (const linkedDrawing of linkedDrawings) {
-                        const linkedGuideIndex =
-                            linkedDrawing.guides?.findIndex(
-                                (candidate) => candidate.name === selectedName
-                            );
-                        if (
-                            linkedGuideIndex !== undefined &&
-                            linkedGuideIndex >= 0
-                        ) {
-                            linkedDrawing.removeGuide(linkedGuideIndex);
+            'keyboard-guide',
+            'guide',
+            () => {
+                let newIndex: number;
+                if (isGlobal) {
+                    const selectedName = guide.name;
+                    const linkedDrawings = drawing._getLinkedDrawings?.() || [];
+                    drawing.removeGuide(selectedIndex);
+                    if (selectedName) {
+                        for (const linkedDrawing of linkedDrawings) {
+                            const linkedGuideIndex =
+                                linkedDrawing.guides?.findIndex(
+                                    (candidate) =>
+                                        candidate.name === selectedName
+                                );
+                            if (
+                                linkedGuideIndex !== undefined &&
+                                linkedGuideIndex >= 0
+                            ) {
+                                linkedDrawing.removeGuide(linkedGuideIndex);
+                            }
                         }
                     }
+                    station.addGuide(pos, name, color);
+                    newIndex = (station.guides?.length ?? 1) - 1;
+                } else {
+                    station.removeGuide(selectedIndex);
+                    drawing.addGuide(pos, name, color);
+                    newIndex = (drawing.guides?.length ?? 1) - 1;
                 }
-                station.addGuide(pos, name, color);
-                newIndex = (station.guides?.length ?? 1) - 1;
-            } else {
-                station.removeGuide(selectedIndex);
-                drawing.addGuide(pos, name, color);
-                newIndex = (drawing.guides?.length ?? 1) - 1;
+                this.outlineEditor.selectedPoints = [];
+                this.outlineEditor.selectedAnchors = [];
+                this.outlineEditor.selectedComponents = [];
+                this.outlineEditor.selectedSidebearingHandle = null;
+                this.outlineEditor.selectedGuideHandle = {
+                    scope: isGlobal ? 'station' : 'drawing',
+                    index: newIndex
+                };
             }
-            this.outlineEditor.selectedPoints = [];
-            this.outlineEditor.selectedAnchors = [];
-            this.outlineEditor.selectedComponents = [];
-            this.outlineEditor.selectedSidebearingHandle = null;
-            this.outlineEditor.selectedGuideHandle = {
-                scope: isGlobal ? 'station' : 'drawing',
-                index: newIndex
-            };
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        );
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7585,7 +7599,6 @@ class GlyphCanvas {
             }
         }
 
-        const affectedGlyphNames = new Set<string>([glyphName]);
         const structuralDrawingTargets = [drawing, ...linkedDrawings]
             .filter((targetDrawing) => !!targetDrawing.id)
             .map((targetDrawing) => ({
@@ -7593,31 +7606,30 @@ class GlyphCanvas {
                 layerId: targetDrawing.id!
             }));
 
-        window.patchSyncEngine?.beginTransaction('Rename anchor', null, {
-            compileChangeSource: 'keyboard-anchor',
-            compileEditType: null
-        });
-        try {
-            anchor.name = nextName;
-            for (const linkedDrawing of linkedDrawings) {
-                const linkedAnchor = linkedDrawing.anchors?.find(
-                    (candidate) => (candidate.name || '') === previousName
-                );
-                if (linkedAnchor) {
-                    linkedAnchor.name = nextName;
+        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+            'Rename anchor',
+            'keyboard-anchor',
+            null,
+            () => {
+                anchor.name = nextName;
+                for (const linkedDrawing of linkedDrawings) {
+                    const linkedAnchor = linkedDrawing.anchors?.find(
+                        (candidate) => (candidate.name || '') === previousName
+                    );
+                    if (linkedAnchor) {
+                        linkedAnchor.name = nextName;
+                    }
+                }
+            },
+            {
+                recomputeGlyphName: glyphName,
+                afterRecompute: () => {
+                    this.outlineEditor.prepareAnchorStructuralChange(
+                        structuralDrawingTargets
+                    );
                 }
             }
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyphName])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-            this.outlineEditor.prepareAnchorStructuralChange(
-                structuralDrawingTargets
-            );
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+        );
 
         await this.finalizeDrawingPropertyPanelMutation(
             'anchor',
@@ -7792,37 +7804,32 @@ class GlyphCanvas {
         }
 
         let changed = false;
-        const affectedGlyphNames = new Set<string>([glyph.name]);
-        window.patchSyncEngine?.beginTransaction(
+        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
             'Set component automatic alignment',
+            'keyboard-outline',
             null,
-            { compileChangeSource: 'keyboard-outline', compileEditType: null }
-        );
-        try {
-            for (const drawing of glyph.drawings || []) {
-                for (const componentIndex of componentIndices) {
-                    const shape = drawing.shapes?.[componentIndex];
-                    if (!shape?.isComponent()) {
-                        continue;
-                    }
+            () => {
+                for (const drawing of glyph.drawings || []) {
+                    for (const componentIndex of componentIndices) {
+                        const shape = drawing.shapes?.[componentIndex];
+                        if (!shape?.isComponent()) {
+                            continue;
+                        }
 
-                    const component = shape.asComponent();
-                    if (
-                        this.setComponentAutoAlignmentValue(component, checked)
-                    ) {
-                        changed = true;
+                        const component = shape.asComponent();
+                        if (
+                            this.setComponentAutoAlignmentValue(
+                                component,
+                                checked
+                            )
+                        ) {
+                            changed = true;
+                        }
                     }
                 }
-            }
-
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyph.name])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
+            },
+            { recomputeGlyphName: glyph.name }
+        );
 
         if (!changed) {
             this.updatePropertyPanel();
@@ -7864,22 +7871,15 @@ class GlyphCanvas {
             return;
         }
 
-        const affectedGlyphNames = new Set<string>([glyphName]);
-        window.patchSyncEngine?.beginTransaction(
+        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
             'Set component anchor override',
+            'keyboard-anchor',
             null,
-            { compileChangeSource: 'keyboard-anchor', compileEditType: null }
+            () => {
+                component.anchor = nextAnchor;
+            },
+            { recomputeGlyphName: glyphName }
         );
-        try {
-            component.anchor = nextAnchor;
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyphName])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
-        }
 
         await this.finalizeDrawingPropertyPanelMutation(
             'component',

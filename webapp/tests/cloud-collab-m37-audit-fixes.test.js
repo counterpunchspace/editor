@@ -31,7 +31,7 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             adapter._canSkipBootstrapOnReconnect = true;
             adapter._appliedLogId = null;
 
-            teardownSocketForReconnect(adapter._asLivenessHost(), {
+            teardownSocketForReconnect(adapter, {
                 reason: 'liveness-timeout',
                 status: { status: 'connecting', detail: 'Timed out' }
             });
@@ -41,11 +41,23 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             adapter.disconnect();
         });
 
-        test('_abandonSocketState clears _canSkipBootstrapOnReconnect when _partedHeldFromLogId === 1 steps _appliedLogId to 0', () => {
+        test('_abandonSocketState clears _canSkipBootstrapOnReconnect when earliest held part logId === 1 steps _appliedLogId to 0', () => {
             const adapter = new CloudAdapter({ assetId: 'asset-1' });
             adapter._canSkipBootstrapOnReconnect = true;
             adapter._appliedLogId = 3;
-            adapter._partedHeldFromLogId = 1;
+            adapter._partedInbound.accept(
+                new Uint8Array([1, 2]),
+                [
+                    {
+                        transactionId: 'tx#part-1/2',
+                        source: 'local',
+                        changes: [],
+                        part: { of: 'tx', index: 0, total: 2 }
+                    }
+                ],
+                undefined,
+                1
+            );
 
             adapter._abandonSocketState();
 
@@ -58,7 +70,19 @@ describe('Mega-Round 37 collab audit fixes (#1709.1–.8)', () => {
             const adapter = new CloudAdapter({ assetId: 'asset-1' });
             adapter._canSkipBootstrapOnReconnect = true;
             adapter._appliedLogId = 10;
-            adapter._partedHeldFromLogId = 5;
+            adapter._partedInbound.accept(
+                new Uint8Array([1, 2]),
+                [
+                    {
+                        transactionId: 'tx#part-1/2',
+                        source: 'local',
+                        changes: [],
+                        part: { of: 'tx', index: 0, total: 2 }
+                    }
+                ],
+                undefined,
+                5
+            );
 
             adapter._abandonSocketState();
 

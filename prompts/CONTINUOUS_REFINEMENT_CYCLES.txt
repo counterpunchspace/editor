@@ -25,15 +25,13 @@ Every Refinement Cycle must leave the codebase **more correct, faster, simpler, 
 
 ---
 
-### Research Goals for Every Cycle
+### Research Goals for Every Cycle (Zero Quota — Strict 3-Gate Admission Bar)
 
-Every auditor must evaluate their area across five lenses:
+There is **NO per-cycle item quota** (never invent filler to hit a target number — returning `0` items in an area is valid and celebrated). Every proposed change MUST pass at least one of three strict gates:
 
-1. **Correctness & Hardening:** Races, reconnect/retry/offline/auth/multipart/catch-up edge cases, CRDT/Y.Doc ↔ model sync, author-only undo/redo, sparse residency/eviction, Overlay-to-Full-Compile 100% Point-Identity, and Rust mutex lock-ordering / poison-safety.
-2. **Explicit State Machines (per `editor/AGENTS.md` & `editor/APP.md`):** Audit and harden all existing discriminated-union state machines, keep the fuzz invariant oracle monitoring them, and identify/convert remaining implicit multi-flag lifecycles (interacting booleans, nullable timers, parallel maps) into explicit TypeScript discriminated unions whose transitions release timers and resources on exit.
-3. **Architectural Simplification, Deduplication & App LOC Reduction:** Actively simplify and unify duplicated logic, delete dead branches and obsolete compatibility shims (updating affected tests to use the new state/API directly), and collapse accidental complexity so **production app code (`webapp/js/`, `babelfont-fontc-build/src/`) achieves net LOC reduction each cycle** where safe. Do **not** waste time shrinking test code — only refactor/update tests as a consequence of app changes. Seek the sweet spot between **specialization for speed** and **generalization for simplicity** so the app gets leaner, cleaner, and more intelligent every cycle.
-4. **Product Efficiency:** Eliminate unnecessary full-font clones, O(N²) scans, redundant JSON/Yjs serialization, wasted allocations, and unneeded recompiles.
-5. **Fuzzing Efficiency (ZERO Assertion Weakening):** Speed up the fuzz harness and binary oracle via deterministic caching, short-circuiting, and reduced redundant work while keeping every convergence, traffic, state-machine, and binary-parity assertion 100% strict.
+1. **Gate A — Confirmed Real Bug (any severity, user-facing or internal):** Must have a concrete failure mechanism reproducible by a failing Rust/Jest test or fuzz scenario (write the failing test first where practical). Classify honestly: **`P0`** (data loss / corruption / crash / Overlay-to-Full-Compile point-identity), **`P1`** (state leak / hang / wrong UI / broken sync), **`P2`** (rare edge case). Prioritize **uncovered editor/collab/compile features and fault paths** and **root-cause simplification of bug-magnet subsystems** (rather than layering more edge-case guards).
+2. **Gate B — App LOC Reduction, Dead Code Deletion & Good-Taste Simplification:** Delete dead code, obsolete compatibility shims, and duplicated pipelines; **collapse over-engineered 2-state wrapper unions back to plain fields/booleans/nullables** (updating affected tests directly) so production app code (`webapp/js/`, `babelfont-fontc-build/src/`) gets leaner every cycle without losing product accuracy. **Explicit State Machines are optional** — only introduce a discriminated union when there are **≥ 3 mutually exclusive phases** or **≥ 2 coupled fields/timers where illegal combinations cause real bugs**; never wrap a plain `boolean`, `T | null`, `Promise | null`, or simple `{ items, scheduled }` queue. Do **not** waste time shrinking test code — only update tests as a consequence of app changes.
+3. **Gate C — Real Performance Win (Product & Fuzzing, ZERO Assertion Weakening):** Eliminate O(N²) scans, redundant clones/allocations, per-frame DOM lookups, or unneeded recompiles; speed up the fuzz harness via deterministic caching and reduced redundant CDP hops while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
 
 ---
 
@@ -68,8 +66,8 @@ Every auditor must evaluate their area across five lenses:
   - **[Core editor / CRDT / compile]** — steady-state model, sync, undo, sparse-residency, or WASM/compile bug
   - **[Test harness / oracle / local `workerd` infra]** — harness race, oracle mismatch, or local runner hiccup
 - **After EVERY completed cycle (mandatory):** Print the updated cumulative **Refinement Cycle Scoreboard** in a Markdown table with these columns:
-  `| Round | Pre-emptive Items | Gap-Audit Confirmed Bugs | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Avg s/step (2×2×375) | Verification |`
-  Include total wall-clock cycle duration, a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts).
+  `| Round | P0 / P1 / P2 Bugs Fixed | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Avg s/step | Verification |`
+  Include total wall-clock cycle duration, consecutive `0 P0/P1` clean-cycle streak, a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts). Keep running continuously until the user says stop.
 
 ---
 

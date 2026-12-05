@@ -3939,12 +3939,25 @@ export class GlyphCanvasRenderer {
             this.glyphCanvas.outlineEditor.hoveredPointIndex.nodeIndex ===
                 nodeIndex;
 
+        let selectedNodeIndices: Set<number> | null = null;
+        if (!isInterpolated) {
+            const selectedPoints =
+                this.glyphCanvas.outlineEditor.selectedPoints;
+            if (selectedPoints?.length) {
+                for (let i = 0; i < selectedPoints.length; i++) {
+                    const p = selectedPoints[i];
+                    if (p.contourIndex === contourIndex) {
+                        if (!selectedNodeIndices) {
+                            selectedNodeIndices = new Set<number>();
+                        }
+                        selectedNodeIndices.add(p.nodeIndex);
+                    }
+                }
+            }
+        }
+
         const isNodeSelected = (nodeIndex: number): boolean =>
-            !isInterpolated &&
-            this.glyphCanvas.outlineEditor.selectedPoints.some(
-                (p: { contourIndex: number; nodeIndex: number }) =>
-                    p.contourIndex === contourIndex && p.nodeIndex === nodeIndex
-            );
+            selectedNodeIndices !== null && selectedNodeIndices.has(nodeIndex);
 
         const getOffCurveOnCurveIndex = (nodeIndex: number): number | null => {
             if (nodes[nodeIndex]?.nodetype !== 'OffCurve') {

@@ -26,6 +26,7 @@ import {
     writeKeptRowsIntoSession
 } from './cloud-plugin-session-rows';
 import { showNotice } from '../../font-windows/dialogs';
+import type { FileSystemAdapter } from '../../file-system-adapter';
 import {
     FilesystemPlugin,
     type CanAddGlyphsResult,
@@ -393,12 +394,6 @@ export class CloudPlugin extends FilesystemPlugin {
     }
     private _activeAssetId: string | null = null;
     private _openAssetState: OpenAssetState = { kind: 'idle', generation: 0 };
-    private get _openGeneration(): number {
-        return this._openAssetState.generation;
-    }
-    private set _openGeneration(generation: number) {
-        this._openAssetState.generation = generation;
-    }
     private _cancelPendingBootstrap: (() => void) | null = null;
 
     /** Read-only view of the cloud asset open / offline-retry lifecycle. */
@@ -673,7 +668,7 @@ export class CloudPlugin extends FilesystemPlugin {
             ...options,
             assetId: options.assetId ?? '__none__'
         });
-        super(stubAdapter);
+        super(stubAdapter as unknown as FileSystemAdapter);
         // The browser knows the network is gone before the socket does.
         window.addEventListener('offline', () => {
             if (
@@ -727,7 +722,7 @@ export class CloudPlugin extends FilesystemPlugin {
     }
 
     private _getCloudAdapter(): CloudAdapter {
-        return this.getAdapter() as CloudAdapter;
+        return this.getAdapter() as unknown as CloudAdapter;
     }
 
     /**

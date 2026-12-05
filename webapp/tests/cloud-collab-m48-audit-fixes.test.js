@@ -457,20 +457,23 @@ describe('Cycle 48 cloud-collab audit fixes', () => {
         });
         session.disconnect();
 
-        global.fetch = jest.fn(async () => ({
-            ok: false,
-            status: 404,
-            text: async () => JSON.stringify({ error: 'Not found' })
-        }));
         const adapter = new CloudAdapter({
             assetId: 'asset-del',
             websiteBaseUrl: 'https://site.test',
-            roomWorkerBaseUrl: 'wss://rooms.test',
-            documentId: 'font-core'
+            documentId: 'font-core',
+            refreshCredentials: async () => {
+                throw new Error('room-token request failed: 404 Not found');
+            }
         });
-        await expect(adapter._fetchRoomToken()).rejects.toMatchObject({
-            status: 404
-        });
+        adapter._directConnection = {
+            token: 't',
+            roomUrl: 'wss://rooms.test/room/asset-del'
+        };
+        adapter._bridge = {
+            encodeBridgeState: jest.fn(),
+            applyYDocUpdateSilent: jest.fn()
+        };
+        await adapter._reconnectDirectConnection();
         expect(adapter.connectionLifecycleState).toEqual({
             kind: 'stopped',
             reason: 'access-revoked',

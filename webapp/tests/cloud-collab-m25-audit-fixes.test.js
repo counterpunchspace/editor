@@ -52,7 +52,10 @@ describe('Mega-Round 25 cloud collab audit fixes', () => {
             expect(capturedSignal.aborted).toBe(false);
         });
 
-        test('CloudAdapter._fetchRoomToken attaches an AbortSignal', async () => {
+        test('fetchCloudRoomToken attaches an AbortSignal', async () => {
+            const {
+                fetchCloudRoomToken
+            } = require('../js/cloud-adapter-support');
             let capturedSignal;
             global.fetch = jest.fn(async (_url, init) => {
                 capturedSignal = init?.signal;
@@ -69,15 +72,13 @@ describe('Mega-Round 25 cloud collab audit fixes', () => {
                 };
             });
 
-            const adapter = new CloudAdapter({
+            const result = await fetchCloudRoomToken({
                 assetId: 'asset-1',
                 websiteBaseUrl: 'https://site.example.test'
             });
-            const result = await adapter._fetchRoomToken();
             expect(result.token).toBe('t.p.s');
             expect(capturedSignal).toBeDefined();
             expect(capturedSignal.aborted).toBe(false);
-            adapter.disconnect();
         });
 
         test('CloudPlugin._fetchRoomToken and _authFailureIsUnreachableBackend attach AbortSignals', async () => {

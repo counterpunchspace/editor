@@ -1275,33 +1275,12 @@ export type SparseHydrationState =
       }
     | { kind: 'covered'; covered: SparseHydrationCoverage };
 
-export type ExternalReloadState =
-    | { kind: 'idle'; queueTail: Promise<void> }
-    | {
-          kind: 'queued';
-          pendingPaths: Set<string>;
-          queueTail: Promise<void>;
-      }
-    | {
-          kind: 'reloading';
-          pendingPaths: Set<string>;
-          queueTail: Promise<void>;
-      };
-
 export type CloudPersistFailureState =
     | { kind: 'ok' }
     | {
           kind: 'failed';
           assetId: string | null;
           storageFullMessage: string | null;
-      };
-
-export type CloudBadgeDelayState =
-    | { kind: 'idle' }
-    | {
-          kind: 'armed';
-          assetId: string;
-          timer: ReturnType<typeof setTimeout>;
       };
 
 type FusedPreviewLayerUpdate = {
@@ -1329,12 +1308,6 @@ type FusedPreviewOverlay = {
 
 export type FusedPreviewOverlayState =
     { kind: 'empty' } | { kind: 'staged'; overlay: FusedPreviewOverlay };
-
-export type StagedLinkedPreviewState =
-    | { kind: 'empty' }
-    | { kind: 'staged'; updates: DrawingCacheUpdate[]; stagedAt: number };
-
-export type NewFontCreationState = { kind: 'idle' } | { kind: 'creating' };
 
 type QueuedEditingCompile = {
     text: string;
@@ -1414,16 +1387,6 @@ function mergeFusedPreviewOverlay(
     };
 }
 
-/** Shared zero-allocation empty Map that ignores writes so detached projections stay empty. */
-class EmptyNoOpMap<K, V> extends Map<K, V> {
-    override set(_key: K, _value: V): this {
-        return this;
-    }
-}
-
-const EMPTY_FINGERPRINT_MAP = new EmptyNoOpMap<string, string>();
-const EMPTY_BROKEN_DOCUMENT_ERRORS = new EmptyNoOpMap<string, Error>();
-
 function expandComponentReferences(
     fontModel:
         | {
@@ -1480,9 +1443,6 @@ function expandComponentReferences(
     }
 }
 
-export type WorkerCacheSyncState =
-    { kind: 'idle' } | { kind: 'syncing'; tail: Promise<void> };
-
 class FontManager {
     fontDisplay: HTMLElement | null;
     fontIconElement: HTMLElement | null;
@@ -1505,14 +1465,6 @@ class FontManager {
         | 'kerning-only'
         | 'text-input' = 'full'; // Track last compilation mode
     /**
-     * The `changeVersion` of the font at the time the last *full* editing
-     * compile completed successfully.  Used by the committed-change funnel to
-     * skip incremental compiles that would be redundant after the debounce full
-     * compile has already covered the same data version.
-     * -1 means no full compile has run yet for the current font.
-     */
-    lastFullCompiledDataVersion: number = -1;
-    /**
      * Highest preview revision that has been applied. Live preview revisions
      * are deliberately allowed to lag queued pointer ticks: rejecting every
      * result until input becomes idle starves the visible drag path.
@@ -1534,23 +1486,19 @@ class FontManager {
         kind: 'idle',
         lastSkippedNotReady: false
     };
-    private _externalReloadState: ExternalReloadState = {
-        kind: 'idle',
-        queueTail: Promise.resolve()
-    };
+    private _externalReloadInProgress = false;
+    private _externalReloadQueueTail: Promise<void> = Promise.resolve();
+    private _externalReloadPendingPaths: Set<string> = new Set();
     pendingBabelfontJsonSyncAfterDrag: boolean;
-    private _workerCacheSyncState: WorkerCacheSyncState = { kind: 'idle' };
+    workerCacheUpdatePromise: Promise<void> | null = null;
     /**
      * Drawings the last live stage sent to the worker, for the live compile
      * request that follows it; linked windows get the same.
      */
-    private _stagedLinkedPreviewState: StagedLinkedPreviewState = {
-        kind: 'empty'
-    };
-
-    get stagedLinkedPreviewState(): Readonly<StagedLinkedPreviewState> {
-        return this._stagedLinkedPreviewState;
-    }
+    private _stagedLinkedPreview: {
+        updates: DrawingCacheUpdate[];
+        stagedAt: number;
+    } | null = null;
     forceFullEditingCacheRefresh: boolean;
     /**
      * Explicit worker Y.Doc mirror health state machine:
@@ -1571,13 +1519,8 @@ class FontManager {
         return this._sparseHydrationState;
     }
 
-    /** Current explicit external-reload state. */
-    get externalReloadState(): ExternalReloadState {
-        return this._externalReloadState;
-    }
-
     get isExternalReloading(): boolean {
-        return this._externalReloadState.kind === 'reloading';
+        return this._externalReloadInProgress;
     }
 
     private resetSparseHydrationState(): void {
@@ -1589,73 +1532,9 @@ class FontManager {
         this.resetSparseHydrationState();
     }
 
-    /** Current explicit worker-cache sync promise-tail state. */
-    get workerCacheSyncState(): Readonly<WorkerCacheSyncState> {
-        return this._workerCacheSyncState;
-    }
-
-    /** @internal Compatibility projection over `workerCacheSyncState`. */
-    get workerCacheUpdatePromise(): Promise<void> | null {
-        return this._workerCacheSyncState.kind === 'syncing'
-            ? this._workerCacheSyncState.tail
-            : null;
-    }
-
-    set workerCacheUpdatePromise(promise: Promise<void> | null) {
-        this._workerCacheSyncState = promise
-            ? { kind: 'syncing', tail: promise }
-            : { kind: 'idle' };
-    }
-
     /** Current worker mirror health state. */
     get workerMirrorState(): WorkerMirrorState {
         return this._workerMirrorState;
-    }
-
-    /** @internal Detached empty map kept for legacy test inspection. */
-    get workerDrawingFingerprintCache(): Map<string, string> {
-        return EMPTY_FINGERPRINT_MAP;
-    }
-
-    /** @internal Compatibility projection over `workerMirrorState`. */
-    get lastWorkerDocumentEpoch(): number {
-        return this._workerMirrorState.kind === 'synced'
-            ? this._workerMirrorState.documentEpoch
-            : 0;
-    }
-
-    /** @internal Compatibility projection over `workerMirrorState`. */
-    get lastWorkerFilterEpoch(): number {
-        return this._workerMirrorState.kind === 'synced'
-            ? this._workerMirrorState.filterEpoch
-            : 0;
-    }
-
-    /** @internal Compatibility projection over `workerMirrorState`. */
-    get lastWorkerFontCacheEpoch(): number {
-        return this._workerMirrorState.kind === 'synced'
-            ? this._workerMirrorState.fontCacheEpoch
-            : 0;
-    }
-
-    /** @internal Compatibility projection over `workerMirrorState`. */
-    get workerMirrorQuarantined(): boolean {
-        return this._workerMirrorState.kind !== 'synced';
-    }
-
-    set workerMirrorQuarantined(quarantined: boolean) {
-        if (quarantined) {
-            this.quarantineWorkerMirror('compat');
-        } else if (this._workerMirrorState.kind === 'quarantined') {
-            this.resetWorkerMirrorState();
-        }
-    }
-
-    /** @internal Compatibility projection over `workerMirrorState`. */
-    get workerBrokenDocumentErrors(): Map<string, Error> {
-        return this._workerMirrorState.kind === 'broken'
-            ? this._workerMirrorState.errors
-            : EMPTY_BROKEN_DOCUMENT_ERRORS;
     }
 
     /** Reset a broken worker mirror back to clean synced state (tests/session reset). */
@@ -1706,17 +1585,13 @@ class FontManager {
     private _cloudPersistFailureState: CloudPersistFailureState = {
         kind: 'ok'
     };
-    private _cloudBadgeDelayState: CloudBadgeDelayState = { kind: 'idle' };
+    private _cloudBadgeDelayTimer: number | null = null;
+    private _cloudBadgeDelayAssetId: string | null = null;
     private cloudStatusTippy: TippyInstance | null;
 
     /** Current cloud persist-failure state (scoped to the failing asset). */
     get cloudPersistFailureState(): CloudPersistFailureState {
         return this._cloudPersistFailureState;
-    }
-
-    /** Current cloud status badge delay timer state. */
-    get cloudBadgeDelayState(): CloudBadgeDelayState {
-        return this._cloudBadgeDelayState;
     }
 
     /**
@@ -1748,7 +1623,6 @@ class FontManager {
         this.glyphOrderCache = null; // Cache for glyph order to avoid re-parsing
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
-        this.lastFullCompiledDataVersion = -1;
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
         this.editingSubsetSnapshotGlyphs = [];
@@ -1756,12 +1630,11 @@ class FontManager {
         this.stickyTypingSubsetGlyphs.clear();
         this.resetSparseHydrationState();
         this.localSparseHydrator = null;
-        this._externalReloadState = {
-            kind: 'idle',
-            queueTail: Promise.resolve()
-        };
+        this._externalReloadInProgress = false;
+        this._externalReloadQueueTail = Promise.resolve();
+        this._externalReloadPendingPaths = new Set();
         this.pendingBabelfontJsonSyncAfterDrag = false;
-        this._workerCacheSyncState = { kind: 'idle' };
+        this.workerCacheUpdatePromise = null;
         this.forceFullEditingCacheRefresh = false;
         this.resetWorkerMirrorState();
         this.editingCompileContextsByRevision = new Map();
@@ -1769,7 +1642,8 @@ class FontManager {
         this.workerPreviewSendQueue = Promise.resolve();
         this.pendingCloudBadgeVisibleAtByAssetId = new Map();
         this._cloudPersistFailureState = { kind: 'ok' };
-        this._cloudBadgeDelayState = { kind: 'idle' };
+        this._cloudBadgeDelayTimer = null;
+        this._cloudBadgeDelayAssetId = null;
         this.cloudStatusTippy = null;
 
         window.addEventListener('cloudAssetRoleChanged', () => {
@@ -1974,8 +1848,8 @@ class FontManager {
         ) {
             this.pendingCloudBadgeVisibleAtByAssetId.delete(assetId);
             if (
-                this._cloudBadgeDelayState.kind === 'armed' &&
-                this._cloudBadgeDelayState.assetId === assetId
+                this._cloudBadgeDelayTimer !== null &&
+                this._cloudBadgeDelayAssetId === assetId
             ) {
                 this.clearPendingCloudBadgeDelayTimer();
             }
@@ -1992,8 +1866,8 @@ class FontManager {
 
         if (now >= visibleAt) {
             if (
-                this._cloudBadgeDelayState.kind === 'armed' &&
-                this._cloudBadgeDelayState.assetId === assetId
+                this._cloudBadgeDelayTimer !== null &&
+                this._cloudBadgeDelayAssetId === assetId
             ) {
                 this.clearPendingCloudBadgeDelayTimer();
             }
@@ -2009,32 +1883,32 @@ class FontManager {
         delayMs: number
     ): void {
         if (
-            this._cloudBadgeDelayState.kind === 'armed' &&
-            this._cloudBadgeDelayState.assetId === assetId
+            this._cloudBadgeDelayTimer !== null &&
+            this._cloudBadgeDelayAssetId === assetId
         ) {
             return;
         }
 
         this.clearPendingCloudBadgeDelayTimer();
-        const timer = setTimeout(
+        const timer = window.setTimeout(
             () => {
-                if (
-                    this._cloudBadgeDelayState.kind === 'armed' &&
-                    this._cloudBadgeDelayState.timer === timer
-                ) {
-                    this._cloudBadgeDelayState = { kind: 'idle' };
+                if (this._cloudBadgeDelayTimer === timer) {
+                    this._cloudBadgeDelayTimer = null;
+                    this._cloudBadgeDelayAssetId = null;
                 }
                 this.updateFontDisplay();
             },
             Math.max(0, delayMs)
         );
-        this._cloudBadgeDelayState = { kind: 'armed', assetId, timer };
+        this._cloudBadgeDelayTimer = timer;
+        this._cloudBadgeDelayAssetId = assetId;
     }
 
     private clearPendingCloudBadgeDelayTimer(): void {
-        if (this._cloudBadgeDelayState.kind === 'armed') {
-            clearTimeout(this._cloudBadgeDelayState.timer);
-            this._cloudBadgeDelayState = { kind: 'idle' };
+        if (this._cloudBadgeDelayTimer !== null) {
+            window.clearTimeout(this._cloudBadgeDelayTimer);
+            this._cloudBadgeDelayTimer = null;
+            this._cloudBadgeDelayAssetId = null;
         }
     }
 
@@ -2906,11 +2780,10 @@ class FontManager {
         this.localSparseHydrator = null;
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
-        this.lastFullCompiledDataVersion = -1;
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
         this._fusedPreviewOverlayState = { kind: 'empty' };
-        this._stagedLinkedPreviewState = { kind: 'empty' };
+        this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
         this.editingCompileContextsByRevision.clear();
@@ -3110,45 +2983,19 @@ class FontManager {
      * one is handled are handled after it.
      */
     handleExternalSourceChanges(changedPaths: string[]): Promise<void> {
-        const pendingPaths =
-            this._externalReloadState.kind !== 'idle'
-                ? this._externalReloadState.pendingPaths
-                : new Set<string>();
+        const pendingPaths = this._externalReloadPendingPaths;
         for (const path of changedPaths) {
             pendingPaths.add(path);
         }
-        const nextQueue = this._externalReloadState.queueTail
+        const nextQueue = this._externalReloadQueueTail
             .then(() => this.processExternalSourceChanges(pendingPaths))
             .catch((error) => {
                 console.error('External source change failed:', error);
                 alert(
                     `Failed to reload externally changed font: ${error instanceof Error ? error.message : String(error)}`
                 );
-            })
-            .finally(() => {
-                if (
-                    this._externalReloadState.kind === 'queued' &&
-                    this._externalReloadState.queueTail === nextQueue &&
-                    this._externalReloadState.pendingPaths.size === 0
-                ) {
-                    this._externalReloadState = {
-                        kind: 'idle',
-                        queueTail: nextQueue
-                    };
-                }
             });
-        this._externalReloadState =
-            this._externalReloadState.kind === 'reloading'
-                ? {
-                      kind: 'reloading',
-                      pendingPaths,
-                      queueTail: nextQueue
-                  }
-                : {
-                      kind: 'queued',
-                      pendingPaths,
-                      queueTail: nextQueue
-                  };
+        this._externalReloadQueueTail = nextQueue;
         return nextQueue;
     }
 
@@ -3470,15 +3317,7 @@ class FontManager {
         const bridge = window.patchSyncEngine;
         const bridgeStateVector = bridge?.encodeBridgeStateVector();
 
-        const previousReloadState = this._externalReloadState;
-        this._externalReloadState = {
-            kind: 'reloading',
-            pendingPaths:
-                previousReloadState.kind === 'reloading'
-                    ? previousReloadState.pendingPaths
-                    : new Set<string>(),
-            queueTail: previousReloadState.queueTail
-        };
+        this._externalReloadInProgress = true;
         beginLoadingCursor();
 
         try {
@@ -3580,18 +3419,7 @@ class FontManager {
             this.glyphOrderCache = previousGlyphOrderCache;
             throw error;
         } finally {
-            const state = this._externalReloadState;
-            this._externalReloadState =
-                state.pendingPaths.size > 0
-                    ? {
-                          kind: 'queued',
-                          pendingPaths: state.pendingPaths,
-                          queueTail: state.queueTail
-                      }
-                    : {
-                          kind: 'idle',
-                          queueTail: state.queueTail
-                      };
+            this._externalReloadInProgress = false;
             endLoadingCursor();
         }
     }
@@ -3902,11 +3730,7 @@ class FontManager {
         return JSON.stringify(fontData);
     }
 
-    private _newFontCreationState: NewFontCreationState = { kind: 'idle' };
-
-    get newFontCreationState(): Readonly<NewFontCreationState> {
-        return this._newFontCreationState;
-    }
+    private _newFontInProgress = false;
 
     /**
      * Handle the "New" file action.
@@ -3923,10 +3747,10 @@ class FontManager {
      */
     async handleNewFont(): Promise<void> {
         console.log('[FontManager] handleNewFont ENTER', {
-            newFontCreationState: this._newFontCreationState.kind
+            newFontInProgress: this._newFontInProgress
         });
-        if (this._newFontCreationState.kind === 'creating') return;
-        this._newFontCreationState = { kind: 'creating' };
+        if (this._newFontInProgress) return;
+        this._newFontInProgress = true;
         try {
             const currentFont = this.currentFont;
             console.log('[FontManager] handleNewFont', {
@@ -4033,7 +3857,7 @@ class FontManager {
                 })
             );
         } finally {
-            this._newFontCreationState = { kind: 'idle' };
+            this._newFontInProgress = false;
         }
     }
 
@@ -4682,16 +4506,6 @@ class FontManager {
                     : { kind: 'idle' };
             }
         }
-    }
-
-    getConstrainedEditingSubsetGlyphs(): string[] {
-        return this.constrainSubsetToHydratedGlyphs([
-            ...this.getEditingSubsetSnapshot(),
-            ...this.getLiveVisibleGlyphNames(),
-            ...this.deriveSubsetGlyphsFromText(
-                this.resolveEditingTextForCompile()
-            )
-        ]);
     }
 
     getAutomaticCompositionDragScopeGlyphNames(
@@ -5744,16 +5558,9 @@ class FontManager {
                 'font.compileEditing.dispatchEvent.editingFontCompiled.done'
             );
             if (compilationMode === 'full') {
-                // Record the data version covered by this full compile so the
-                // committed-change funnel can skip redundant incremental
-                // compiles whose data was already covered (APP.md Document
-                // Collaboration: "any transient compile or edit-source state
-                // must be cleaned up again so one edit cannot poison the next
-                // one").  Unconditional clear also prevents a late-arriving
+                // Unconditional clear prevents a late-arriving
                 // handleCommittedChangeRefresh from re-arming lastChangeSource
                 // after the debounce full compile already cleared it.
-                this.lastFullCompiledDataVersion =
-                    this.currentFont.changeVersion;
                 this.clearEditingCompileRequestContext(responseRevisionKey);
                 this.clearEditingCompileContext();
             } else {
@@ -6963,23 +6770,17 @@ class FontManager {
     }
 
     private trackWorkerCacheUpdate(work: Promise<unknown>): Promise<void> {
-        const previous =
-            this._workerCacheSyncState.kind === 'syncing'
-                ? this._workerCacheSyncState.tail
-                : null;
+        const previous = this.workerCacheUpdatePromise;
         const tracked = (
             previous ? previous.catch(() => undefined).then(() => work) : work
         ).then(() => undefined);
-        this._workerCacheSyncState = { kind: 'syncing', tail: tracked };
+        this.workerCacheUpdatePromise = tracked;
         // The failure reaches the caller through `work`; this bookkeeping chain
         // only clears the tail slot when no newer update has chained behind it.
         void tracked
             .finally(() => {
-                if (
-                    this._workerCacheSyncState.kind === 'syncing' &&
-                    this._workerCacheSyncState.tail === tracked
-                ) {
-                    this._workerCacheSyncState = { kind: 'idle' };
+                if (this.workerCacheUpdatePromise === tracked) {
+                    this.workerCacheUpdatePromise = null;
                 }
             })
             .catch(() => undefined);
@@ -7755,21 +7556,6 @@ class FontManager {
         await this.updateDirtyIndicator();
     }
 
-    /** Wait for the authoritative bridge Yjs update already sent to Rust. */
-    async updateWorkerFontCache(): Promise<void> {
-        const run = async (): Promise<void> => {
-            if (!this.currentFont) {
-                return;
-            }
-
-            await fontCompilation.awaitWorkerDocumentSync();
-        };
-
-        const cacheUpdatePromise = run();
-        this.trackWorkerCacheUpdate(cacheUpdatePromise);
-        await cacheUpdatePromise;
-    }
-
     /**
      * Re-seed the Rust worker document from the authoritative bridge state.
      * Kept for API compatibility; does not encode whole drawings into Yjs.
@@ -7791,14 +7577,11 @@ class FontManager {
     }
 
     async awaitWorkerCacheUpdate(): Promise<void> {
-        while (this._workerCacheSyncState.kind === 'syncing') {
-            const { tail } = this._workerCacheSyncState;
+        while (this.workerCacheUpdatePromise) {
+            const current = this.workerCacheUpdatePromise;
             // A failed worker update is surfaced to the caller.
-            await tail;
-            if (
-                this._workerCacheSyncState.kind !== 'syncing' ||
-                this._workerCacheSyncState.tail === tail
-            ) {
+            await current;
+            if (this.workerCacheUpdatePromise === current) {
                 return;
             }
         }
@@ -7963,8 +7746,7 @@ class FontManager {
                     );
                 }
             }
-            this._stagedLinkedPreviewState = {
-                kind: 'staged',
+            this._stagedLinkedPreview = {
                 updates: pendingDrawingUpdates,
                 stagedAt: performance.now()
             };
@@ -8008,12 +7790,9 @@ class FontManager {
     private consumeStagedLinkedPreview(
         maxAgeMs: number
     ): DrawingCacheUpdate[] | null {
-        const current = this._stagedLinkedPreviewState;
-        this._stagedLinkedPreviewState = { kind: 'empty' };
-        if (
-            current.kind !== 'staged' ||
-            performance.now() - current.stagedAt >= maxAgeMs
-        ) {
+        const current = this._stagedLinkedPreview;
+        this._stagedLinkedPreview = null;
+        if (!current || performance.now() - current.stagedAt >= maxAgeMs) {
             return null;
         }
         return current.updates;
@@ -8192,7 +7971,7 @@ class FontManager {
     }
 
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
-        this._stagedLinkedPreviewState = { kind: 'empty' };
+        this._stagedLinkedPreview = null;
         this._fusedPreviewOverlayState = { kind: 'empty' };
         if (options?.notifyPeers !== false) {
             window.windowSync?.endLivePreview?.();

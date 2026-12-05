@@ -3810,22 +3810,6 @@ export class CloudLiveSession {
         this._releaseConnectingRetryTimer(state);
     }
 
-    private _clearConnectRetry(documentId: string): void {
-        const state = this._transportStates.get(documentId);
-        if (state?.kind !== 'connecting') {
-            return;
-        }
-        this._releaseConnectingRetryTimer(state);
-        state.attempt = 0;
-        if (
-            state.adapter === null &&
-            state.connectPromise === null &&
-            state.errorDetail === undefined
-        ) {
-            this._dropSocketToHttpOrIdle(documentId, state.pendingOutbox);
-        }
-    }
-
     private _scheduleConnectRetry(documentId: string): void {
         const current = this._transportStates.get(documentId);
         if (

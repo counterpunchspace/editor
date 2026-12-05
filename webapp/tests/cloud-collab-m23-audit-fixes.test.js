@@ -86,7 +86,7 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
             const host = Object.assign(Object.create(cloudPluginOpenMethods), {
                 _websiteBaseUrl: 'https://example.test',
                 _activeAssetId: null,
-                _openGeneration: 1,
+                _openAssetState: { kind: 'idle', generation: 1 },
                 _ensureCloudUser: jest.fn().mockResolvedValue({ id: 'u1' }),
                 _ensureCloudSizePolicy: jest.fn().mockResolvedValue(null),
                 _disconnectCurrent: disconnectMock,
@@ -128,8 +128,8 @@ describe('Mega-Round 23 Collab audit fixes (#1246.1–.8)', () => {
                 expect(open1TokenCalls).toBe(2);
                 disconnectMock.mockClear();
 
-                // A newer open for the SAME asset bumps _openGeneration
-                host._openGeneration = 2;
+                // A newer open for the SAME asset bumps _openAssetState.generation
+                host._openAssetState.generation = 2;
                 host._activeAssetId = 'asset-same';
 
                 // Now resolve the stale open's token fetch

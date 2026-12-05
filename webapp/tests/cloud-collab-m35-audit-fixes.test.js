@@ -380,34 +380,36 @@ describe('Mega-Round 35 cloud-collab audit fixes (#1544 & #1539.1)', () => {
         expect(fetchMock).toHaveBeenCalledTimes(3);
     });
 
-    test('#1544.2: _fetchRoomToken forwards connect abort signal and ignores 401/403 after disconnect()', async () => {
+    test('#1544.2: _reconnectDirectConnection ignores 401/403 after disconnect()', async () => {
         const statuses = [];
+        let resolveRefresh;
         const adapter = new CloudAdapter({
             assetId: 'asset-m35-abort',
             websiteBaseUrl: 'https://example.test',
             onConnectionStatus: (status, detail) =>
-                statuses.push({ status, detail })
+                statuses.push({ status, detail }),
+            refreshCredentials: () =>
+                new Promise((_resolve, reject) => {
+                    resolveRefresh = reject;
+                })
         });
-        let capturedSignal = null;
-        let resolveFetch;
-        global.fetch = jest.fn().mockImplementation((_url, init) => {
-            capturedSignal = init.signal;
-            return new Promise((resolve) => {
-                resolveFetch = resolve;
-            });
-        });
+        adapter._directConnection = {
+            token: 't',
+            roomUrl: 'wss://rooms.example.test/room/asset-m35-abort'
+        };
+        adapter._bridge = {
+            encodeBridgeState: jest.fn(),
+            applyYDocUpdateSilent: jest.fn()
+        };
 
-        adapter._bumpConnectGeneration('test');
-        const tokenPromise = adapter._fetchRoomToken();
-        expect(capturedSignal).toBeTruthy();
-        expect(capturedSignal.aborted).toBe(false);
-
+        const reconnectPromise = adapter._reconnectDirectConnection();
         adapter.disconnect();
-        expect(capturedSignal.aborted).toBe(true);
 
         const statusesAfterDisconnect = statuses.length;
-        resolveFetch(makeErrorResponse(401, { error: 'unauthorized' }));
-        await expect(tokenPromise).rejects.toThrow(/room-token request failed/);
+        resolveRefresh(
+            new Error('room-token request failed: 401 unauthorized')
+        );
+        await reconnectPromise;
         expect(adapter.getAccessSnapshot().accessRevoked).toBe(false);
         expect(statuses.length).toBe(statusesAfterDisconnect);
     });

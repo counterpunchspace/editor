@@ -128,7 +128,6 @@ describe('Mega-Round 50 cloud/collab audit fixes', () => {
             createdAt: Date.now(),
             attempts: 0
         });
-        session._wal._invalidatePendingCaches();
         queueWalSpy.mockClear();
 
         resolveWalChain();

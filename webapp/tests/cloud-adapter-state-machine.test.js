@@ -430,9 +430,6 @@ describe('CloudAdapter explicit state machines', () => {
                 const reconnectSpy = jest
                     .spyOn(adapter, '_reconnectDirectConnection')
                     .mockResolvedValue(undefined);
-                const connectWsSpy = jest
-                    .spyOn(adapter, '_connectWebSocket')
-                    .mockResolvedValue(undefined);
 
                 // Arm a pending reconnect timer before stopping
                 adapter._scheduleReconnect();
@@ -455,7 +452,6 @@ describe('CloudAdapter explicit state machines', () => {
                 // Timer must have been cancelled
                 jest.advanceTimersByTime(60_000);
                 expect(reconnectSpy).not.toHaveBeenCalled();
-                expect(connectWsSpy).not.toHaveBeenCalled();
 
                 // Browser offline / online must be no-ops once stopped
                 statuses.length = 0;
@@ -463,7 +459,6 @@ describe('CloudAdapter explicit state machines', () => {
                 adapter._handleBrowserOnline();
                 expect(statuses).toEqual([]);
                 expect(reconnectSpy).not.toHaveBeenCalled();
-                expect(connectWsSpy).not.toHaveBeenCalled();
                 expect(adapter.connectionLifecycleState.kind).toBe('stopped');
                 expect(adapter.connectionLifecycleState.reason).toBe(
                     expectedReason

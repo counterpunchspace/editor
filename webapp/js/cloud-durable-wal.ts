@@ -233,14 +233,11 @@ export class CloudDurableWal {
         loaded: false
     };
     private _records = new Map<string, CloudWalRecord>();
-    /** Lazily built set of pending clientTransactionIds; nulled on any `_records` mutation. */
-    private _pendingTxIds: Set<string> | null = null;
-    /** Lazily built pending counts (total + per documentId); nulled alongside `_pendingTxIds`. */
-    private _pendingSummary: {
-        total: number;
-        unacknowledged: number;
-        byDoc: Map<string, number>;
-    } | null = null;
+    private _pendingCount = 0;
+    private _unacknowledgedCount = 0;
+    private _pendingByDoc = new Map<string, number>();
+    private _pendingTxCounts = new Map<string, number>();
+    private _trackedRecordCount = 0;
     /** Lazily built per-document record buckets; nulled on any `_records` mutation. */
     private _recordsByDoc: Map<string, CloudWalRecord[]> | null = null;
     private _dbState: WalDbState = { kind: 'closed', generation: 0 };
@@ -324,7 +321,7 @@ export class CloudDurableWal {
                         continue;
                     }
                     this._rememberAcknowledged(key);
-                    const deletedRecord = this._records.delete(key);
+                    const deletedRecord = this._removeRecord(key);
                     const deletedPending = this._pendingDeletes.delete(key);
                     if (deletedRecord || deletedPending) {
                         this._unpersisted.delete(key);
@@ -333,7 +330,6 @@ export class CloudDurableWal {
                     }
                 }
                 if (changed) {
-                    this._invalidatePendingCaches();
                     this._emitChange();
                 }
             };
@@ -365,13 +361,84 @@ export class CloudDurableWal {
         return this._lifecycle.loaded;
     }
 
-    private _invalidatePendingCaches(): void {
-        this._pendingTxIds = null;
-        this._pendingSummary = null;
+    private _adjustRecordCounters(record: CloudWalRecord, delta: 1 | -1): void {
+        if (record.state === 'acknowledged') {
+            return;
+        }
+        this._unacknowledgedCount += delta;
+        if (walUpdateByteLength(record) <= 0) {
+            return;
+        }
+        this._pendingCount += delta;
+        const nextDocCount =
+            (this._pendingByDoc.get(record.documentId) ?? 0) + delta;
+        if (nextDocCount > 0) {
+            this._pendingByDoc.set(record.documentId, nextDocCount);
+        } else {
+            this._pendingByDoc.delete(record.documentId);
+        }
+        const nextTxCount =
+            (this._pendingTxCounts.get(record.clientTransactionId) ?? 0) +
+            delta;
+        if (nextTxCount > 0) {
+            this._pendingTxCounts.set(record.clientTransactionId, nextTxCount);
+        } else {
+            this._pendingTxCounts.delete(record.clientTransactionId);
+        }
+    }
+
+    private _putRecord(key: string, record: CloudWalRecord): void {
+        this._ensureCountersSynced();
+        const previous = this._records.get(key);
+        if (previous) {
+            this._adjustRecordCounters(previous, -1);
+        }
+        this._records.set(key, record);
+        this._adjustRecordCounters(record, 1);
+        this._trackedRecordCount = this._records.size;
+        this._recordsByDoc = null;
+    }
+
+    private _removeRecord(key: string): boolean {
+        this._ensureCountersSynced();
+        const previous = this._records.get(key);
+        if (!previous) {
+            return false;
+        }
+        this._records.delete(key);
+        this._adjustRecordCounters(previous, -1);
+        this._trackedRecordCount = this._records.size;
+        this._recordsByDoc = null;
+        return true;
+    }
+
+    private _clearRecords(): void {
+        this._records.clear();
+        this._pendingCount = 0;
+        this._unacknowledgedCount = 0;
+        this._pendingByDoc.clear();
+        this._pendingTxCounts.clear();
+        this._trackedRecordCount = 0;
+        this._recordsByDoc = null;
+    }
+
+    private _ensureCountersSynced(): void {
+        if (this._records.size === this._trackedRecordCount) {
+            return;
+        }
+        this._pendingCount = 0;
+        this._unacknowledgedCount = 0;
+        this._pendingByDoc.clear();
+        this._pendingTxCounts.clear();
+        for (const record of this._records.values()) {
+            this._adjustRecordCounters(record, 1);
+        }
+        this._trackedRecordCount = this._records.size;
         this._recordsByDoc = null;
     }
 
     private _getRecordsByDoc(): Map<string, CloudWalRecord[]> {
+        this._ensureCountersSynced();
         if (!this._recordsByDoc) {
             const byDoc = new Map<string, CloudWalRecord[]>();
             for (const record of this._records.values()) {
@@ -387,49 +454,27 @@ export class CloudDurableWal {
         return this._recordsByDoc;
     }
 
-    private _getPendingSummary(): {
-        total: number;
-        unacknowledged: number;
-        byDoc: Map<string, number>;
-    } {
-        if (!this._pendingSummary) {
-            let total = 0;
-            let unacknowledged = 0;
-            const byDoc = new Map<string, number>();
-            for (const record of this._records.values()) {
-                if (record.state !== 'acknowledged') {
-                    unacknowledged += 1;
-                    if (walUpdateByteLength(record) > 0) {
-                        total += 1;
-                        byDoc.set(
-                            record.documentId,
-                            (byDoc.get(record.documentId) ?? 0) + 1
-                        );
-                    }
-                }
-            }
-            this._pendingSummary = { total, unacknowledged, byDoc };
-        }
-        return this._pendingSummary;
-    }
-
     get pendingCount(): number {
-        return this._getPendingSummary().total;
+        this._ensureCountersSynced();
+        return this._pendingCount;
     }
 
     /** Count of unacknowledged WAL rows (including held staged rows), in O(1). */
     get unacknowledgedCount(): number {
-        return this._getPendingSummary().unacknowledged;
+        this._ensureCountersSynced();
+        return this._unacknowledgedCount;
     }
 
     /** Distinct document ids with at least one pending non-empty WAL row, in O(1). */
     pendingDocumentIds(): Iterable<string> {
-        return this._getPendingSummary().byDoc.keys();
+        this._ensureCountersSynced();
+        return this._pendingByDoc.keys();
     }
 
     /** Unacked rows for one room. Adapters share this log, so a glyph row must not count as font-deps work. */
     pendingCountFor(documentId: string): number {
-        return this._getPendingSummary().byDoc.get(documentId) ?? 0;
+        this._ensureCountersSynced();
+        return this._pendingByDoc.get(documentId) ?? 0;
     }
 
     /**
@@ -442,12 +487,6 @@ export class CloudDurableWal {
         return () => {
             this._changeListeners.delete(listener);
         };
-    }
-
-    private _isPending(record: CloudWalRecord): boolean {
-        return (
-            record.state !== 'acknowledged' && walUpdateByteLength(record) > 0
-        );
     }
 
     private _emitChange(): void {
@@ -474,19 +513,6 @@ export class CloudDurableWal {
             ? [...(this._getRecordsByDoc().get(documentId) ?? [])]
             : [...this._records.values()];
         return list.sort((a, b) => a.createdAt - b.createdAt);
-    }
-
-    private _getPendingTransactionIds(): Set<string> {
-        if (!this._pendingTxIds) {
-            const ids = new Set<string>();
-            for (const candidate of this._records.values()) {
-                if (this._isPending(candidate)) {
-                    ids.add(candidate.clientTransactionId);
-                }
-            }
-            this._pendingTxIds = ids;
-        }
-        return this._pendingTxIds;
     }
 
     /**
@@ -519,9 +545,9 @@ export class CloudDurableWal {
         if (!dependsOn.length) {
             return false;
         }
-        const pendingTxIds = this._getPendingTransactionIds();
+        this._ensureCountersSynced();
         for (const dep of dependsOn) {
-            if (pendingTxIds.has(dep)) {
+            if (this._pendingTxCounts.has(dep)) {
                 return true;
             }
         }
@@ -834,17 +860,16 @@ export class CloudDurableWal {
                     ? [[key, record] as const]
                     : []
         );
-        this._records.clear();
-        this._invalidatePendingCaches();
+        this._clearRecords();
         for (const record of records) {
             const key = recordKey(record);
             if (!this._ackedKeys.has(key)) {
-                this._records.set(key, record);
+                this._putRecord(key, record);
             }
         }
         for (const [key, record] of existingForAsset) {
             if (!this._records.has(key) || this._unpersisted.has(key)) {
-                this._records.set(key, record);
+                this._putRecord(key, record);
             }
         }
         for (const key of [...this._unpersisted]) {
@@ -1146,8 +1171,7 @@ export class CloudDurableWal {
             if (this._ackedKeys.has(stored.key)) {
                 return;
             }
-            this._records.set(stored.key, stored);
-            this._invalidatePendingCaches();
+            this._putRecord(stored.key, stored);
             this._unpersisted.add(stored.key);
             this._unavailableState();
             this._scheduleRecovery();
@@ -1171,8 +1195,7 @@ export class CloudDurableWal {
             }
             return;
         }
-        this._records.set(stored.key, stored);
-        this._invalidatePendingCaches();
+        this._putRecord(stored.key, stored);
         this._markPersisted(writtenKeys);
         if (!this._isClosed()) {
             this._emitChange();
@@ -1242,15 +1265,12 @@ export class CloudDurableWal {
             if (this._heldStaged.delete(key)) {
                 hadLocal = true;
             }
-            if (this._records.delete(key)) {
+            if (this._removeRecord(key)) {
                 hadLocal = true;
             }
             if (this._unpersisted.delete(key)) {
                 hadLocal = true;
             }
-        }
-        if (hadLocal) {
-            this._invalidatePendingCaches();
         }
         let deleteError: unknown = null;
         if (persistedKeys.length) {

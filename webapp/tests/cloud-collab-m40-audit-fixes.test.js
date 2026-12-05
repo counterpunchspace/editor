@@ -82,8 +82,8 @@ describe('Mega-Round 40 cloud-collab audit fixes', () => {
             plugin._ensureCloudSizePolicy = jest.fn().mockResolvedValue(null);
             plugin._fetchAssetLimits = jest.fn().mockResolvedValue(null);
             plugin._fetchRoomToken = jest.fn().mockImplementation(async () => {
-                // Simulate a superseding open bumping _openGeneration while in flight.
-                plugin._openGeneration += 1;
+                // Simulate a superseding open bumping _openAssetState.generation while in flight.
+                plugin._openAssetState.generation += 1;
                 throw new TypeError('Failed to fetch');
             });
             const scheduleSpy = jest
