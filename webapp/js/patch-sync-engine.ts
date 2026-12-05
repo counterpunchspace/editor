@@ -6033,6 +6033,18 @@ export class PatchSyncEngine {
             : [this.fontMap.get(CORE_GLYPH_CATALOG_KEY)].filter(
                   (map): map is Y.Map<unknown> => map instanceof Y.Map
               );
+        const yOrder = this.fontMap.get('glyphOrder');
+        const glyphOrderSet =
+            yOrder instanceof Y.Array && yOrder.length > 0
+                ? new Set<string>(
+                      yOrder
+                          .toArray()
+                          .filter(
+                              (entry): entry is string =>
+                                  typeof entry === 'string' && entry.length > 0
+                          )
+                  )
+                : null;
         const names: string[] = [];
         const seen = new Set<string>();
         for (const yCatalog of maps) {
@@ -6065,6 +6077,18 @@ export class PatchSyncEngine {
                     typeof rawName === 'string' && rawName.length > 0
                         ? rawName
                         : this._glyphNameById.get(glyphId) || '';
+                // When `font-core` holds a non-empty `glyphOrder` (which keeps
+                // both resident and evicted live glyphs), a catalog name absent
+                // from both `glyphOrder` and `_glyphIdByName` is a stale
+                // pre-projection entry for a glyph already deleted or renamed.
+                if (
+                    glyphOrderSet &&
+                    name &&
+                    !glyphOrderSet.has(name) &&
+                    !this._glyphIdByName.has(name)
+                ) {
+                    return;
+                }
                 if (name && !seen.has(name)) {
                     seen.add(name);
                     names.push(name);
