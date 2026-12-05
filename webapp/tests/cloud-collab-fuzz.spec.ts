@@ -11245,10 +11245,10 @@ test.describe('cloud collaboration fuzz', () => {
                 record(
                     'offline pause (FG-5/FG-1): I enters OfflineEditLimit paused → both I and linked L2 lock patchSyncEngine and refuse edits → reset restores writability'
                 );
-                await openFuzzGlyph(iPage, 'p', FUZZ_STATIONS[0].id);
-                await openFuzzGlyph(l2Page, 'p', FUZZ_STATIONS[0].id);
+                await openFuzzGlyph(iPage, 'beh-ar', FUZZ_STATIONS[0].id);
+                await openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id);
                 const pauseWidthBefore = Number(
-                    (snapshot.glyphs.p as any)?.M1?.width ?? 0
+                    (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
                 );
                 try {
                     await iPage.evaluate(() => {
@@ -11316,7 +11316,12 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect(
                         applyFuzzEdit(
                             iPage,
-                            { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                            {
+                                kind: 'width',
+                                glyph: 'beh-ar',
+                                master: 'M1',
+                                dw: 3
+                            },
                             { skipOpen: true, awaitCloud: false }
                         ),
                         'offline pause (FG-5/FG-1): main window I refuses local edit while offline-paused'
@@ -11324,7 +11329,12 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect(
                         applyFuzzEdit(
                             l2Page,
-                            { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                            {
+                                kind: 'width',
+                                glyph: 'beh-ar',
+                                master: 'M1',
+                                dw: 3
+                            },
                             { skipOpen: true, awaitCloud: false }
                         ),
                         'offline pause (FG-5/FG-1): linked window L2 refuses local edit while main is offline-paused'
@@ -11398,14 +11408,14 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                 await applyFuzzEdit(
                     l2Page,
-                    { kind: 'width', glyph: 'p', master: 'M1', dw: 3 },
+                    { kind: 'width', glyph: 'beh-ar', master: 'M1', dw: 3 },
                     { skipOpen: true }
                 );
                 snapshot = await checkAll('after I/L2 offline-pause recovery', {
                     convergeTimeout: 180000
                 });
                 expect(
-                    (snapshot.glyphs.p as any)?.M1?.width,
+                    (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
                     'offline pause (FG-5/FG-1): L2 edit after recovery converged across all 5 windows'
                 ).toBe(pauseWidthBefore + 3);
                 step++;
