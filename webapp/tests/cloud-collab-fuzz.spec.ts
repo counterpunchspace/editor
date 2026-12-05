@@ -9368,7 +9368,9 @@ test.describe('cloud collaboration fuzz', () => {
                         expect(
                             sparseBlockerRefusal.renameError,
                             'sparse eviction (FG-5): local base-glyph rename refused while dependent is evicted'
-                        ).toMatch(/still on the server/i);
+                        ).toMatch(
+                            /Renaming has to wait until the glyphs that use it are loaded/i
+                        );
                         expect(
                             sparseBlockerRefusal.stillHasBaseAfterBlockedRename,
                             'sparse eviction (FG-5): refused rename kept idotless intact'
