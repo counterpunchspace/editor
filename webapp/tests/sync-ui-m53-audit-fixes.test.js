@@ -16,6 +16,10 @@ const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
 const { GlyphCanvasRenderer } = require('../js/glyph-canvas/renderer');
 const { GlyphCanvas } = require('../js/glyph-canvas');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const {
+    GLYPH_SYNC_MAP_KEY,
+    GLYPH_SYNC_REVISION_KEY
+} = require('../js/filesystem-plugins/cloud-document-set');
 const fontManagerModule = require('../js/font-manager');
 const fontManager = fontManagerModule.default ?? fontManagerModule.fontManager;
 const fontInterpolationModule = require('../js/font-interpolation');
@@ -426,22 +430,26 @@ describe('FG-1: GlyphCanvas live kerning preview overlay cleanup & no-op/error r
     });
 });
 
-describe('PM-236: losing LWW __sync.revision token in binary Yjs update is recorded', () => {
-    test('records losing revision from decoded Yjs update so glyphHasCatchUpRevision is true and _applyReadyGlyphRevisions does not pin it', () => {
-        const localDoc = new Y.Doc();
+describe('PM-236 / PM-240: losing LWW __sync.revision token in incremental Yjs update is recorded', () => {
+    test('records losing revision from incremental Yjs overwrite (parentSub === null) before GC so glyphHasCatchUpRevision is true and _applyReadyGlyphRevisions does not pin it', () => {
+        const localDoc = new Y.Doc({ gc: true });
         localDoc.clientID = 200;
-        localDoc.getMap('__sync').set('revision', 'rev-local-win');
-
-        const remoteDoc = new Y.Doc();
+        const remoteDoc = new Y.Doc({ gc: true });
         remoteDoc.clientID = 100;
-        remoteDoc.getMap('__sync').set('revision', 'rev-remote-lose');
-        const remoteUpdate = Y.encodeStateAsUpdate(remoteDoc);
 
-        // Merge remote update into localDoc: localDoc's higher clientID wins LWW.
-        Y.applyUpdate(localDoc, remoteUpdate);
-        expect(localDoc.getMap('__sync').get('revision')).toBe('rev-local-win');
+        // Both peers first share an initial `sync.revision` ('rev-0').
+        localDoc
+            .getMap(GLYPH_SYNC_MAP_KEY)
+            .set(GLYPH_SYNC_REVISION_KEY, 'rev-0');
+        Y.applyUpdate(remoteDoc, Y.encodeStateAsUpdate(localDoc));
+        const sharedSv = Y.encodeStateVector(localDoc);
 
         const engine = Object.create(PatchSyncEngine.prototype);
+        engine._encodedDocCache = new WeakMap();
+        engine._docUpdateUnsubById = new Map();
+        engine._outbox = new Map();
+        engine._applyKind = 'local';
+        engine._isLocalEditOrigin = () => false;
         engine._appliedGlyphRevisions = new Map();
         engine._glyphRevisionsAwaitingFetch = new Map();
         engine._lateGlyphRevisionsAwaitingFetch = new Map();
@@ -451,31 +459,69 @@ describe('PM-236: losing LWW __sync.revision token in binary Yjs update is recor
         engine._isTombstonedGlyphDocument = () => false;
         engine._hasHeldGlyphDoc = (id) => id === 'id-a';
         engine._readGlyphSyncRevision = (id) =>
-            id === 'id-a' ? localDoc.getMap('__sync').get('revision') : null;
+            id === 'id-a'
+                ? localDoc
+                      .getMap(GLYPH_SYNC_MAP_KEY)
+                      .get(GLYPH_SYNC_REVISION_KEY)
+                : null;
 
-        // Apply with NO collaborationMessages (binary /live update path).
-        engine._recordAppliedGlyphRevisionsFromMessages(
-            'glyph:id-a',
-            undefined,
-            localDoc,
-            remoteUpdate
-        );
+        engine._bindDocUpdates(localDoc, 'glyph:id-a');
 
-        expect(
-            engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-local-win')
-        ).toBe(true);
-        expect(
-            engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-remote-lose')
-        ).toBe(true);
+        try {
+            // Both peers perform concurrent incremental (2nd) overwrites.
+            localDoc
+                .getMap(GLYPH_SYNC_MAP_KEY)
+                .set(GLYPH_SYNC_REVISION_KEY, 'rev-local-win');
+            remoteDoc
+                .getMap(GLYPH_SYNC_MAP_KEY)
+                .set(GLYPH_SYNC_REVISION_KEY, 'rev-remote-lose');
+            const remoteUpdate = Y.encodeStateAsUpdate(remoteDoc, sharedSv);
 
-        // When a held revision releases 10s later for that synced live-socket glyph,
-        // _applyReadyGlyphRevisions must NOT pin it in _glyphRevisionsAwaitingFetch.
-        engine._applyReadyGlyphRevisions(
-            [{ glyphId: 'id-a', revision: 'rev-remote-lose', arrival: 1 }],
-            false,
-            false,
-            true
-        );
-        expect(engine._glyphRevisionsAwaitingFetch.has('id-a')).toBe(false);
+            // Confirm the incremental Yjs delta encodes `parentSub === null`
+            // (the exact case that broke PM-236's `Y.decodeUpdate` scan).
+            const decoded = Y.decodeUpdate(remoteUpdate);
+            const revisionStructs = decoded.structs.filter(
+                (s) =>
+                    s instanceof Y.Item &&
+                    s.content instanceof Y.ContentAny &&
+                    s.content.arr.includes('rev-remote-lose')
+            );
+            expect(revisionStructs).toHaveLength(1);
+            expect(revisionStructs[0].parentSub).toBeNull();
+
+            // Merge incremental remote update into localDoc: localDoc's higher clientID wins LWW.
+            Y.applyUpdate(localDoc, remoteUpdate, 'remote');
+            expect(
+                localDoc.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
+            ).toBe('rev-local-win');
+
+            // Also run fallback with NO collaborationMessages (binary /live update path).
+            engine._recordAppliedGlyphRevisionsFromMessages(
+                'glyph:id-a',
+                undefined,
+                localDoc
+            );
+
+            expect(
+                engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-local-win')
+            ).toBe(true);
+            expect(
+                engine.glyphHasCatchUpRevision('glyph:id-a', 'rev-remote-lose')
+            ).toBe(true);
+
+            // When a held revision releases 10s later for that synced live-socket glyph,
+            // _applyReadyGlyphRevisions must NOT pin it in _glyphRevisionsAwaitingFetch.
+            engine._applyReadyGlyphRevisions(
+                [{ glyphId: 'id-a', revision: 'rev-remote-lose', arrival: 1 }],
+                false,
+                false,
+                true
+            );
+            expect(engine._glyphRevisionsAwaitingFetch.has('id-a')).toBe(false);
+        } finally {
+            engine._docUpdateUnsubById.get('glyph:id-a')?.();
+            localDoc.destroy();
+            remoteDoc.destroy();
+        }
     });
 });

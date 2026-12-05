@@ -2324,8 +2324,52 @@ export class PatchSyncEngine {
         };
         this._docUpdateUnsubById.get(documentId)?.();
         doc.on('update', handler);
+        const glyphId = glyphIdFromDocumentId(documentId);
+        let beforeObserverCallsHandler: ((tr: Y.Transaction) => void) | null =
+            null;
+        if (glyphId) {
+            // Capture losing LWW `__sync.revision` tokens before Yjs GC turns
+            // deleted items into `Y.GC` structs. Walking `item.left` stops at
+            // the first non-ContentAny (e.g. `Y.GC`) struct, keeping this O(1).
+            const syncMap = doc.getMap(GLYPH_SYNC_MAP_KEY);
+            beforeObserverCallsHandler = (tr: Y.Transaction) => {
+                if (
+                    !tr.changed.has(
+                        syncMap as unknown as Parameters<
+                            typeof tr.changed.has
+                        >[0]
+                    ) &&
+                    tr.deleteSet.clients.size === 0
+                ) {
+                    return;
+                }
+                let item: Y.Item | null =
+                    (
+                        syncMap as unknown as {
+                            _map?: Map<string, Y.Item>;
+                        }
+                    )._map?.get(GLYPH_SYNC_REVISION_KEY) ?? null;
+                while (item) {
+                    const arr = (item.content as { arr?: unknown[] } | null)
+                        ?.arr;
+                    if (!Array.isArray(arr)) {
+                        break;
+                    }
+                    for (const value of arr) {
+                        if (typeof value === 'string' && value) {
+                            this._recordAppliedGlyphRevision(glyphId, value);
+                        }
+                    }
+                    item = item.left;
+                }
+            };
+            doc.on('beforeObserverCalls', beforeObserverCallsHandler);
+        }
         this._docUpdateUnsubById.set(documentId, () => {
             doc.off('update', handler);
+            if (beforeObserverCallsHandler) {
+                doc.off('beforeObserverCalls', beforeObserverCallsHandler);
+            }
             this._encodedDocCache.delete(doc);
         });
     }
@@ -5528,8 +5572,7 @@ export class PatchSyncEngine {
             this._recordAppliedGlyphRevisionsFromMessages(
                 documentId,
                 _collaborationMessages,
-                this._liveGlyphDoc(glyphIdBefore!),
-                update
+                this._liveGlyphDoc(glyphIdBefore!)
             );
         }
         // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
@@ -7615,8 +7658,7 @@ export class PatchSyncEngine {
     private _recordAppliedGlyphRevisionsFromMessages(
         documentId: string,
         collaborationMessages?: CollaborationMessageEnvelope[] | null,
-        doc?: Y.Doc | null,
-        update?: Uint8Array | null
+        doc?: Y.Doc | null
     ): void {
         const glyphId = glyphIdFromDocumentId(documentId);
         if (!glyphId) {
@@ -7635,24 +7677,6 @@ export class PatchSyncEngine {
         recordToken(
             doc?.getMap(GLYPH_SYNC_MAP_KEY).get(GLYPH_SYNC_REVISION_KEY)
         );
-        if (update && update.byteLength > 0) {
-            try {
-                const decoded = Y.decodeUpdate(update);
-                for (const struct of decoded.structs) {
-                    if (
-                        struct instanceof Y.Item &&
-                        struct.parentSub === GLYPH_SYNC_REVISION_KEY &&
-                        struct.content instanceof Y.ContentAny
-                    ) {
-                        for (const value of struct.content.arr) {
-                            recordToken(value);
-                        }
-                    }
-                }
-            } catch {
-                // Non-standard or mock update bytes in unit tests.
-            }
-        }
     }
     private _retiredGlyphIdByName = new Map<string, string>();
 
@@ -13119,8 +13143,7 @@ export class PatchSyncEngine {
                 this._recordAppliedGlyphRevisionsFromMessages(
                     resolvedDocumentId,
                     remoteCollaborationMessages,
-                    targetDoc,
-                    update
+                    targetDoc
                 );
             }
             if (!didChange) {
