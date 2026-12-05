@@ -1603,7 +1603,8 @@ export class FontCompilation {
     }
 
     async seedWorkerYDocFromState(
-        state: Uint8Array | ArrayBufferLike | null | undefined
+        state: Uint8Array | ArrayBufferLike | null | undefined,
+        options?: { skipInitAwait?: boolean }
     ): Promise<void> {
         if (!state) {
             this.poisonWorkerDocCache(
@@ -1612,7 +1613,7 @@ export class FontCompilation {
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
-        if (!this.isInitialized) {
+        if (!(options?.skipInitAwait && this.isInitialized)) {
             await this.ensureInitialized();
         }
 
@@ -1631,7 +1632,7 @@ export class FontCompilation {
 
     async seedWorkerDocumentSet(
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
-        options?: { preserveLocalFont?: boolean }
+        options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
     ): Promise<void> {
         if (!documents.length) {
             this.poisonWorkerDocCache(
@@ -1640,7 +1641,7 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        if (!this.isInitialized) {
+        if (!(options?.skipInitAwait && this.isInitialized)) {
             await this.ensureInitialized();
         }
 
@@ -1983,9 +1984,10 @@ export class FontCompilation {
     }
 
     async bootstrapWorkerCacheFromFontState(
-        state: Uint8Array | ArrayBufferLike | null | undefined
+        state: Uint8Array | ArrayBufferLike | null | undefined,
+        options?: { skipInitAwait?: boolean }
     ): Promise<void> {
-        await this.seedWorkerYDocFromState(state);
+        await this.seedWorkerYDocFromState(state, options);
     }
 
     async initialize() {

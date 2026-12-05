@@ -176,7 +176,9 @@ describe('Cycle 58 Compile Pipeline Audit Fixes (CM-2)', () => {
         };
         freshCompiler.isInitialized = true;
 
-        const seed2 = freshCompiler.seedWorkerDocumentSet(seedDocs);
+        const seed2 = freshCompiler.seedWorkerDocumentSet(seedDocs, {
+            skipInitAwait: true
+        });
         const mirror2 = freshCompiler.mirrorYjsUpdate({
             type: 'applyYjsUpdate',
             documentId: 'font-core',

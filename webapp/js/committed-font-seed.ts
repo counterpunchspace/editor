@@ -7,9 +7,13 @@ export type CommittedFontSeedSource = {
 
 export type SeedableFontCompiler = {
     initialize?: () => Promise<boolean>;
-    seedWorkerDocumentSet?: (documents: EncodedFontShard[]) => Promise<void>;
+    seedWorkerDocumentSet?: (
+        documents: EncodedFontShard[],
+        options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
+    ) => Promise<void>;
     bootstrapWorkerCacheFromFontState?: (
-        state: Uint8Array | ArrayBufferLike
+        state: Uint8Array | ArrayBufferLike,
+        options?: { skipInitAwait?: boolean }
     ) => Promise<void>;
 };
 
@@ -36,7 +40,9 @@ export async function seedCompilerFromCommittedFont(
         if (typeof compiler.seedWorkerDocumentSet !== 'function') {
             throw new Error(messages.unavailable);
         }
-        await compiler.seedWorkerDocumentSet(documentSet);
+        await compiler.seedWorkerDocumentSet(documentSet, {
+            skipInitAwait: true
+        });
         return;
     }
 
@@ -47,5 +53,7 @@ export async function seedCompilerFromCommittedFont(
     if (!state?.length) {
         throw new Error(messages.noSnapshot);
     }
-    await compiler.bootstrapWorkerCacheFromFontState(state);
+    await compiler.bootstrapWorkerCacheFromFontState(state, {
+        skipInitAwait: true
+    });
 }
