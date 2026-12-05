@@ -4975,23 +4975,12 @@ test.describe('cloud collaboration fuzz', () => {
                     const midAnchorStep = step + 0.5;
                     const midUndoStep = step + 0.6;
                     const prevO2Redo = redoStacks.get(o2Group) ?? [];
-                    const nextO2Redo = prevO2Redo.filter(
-                        (undone) =>
-                            !(
-                                (outlineChanged.length > 0 &&
-                                    onSurface(
-                                        undone,
-                                        'o',
-                                        offlineOutline.master
-                                    )) ||
-                                (anchorChanged.length > 0 &&
-                                    onSurface(
-                                        undone,
-                                        'o',
-                                        offlineAnchor.master
-                                    ))
-                            )
-                    );
+                    // FH-160: never discard redo entries globally here; like
+                    // `runStep()`, `redoableFrom(group, glyph, station)`
+                    // filters per-surface against `items` so `o`'s edits
+                    // supersede older undone edits on `o` without erasing
+                    // font-wide undone items on unrelated glyph surfaces.
+                    const nextO2Redo = [...prevO2Redo];
                     if (outlineChanged.length) {
                         changeLog.push({
                             step: midOutlineStep,
@@ -10072,6 +10061,36 @@ test.describe('cloud collaboration fuzz', () => {
                     // `listSparseWriteBlockers` cleanly refuses both a local
                     // width edit and `renameGlyphs` on `idotless` with zero
                     // mutation and zero broken documents.
+                    // Settle any 250ms `_residentClosureState` timer armed by
+                    // `sparse tombstone/rename (FG-1)`'s remote `font-deps` /
+                    // `catalog` edits so it cannot fire mid-`FG-5` and promote
+                    // `idotless` through a `purpose: 'ui'` reverse-closure pass
+                    // that re-hydrates `idieresis` (FH-161).
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const cp = (window as any).cloudPlugin;
+                                    return {
+                                        residentClosure:
+                                            cp?._residentClosureState?.kind ??
+                                            'idle',
+                                        overviewHydration:
+                                            cp?._overviewHydrationState?.kind ??
+                                            'idle'
+                                    };
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'sparse eviction (FG-5): O2 resident-closure hydration settled before write-blocker check'
+                            }
+                        )
+                        .toEqual({
+                            residentClosure: 'idle',
+                            overviewHydration: 'idle'
+                        });
                     record(
                         'sparse eviction (FG-5): O2 verifies listSparseWriteBlockers refuses idotless edit & rename while idieresis is evicted'
                     );
