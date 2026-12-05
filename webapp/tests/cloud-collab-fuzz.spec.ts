@@ -12211,7 +12211,7 @@ test.describe('cloud collaboration fuzz', () => {
                 const pGlyph = font.findGlyph('p');
                 if (pGlyph) {
                     const freeDrawing = (pGlyph.drawings ?? []).find(
-                        (d: any) => d.station?.type === 'FreeFloating'
+                        (d: any) => d.data?.master?.type === 'FreeFloating'
                     );
                     if (
                         freeDrawing &&
@@ -12366,7 +12366,7 @@ test.describe('cloud collaboration fuzz', () => {
                     const pGlyph = font.findGlyph('p');
                     if (pGlyph) {
                         const freeDrawing = (pGlyph.drawings ?? []).find(
-                            (d: any) => d.station?.type === 'FreeFloating'
+                            (d: any) => d.data?.master?.type === 'FreeFloating'
                         );
                         if (!freeDrawing) {
                             throw new Error(
