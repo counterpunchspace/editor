@@ -3236,6 +3236,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         }
                     },
                     isDeletedGlyphDocument: (documentId) =>
+                        deletedDuringHydrate.has(documentId) ||
                         isDeletedOrEmptied(documentId),
                     depsMap: () => bridge.depsDoc.getMap('deps'),
                     isCurrent,
@@ -3258,7 +3259,12 @@ export class CloudPlugin extends FilesystemPlugin {
                         const isDeletedAfterRefresh = (
                             documentId: string
                         ): boolean => {
-                            if (isDeletedGlyph(documentId)) {
+                            if (
+                                isDeletedGlyph(documentId) ||
+                                bridge.isDeletedEmptyGlyphShard?.(
+                                    documentId
+                                ) === true
+                            ) {
                                 return true;
                             }
                             if (!refreshedCatalog) {

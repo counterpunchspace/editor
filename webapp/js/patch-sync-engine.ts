@@ -6986,17 +6986,44 @@ export class PatchSyncEngine {
     }
 
     /**
+     * True when a resident glyph shard has an empty `glyph` map AND carries
+     * Yjs deletion tombstones (`DeleteSet` non-empty) — i.e., a collaborator
+     * cleared the glyph in its shard before the separate `catalog:*` tombstone
+     * update arrived. Returns false for never-deleted/corrupt empty shards.
+     */
+    isDeletedEmptyGlyphShard(documentId: string): boolean {
+        const glyphId = glyphIdFromDocumentId(documentId);
+        if (
+            !glyphId ||
+            !this._hasHeldGlyphDoc(glyphId) ||
+            !this.isEmptyGlyphDocument(documentId)
+        ) {
+            return false;
+        }
+        const doc = this._wakeGlyphDoc(glyphId);
+        if (!doc) {
+            return false;
+        }
+        const glyphMap = doc.getMap('glyph');
+        if (!(glyphMap instanceof Y.Map) || glyphMap.size > 0) {
+            return false;
+        }
+        return Y.createDeleteSetFromStructStore(doc.store).clients.size > 0;
+    }
+
+    /**
      * Drop a resident glyph shard that is already tombstoned in the catalog
-     * and holds no glyph data so it does not linger after a hydrate-vs-delete
-     * race.
+     * (or cleared by Yjs deletion tombstones in its own shard) and holds no
+     * glyph data so it does not linger after a hydrate-vs-delete race.
      */
     unloadDeletedEmptyGlyphDocument(documentId: string): boolean {
         const glyphId = glyphIdFromDocumentId(documentId);
         if (
             !glyphId ||
             !this._hasHeldGlyphDoc(glyphId) ||
-            !this._isTombstonedGlyphDocument(documentId) ||
-            !this.isEmptyGlyphDocument(documentId)
+            !this.isEmptyGlyphDocument(documentId) ||
+            (!this._isTombstonedGlyphDocument(documentId) &&
+                !this.isDeletedEmptyGlyphShard(documentId))
         ) {
             return false;
         }

@@ -27,20 +27,20 @@ const {
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 
-function makeGlyphUpdate(glyphId, name, { empty = false } = {}) {
+function makeGlyphUpdate(glyphId, name, { deleted = false } = {}) {
     const doc = new Y.Doc();
-    if (!empty) {
+    if (!deleted) {
         const glyphMap = doc.getMap('glyph');
         glyphMap.set('id', glyphId);
         glyphMap.set('name', name);
         glyphMap.set('layers', new Y.Array());
     } else {
-        // Simulate a glyph that existed and was deleted (glyph map cleared).
+        // Simulate a glyph that existed and was deleted (glyph map cleared,
+        // leaving Yjs DeleteSet tombstones).
         const glyphMap = doc.getMap('glyph');
         glyphMap.set('id', glyphId);
         glyphMap.set('name', name);
-        glyphMap.delete('id');
-        glyphMap.delete('name');
+        glyphMap.clear();
     }
     return Y.encodeStateAsUpdate(doc);
 }
@@ -134,7 +134,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         global.__hydrateDocumentSet = async () =>
             new Map([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
-                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { empty: true })]
+                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
             ]);
 
         const plugin = new CloudPlugin();
@@ -186,7 +186,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         global.__hydrateDocumentSet = async () =>
             new Map([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
-                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { empty: true })]
+                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
             ]);
 
         const plugin = new CloudPlugin();
@@ -211,6 +211,43 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
         expect(engine.hasResidentGlyphDocument('glyph:id-b')).toBe(false);
     });
 
+    test('seed 65002 race: glyph cleared in Yjs before catalog:* tombstone arrives does not throw and tears down the empty resident shard', async () => {
+        const fontJson = makeSparseCatalogFont();
+        const engine = createRealSparseEngine(fontJson);
+        window.patchSyncEngine = engine;
+        window.windowSync = {
+            hasLinkedPeers: () => false,
+            broadcastDocumentCatchUp: jest.fn(),
+            broadcastDocumentCatchUpBatch: jest.fn(),
+            broadcastSparseResidency: jest.fn()
+        };
+
+        // Exact seed 65002 race: M deleted glyph B (clearing its glyph map in
+        // Yjs) and hydrate fetched the cleared shard 27ms BEFORE catalog:2's
+        // deleted=true tombstone arrived on O2.
+        global.__hydrateDocumentSet = async () =>
+            new Map([
+                ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
+                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { deleted: true })]
+            ]);
+
+        const plugin = new CloudPlugin();
+        plugin._activeAssetId = 'asset-ct260-seed65002';
+        plugin._currentFontJson = () => engine._fontJson;
+        plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
+
+        await expect(
+            plugin._hydrateOverviewGlyphs({
+                glyphNames: ['A', 'B'],
+                purpose: 'ui'
+            })
+        ).resolves.toEqual(['A']);
+
+        expect(engine.hasResidentGlyphDocument('glyph:id-a')).toBe(true);
+        expect(engine.hasResidentGlyphDocument('glyph:id-b')).toBe(false);
+        expect(engine.isEmptyGlyphDocument('glyph:id-b')).toBe(false);
+    });
+
     test('a genuinely live (non-deleted) empty shard STILL throws Hydrated shard is empty', async () => {
         const fontJson = makeSparseCatalogFont();
         const engine = createRealSparseEngine(fontJson);
@@ -222,11 +259,21 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
             broadcastSparseResidency: jest.fn()
         };
 
-        // B is NOT deleted/tombstoned in catalog, yet its hydrated shard is empty.
+        // B is NOT deleted/tombstoned in catalog, yet its hydrated shard failed
+        // to become resident (no deletion tombstones).
+        const origApply = engine.applyDocumentCatchUp.bind(engine);
+        jest.spyOn(engine, 'applyDocumentCatchUp').mockImplementation(
+            (docId, bytes, ...rest) => {
+                if (docId === 'glyph:id-b') {
+                    return true;
+                }
+                return origApply(docId, bytes, ...rest);
+            }
+        );
         global.__hydrateDocumentSet = async () =>
             new Map([
                 ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
-                ['glyph:id-b', makeGlyphUpdate('id-b', 'B', { empty: true })]
+                ['glyph:id-b', makeGlyphUpdate('id-b', 'B')]
             ]);
 
         const plugin = new CloudPlugin();
