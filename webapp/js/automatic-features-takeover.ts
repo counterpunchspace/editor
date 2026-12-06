@@ -165,10 +165,18 @@ export function enableAutomaticFeatures(label: string): boolean {
         compileChangeSource: 'feature-code',
         compileEditType: null
     });
+    let failed = false;
     try {
         font.setCounterpunchManagesFeatures(true);
         return featureGeneratorEngine.applyTakeover();
+    } catch (error) {
+        failed = true;
+        throw error;
     } finally {
-        bridge?.endTransaction();
+        if (failed && typeof bridge?.abortTransaction === 'function') {
+            bridge.abortTransaction();
+        } else {
+            bridge?.endTransaction();
+        }
     }
 }

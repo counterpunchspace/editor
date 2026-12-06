@@ -281,6 +281,20 @@ class FontInterpolationManager {
     }
 
     /**
+     * Detach a crashed/terminated worker and reject all in-flight interpolation
+     * requests so callers never hang waiting on a dead worker.
+     */
+    handleWorkerError(error: Error) {
+        this.worker = null;
+        for (const [id, pending] of this.pendingRequests) {
+            pending.reject(error);
+            this.pendingRequests.delete(id);
+        }
+        this.currentGlyphRequest = null;
+        this.lastRenderedRequestId = -1;
+    }
+
+    /**
      * Reset the last rendered request ID counter
      * Call this when switching glyphs or exiting interpolation mode to prevent
      * stale responses from old sessions being discarded incorrectly

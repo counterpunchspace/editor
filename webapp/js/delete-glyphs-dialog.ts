@@ -318,7 +318,7 @@ export class DeleteGlyphsDialog {
             }
             const preflight = activeFont.preflightDeleteGlyphs(uniqueNames);
             const confirmed = await this.showConfirm(uniqueNames, preflight);
-            if (!confirmed) {
+            if (!confirmed || window.currentFontModel !== activeFont) {
                 return;
             }
             try {

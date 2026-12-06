@@ -2491,6 +2491,9 @@ export class FontCompilation {
             }
         }
         this._workerRuntimeState = { kind: 'failed', reason: workerError };
+        if (this.connectInterpolation && fontInterpolation) {
+            fontInterpolation.handleWorkerError(workerError);
+        }
         this.resetWorkerDocumentTracking();
         this.poisonWorkerDocCache(workerError);
         const pending = Array.from(this.pendingCompilations.values());

@@ -1052,7 +1052,9 @@ async function saveCurrentFontAsIn(
         const needsStripOwned =
             Boolean(sourcePlugin) &&
             sourcePlugin.getId() !== pluginId &&
-            typeof sourcePlugin.stripOwnedFontData === 'function';
+            typeof sourcePlugin.stripOwnedFontData === 'function' &&
+            sourcePlugin.stripOwnedFontData !==
+                FilesystemPlugin.prototype.stripOwnedFontData;
         let serializedFont: string | Uint8Array<ArrayBuffer>;
         if (
             pluginId !== 'cloud' &&
@@ -1064,6 +1066,9 @@ async function saveCurrentFontAsIn(
                 currentFont.glyphsSaveVersion
             );
         } else {
+            if (needsStripOwned && window.fontManager?.isLocalSparseFont?.()) {
+                await window.fontManager.hydrateAllLocalGlyphs();
+            }
             currentFont.syncJsonFromModel();
             let babelfontJson: BabelfontJsonSource =
                 currentFont.babelfontJsonSource();

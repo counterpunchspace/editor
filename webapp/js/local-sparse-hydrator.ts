@@ -322,14 +322,19 @@ export class LocalSparseHydrator {
     private bootstrap: LocalSparseBootstrapPayload;
     private queue: Promise<void> = Promise.resolve();
     private allHydrated = false;
+    private disposed = false;
 
     constructor(bootstrap: LocalSparseBootstrapPayload) {
         this.bootstrap = bootstrap;
         this.allHydrated = !bootstrap.isSparse;
     }
 
+    dispose(): void {
+        this.disposed = true;
+    }
+
     isActive(): boolean {
-        return !this.allHydrated;
+        return !this.disposed && !this.allHydrated;
     }
 
     getBootstrap(): LocalSparseBootstrapPayload {
@@ -341,12 +346,12 @@ export class LocalSparseHydrator {
         glyphNames?: string[];
         purpose?: 'ui' | 'compile';
     }): Promise<string[]> {
-        if (this.allHydrated) {
+        if (this.disposed || this.allHydrated) {
             return [];
         }
         let hydratedNames: string[] = [];
         const work = this.queue.then(async () => {
-            if (this.allHydrated) {
+            if (this.disposed || this.allHydrated) {
                 return;
             }
             const includeReverse = input.purpose !== 'compile';
@@ -369,8 +374,10 @@ export class LocalSparseHydrator {
             if (!missing.length) {
                 return;
             }
-            await this.hydrateMissingNames(missing);
-            hydratedNames = missing;
+            const completed = await this.hydrateMissingNames(missing);
+            if (completed) {
+                hydratedNames = missing;
+            }
         });
         this.queue = work.catch(() => undefined);
         await work;
@@ -378,11 +385,11 @@ export class LocalSparseHydrator {
     }
 
     async hydrateAll(): Promise<void> {
-        if (this.allHydrated) {
+        if (this.disposed || this.allHydrated) {
             return;
         }
         const work = this.queue.then(async () => {
-            if (this.allHydrated) {
+            if (this.disposed || this.allHydrated) {
                 return;
             }
             const bridge = window.patchSyncEngine;
@@ -397,30 +404,41 @@ export class LocalSparseHydrator {
                 }
             }
             if (missing.length) {
-                await this.hydrateMissingNames(missing);
+                const completed = await this.hydrateMissingNames(missing);
+                if (!completed) {
+                    return;
+                }
             }
-            this.allHydrated = true;
+            if (!this.disposed) {
+                this.allHydrated = true;
+            }
         });
         this.queue = work.catch(() => undefined);
         await work;
     }
 
-    private async hydrateMissingNames(missing: string[]): Promise<void> {
+    private async hydrateMissingNames(missing: string[]): Promise<boolean> {
         const bridge = window.patchSyncEngine;
-        if (!bridge) {
-            return;
+        if (!bridge || this.disposed) {
+            return false;
         }
         for (
             let offset = 0;
             offset < missing.length;
             offset += HYDRATE_BATCH_SIZE
         ) {
+            if (this.disposed || window.patchSyncEngine !== bridge) {
+                return false;
+            }
             const batchNames = missing.slice(
                 offset,
                 offset + HYDRATE_BATCH_SIZE
             );
             const rawGlyphs =
                 await fontCompilation.requestGlyphsJsonBatch(batchNames);
+            if (this.disposed || window.patchSyncEngine !== bridge) {
+                return false;
+            }
             if (!rawGlyphs.length) {
                 continue;
             }
@@ -447,11 +465,15 @@ export class LocalSparseHydrator {
             }
             const encodedShards = bridge.hydrateLocalGlyphsFromWorker(items);
             if (encodedShards.length) {
+                if (this.disposed || window.patchSyncEngine !== bridge) {
+                    return false;
+                }
                 await fontCompilation.replaceWorkerDocuments(encodedShards, {
                     preserveLocalFont: true
                 });
             }
         }
         console.log(`Hydrated ${missing.length} local sparse glyphs on demand`);
+        return true;
     }
 }

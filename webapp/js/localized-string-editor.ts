@@ -293,6 +293,12 @@ export function createLocalizedStringEditor(
             addButton.disabled = availableLocales.length === 0;
         };
 
+        const syncInputsToWorkingValue = (): void => {
+            inputMap.forEach((field, locale) => {
+                workingValue[locale] = field.value;
+            });
+        };
+
         const rebuildRows = (): void => {
             rows.innerHTML = '';
             inputMap.clear();
@@ -322,6 +328,7 @@ export function createLocalizedStringEditor(
                     'dialog-button localized-string-remove-locale-btn';
                 removeButton.textContent = 'Remove';
                 removeButton.addEventListener('click', () => {
+                    syncInputsToWorkingValue();
                     delete workingValue[locale];
                     rebuildLocaleSelect();
                     rebuildRows();
@@ -336,13 +343,15 @@ export function createLocalizedStringEditor(
         };
 
         addButton.addEventListener('click', () => {
-            if (!localeSelect.value) {
+            const addedLocale = localeSelect.value;
+            if (!addedLocale) {
                 return;
             }
-            workingValue[localeSelect.value] = '';
+            syncInputsToWorkingValue();
+            workingValue[addedLocale] = '';
             rebuildLocaleSelect();
             rebuildRows();
-            inputMap.get(localeSelect.value)?.focus();
+            inputMap.get(addedLocale)?.focus();
         });
 
         closeButton.addEventListener('click', closeModal);

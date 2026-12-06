@@ -1639,6 +1639,7 @@ class FontManager {
         this.editingSubsetSnapshotKey = '';
         this.stickyTypingSubsetGlyphs.clear();
         this.resetSparseHydrationState();
+        this.localSparseHydrator?.dispose();
         this.localSparseHydrator = null;
         this._externalReloadInProgress = false;
         this._externalReloadQueueTail = Promise.resolve();
@@ -2786,6 +2787,7 @@ class FontManager {
             kind: 'idle',
             lastSkippedNotReady: false
         };
+        this.localSparseHydrator?.dispose();
         this.localSparseHydrator = null;
         this.clearEditingCompileContext();
         this.lastCompilationMode = 'full';
@@ -3386,6 +3388,7 @@ class FontManager {
             this.editingSubsetSnapshotGlyphs = [];
             this.editingSubsetSnapshotKey = '';
             this.resetSparseHydrationState();
+            this.localSparseHydrator?.dispose();
             this.localSparseHydrator = null;
             this.setEditingCompileContext('external-reload', null);
 
@@ -3572,6 +3575,7 @@ class FontManager {
         this.openedFonts.set(newid, newFont);
         this.currentFontId = newid;
         window.currentFontModel = newFont.fontModel;
+        this.localSparseHydrator?.dispose();
         this.localSparseHydrator = bootstrap.isSparse
             ? new LocalSparseHydrator(bootstrap)
             : null;

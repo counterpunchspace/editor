@@ -272,35 +272,46 @@ export class AxisMapEditor {
         targetUserspace: number,
         direction: number
     ): number {
-        let nextValue = this.clampUserspace(targetUserspace);
+        const clampedTarget = this.clampUserspace(targetUserspace);
         const otherValues = new Set(
             this.points
                 .filter((point) => point.id !== pointId)
                 .map((point) => point.userspace)
         );
-        const { min, max } = this.getUserspaceBoundsForUniqueness();
-
-        const preferredStep = direction >= 0 ? 1 : -1;
-        while (otherValues.has(nextValue)) {
-            const preferredCandidate = nextValue + preferredStep;
-            if (preferredCandidate >= min && preferredCandidate <= max) {
-                nextValue = preferredCandidate;
-                continue;
-            }
-
-            const fallbackCandidate = nextValue - preferredStep;
-            if (fallbackCandidate >= min && fallbackCandidate <= max) {
-                nextValue = fallbackCandidate;
-                continue;
-            }
-
-            // Allow stepping outside the previous bounds when resolving clashes
-            // at a newly typed endpoint (e.g. raising 875 → 900).
-            nextValue = preferredCandidate;
-            break;
+        if (!otherValues.has(clampedTarget)) {
+            return clampedTarget;
         }
 
-        return this.clampUserspace(nextValue);
+        const { min, max } = this.getUserspaceBoundsForUniqueness();
+        const preferredStep = direction >= 0 ? 1 : -1;
+
+        for (
+            let candidate = clampedTarget + preferredStep;
+            candidate >= min && candidate <= max;
+            candidate += preferredStep
+        ) {
+            if (!otherValues.has(candidate)) {
+                return candidate;
+            }
+        }
+
+        for (
+            let candidate = clampedTarget - preferredStep;
+            candidate >= min && candidate <= max;
+            candidate -= preferredStep
+        ) {
+            if (!otherValues.has(candidate)) {
+                return candidate;
+            }
+        }
+
+        // Allow stepping outside the previous bounds when resolving clashes
+        // at a newly typed endpoint or a saturated integer range (e.g. ital [0, 1]).
+        let outside = clampedTarget + preferredStep;
+        while (otherValues.has(outside)) {
+            outside += preferredStep;
+        }
+        return outside;
     }
 
     private syncAxisUserspaceExtentFromPoints(): void {

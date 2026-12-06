@@ -154,10 +154,11 @@ async function computePreflights(): Promise<Preflights> {
 }
 
 async function runConvertToCounterpunch(
-    selected: ReadonlySet<OptionId>
+    selected: ReadonlySet<OptionId>,
+    expectedFont?: typeof window.currentFontModel
 ): Promise<void> {
     const fontModel = window.currentFontModel;
-    if (!fontModel) {
+    if (!fontModel || (expectedFont && fontModel !== expectedFont)) {
         return;
     }
     if (window.fontManager?.isLocalSparseFont?.()) {
@@ -179,14 +180,12 @@ async function runConvertToCounterpunch(
     }
 
     try {
-        window.patchSyncEngine?.beginTransaction(
-            'Convert to Counterpunch',
-            null,
-            {
-                compileChangeSource: 'model-edit',
-                compileEditType: null
-            }
-        );
+        const bridge = window.patchSyncEngine;
+        bridge?.beginTransaction('Convert to Counterpunch', null, {
+            compileChangeSource: 'model-edit',
+            compileEditType: null
+        });
+        let failed = false;
         try {
             // Rename first so components and generators see the final names.
             if (renames) {
@@ -209,8 +208,15 @@ async function runConvertToCounterpunch(
                 }
             }
             console.log(formatConvertToCounterpunchSummary(summary));
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
-            window.patchSyncEngine?.endTransaction();
+            if (failed && typeof bridge?.abortTransaction === 'function') {
+                bridge.abortTransaction();
+            } else {
+                bridge?.endTransaction();
+            }
         }
     } catch (error) {
         reportRefusedEdit(error);
@@ -288,7 +294,8 @@ function saveOptions(options: Record<OptionId, boolean>): void {
 }
 
 export function openConvertToCounterpunchDialog(): void {
-    if (!window.fontManager?.currentFont || !window.currentFontModel) {
+    const fontBefore = window.currentFontModel;
+    if (!window.fontManager?.currentFont || !fontBefore) {
         return;
     }
 
@@ -412,7 +419,10 @@ export function openConvertToCounterpunchDialog(): void {
     function convert() {
         const chosen = selected();
         close();
-        void runConvertToCounterpunch(chosen);
+        if (window.currentFontModel !== fontBefore) {
+            return;
+        }
+        void runConvertToCounterpunch(chosen, fontBefore);
     }
 
     void computePreflights().then((pre) => {
