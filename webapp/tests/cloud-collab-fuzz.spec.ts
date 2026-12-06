@@ -9395,6 +9395,340 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3c-peer-wal (FG-1): peer-tab WAL BroadcastChannel drop ─
+            // Isolate only O2's room HTTP + WS traffic (keeping
+            // ownerSecondContext online) so O2 queues both a font-core WS edit
+            // and a non-active beh-ar HTTP-outbox edit into the shared IDB WAL.
+            // A second main tab in ownerSecondContext replays and acknowledges
+            // those rows and broadcasts `{ dropped: keys }` over
+            // `WAL_PEER_CHANNEL`; O2 must receive the drop while still isolated
+            // and cleanly retire the externally-acked outbox entries on
+            // reconnect without wedging `sendableOutboxPrefix()` (CT-267).
+            {
+                const o2Page = windows[2].page;
+                const peerWalStation = pick(FUZZ_STATIONS).id;
+                const peerWalPair = pick(FUZZ_KERN_PAIRS);
+                const prevPeerKern =
+                    snapshot.kerning[peerWalStation]?.[peerWalPair] ?? 0;
+                const peerWalKernValue = prevPeerKern === 23 ? -17 : 23;
+                const behArWidthBefore = (snapshot.glyphs['beh-ar'] as any)?.M1
+                    ?.width;
+                const roomHost = new URL(LOCAL_ROOM_ORIGIN).host.replace(
+                    /[.*+?^${}()|[\]\\]/g,
+                    '\\$&'
+                );
+                const roomOriginPattern = new RegExp(
+                    `^(https?|wss?)://${roomHost}/`
+                );
+                let o2Blocked = true;
+                const isBenignRouteError = (err: unknown) =>
+                    /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        err instanceof Error ? err.message : String(err)
+                    );
+                const o2HttpBlockHandler = async (route: any) => {
+                    try {
+                        if (o2Blocked) {
+                            await route.abort('internetdisconnected');
+                            return;
+                        }
+                        await route.continue();
+                    } catch (err) {
+                        if (!isBenignRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                let peerTab: Awaited<
+                    ReturnType<typeof openCloudWindow>
+                > | null = null;
+                record(
+                    'peer-tab WAL (FG-1): isolating O2 room traffic & queuing font-core + beh-ar WAL edits'
+                );
+                try {
+                    await o2Page.route(roomOriginPattern, o2HttpBlockHandler);
+                    await o2Page.routeWebSocket(roomOriginPattern, (ws) => {
+                        if (o2Blocked) {
+                            void ws.close();
+                            return;
+                        }
+                        ws.connectToServer();
+                    });
+                    await o2Page.evaluate(() => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        const states: Map<string, any> | undefined =
+                            session?._transportStates;
+                        if (!states) {
+                            return;
+                        }
+                        for (const [, st] of states) {
+                            const adapter =
+                                st &&
+                                (st.kind === 'socket' ||
+                                    st.kind === 'draining' ||
+                                    st.kind === 'connecting')
+                                    ? st.adapter
+                                    : null;
+                            if (
+                                adapter?._ws &&
+                                (adapter._ws.readyState === WebSocket.OPEN ||
+                                    adapter._ws.readyState ===
+                                        WebSocket.CONNECTING)
+                            ) {
+                                adapter._ws.close(
+                                    4000,
+                                    'fuzz-peer-wal-offline'
+                                );
+                            }
+                        }
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const coreSt =
+                                        session?.getGlyphTransportState?.(
+                                            'font-core'
+                                        );
+                                    const adapter =
+                                        coreSt &&
+                                        (coreSt.kind === 'socket' ||
+                                            coreSt.kind === 'draining' ||
+                                            coreSt.kind === 'connecting')
+                                            ? coreSt.adapter
+                                            : null;
+                                    return (
+                                        adapter?._ws?.readyState !==
+                                        WebSocket.OPEN
+                                    );
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'peer-tab WAL (FG-1): O2 font-core WS closed before queuing offline WAL edits'
+                            }
+                        )
+                        .toBe(true);
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'kern',
+                            master: peerWalStation,
+                            pair: peerWalPair,
+                            value: peerWalKernValue
+                        },
+                        { awaitCloud: false }
+                    );
+                    const behArEditInfo = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge?._cloudHold?.flushAll?.();
+                        const glyph = font?.findGlyph?.('beh-ar');
+                        const m1 = glyph?.findDrawingById?.('M1');
+                        const docId =
+                            bridge?.glyphDocumentIdForName?.('beh-ar') ?? null;
+                        if (!bridge || !glyph || !m1 || !docId) {
+                            return { ok: false, docId };
+                        }
+                        bridge.beginTransaction(
+                            'Peer WAL beh-ar edit 1',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            m1.width = (m1.width ?? 0) + 7;
+                        } finally {
+                            bridge.endTransaction();
+                            bridge._cloudHold?.flushAll?.();
+                        }
+                        return { ok: true, docId };
+                    });
+                    expect(
+                        behArEditInfo.ok && !!behArEditInfo.docId,
+                        'peer-tab WAL (FG-1): O2 queued non-active beh-ar/M1 edit'
+                    ).toBe(true);
+                    const behArDocId = behArEditInfo.docId as string;
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate((docId) => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    const coreCount =
+                                        wal.recordsFor?.('font-core')?.length ??
+                                        0;
+                                    const behArCount =
+                                        wal.recordsFor?.(docId)?.length ?? 0;
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) >= 2 &&
+                                        coreCount >= 1 &&
+                                        behArCount >= 1
+                                    );
+                                }, behArDocId),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'peer-tab WAL (FG-1): O2 persisted font-core + beh-ar edits to shared IDB WAL'
+                            }
+                        )
+                        .toBe(true);
+                    const o2WalSnapshot = await o2Page.evaluate((docId) => {
+                        const plugin = (window as any).cloudPlugin;
+                        const wal = plugin?._liveSession?._wal;
+                        const asset = String(plugin?.activeAssetId ?? '');
+                        const coreTxIds = (wal?.recordsFor?.('font-core') ?? [])
+                            .map((r: any) =>
+                                String(r?.clientTransactionId ?? '')
+                            )
+                            .filter(Boolean);
+                        const behArTxIds = (wal?.recordsFor?.(docId) ?? [])
+                            .map((r: any) =>
+                                String(r?.clientTransactionId ?? '')
+                            )
+                            .filter(Boolean);
+                        return { assetId: asset, coreTxIds, behArTxIds };
+                    }, behArDocId);
+                    expect(
+                        o2WalSnapshot.coreTxIds.length,
+                        'peer-tab WAL (FG-1): captured font-core WAL tx IDs'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        o2WalSnapshot.behArTxIds.length,
+                        'peer-tab WAL (FG-1): captured beh-ar WAL tx IDs'
+                    ).toBeGreaterThanOrEqual(1);
+                    record(
+                        'peer-tab WAL (FG-1): opening peerTab in ownerSecondContext to replay shared WAL'
+                    );
+                    peerTab = await openCloudWindow(
+                        ownerSecondContext,
+                        editorHref
+                    );
+                    await waitForCloudLiveIdle(peerTab.page, 120000);
+                    expect(
+                        peerTab.errors,
+                        'peer-tab WAL (FG-1): peerTab had zero page errors while replaying shared WAL'
+                    ).toEqual([]);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    ({
+                                        asset,
+                                        coreIds,
+                                        behArDoc,
+                                        behArIds
+                                    }) => {
+                                        const wal = (window as any).cloudPlugin
+                                            ?._liveSession?._wal;
+                                        if (!wal) {
+                                            return null;
+                                        }
+                                        const allCoreAcked = coreIds.every(
+                                            (clientTransactionId: string) =>
+                                                wal.isAcknowledged?.({
+                                                    assetId: asset,
+                                                    documentId: 'font-core',
+                                                    clientTransactionId
+                                                }) === true
+                                        );
+                                        const allBehArAcked = behArIds.every(
+                                            (clientTransactionId: string) =>
+                                                wal.isAcknowledged?.({
+                                                    assetId: asset,
+                                                    documentId: behArDoc,
+                                                    clientTransactionId
+                                                }) === true
+                                        );
+                                        return {
+                                            pendingCount:
+                                                wal.pendingCount ?? -1,
+                                            allCoreAcked,
+                                            allBehArAcked
+                                        };
+                                    },
+                                    {
+                                        asset: o2WalSnapshot.assetId,
+                                        coreIds: o2WalSnapshot.coreTxIds,
+                                        behArDoc: behArDocId,
+                                        behArIds: o2WalSnapshot.behArTxIds
+                                    }
+                                ),
+                            {
+                                timeout: 20000,
+                                intervals: [25, 50, 100, 150],
+                                message:
+                                    'peer-tab WAL (FG-1): O2 received WAL_PEER_CHANNEL drop and acknowledged both font-core + beh-ar tx IDs while still isolated'
+                            }
+                        )
+                        .toEqual({
+                            pendingCount: 0,
+                            allCoreAcked: true,
+                            allBehArAcked: true
+                        });
+                } finally {
+                    if (peerTab && !peerTab.page.isClosed()) {
+                        await peerTab.page.close().catch(() => {});
+                    }
+                    o2Blocked = false;
+                    await o2Page
+                        .unroute(roomOriginPattern, o2HttpBlockHandler)
+                        .catch(() => {});
+                }
+                record(
+                    'peer-tab WAL (FG-1): O2 unblocked, awaiting reconnect & committing follow-up beh-ar/M1 edit'
+                );
+                await waitForCloudLiveIdle(o2Page, 120000);
+                await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const glyph = font?.findGlyph?.('beh-ar');
+                    const m1 = glyph?.findDrawingById?.('M1');
+                    if (!bridge || !glyph || !m1) {
+                        throw new Error(
+                            'peer-tab WAL (FG-1): beh-ar/M1 missing on O2 after reconnect'
+                        );
+                    }
+                    bridge.beginTransaction('Peer WAL beh-ar follow-up', null, {
+                        compileChangeSource: 'keyboard-sidebearing',
+                        compileEditType: null
+                    });
+                    try {
+                        m1.width = (m1.width ?? 0) + 5;
+                    } finally {
+                        bridge.endTransaction();
+                        bridge._cloudHold?.flushAll?.();
+                    }
+                });
+                snapshot = await checkAll('after peer-tab WAL drop recovery', {
+                    convergeTimeout: 120000
+                });
+                expect(
+                    snapshot.kerning[peerWalStation]?.[peerWalPair],
+                    'peer-tab WAL (FG-1): peerTab-replayed font-core kerning edit survived'
+                ).toBe(peerWalKernValue);
+                if (typeof behArWidthBefore === 'number') {
+                    expect(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                        'peer-tab WAL (FG-1): peerTab-replayed beh-ar (+7) and O2 post-drop follow-up (+5) both survived'
+                    ).toBe(behArWidthBefore + 12);
+                }
+                step++;
+            }
+
             // ── Phase 3c-delete-race: remote glyph deletion vs offline WAL edit ─
             // M adds scratch glyph `fuzz.delrace` and converges; O2 goes offline
             // and queues an outline edit to `fuzz.delrace` into its WAL while M

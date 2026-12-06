@@ -1914,7 +1914,9 @@ export class CloudAdapter {
         queueMicrotask(() => this._flushPendingOutboundUpdates());
     }
 
-    private async _restorePersistentOutboxIntoBridge(): Promise<void> {
+    private async _restorePersistentOutboxIntoBridge(options?: {
+        preserveLiveInFlight?: boolean;
+    }): Promise<void> {
         let records: CloudWalRecord[] = [];
         try {
             if (this._wal.health === 'initializing') {
@@ -1954,13 +1956,33 @@ export class CloudAdapter {
                     Boolean(message)
                 )
         );
-        this._requeueUnackedOutboxPackets();
+        const hasLiveOutbound =
+            options?.preserveLiveInFlight === true &&
+            (this._outboundQueueState.kind === 'sending' ||
+                this._outboundQueueState.kind === 'sending-parted' ||
+                this._outboundQueueState.kind === 'transient-hold');
+        if (hasLiveOutbound) {
+            const inFlightIds = new Set<string>();
+            for (const packet of this._currentInFlightPackets()) {
+                if (packet.clientTransactionId) {
+                    inFlightIds.add(packet.clientTransactionId);
+                }
+            }
+            this._mergeReplayableWalIntoPending(
+                this._pendingOutboundPackets,
+                inFlightIds
+            );
+        } else {
+            this._requeueUnackedOutboxPackets();
+        }
 
         // The document may not hold the room's state yet (it loads after
         // this): a row that builds on an acknowledged edit of this window
         // waits for it instead of meeting a gap. Rows apply in WAL order;
         // none is dropped.
-        this._unsentRowsAwaitingRoomState = [];
+        if (!hasLiveOutbound) {
+            this._unsentRowsAwaitingRoomState = [];
+        }
         this._applyUnsentRows(
             records.map((record) => ({
                 update: walUpdateBytes(record),
@@ -1985,7 +2007,9 @@ export class CloudAdapter {
         if (this._isStopped() || !this._bridge) {
             return;
         }
-        await this._restorePersistentOutboxIntoBridge();
+        await this._restorePersistentOutboxIntoBridge({
+            preserveLiveInFlight: true
+        });
         if (
             this._isStopped() ||
             this._isReadOnly() ||
@@ -2128,9 +2152,19 @@ export class CloudAdapter {
         ) {
             this._transitionOutboundQueue({ kind: 'idle' });
         }
+        this._mergeReplayableWalIntoPending([
+            ...inFlight,
+            ...this._pendingOutboundPackets
+        ]);
+    }
+
+    private _mergeReplayableWalIntoPending(
+        existingPackets: readonly CloudOutboundUpdatePacket[],
+        skipIds?: ReadonlySet<string>
+    ): void {
         const ordered: CloudOutboundUpdatePacket[] = [];
-        const queuedIds = new Set<string>();
-        for (const packet of [...inFlight, ...this._pendingOutboundPackets]) {
+        const queuedIds = new Set<string>(skipIds);
+        for (const packet of existingPackets) {
             const id = packet.clientTransactionId;
             if (id && queuedIds.has(id)) {
                 continue;
@@ -2487,6 +2521,17 @@ export class CloudAdapter {
             this._outboundQueueState.parted.baseTransactionId !== null &&
             retired.has(this._outboundQueueState.parted.baseTransactionId)
         ) {
+            const partedSeq = this._outboundQueueState.parted.inFlightSeq;
+            if (partedSeq !== null) {
+                const partedAck = this._outboundInFlightAcks.get(partedSeq);
+                if (partedAck) {
+                    for (const id of partedAck.transactionIds) {
+                        this._seqByTransactionId.delete(id);
+                    }
+                    this._outboundInFlightAcks.delete(partedSeq);
+                }
+                this._transientRefusedSeqs.delete(partedSeq);
+            }
             this._clearPartedOutbound();
             changed = true;
         }
