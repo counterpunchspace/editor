@@ -1,4 +1,5 @@
-import { FontCompilation } from '../js/font-compilation';
+import { FontCompilation, fontCompilation } from '../js/font-compilation';
+import '../js/font-manager';
 
 describe('CW-211: seedWorkerDocumentSet / seedWorkerYDocFromState synchronous seeding gate', () => {
     const flushMicrotasks = () =>
@@ -290,5 +291,75 @@ describe('CW-211: seedWorkerDocumentSet / seedWorkerYDocFromState synchronous se
         resolveNext(compiler);
         await mirror;
         expect(compiler.workerDocCacheState.kind).toBe('ready');
+    });
+
+    test('CW-211b: linked-window fontLoaded + same-turn seedWorkerDocumentSet does not poison the new seed', async () => {
+        const prevWorker = fontCompilation.worker;
+        const prevInit = fontCompilation.isInitialized;
+        const { worker, posted, resolveNext } = createDeferredWorker();
+        fontCompilation.worker = worker;
+        fontCompilation.isInitialized = true;
+        fontCompilation.setWorkerCacheDocumentReady(true);
+
+        const prevWindowRole = window.windowRole;
+        window.windowRole = {
+            ...(prevWindowRole || {}),
+            isLinkedWindow: () => true,
+            isMainWindow: () => false,
+            getTitleSuffix: () => ''
+        };
+        const origAdopt = window.fontManager?.adoptResidentFont;
+        const origOnOpened = window.fontManager?.onOpened;
+        const origCompile = window.fontManager?.compileEditingFont;
+        if (window.fontManager) {
+            window.fontManager.adoptResidentFont = jest.fn();
+            window.fontManager.onOpened = jest.fn(async () => undefined);
+            window.fontManager.compileEditingFont = jest.fn(async () => null);
+        }
+
+        try {
+            // Mirror window-sync.ts:3188-3198 on L1 open:
+            // 1. Dispatch fontLoaded synchronously (residentFontData path).
+            window.dispatchEvent(
+                new CustomEvent('fontLoaded', {
+                    detail: {
+                        path: 'cloud://test-room',
+                        residentFontData: {
+                            axes: [],
+                            masters: [{ id: 'M1', name: { en: 'Regular' } }],
+                            glyphs: []
+                        }
+                    }
+                })
+            );
+            // 2. Immediately call seedWorkerDocumentSet in the same turn.
+            const seedPromise = fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) }
+            ]);
+            expect(posted.map((m) => m.type)).toEqual(['seedYdoc']);
+
+            // Let fontLoaded resume past `await fontCompilationReady()` while
+            // seedYdoc is still in flight. It must NOT poison the new seed.
+            await flushMicrotasks();
+            expect(fontCompilation.workerDocCacheState.kind).toBe('seeding');
+
+            // Resolve seedYdoc -> cache must become 'ready', NOT stay 'poisoned'.
+            resolveNext(fontCompilation);
+            await seedPromise;
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
+        } finally {
+            window.windowRole = prevWindowRole;
+            if (window.fontManager) {
+                if (origAdopt) window.fontManager.adoptResidentFont = origAdopt;
+                if (origOnOpened) window.fontManager.onOpened = origOnOpened;
+                if (origCompile)
+                    window.fontManager.compileEditingFont = origCompile;
+            }
+            fontCompilation.worker = prevWorker;
+            fontCompilation.isInitialized = prevInit;
+            fontCompilation.resetWorkerDocumentTracking();
+        }
     });
 });

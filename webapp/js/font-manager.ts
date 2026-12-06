@@ -8253,6 +8253,21 @@ window.addEventListener('fontLoaded', async (event: Event) => {
         window.cloudPlugin?.disconnectFromRoom?.();
     }
 
+    // CW-211b: Clear stale worker cache readiness synchronously BEFORE
+    // `await fontCompilationReady()`. For a linked-window snapshot open,
+    // `WindowSync` dispatches `fontLoaded` and immediately calls
+    // `_seedLinkedWorker()` -> `seedWorkerDocumentSet()` in the same turn;
+    // poisoning readiness after an `await` clobbers the new linked seed's
+    // in-flight `'seeding'` state and leaves the worker permanently poisoned.
+    fontCompilation.setWorkerCacheDocumentReady(false);
+    fontCompilation.setCompileFeatureOverlay('');
+    fontCompilation.resetStoreFontJsonState();
+    fontCompilation.lastEditingSubsetKey = null;
+    fullFontCompilation.setWorkerCacheDocumentReady(false);
+    fullFontCompilation.setCompileFeatureOverlay('');
+    fullFontCompilation.resetStoreFontJsonState();
+    fullFontCompilation.lastEditingSubsetKey = null;
+
     if (!(await fontCompilationReady())) {
         return;
     }
@@ -8319,15 +8334,6 @@ window.addEventListener('fontLoaded', async (event: Event) => {
             path: detail.path,
             sourcePluginId: detail.sourcePlugin?.id || null
         });
-
-        fontCompilation.setWorkerCacheDocumentReady(false);
-        fontCompilation.setCompileFeatureOverlay('');
-        fontCompilation.resetStoreFontJsonState();
-        fontCompilation.lastEditingSubsetKey = null;
-        fullFontCompilation.setWorkerCacheDocumentReady(false);
-        fullFontCompilation.setCompileFeatureOverlay('');
-        fullFontCompilation.resetStoreFontJsonState();
-        fullFontCompilation.lastEditingSubsetKey = null;
 
         window.autoCompileManager?.setStartupBlocked?.(true);
 
