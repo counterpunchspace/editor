@@ -9289,7 +9289,20 @@ class GlyphCanvas {
         // shows the value at every instance of the pair in the text.
         if (nextValue === null) {
             this.textModeKerningWrites.flush();
-            await this.commitTextModeKerningValueDirectly(nextValue, context);
+            try {
+                await this.commitTextModeKerningValueDirectly(
+                    nextValue,
+                    context
+                );
+            } catch (error) {
+                this.textModeKerningDraftPairKey = null;
+                this.textModeKerningDraftScopeKey = null;
+                this.textModeKerningDraftValue = null;
+                reportRefusedEdit(error);
+                this.updatePropertyPanel();
+                this.render();
+                return;
+            }
         } else {
             this.textModeKerningWrites.push(
                 this.getTextModeKerningWriteKey(context),
@@ -9743,6 +9756,9 @@ class GlyphCanvas {
         } catch (error) {
             this.disarmTextModeKerningCompileListener();
             this.textModeKerningWrites.cancel();
+            this.textModeKerningDraftPairKey = null;
+            this.textModeKerningDraftScopeKey = null;
+            this.textModeKerningDraftValue = null;
             reportRefusedEdit(error);
             this.updatePropertyPanel();
             this.render();

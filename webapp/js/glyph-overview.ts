@@ -507,19 +507,7 @@ class GlyphOverview extends GlyphOverviewView {
                         window.fontManager?.currentFont
                     ) {
                         e.preventDefault();
-                        const hasUnhydrated =
-                            selectedNames.some(
-                                (name) => !this.isGlyphHydrated(name)
-                            ) || !this.canEditSparseGlyphs(selectedNames);
-                        if (hasUnhydrated) {
-                            reportRefusedEdit(
-                                new Error(
-                                    'Duplicating has to wait until the selected glyphs are loaded.'
-                                )
-                            );
-                        } else {
-                            this.duplicateSelectedGlyphs();
-                        }
+                        this.duplicateSelectedGlyphs();
                     }
                 } else if (
                     [
@@ -1275,10 +1263,17 @@ class GlyphOverview extends GlyphOverviewView {
     private async convertSelection(
         output: 'ccmp' | 'materialized'
     ): Promise<void> {
+        const font = window.currentFontModel;
+        if (!font) {
+            return;
+        }
         const names = this.getSelectedGlyphNames();
         const { loadCompositionOffer, convertSelectedGlyphs } =
             await import('./skills/composition-conversion');
         const offer = await loadCompositionOffer(names);
+        if (window.currentFontModel !== font) {
+            return;
+        }
         const targets = output === 'ccmp' ? offer.toCcmp : offer.toComponents;
         const drawn =
             output === 'ccmp'
@@ -1293,11 +1288,17 @@ class GlyphOverview extends GlyphOverviewView {
                 output === 'ccmp' ? 'Convert to ccmp' : 'Convert to Components',
                 `Replace the outlines of ${formatNameList(drawn)}?`
             );
-            if (!proceed) {
+            if (!proceed || window.currentFontModel !== font) {
                 return;
             }
         }
-        const kept = await convertSelectedGlyphs(targets, output);
+        let kept: string[];
+        try {
+            kept = await convertSelectedGlyphs(targets, output);
+        } catch (error) {
+            reportRefusedEdit(error);
+            return;
+        }
         if (kept.length) {
             const { showProceedDialog: showKept } =
                 await import('./ui/confirm-dialog');
@@ -1580,13 +1581,30 @@ class GlyphOverview extends GlyphOverviewView {
         if (names.length === 0) {
             return [];
         }
+        const hasUnhydrated =
+            names.some((name) => !this.isGlyphHydrated(name)) ||
+            !this.canEditSparseGlyphs(names);
+        if (hasUnhydrated) {
+            reportRefusedEdit(
+                new Error(
+                    'Duplicating has to wait until the selected glyphs are loaded.'
+                )
+            );
+            return [];
+        }
         const fontModel =
             window.fontManager?.currentFont?.fontModel ??
             window.currentFontModel;
         if (!fontModel?.duplicateGlyphs) {
             return [];
         }
-        const created = fontModel.duplicateGlyphs(names) || [];
+        let created: Array<{ name: string }>;
+        try {
+            created = fontModel.duplicateGlyphs(names) || [];
+        } catch (error) {
+            reportRefusedEdit(error);
+            return [];
+        }
         const createdNames = created
             .map((glyph: { name?: string }) => glyph?.name)
             .filter((name: string | undefined): name is string => !!name);

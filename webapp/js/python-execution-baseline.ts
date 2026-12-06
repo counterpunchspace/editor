@@ -99,6 +99,10 @@ function writePath(root: unknown, segments: string[], value: unknown): boolean {
             current[index] = value;
             return true;
         }
+        if (parseArrayIndex(leaf, current.length + 1) === current.length) {
+            current.push(value);
+            return true;
+        }
         if (
             value &&
             typeof value === 'object' &&
@@ -128,6 +132,11 @@ function deletePath(root: unknown, segments: string[]): boolean {
         const keyedIndex = findKeyedArrayIndex(current, leaf);
         if (keyedIndex >= 0) {
             current.splice(keyedIndex, 1);
+            return true;
+        }
+        const index = parseArrayIndex(leaf, current.length);
+        if (index >= 0) {
+            current.splice(index, 1);
             return true;
         }
         return false;

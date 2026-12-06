@@ -3,12 +3,14 @@ import type { CompositionPlan, GlyphDrawing } from './composition-planner';
 import { rememberPlaceholderDrawing } from './placeholder-outlines';
 
 type Bridge = {
+    assertLocalWriteAllowed?(action: string): void;
     beginTransaction(
         label: string,
         historyTarget: null,
         metadata: { compileChangeSource: string; compileEditType: null }
     ): void;
     endTransaction(): void;
+    abortTransaction?(): void;
     setTransactionIntent?(key: string, value: unknown): void;
 };
 
@@ -82,14 +84,23 @@ export function applyCompositionPlan(
         run();
         return;
     }
+    bridge.assertLocalWriteAllowed?.(`edit “${label}”`);
     bridge.beginTransaction(label, null, {
         compileChangeSource: 'model-edit',
         compileEditType: null
     });
+    let failed = false;
     try {
         run();
+    } catch (error) {
+        failed = true;
+        throw error;
     } finally {
-        bridge.endTransaction();
+        if (failed && typeof bridge.abortTransaction === 'function') {
+            bridge.abortTransaction();
+        } else {
+            bridge.endTransaction();
+        }
     }
 }
 

@@ -2721,32 +2721,44 @@ export class OutlineEditor {
         const label = targetDrawing.is_background
             ? 'Copy to background'
             : 'Copy to foreground';
-        bridge?.beginTransaction(label, null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
+        if (!this.checkOutlineWriteAllowed(label)) {
+            return false;
+        }
         try {
-            pathData.forEach((copiedPath) => {
-                const path = targetDrawing.addPath(Boolean(copiedPath.closed));
-                path.nodes = JSON.parse(JSON.stringify(copiedPath.nodes || []));
+            bridge?.beginTransaction(label, null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
             });
-            componentShapes.forEach((componentShape) => {
-                const added = targetDrawing.addComponent(
-                    componentShape.reference,
-                    componentShape.transform
-                );
-                if (componentShape.anchor) {
-                    added.anchor = componentShape.anchor;
-                }
-                if (
-                    !targetDrawing.is_background &&
-                    componentShape.automaticAlignment
-                ) {
-                    added.automaticAlignment = true;
-                }
-            });
-        } finally {
-            bridge?.endTransaction();
+            try {
+                pathData.forEach((copiedPath) => {
+                    const path = targetDrawing.addPath(
+                        Boolean(copiedPath.closed)
+                    );
+                    path.nodes = JSON.parse(
+                        JSON.stringify(copiedPath.nodes || [])
+                    );
+                });
+                componentShapes.forEach((componentShape) => {
+                    const added = targetDrawing.addComponent(
+                        componentShape.reference,
+                        componentShape.transform
+                    );
+                    if (componentShape.anchor) {
+                        added.anchor = componentShape.anchor;
+                    }
+                    if (
+                        !targetDrawing.is_background &&
+                        componentShape.automaticAlignment
+                    ) {
+                        added.automaticAlignment = true;
+                    }
+                });
+            } finally {
+                bridge?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
+            return false;
         }
 
         this.glyphCanvas.render();
@@ -2867,37 +2879,48 @@ export class OutlineEditor {
         const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
         const drawings = [currentDrawing, ...linkedDrawings];
         const label = enabled ? 'Subtract paths' : 'Clear path subtraction';
-        const changed = this.withSyncTransaction(label, () => {
-            let didChange = false;
-            for (const drawing of drawings) {
-                for (const shapeIndex of pathShapeIndexes) {
-                    const shape = drawing.shapes?.[shapeIndex];
-                    if (!shape?.isPath?.()) {
-                        continue;
+        if (!this.checkOutlineWriteAllowed(label)) {
+            this.glyphCanvas.updatePropertyPanel();
+            return false;
+        }
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                let didChange = false;
+                for (const drawing of drawings) {
+                    for (const shapeIndex of pathShapeIndexes) {
+                        const shape = drawing.shapes?.[shapeIndex];
+                        if (!shape?.isPath?.()) {
+                            continue;
+                        }
+                        const path = shape.asPath();
+                        if (path.isSubtraction === enabled) {
+                            continue;
+                        }
+                        path.isSubtraction = enabled;
+                        didChange = true;
                     }
-                    const path = shape.asPath();
-                    if (path.isSubtraction === enabled) {
-                        continue;
-                    }
-                    path.isSubtraction = enabled;
-                    didChange = true;
                 }
-            }
-            if (!didChange) {
-                return false;
-            }
-            this.syncCurrentExactDrawingDataFromModel();
-            this.commitStructuralOutlineChange(label, {
-                reuseTransaction: true,
-                layerTargets: normalizeWorkerReplayTargets(
-                    drawings.map((drawing) => ({
-                        glyphName: currentGlyph.name,
-                        layerId: String(drawing?.id || '')
-                    }))
-                )
+                if (!didChange) {
+                    return false;
+                }
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: normalizeWorkerReplayTargets(
+                        drawings.map((drawing) => ({
+                            glyphName: currentGlyph.name,
+                            layerId: String(drawing?.id || '')
+                        }))
+                    )
+                });
+                return true;
             });
-            return true;
-        });
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            return false;
+        }
         if (!changed) {
             return false;
         }
@@ -3372,6 +3395,10 @@ export class OutlineEditor {
         event?.preventDefault();
         event?.stopPropagation();
 
+        if (!this.checkOutlineWriteAllowed('Paste')) {
+            return false;
+        }
+
         this.clearAllSelections();
 
         const fontModel = fontManager.currentFont?.fontModel;
@@ -3387,49 +3414,58 @@ export class OutlineEditor {
         const stationGuidesBefore = station?.guides?.length ?? 0;
 
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Paste', null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
         let result;
         let activePasteAnchorNames: string[] = [];
         try {
-            const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
-            const verticalMetrics = this.getVerticalMetricsForDrawing(
-                activeDrawing,
-                fontModel
-            );
-            const drawingWidth = Number(activeDrawing.width) || 0;
-            activePasteAnchorNames = parsed.fragment.anchors.map(
-                (anchor) => anchor.name
-            );
-            result = applyPasteFragment(parsed.fragment, {
-                activeDrawing,
-                linkedDrawings,
-                station: station,
-                drawingWidth,
-                verticalMetrics,
-                glyphExists
+            bridge?.beginTransaction('Paste', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
             });
-            if (
-                activeDrawing.is_background &&
-                activeDrawing.id &&
-                this.selectedDrawingId !== activeDrawing.id
-            ) {
-                this.selectedDrawingId = activeDrawing.id;
-                this.rebuildGlyphStackWithNewDrawing(activeDrawing.id);
+            try {
+                const linkedDrawings =
+                    activeDrawing._getLinkedDrawings?.() || [];
+                const verticalMetrics = this.getVerticalMetricsForDrawing(
+                    activeDrawing,
+                    fontModel
+                );
+                const drawingWidth = Number(activeDrawing.width) || 0;
+                activePasteAnchorNames = parsed.fragment.anchors.map(
+                    (anchor) => anchor.name
+                );
+                result = applyPasteFragment(parsed.fragment, {
+                    activeDrawing,
+                    linkedDrawings,
+                    station: station,
+                    drawingWidth,
+                    verticalMetrics,
+                    glyphExists
+                });
+                if (
+                    activeDrawing.is_background &&
+                    activeDrawing.id &&
+                    this.selectedDrawingId !== activeDrawing.id
+                ) {
+                    this.selectedDrawingId = activeDrawing.id;
+                    this.rebuildGlyphStackWithNewDrawing(activeDrawing.id);
+                }
+                const structuralDrawingTargets = [
+                    activeDrawing,
+                    ...linkedDrawings
+                ]
+                    .filter((drawingModel: Drawing) => !!drawingModel.id)
+                    .map((drawingModel: Drawing) => ({
+                        glyphName: glyph.name,
+                        layerId: drawingModel.id!
+                    }));
+                this.prepareCommittedStructuralOutlineChange('keyboard', {
+                    layerTargets: structuralDrawingTargets
+                });
+            } finally {
+                bridge?.endTransaction();
             }
-            const structuralDrawingTargets = [activeDrawing, ...linkedDrawings]
-                .filter((drawingModel: Drawing) => !!drawingModel.id)
-                .map((drawingModel: Drawing) => ({
-                    glyphName: glyph.name,
-                    layerId: drawingModel.id!
-                }));
-            this.prepareCommittedStructuralOutlineChange('keyboard', {
-                layerTargets: structuralDrawingTargets
-            });
-        } finally {
-            bridge?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            return false;
         }
 
         if (result.error) {
@@ -3553,12 +3589,19 @@ export class OutlineEditor {
             )
             .map((index) => activeDrawing.anchors![index].name as string);
 
+        const fontAtStart =
+            fontManager.currentFont?.fontModel ?? window.currentFontModel;
         let payloads;
         try {
             payloads = await readClipboardPayloadsAsync();
         } catch (error) {
             console.warn('Replace in place: clipboard read failed', error);
             window.alert?.('Unable to read the clipboard.');
+            return false;
+        }
+        const currentFont =
+            fontManager.currentFont?.fontModel ?? window.currentFontModel;
+        if (fontAtStart && currentFont !== fontAtStart) {
             return false;
         }
 
@@ -3576,28 +3619,37 @@ export class OutlineEditor {
             return false;
         }
 
+        if (!this.checkOutlineWriteAllowed('Replace paths in place')) {
+            return false;
+        }
+
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Replace paths in place', null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
         let result;
         try {
-            result = applyReplaceSelectedPaths({
-                activeDrawing,
-                selectedPaths,
-                selectedAnchorNames,
-                fragment: parsed.fragment
+            bridge?.beginTransaction('Replace paths in place', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
             });
-            if (!result.error && activeDrawing.id) {
-                this.prepareCommittedStructuralOutlineChange('keyboard', {
-                    layerTargets: [
-                        { glyphName: glyph.name, layerId: activeDrawing.id }
-                    ]
+            try {
+                result = applyReplaceSelectedPaths({
+                    activeDrawing,
+                    selectedPaths,
+                    selectedAnchorNames,
+                    fragment: parsed.fragment
                 });
+                if (!result.error && activeDrawing.id) {
+                    this.prepareCommittedStructuralOutlineChange('keyboard', {
+                        layerTargets: [
+                            { glyphName: glyph.name, layerId: activeDrawing.id }
+                        ]
+                    });
+                }
+            } finally {
+                bridge?.endTransaction();
             }
-        } finally {
-            bridge?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            return false;
         }
 
         if (result.error) {
