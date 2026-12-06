@@ -9564,16 +9564,22 @@ test.describe('cloud collaboration fuzz', () => {
                                     if (!wal) {
                                         return false;
                                     }
-                                    const coreCount =
-                                        wal.recordsFor?.('font-core')?.length ??
-                                        0;
+                                    const kernCount = (
+                                        wal.replayableRecords?.() ?? []
+                                    ).filter(
+                                        (r: any) =>
+                                            r?.documentId === 'font-core' ||
+                                            String(
+                                                r?.documentId ?? ''
+                                            ).startsWith('kerning:')
+                                    ).length;
                                     const behArCount =
                                         wal.recordsFor?.(docId)?.length ?? 0;
                                     return (
                                         (wal._unpersisted?.size ?? 0) === 0 &&
                                         (wal._activeDbOps ?? 0) === 0 &&
                                         (wal.pendingCount ?? 0) >= 2 &&
-                                        coreCount >= 1 &&
+                                        kernCount >= 1 &&
                                         behArCount >= 1
                                     );
                                 }, behArDocId),
@@ -9581,7 +9587,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [20, 40, 80, 150],
                                 message:
-                                    'peer-tab WAL (FG-1): O2 persisted font-core + beh-ar edits to shared IDB WAL'
+                                    'peer-tab WAL (FG-1): O2 persisted kerning + beh-ar edits to shared IDB WAL'
                             }
                         )
                         .toBe(true);
@@ -9589,21 +9595,35 @@ test.describe('cloud collaboration fuzz', () => {
                         const plugin = (window as any).cloudPlugin;
                         const wal = plugin?._liveSession?._wal;
                         const asset = String(plugin?.activeAssetId ?? '');
-                        const coreTxIds = (wal?.recordsFor?.('font-core') ?? [])
-                            .map((r: any) =>
-                                String(r?.clientTransactionId ?? '')
+                        const kernEntries = (wal?.replayableRecords?.() ?? [])
+                            .filter(
+                                (r: any) =>
+                                    r?.documentId === 'font-core' ||
+                                    String(r?.documentId ?? '').startsWith(
+                                        'kerning:'
+                                    )
                             )
-                            .filter(Boolean);
+                            .map((r: any) => ({
+                                documentId: String(r?.documentId ?? ''),
+                                clientTransactionId: String(
+                                    r?.clientTransactionId ?? ''
+                                )
+                            }))
+                            .filter(
+                                (e: any) =>
+                                    Boolean(e.documentId) &&
+                                    Boolean(e.clientTransactionId)
+                            );
                         const behArTxIds = (wal?.recordsFor?.(docId) ?? [])
                             .map((r: any) =>
                                 String(r?.clientTransactionId ?? '')
                             )
                             .filter(Boolean);
-                        return { assetId: asset, coreTxIds, behArTxIds };
+                        return { assetId: asset, kernEntries, behArTxIds };
                     }, behArDocId);
                     expect(
-                        o2WalSnapshot.coreTxIds.length,
-                        'peer-tab WAL (FG-1): captured font-core WAL tx IDs'
+                        o2WalSnapshot.kernEntries.length,
+                        'peer-tab WAL (FG-1): captured kerning WAL tx IDs'
                     ).toBeGreaterThanOrEqual(1);
                     expect(
                         o2WalSnapshot.behArTxIds.length,
@@ -9627,7 +9647,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 o2Page.evaluate(
                                     ({
                                         asset,
-                                        coreIds,
+                                        kernEntries,
                                         behArDoc,
                                         behArIds
                                     }) => {
@@ -9636,12 +9656,17 @@ test.describe('cloud collaboration fuzz', () => {
                                         if (!wal) {
                                             return null;
                                         }
-                                        const allCoreAcked = coreIds.every(
-                                            (clientTransactionId: string) =>
+                                        const allCoreAcked = kernEntries.every(
+                                            (entry: {
+                                                documentId: string;
+                                                clientTransactionId: string;
+                                            }) =>
                                                 wal.isAcknowledged?.({
                                                     assetId: asset,
-                                                    documentId: 'font-core',
-                                                    clientTransactionId
+                                                    documentId:
+                                                        entry.documentId,
+                                                    clientTransactionId:
+                                                        entry.clientTransactionId
                                                 }) === true
                                         );
                                         const allBehArAcked = behArIds.every(
@@ -9661,7 +9686,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     },
                                     {
                                         asset: o2WalSnapshot.assetId,
-                                        coreIds: o2WalSnapshot.coreTxIds,
+                                        kernEntries: o2WalSnapshot.kernEntries,
                                         behArDoc: behArDocId,
                                         behArIds: o2WalSnapshot.behArTxIds
                                     }
