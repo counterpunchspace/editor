@@ -15827,7 +15827,11 @@ export class Font extends ModelBase {
                       .currentFontModel
                 : undefined;
         let usedLiveBridgeCatalog = false;
-        if (!activeFontModel || activeFontModel === this) {
+        if (
+            !activeFontModel ||
+            activeFontModel === this ||
+            (activeFontModel as { _data?: unknown })._data === this._data
+        ) {
             const bridge = getPatchSyncEngine();
             const liveCatalogNames = bridge?.listLiveCatalogGlyphNames?.();
             if (
@@ -16065,6 +16069,15 @@ export class Font extends ModelBase {
                 const newName = renames.get(glyphData.name);
                 if (newName) {
                     glyphData.name = newName;
+                }
+            }
+            const rawGlyphOrder = (this._data as Unsafe).glyphOrder;
+            if (Array.isArray(rawGlyphOrder)) {
+                for (let i = 0; i < rawGlyphOrder.length; i += 1) {
+                    const newName = renames.get(rawGlyphOrder[i]);
+                    if (newName) {
+                        rawGlyphOrder[i] = newName;
+                    }
                 }
             }
             this._glyphWrappers = null;

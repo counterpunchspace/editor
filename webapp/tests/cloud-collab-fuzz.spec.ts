@@ -11129,7 +11129,6 @@ test.describe('cloud collaboration fuzz', () => {
                                 const w = window as any;
                                 const fm = w.fontManager;
                                 const bridge = w.patchSyncEngine;
-                                const font = w.currentFontModel;
                                 const baseName = 'idotless';
                                 const depName = 'idieresis';
                                 const renamedName = 'idotless.fuzz_sparse_tmp';
@@ -11140,6 +11139,9 @@ test.describe('cloud collaboration fuzz', () => {
                                     glyphNames: [baseName],
                                     purpose: 'ui'
                                 });
+                                // Re-read after await: `onAfterSync` rebuilds
+                                // `window.currentFontModel` during hydration.
+                                const font = w.currentFontModel;
                                 const depResidentAfterHydrate =
                                     depDocId !== null &&
                                     bridge.hasResidentGlyphDocument?.(
@@ -11197,15 +11199,16 @@ test.describe('cloud collaboration fuzz', () => {
                                         null
                                     );
                                 } finally {
+                                    const liveFont = w.currentFontModel ?? font;
                                     if (
-                                        font.findGlyph?.(renamedName) &&
-                                        !font.findGlyph?.(baseName)
+                                        liveFont.findGlyph?.(renamedName) &&
+                                        !liveFont.findGlyph?.(baseName)
                                     ) {
-                                        font.renameGlyphs?.(
+                                        liveFont.renameGlyphs?.(
                                             new Map([[renamedName, baseName]])
                                         );
                                     }
-                                    const restoredDrawing = font
+                                    const restoredDrawing = liveFont
                                         .findGlyph?.(baseName)
                                         ?.findDrawingById?.('M1');
                                     if (
@@ -11229,10 +11232,12 @@ test.describe('cloud collaboration fuzz', () => {
                                         }
                                     }
                                     restoredOk =
-                                        Boolean(font.findGlyph?.(baseName)) &&
-                                        !font.findGlyph?.(renamedName) &&
+                                        Boolean(
+                                            liveFont.findGlyph?.(baseName)
+                                        ) &&
+                                        !liveFont.findGlyph?.(renamedName) &&
                                         Number(
-                                            font
+                                            liveFont
                                                 .findGlyph?.(baseName)
                                                 ?.findDrawingById?.('M1')
                                                 ?.width ?? -1

@@ -624,4 +624,67 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
             expect(font.findGlyph('A').findDrawingById('M1').width).toBe(600);
         });
     });
+
+    describe('PM-292: Font._allKnownGlyphNames() & Font.renameGlyphs() glyphOrder freshness', () => {
+        test('_allKnownGlyphNames uses bridge.listLiveCatalogGlyphNames when window.currentFontModel is a rebuilt wrapper sharing the same _data', () => {
+            const baseData = makeTwoMasterFontData();
+            baseData.glyphs[0].id = 'id-a';
+            const raw = {
+                ...baseData,
+                glyphOrder: ['A'],
+                glyphCatalog: {
+                    'id-a': { glyphId: 'id-a', name: 'A', deleted: false }
+                }
+            };
+            const staleWrapper = Font.fromData(raw);
+            const rebuiltWrapper = Font.fromData(raw);
+            expect(staleWrapper).not.toBe(rebuiltWrapper);
+            expect(staleWrapper._data).toBe(rebuiltWrapper._data);
+
+            const engine = new PatchSyncEngine('pm292-stale-wrapper');
+            engine.initFromJson(raw);
+            window.patchSyncEngine = engine;
+            window.currentFontModel = rebuiltWrapper;
+
+            // Simulate rename A -> A.tmp committed to bridge & glyphs, while
+            // raw.glyphCatalog still holds stale pre-projection 'A'.
+            staleWrapper.renameGlyphs(new Map([['A', 'A.tmp']]));
+            expect(staleWrapper.findGlyph('A.tmp')).toBeTruthy();
+            expect(staleWrapper.findGlyph('A')).toBeFalsy();
+
+            // Even through the stale pre-onAfterSync wrapper, _allKnownGlyphNames
+            // must consult bridge.listLiveCatalogGlyphNames() (which filters out
+            // stale catalog 'A' via live font-core glyphOrder), so renaming back
+            // A.tmp -> A succeeds instead of throwing `Error: already exists`.
+            expect(staleWrapper._allKnownGlyphNames().has('A')).toBe(false);
+            expect(() => {
+                staleWrapper.renameGlyphs(new Map([['A.tmp', 'A']]));
+            }).not.toThrow();
+            expect(staleWrapper.findGlyph('A')).toBeTruthy();
+            expect(staleWrapper.findGlyph('A.tmp')).toBeFalsy();
+        });
+
+        test('standalone Font.renameGlyphs updates _data.glyphOrder so A -> B -> A does not throw already exists', () => {
+            window.patchSyncEngine = null;
+            window.changeBridge = null;
+            window.currentFontModel = null;
+
+            const raw = {
+                ...makeTwoMasterFontData(),
+                glyphOrder: ['A', 'B']
+            };
+            const font = Font.fromData(raw);
+
+            font.renameGlyphs(new Map([['A', 'A.tmp']]));
+            expect(raw.glyphOrder).toEqual(['A.tmp', 'B']);
+            expect(font._allKnownGlyphNames().has('A')).toBe(false);
+
+            expect(() => {
+                font.renameGlyphs(new Map([['A.tmp', 'A']]));
+            }).not.toThrow();
+            expect(raw.glyphOrder).toEqual(['A', 'B']);
+            expect(font.findGlyph('A')).toBeTruthy();
+            expect(font.findGlyph('A.tmp')).toBeFalsy();
+        });
+    });
 });
