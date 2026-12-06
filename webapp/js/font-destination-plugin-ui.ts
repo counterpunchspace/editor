@@ -784,7 +784,11 @@ function renderCatalog(
                     plugin.package.replaceAll('-', '_') + '-'
                 )
             );
-            if (path) await fontDestinationPluginManager.uninstall(path);
+            if (path) {
+                await fontDestinationPluginManager.uninstall(path);
+                invalidateCompileFilterCache();
+                await discoverCompileFilters().catch(() => undefined);
+            }
         };
         const action = document.createElement('button');
         action.type = 'button';
@@ -828,8 +832,6 @@ function renderCatalog(
                     return;
                 } else if (actionName === 'uninstall' && installed) {
                     await uninstallInstalled();
-                    invalidateCompileFilterCache();
-                    await discoverCompileFilters().catch(() => undefined);
                 } else {
                     await downloadPluginWheel(plugin);
                     invalidateCompileFilterCache();

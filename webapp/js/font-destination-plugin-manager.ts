@@ -790,52 +790,12 @@ for entry in entries:
         }
     }
 
-    private async installWheelIntoPyodide(
-        filename: string,
-        bytes: Uint8Array
-    ): Promise<void> {
-        if (!getPyodide() && typeof window.ensurePyodideReady === 'function') {
-            await window.ensurePyodideReady();
-        }
-        const pyodide = getPyodide();
-        if (!pyodide?.FS) {
-            throw new Error('Python is not ready to install plugins.');
-        }
-        const path = `/tmp/counterpunch-plugins/${filename}`;
-        pyodide.FS.mkdirTree('/tmp/counterpunch-plugins');
-        pyodide.FS.writeFile(path, bytes);
-        try {
-            await runHostPythonAsync(`
-import importlib
-import micropip
-
-importlib.invalidate_caches()
-await micropip.install(${JSON.stringify(`emfs:${path}`)}, reinstall=True)
-importlib.invalidate_caches()
-`);
-        } finally {
-            try {
-                pyodide.FS.unlink?.(path);
-            } catch {
-                // Ignore if already removed or not supported in mock FS.
-            }
-        }
-    }
-
-    /** Remove a wheel-installed distribution and its cached entry-point modules. */
-    private async uninstallWheelFromPyodide(wheelPath: string): Promise<void> {
-        const pyodide = getPyodide();
-        const distribution = getWheelDistributionName(wheelPath);
-        if (!pyodide || !distribution) {
-            return;
-        }
-        await runHostPythonAsync(`
+    private buildPluginCacheEvictionPython(distribution: string): string {
+        return `
 import builtins
-import importlib
 import re
 import sys
 from importlib.metadata import entry_points
-import micropip
 
 target_distribution = ${JSON.stringify(distribution)}
 
@@ -875,7 +835,56 @@ if "counterpunch_composition_plugins" in removed_groups:
 if "counterpunch_character_set_plugins" in removed_groups:
     if hasattr(builtins, "_cp_charset_providers"):
         delattr(builtins, "_cp_charset_providers")
+`;
+    }
 
+    private async installWheelIntoPyodide(
+        filename: string,
+        bytes: Uint8Array
+    ): Promise<void> {
+        if (!getPyodide() && typeof window.ensurePyodideReady === 'function') {
+            await window.ensurePyodideReady();
+        }
+        const pyodide = getPyodide();
+        if (!pyodide?.FS) {
+            throw new Error('Python is not ready to install plugins.');
+        }
+        const path = `/tmp/counterpunch-plugins/${filename}`;
+        pyodide.FS.mkdirTree('/tmp/counterpunch-plugins');
+        pyodide.FS.writeFile(path, bytes);
+        const distribution = getWheelDistributionName(filename);
+        const evictionPython = distribution
+            ? this.buildPluginCacheEvictionPython(distribution)
+            : '';
+        try {
+            await runHostPythonAsync(`
+import importlib
+import micropip
+${evictionPython}
+importlib.invalidate_caches()
+await micropip.install(${JSON.stringify(`emfs:${path}`)}, reinstall=True)
+importlib.invalidate_caches()
+`);
+        } finally {
+            try {
+                pyodide.FS.unlink?.(path);
+            } catch {
+                // Ignore if already removed or not supported in mock FS.
+            }
+        }
+    }
+
+    /** Remove a wheel-installed distribution and its cached entry-point modules. */
+    private async uninstallWheelFromPyodide(wheelPath: string): Promise<void> {
+        const pyodide = getPyodide();
+        const distribution = getWheelDistributionName(wheelPath);
+        if (!pyodide || !distribution) {
+            return;
+        }
+        await runHostPythonAsync(`
+import importlib
+import micropip
+${this.buildPluginCacheEvictionPython(distribution)}
 installed_name = next(
     (
         name

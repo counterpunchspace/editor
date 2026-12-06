@@ -599,6 +599,7 @@ export class KerningEditorDialog {
                     element.dataset.skipNextCommit = 'true';
                     void this.commitCellValue(element).then(() => {
                         element.blur();
+                        delete element.dataset.skipNextCommit;
                     });
                 }
             });
@@ -708,6 +709,7 @@ export class KerningEditorDialog {
         const first = input.dataset.first || '';
         const second = input.dataset.second || '';
         if (!station || !first || !second) {
+            delete input.dataset.skipNextCommit;
             return;
         }
 
@@ -733,6 +735,7 @@ export class KerningEditorDialog {
             KerningContainer | undefined;
         const currentValue = getKerningPairValue(kerning, first, second);
         if (currentValue === nextValue) {
+            delete input.dataset.skipNextCommit;
             input.value = nextValue === null ? '' : String(nextValue);
             return;
         }
