@@ -6401,7 +6401,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ({ id, key, val }) => {
                                     const w = window as any;
                                     const glyph =
-                                        w.currentFontModel.findGlyphByName(
+                                        w.currentFontModel.findGlyph(
                                             'idieresis'
                                         );
                                     const drawing =
