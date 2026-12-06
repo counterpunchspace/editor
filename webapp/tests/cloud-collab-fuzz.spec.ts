@@ -9799,8 +9799,9 @@ test.describe('cloud collaboration fuzz', () => {
                                         behArDoc,
                                         behArIds
                                     }) => {
-                                        const wal = (window as any).cloudPlugin
-                                            ?._liveSession?._wal;
+                                        const session = (window as any)
+                                            .cloudPlugin?._liveSession;
+                                        const wal = session?._wal;
                                         if (!wal) {
                                             return null;
                                         }
@@ -9825,11 +9826,25 @@ test.describe('cloud collaboration fuzz', () => {
                                                     clientTransactionId
                                                 }) === true
                                         );
+                                        const behArState =
+                                            session.getGlyphTransportState?.(
+                                                behArDoc
+                                            ) ?? null;
+                                        const behArOutboxPackets =
+                                            behArState?.kind === 'http' ||
+                                            behArState?.kind === 'connecting' ||
+                                            behArState?.kind === 'draining'
+                                                ? (behArState.outbox?.packets
+                                                      ?.length ?? 0)
+                                                : 0;
                                         return {
                                             pendingCount:
                                                 wal.pendingCount ?? -1,
                                             allCoreAcked,
-                                            allBehArAcked
+                                            allBehArAcked,
+                                            behArTransportKind:
+                                                behArState?.kind ?? null,
+                                            behArOutboxPackets
                                         };
                                     },
                                     {
@@ -9843,13 +9858,15 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 20000,
                                 intervals: [25, 50, 100, 150],
                                 message:
-                                    'peer-tab WAL (FG-1): O2 received WAL_PEER_CHANNEL drop and acknowledged both font-core + beh-ar tx IDs while still isolated'
+                                    'peer-tab WAL (FG-1): O2 received WAL_PEER_CHANNEL drop, acknowledged both font-core + beh-ar tx IDs, and retired beh-ar HTTP outbox while still isolated'
                             }
                         )
                         .toEqual({
                             pendingCount: 0,
                             allCoreAcked: true,
-                            allBehArAcked: true
+                            allBehArAcked: true,
+                            behArTransportKind: null,
+                            behArOutboxPackets: 0
                         });
                 } finally {
                     if (peerTab && !peerTab.page.isClosed()) {

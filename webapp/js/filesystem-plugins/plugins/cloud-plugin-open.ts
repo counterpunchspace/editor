@@ -364,6 +364,9 @@ export const cloudPluginOpenMethods = {
                 window as Window & { __cloudOpenError?: string }
             ).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
+            if (this._openAssetState.generation === openGenerationRef.current) {
+                window.windowSync?.notifyCloudBootstrapReady?.();
+            }
             if (
                 this._openAssetState.generation === openGenerationRef.current &&
                 !retryingState &&
