@@ -5582,10 +5582,14 @@ export function compareContours(
 ): string[] {
     const problems: string[] = [];
     // Degenerate contours (no area, a point or a line) draw nothing.
+    // Keep self-intersecting zero-area figures (e.g. a bowtie) only when they
+    // span more than BOUNDS_TOLERANCE on both axes, so a collapsed point
+    // jittered by gvar/quadratic rounding (area 0, ≤ BOUNDS_TOLERANCE) or an
+    // axis-aligned collinear line is never misclassified as drawn (FH-167).
     const drawn = (contour: ContourSummary) =>
         Math.abs(contour.area) > 0.5 ||
-        contour.maxX - contour.minX > 0.5 ||
-        contour.maxY - contour.minY > 0.5;
+        (contour.maxX - contour.minX > BOUNDS_TOLERANCE &&
+            contour.maxY - contour.minY > BOUNDS_TOLERANCE);
     const wanted = expected.filter(drawn);
     const left = actual.filter(drawn);
     if (wanted.length !== left.length) {

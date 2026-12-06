@@ -83,6 +83,40 @@ describe('contours', () => {
             )
         ).toHaveLength(2);
     });
+
+    it('ignores gvar-jittered zero-area degenerate lines from a collapsed point (FH-167)', () => {
+        const collapsedPoint = {
+            closed: false,
+            nodes: [
+                { x: 198, y: 617, nodetype: 'Move' },
+                { x: 198, y: 617, nodetype: 'OffCurve' },
+                { x: 198, y: 617, nodetype: 'OffCurve' },
+                { x: 198, y: 617, nodetype: 'Curve' },
+                { x: 198, y: 617, nodetype: 'Line' },
+                { x: 198, y: 617, nodetype: 'Line' }
+            ]
+        };
+        const model = modelContours([collapsedPoint, rect(80, 0, 140, 700)]);
+        const compiled = svgContours(
+            'M197.6666717529297,617L198.2569257374767,617Z M80,700L140,700L140,0L80,0Z'
+        );
+        expect(compareContours(model, compiled)).toEqual([]);
+
+        // Real extra/missing contours must still fail.
+        expect(
+            compareContours(
+                model,
+                svgContours(
+                    'M197.6666717529297,617L198.2569257374767,617Z M80,700L140,700L140,0L80,0Z M200,500L260,500L260,0L200,0Z'
+                )
+            )
+        ).toEqual(
+            expect.arrayContaining([
+                '2 contours, model has 1',
+                expect.stringMatching(/^extra contour \[200 0 260 500\]/)
+            ])
+        );
+    });
 });
 
 function rawFacts(overrides = {}) {
