@@ -1217,6 +1217,88 @@ describe('negative default-station width OpenType hmtx clamp (seed 47001)', () =
     });
 });
 
+describe('OpenType ot_round source width + HVAR quantization bound (seed 76004)', () => {
+    it('compares advances against otRound(width) with exact default and ±1 non-default HVAR tolerance', () => {
+        const base = rawFacts();
+        base.model.axes.push({
+            tag: 'slnt',
+            min: -12,
+            default: 0,
+            max: 0
+        });
+        base.model.stations[0].location = { wght: 100, slnt: 0 };
+        base.model.stations[1].location = { wght: 900, slnt: 0 };
+        const aGlyph = base.model.glyphs[0];
+        aGlyph.stations.M1.location = { wght: 100, slnt: 0 };
+        aGlyph.stations.M1.width = 352;
+        aGlyph.stations.M2.location = { wght: 900, slnt: 0 };
+        aGlyph.stations.M2.width = 515;
+        aGlyph.free = [
+            {
+                location: { wght: 500, slnt: -6 },
+                width: 448.75,
+                paths: null,
+                anchors: []
+            }
+        ];
+        base.binary.outlines = {
+            'slnt=0,wght=100': [
+                ['', 500],
+                ['', 352]
+            ],
+            'slnt=0,wght=900': [
+                ['', 500],
+                ['', 515]
+            ],
+            // fontbe ot_round(448.75)=449, residual delta 449-(352+81.5)=15.5 -> 16,
+            // HarfBuzz 352 + round(81.5+16) = 450 (|450 - 449| = 1).
+            'slnt=-6,wght=500': {
+                1: ['', 450]
+            }
+        };
+        expect(
+            compareBinaryWithModel(base, {}).problems.filter((p) =>
+                p.startsWith('a ')
+            )
+        ).toEqual([]);
+
+        // Real 2-unit error above otRound(448.75)=449 must still fail.
+        const tooHigh = JSON.parse(JSON.stringify(base));
+        tooHigh.binary.outlines['slnt=-6,wght=500'][1] = ['', 451];
+        expect(compareBinaryWithModel(tooHigh, {}).problems).toContain(
+            'a free slnt=-6,wght=500: advance 451, model width 448.75'
+        );
+
+        // Real 2-unit error below otRound(448.75)=449 must still fail.
+        const tooLow = JSON.parse(JSON.stringify(base));
+        tooLow.binary.outlines['slnt=-6,wght=500'][1] = ['', 447];
+        expect(compareBinaryWithModel(tooLow, {}).problems).toContain(
+            'a free slnt=-6,wght=500: advance 447, model width 448.75'
+        );
+
+        // When model width rounds DOWN (448.25 -> otRound=448), 450 is 2 units off and must fail.
+        const roundDown = JSON.parse(JSON.stringify(base));
+        roundDown.model.glyphs[0].free[0].width = 448.25;
+        expect(compareBinaryWithModel(roundDown, {}).problems).toContain(
+            'a free slnt=-6,wght=500: advance 450, model width 448.25'
+        );
+
+        // At default location, half-integer width uses exact otRound (floor(x + 0.5)).
+        const defaultHalf = JSON.parse(JSON.stringify(base));
+        defaultHalf.model.glyphs[0].stations.M1.width = 352.5;
+        defaultHalf.binary.outlines['slnt=0,wght=100'][1] = ['', 353];
+        expect(
+            compareBinaryWithModel(defaultHalf, {}).problems.filter((p) =>
+                p.startsWith('a M1')
+            )
+        ).toEqual([]);
+        defaultHalf.binary.outlines['slnt=0,wght=100'][1] = ['', 352];
+        expect(compareBinaryWithModel(defaultHalf, {}).problems).toContain(
+            'a M1: advance 352, model width 352.5'
+        );
+    });
+});
+
 describe('state machine oracle: transport draining & HTTP outbox phase (FG-4)', () => {
     const runStateMachineCheck = async (transportStates) => {
         const prevCloudPlugin = global.window?.cloudPlugin;

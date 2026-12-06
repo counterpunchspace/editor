@@ -6102,19 +6102,29 @@ export function compareBinaryWithModel(
         }
     }
 
-    // Rounded to whole units at the default; elsewhere each variation
-    // region's delta is rounded on its own, so where several apply the
-    // advance can be a unit off.
+    // OpenType rounding (`write_fonts::round::OtRound`): `floor(x + 0.5)`.
+    // `fontbe` rounds every source width with `ot_round()` before building
+    // `hmtx` (`metrics_and_limits.rs`) and `HVAR` (`metric_variations.rs`),
+    // then rounds each `HVAR` region's `i16` delta with `ot_round()`. At the
+    // default location only `hmtx = max(0, otRound(width))` applies; elsewhere
+    // each active region's delta rounding (±0.5) plus HarfBuzz's runtime
+    // `HVAR` delta rounding (±0.5) can move the integer advance by up to 1
+    // unit from `otRound(width)` (e.g. seed 76004: `M1=352, M2=515`, free
+    // drawing at `slnt=-6, wght=500` with `width=448.75` → `otRound=449`,
+    // residual delta `449 - (352 + 0.5*163) = 15.5 → 16`, HarfBuzz
+    // `352 + round(81.5 + 16) = 450`: `|450 - 449| = 1`, though `1.25` from
+    // the unrounded `448.75`).
+    const otRound = (value: number): number => Math.floor(value + 0.5);
     const isDefault = (location: Location) =>
         model.axes.every(
             (axis) => (location[axis.tag] ?? axis.default) === axis.default
         );
     const advanceTolerance = (location: Location) =>
-        isDefault(location) ? 0.5 : 1;
+        isDefault(location) ? 0 : 1;
     // OpenType `hmtx.advanceWidth` is `uint16 >= 0`: when a glyph's default
     // station has a negative model width, `fontc` clamps `hmtx` to 0 while
-    // `HVAR` stores deltas relative to the unclamped model, shifting every
-    // non-default location by `-defaultWidth` (seed 47001).
+    // `HVAR` stores deltas relative to the unclamped `ot_round` default,
+    // shifting every non-default location by `-otRound(defaultWidth)` (seed 47001).
     const defaultClampShiftFor = (
         stations: Record<string, ModelDrawingFacts>,
         nonspacing: boolean | undefined
@@ -6123,9 +6133,9 @@ export function compareBinaryWithModel(
         const defaultDrawing = Object.values(stations).find((d) =>
             isDefault(d.location)
         );
-        return defaultDrawing && defaultDrawing.width < 0
-            ? -defaultDrawing.width
-            : 0;
+        if (!defaultDrawing) return 0;
+        const roundedDefault = otRound(defaultDrawing.width);
+        return roundedDefault < 0 ? -roundedDefault : 0;
     };
 
     // Outlines and advances at every station and free drawing.
@@ -6144,7 +6154,10 @@ export function compareBinaryWithModel(
             const { contours: actual, sig, hash } = analyzeSvgPath(path);
             parts.push(`${label}:${advance}:${sig}#${hash}`);
             const width = glyph.nonspacing ? 0 : drawing.width;
-            const expectedAdvance = Math.max(0, width + defaultClampShift);
+            const expectedAdvance = Math.max(
+                0,
+                otRound(width) + defaultClampShift
+            );
             if (
                 Math.abs(advance - expectedAdvance) >
                 advanceTolerance(drawing.location)
@@ -6241,7 +6254,7 @@ export function compareBinaryWithModel(
                 const width = glyph.nonspacing ? 0 : drawing.width;
                 const expectedAdvance = Math.max(
                     0,
-                    width + variationClampShift
+                    otRound(width) + variationClampShift
                 );
                 if (
                     Math.abs(advance - expectedAdvance) >
