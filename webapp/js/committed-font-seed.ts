@@ -7,6 +7,7 @@ export type CommittedFontSeedSource = {
 
 export type SeedableFontCompiler = {
     initialize?: () => Promise<boolean>;
+    workerDocCacheState?: { kind: string };
     seedWorkerDocumentSet?: (
         documents: EncodedFontShard[],
         options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
@@ -16,6 +17,8 @@ export type SeedableFontCompiler = {
         options?: { skipInitAwait?: boolean }
     ) => Promise<void>;
 };
+
+const MAX_REBASELINE_RESEED_ATTEMPTS = 3;
 
 /**
  * Seed an isolated compiler with the committed font. While the sync bridge
@@ -35,25 +38,36 @@ export async function seedCompilerFromCommittedFont(
         }
     }
 
-    const documentSet = source.buildWorkerSeedDocumentSet?.() || null;
-    if (documentSet?.length) {
-        if (typeof compiler.seedWorkerDocumentSet !== 'function') {
-            throw new Error(messages.unavailable);
+    for (let attempt = 0; attempt < MAX_REBASELINE_RESEED_ATTEMPTS; attempt++) {
+        const documentSet = source.buildWorkerSeedDocumentSet?.() || null;
+        if (documentSet?.length) {
+            if (typeof compiler.seedWorkerDocumentSet !== 'function') {
+                throw new Error(messages.unavailable);
+            }
+            await compiler.seedWorkerDocumentSet(documentSet, {
+                skipInitAwait: true
+            });
+        } else {
+            if (
+                typeof compiler.bootstrapWorkerCacheFromFontState !== 'function'
+            ) {
+                throw new Error(messages.unavailable);
+            }
+            const state = source.buildWorkerSeedYjsState?.();
+            if (!state?.length) {
+                throw new Error(messages.noSnapshot);
+            }
+            await compiler.bootstrapWorkerCacheFromFontState(state, {
+                skipInitAwait: true
+            });
         }
-        await compiler.seedWorkerDocumentSet(documentSet, {
-            skipInitAwait: true
-        });
-        return;
+        // CW-230: A concurrent CT-186 `resetWorkerDocumentTracking()` (e.g.
+        // `font-core` rebaseline/reconnect or multi-glyph rename) cleanly
+        // resets the worker to `'unseeded'` while `seedYdoc` is in flight,
+        // causing the stale-epoch seed to settle silently (CW-39). Re-snapshot
+        // and re-seed from the post-rebaseline state; never retry `'poisoned'`.
+        if (compiler.workerDocCacheState?.kind !== 'unseeded') {
+            return;
+        }
     }
-
-    if (typeof compiler.bootstrapWorkerCacheFromFontState !== 'function') {
-        throw new Error(messages.unavailable);
-    }
-    const state = source.buildWorkerSeedYjsState?.();
-    if (!state?.length) {
-        throw new Error(messages.noSnapshot);
-    }
-    await compiler.bootstrapWorkerCacheFromFontState(state, {
-        skipInitAwait: true
-    });
 }

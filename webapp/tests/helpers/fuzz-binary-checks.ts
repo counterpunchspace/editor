@@ -2675,24 +2675,56 @@ export async function collectBinaryFacts(
                 documents: unknown,
                 filename: string
             ): Promise<Uint8Array> => {
-                // `seedWorkerDocumentSet` transfers and detaches `bytes.buffer`
-                // via postMessage transferList; slice on LRU miss so
-                // `_encodedDocCache` is never detached (FH-60).
-                const seedDocs = Array.isArray(documents)
-                    ? documents.map(
-                          (doc: { documentId: string; bytes: Uint8Array }) => ({
-                              documentId: doc.documentId,
-                              bytes: doc.bytes.slice()
-                          })
-                      )
-                    : documents;
-                await w.fullFontCompilation.seedWorkerDocumentSet(seedDocs);
-                w.fullFontCompilation.setCompileFeatureOverlay('');
-                const compiled = await w.fullFontCompilation.compileCached(
-                    'user',
-                    filename
+                // Boot the isolated worker before seeding so WASM startup
+                // doesn't widen the window for a concurrent CT-186 reset.
+                await w.fullFontCompilation.initialize?.();
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    // `seedWorkerDocumentSet` transfers and detaches `bytes.buffer`
+                    // via postMessage transferList; slice on every attempt so
+                    // `_encodedDocCache` is never detached (FH-60).
+                    const seedDocs = Array.isArray(documents)
+                        ? documents.map(
+                              (doc: {
+                                  documentId: string;
+                                  bytes: Uint8Array;
+                              }) => ({
+                                  documentId: doc.documentId,
+                                  bytes: doc.bytes.slice()
+                              })
+                          )
+                        : documents;
+                    await w.fullFontCompilation.seedWorkerDocumentSet(seedDocs);
+                    if (
+                        w.fullFontCompilation.workerDocCacheState?.kind ===
+                            'unseeded' &&
+                        attempt < 2
+                    ) {
+                        // CW-230: Clean CT-186 reset superseded this seed;
+                        // re-seed (never retry `'poisoned'`).
+                        continue;
+                    }
+                    w.fullFontCompilation.setCompileFeatureOverlay('');
+                    try {
+                        const compiled =
+                            await w.fullFontCompilation.compileCached(
+                                'user',
+                                filename
+                            );
+                        return new Uint8Array(compiled.result);
+                    } catch (error) {
+                        if (
+                            w.fullFontCompilation.workerDocCacheState?.kind ===
+                                'unseeded' &&
+                            attempt < 2
+                        ) {
+                            continue;
+                        }
+                        throw error;
+                    }
+                }
+                throw new Error(
+                    'Fresh compile could not keep fullFontCompilation seeded across concurrent resets'
                 );
-                return new Uint8Array(compiled.result);
             };
             const tilesPromise = compileReadyPromise.then(() =>
                 awaitCompileReady && !isCompileReady()
