@@ -4,8 +4,13 @@
  * records only what the script changed.
  */
 
+import { getPathSegments } from './change-log';
+
 function segmentsOf(path: string): string[] {
-    return path.split('/').filter((segment) => segment.length > 0);
+    if (path.includes('/') && !path.startsWith('glyphs.')) {
+        return path.split('/').filter((segment) => segment.length > 0);
+    }
+    return getPathSegments(path);
 }
 
 function findKeyedArrayIndex(items: unknown[], segment: string): number {

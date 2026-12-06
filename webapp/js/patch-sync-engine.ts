@@ -13160,6 +13160,11 @@ export class PatchSyncEngine {
     }
 
     /** Throws `ReadOnlyFontError` while this font is read-only. */
+    assertLocalWriteAllowed(context: string): void {
+        this._assertLocalWriteAllowed(context);
+    }
+
+    /** Throws `ReadOnlyFontError` while this font is read-only. */
     private _assertLocalWriteAllowed(context: string): void {
         if (this._readOnlyReason !== null) {
             throw new ReadOnlyFontError(this._readOnlyReason, context);

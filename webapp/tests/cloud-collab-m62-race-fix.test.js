@@ -288,4 +288,55 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
             })
         ).rejects.toThrow('Hydrated shard is empty: glyph:id-b');
     });
+
+    test('a genuinely live (non-deleted) blank empty shard STILL throws and is never relayed when linked peers are attached', async () => {
+        const fontJson = makeSparseCatalogFont();
+        const engine = createRealSparseEngine(fontJson);
+        window.patchSyncEngine = engine;
+        const broadcastBatch = jest.fn();
+        const broadcastSingle = jest.fn();
+        window.windowSync = {
+            hasLinkedPeers: () => true,
+            peers: new Map([['peer-1', {}]]),
+            broadcastDocumentCatchUpBatch: broadcastBatch,
+            broadcastDocumentCatchUp: broadcastSingle,
+            broadcastSparseResidency: jest.fn()
+        };
+
+        // Resident non-deleted glyph shard whose `glyph` map lacks a valid
+        // `name` (so `isEmptyGlyphDocument` is true, `isDeletedEmptyGlyphShard`
+        // is false because `glyph` map is non-empty, and `encodeDocumentState`
+        // returns non-empty bytes): must throw `Hydrated shard is empty` and
+        // must not be relayed to linked peers.
+        const origApply = engine.applyDocumentCatchUp.bind(engine);
+        jest.spyOn(engine, 'applyDocumentCatchUp').mockImplementation(
+            (docId, bytes, ...rest) => {
+                const res = origApply(docId, bytes, ...rest);
+                if (docId === 'glyph:id-b') {
+                    const doc = engine.getDocumentInstance('glyph:id-b');
+                    doc.getMap('glyph').delete('name');
+                }
+                return res;
+            }
+        );
+        global.__hydrateDocumentSet = async () =>
+            new Map([
+                ['glyph:id-a', makeGlyphUpdate('id-a', 'A')],
+                ['glyph:id-b', makeGlyphUpdate('id-b', 'B')]
+            ]);
+
+        const plugin = new CloudPlugin();
+        plugin._activeAssetId = 'asset-ct260-live-empty-linked';
+        plugin._currentFontJson = () => engine._fontJson;
+        plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
+
+        await expect(
+            plugin._hydrateOverviewGlyphs({
+                glyphNames: ['A', 'B'],
+                purpose: 'ui'
+            })
+        ).rejects.toThrow('Hydrated shard is empty: glyph:id-b');
+        expect(broadcastBatch).not.toHaveBeenCalled();
+        expect(broadcastSingle).not.toHaveBeenCalled();
+    });
 });

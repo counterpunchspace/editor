@@ -3319,7 +3319,12 @@ export class CloudPlugin extends FilesystemPlugin {
                             } else {
                                 const bytes =
                                     bridge.encodeDocumentState?.(documentId);
-                                if (!bytes?.byteLength) {
+                                if (
+                                    !bytes?.byteLength ||
+                                    bridge.isEmptyGlyphDocument?.(
+                                        documentId
+                                    ) === true
+                                ) {
                                     if (isDeletedAfterRefresh(documentId)) {
                                         skipDeleted(glyphId, documentId);
                                         continue;
@@ -3327,15 +3332,6 @@ export class CloudPlugin extends FilesystemPlugin {
                                     throw new Error(
                                         `Hydrated shard is empty: ${documentId}`
                                     );
-                                }
-                                if (
-                                    bridge.isEmptyGlyphDocument?.(
-                                        documentId
-                                    ) === true &&
-                                    isDeletedAfterRefresh(documentId)
-                                ) {
-                                    skipDeleted(glyphId, documentId);
-                                    continue;
                                 }
                                 relayBatch.push({ documentId, update: bytes });
                             }

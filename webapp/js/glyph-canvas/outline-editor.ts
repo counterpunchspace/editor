@@ -1910,6 +1910,19 @@ export class OutlineEditor {
         return (window as any).patchSyncEngine ?? (window as any).changeBridge;
     }
 
+    private checkOutlineWriteAllowed(label: string): boolean {
+        const bridge = window.patchSyncEngine;
+        if (typeof bridge?.assertLocalWriteAllowed === 'function') {
+            try {
+                bridge.assertLocalWriteAllowed(`edit “${label}”`);
+            } catch (error) {
+                reportRefusedEdit(error);
+                return false;
+            }
+        }
+        return true;
+    }
+
     private withSyncTransaction<T>(
         label: string,
         fn: (bridge: any) => T,
@@ -2793,6 +2806,9 @@ export class OutlineEditor {
             back: 'Send to Back'
         };
         const label = labels[command];
+        if (!this.checkOutlineWriteAllowed(label)) {
+            return false;
+        }
         const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawing, ...linkedDrawings].map((drawing) => ({
@@ -2971,6 +2987,9 @@ export class OutlineEditor {
             }
 
             const label = pathBooleanLabel(op);
+            if (!this.checkOutlineWriteAllowed(label)) {
+                return false;
+            }
             const bridge = window.patchSyncEngine;
             const insertAt = pathShapeIndexes[0];
             bridge?.beginTransaction(label, null, {
@@ -9938,6 +9957,10 @@ export class OutlineEditor {
         const wasSelected = this.selectedDrawingId === drawingId;
         const isStationBound = drawing?.station?.type === 'DefaultForMaster';
 
+        if (!this.checkOutlineWriteAllowed('Delete drawing')) {
+            return false;
+        }
+
         withSuppressedModelRecording(() => {
             glyph.removeDrawingById?.(drawingId);
         });
@@ -10072,6 +10095,7 @@ export class OutlineEditor {
 
         const changeSource = options?.changeSource || 'drawing-reinterpolate';
         const bridge = window.patchSyncEngine;
+        bridge?.assertLocalWriteAllowed?.('edit “Reinterpolate drawing”');
 
         if (bridge?.applyLocalGeneratedYjsUpdate) {
             this.prepareStructuralOutlineCompile('keyboard-outline');
@@ -10258,33 +10282,37 @@ export class OutlineEditor {
 
             return newDrawing;
         } catch (error) {
-            if (!glyph.findDrawingById?.(drawingId)) {
-                const restoredDrawing =
-                    this.materializeStoredInterpolatedDrawing(
-                        glyph,
-                        {
-                            stationId,
-                            designLocation,
-                            isStationBound,
-                            layerId: drawingId
-                        },
-                        originalDrawingPayload
-                    );
-
-                await this.refreshAfterStructuralDrawingEdit(
-                    sourceGlyphName,
-                    changeSource
+            bridge?.abortTransaction?.();
+            let restoredDrawing: any = null;
+            withSuppressedModelRecording(() => {
+                if (glyph.findDrawingById?.(drawingId)) {
+                    glyph.removeDrawingById?.(drawingId);
+                }
+                restoredDrawing = this.materializeStoredInterpolatedDrawing(
+                    glyph,
+                    {
+                        stationId,
+                        designLocation,
+                        isStationBound,
+                        layerId: drawingId
+                    },
+                    originalDrawingPayload
                 );
+            });
 
-                if (shouldSelectNewDrawing) {
-                    if (this.selectedDrawingId === restoredDrawing.id) {
-                        await this.refreshSelectedDrawingWithoutAnimation(
-                            restoredDrawing,
-                            glyphName
-                        );
-                    } else {
-                        await this.selectDrawing(restoredDrawing);
-                    }
+            await this.refreshAfterStructuralDrawingEdit(
+                sourceGlyphName,
+                changeSource
+            );
+
+            if (shouldSelectNewDrawing && restoredDrawing) {
+                if (this.selectedDrawingId === restoredDrawing.id) {
+                    await this.refreshSelectedDrawingWithoutAnimation(
+                        restoredDrawing,
+                        glyphName
+                    );
+                } else {
+                    await this.selectDrawing(restoredDrawing);
                 }
             }
 
@@ -16820,6 +16848,9 @@ export class OutlineEditor {
                 layerId: drawingModel.id!
             }));
         let insertedNodeIndex: number | null = null;
+        if (!this.checkOutlineWriteAllowed('Add point')) {
+            return null;
+        }
         this.withSyncTransaction(
             'Add point',
             () => {
@@ -17793,6 +17824,9 @@ export class OutlineEditor {
 
         let insertedShapeIndices: number[] = [];
         const label = 'Decompose component';
+        if (!this.checkOutlineWriteAllowed(label)) {
+            return false;
+        }
         const changed = this.withSyncTransaction(label, () => {
             let didChange = false;
             withSuppressedModelRecording(() => {
@@ -17920,6 +17954,9 @@ export class OutlineEditor {
                 layerId: String(drawing?.id || '')
             }))
         );
+        if (!this.checkOutlineWriteAllowed(label)) {
+            return false;
+        }
         const changed = this.withSyncTransaction(label, (bridge) => {
             let didChange = false;
             withSuppressedModelRecording(() => {
@@ -18466,6 +18503,10 @@ export class OutlineEditor {
         const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         let activePath = null;
 
+        if (!this.checkOutlineWriteAllowed('Draw path')) {
+            return false;
+        }
+
         withSuppressedModelRecording(() => {
             activePath = currentDrawingModel.addPath(false);
             activePath?._appendLine(snappedStart);
@@ -18581,6 +18622,10 @@ export class OutlineEditor {
         snappedPoint.y = Math.round(snappedPoint.y);
         let insertedNodeIndex: number | null = null;
 
+        if (!this.checkOutlineWriteAllowed('Draw path')) {
+            return false;
+        }
+
         withSuppressedModelRecording(() => {
             insertedNodeIndex = activePath._appendLine(
                 snappedPoint,
@@ -18684,6 +18729,10 @@ export class OutlineEditor {
             }
         };
         let changed = false;
+
+        if (!this.checkOutlineWriteAllowed('Convert segment')) {
+            return false;
+        }
 
         withSuppressedModelRecording(() => {
             changed = activePath._convertLineSegmentToCurve(
@@ -18842,6 +18891,9 @@ export class OutlineEditor {
         const structuralDrawingTargets =
             this.getCurrentGlyphStructuralDrawingTargets();
         let changed = false;
+        if (!this.checkOutlineWriteAllowed('Open path')) {
+            return false;
+        }
         this.withSyncTransaction(
             'Open path',
             () => {
@@ -18910,6 +18962,10 @@ export class OutlineEditor {
             shapeIndex: number;
             insertedShapeIndex: number;
         } | null = null;
+
+        if (!this.checkOutlineWriteAllowed('Split path')) {
+            return false;
+        }
 
         this.withSyncTransaction(
             'Split path',
@@ -19020,6 +19076,14 @@ export class OutlineEditor {
                 }
             });
         };
+
+        if (
+            !this.checkOutlineWriteAllowed(
+                options.changeLabel || 'Connect path'
+            )
+        ) {
+            return false;
+        }
 
         if (options.pendingCommandEdit) {
             // Deferred-commit flow: suppress recording during the edit;
@@ -19143,6 +19207,10 @@ export class OutlineEditor {
         const structuralDrawingTargets =
             this.getCurrentGlyphStructuralDrawingTargets();
         let changed = false;
+
+        if (!this.checkOutlineWriteAllowed('Close path')) {
+            return false;
+        }
 
         this.withSyncTransaction(
             'Close path',
@@ -19496,6 +19564,10 @@ export class OutlineEditor {
             changed: boolean;
             t: number;
         } | null = null;
+
+        if (!this.checkOutlineWriteAllowed('Slide point')) {
+            return false;
+        }
 
         withSuppressedModelRecording(() => {
             result = activePath._slideSmoothOnCurve(currentPoint.nodeIndex, {
@@ -20578,6 +20650,9 @@ export class OutlineEditor {
             !hasGuideSelection
                 ? 'Delete component(s)'
                 : 'Delete point(s)';
+        if (!this.checkOutlineWriteAllowed(deletionLabel)) {
+            return;
+        }
         bridge?.beginTransaction(deletionLabel, null, {
             compileChangeSource: 'keyboard-outline',
             compileEditType: null
@@ -22388,6 +22463,9 @@ export class OutlineEditor {
             typeof window.patchSyncEngine.syncDrawingSnapshotsFromJson ===
                 'function'
         ) {
+            window.patchSyncEngine.assertLocalWriteAllowed?.(
+                label ? `edit “${label}”` : 'edit'
+            );
             const drawingSnapshots: Array<{
                 glyphName: string;
                 layerId: string;
