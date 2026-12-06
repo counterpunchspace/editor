@@ -11,6 +11,7 @@ import {
     pluginAction,
     removeRevokedPlugins,
     reportPlugin,
+    revokedWheelPaths,
     type CatalogBilling,
     type CatalogPlugin
 } from './installed-plugin-manager';
@@ -30,6 +31,7 @@ import {
 const console = new Logger('FontDestinationPluginUI');
 
 let pluginManagerEscapeBinding: ModalEscapeBinding | null = null;
+let pluginManagerRenderGeneration = 0;
 
 function paymentMethodText(billing: CatalogBilling): string {
     const email = billing.email ? ` (${billing.email})` : '';
@@ -115,6 +117,7 @@ function getModalElements(): {
 }
 
 function closePluginManager(): void {
+    pluginManagerRenderGeneration += 1;
     pluginManagerEscapeBinding?.release();
     pluginManagerEscapeBinding = null;
     for (const instance of screenedTippies) instance.hide();
@@ -125,6 +128,8 @@ function closePluginManager(): void {
 }
 
 async function renderPluginManager(content: HTMLElement): Promise<void> {
+    const generation = ++pluginManagerRenderGeneration;
+    const isStale = () => generation !== pluginManagerRenderGeneration;
     const loading = document.createElement('div');
     loading.className = 'plugin-manager-loading';
     loading.setAttribute('role', 'status');
@@ -136,6 +141,7 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
     content.replaceChildren(loading);
     try {
         const settingsAccess = await settingsFolder.getAccessState();
+        if (isStale()) return;
         if (settingsAccess !== 'ready') {
             const notice = document.createElement('section');
             notice.className = 'plugin-manager-storage-notice';
@@ -145,6 +151,7 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
         }
         const storageStatus =
             await fontDestinationPluginManager.getPluginStorageStatus();
+        if (isStale()) return;
         if (storageStatus !== 'ready') {
             content.replaceChildren(
                 createPluginStorageNotice(storageStatus, content)
@@ -153,20 +160,31 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
         }
         const installedWheels =
             await fontDestinationPluginManager.getInstalledWheelFiles();
+        if (isStale()) return;
         const installedPaths = installedWheels.map((wheel) => wheel.path);
         try {
             const catalog = await fetchPluginCatalog();
+            if (isStale()) return;
             const purchases = await fetchPluginPurchases();
+            if (isStale()) return;
             rememberPluginIdAliases(catalog.plugins);
             await removeRevokedPlugins(catalog, installedPaths);
+            if (isStale()) return;
+            const removedSet = new Set(
+                revokedWheelPaths(catalog, installedPaths)
+            );
+            const remainingPaths = installedPaths.filter(
+                (path) => !removedSet.has(path)
+            );
             for (const plugin of catalog.plugins) {
                 plugin.purchased =
                     plugin.purchased || purchases.packages.has(plugin.package);
             }
+            destroyScreenedTippies();
             content.replaceChildren(
                 renderCatalog(
                     catalog.plugins,
-                    installedPaths,
+                    remainingPaths,
                     purchases.signedIn,
                     catalog.billing || {
                         state: purchases.signedIn ? 'payment_method' : 'sign_in'
@@ -176,10 +194,12 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
             );
             return;
         } catch (catalogError: unknown) {
+            if (isStale()) return;
             console.warn('Website plugin catalog unavailable:', catalogError);
         }
         const catalogue =
             await fontDestinationPluginManager.discoverCatalogue();
+        if (isStale()) return;
         const installedNames = new Set(
             installedWheels.map((wheel) => wheel.path)
         );
@@ -205,9 +225,12 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
                 createPluginRow(manifest, installedNames, content)
             );
         }
+        destroyScreenedTippies();
         content.replaceChildren(section);
     } catch (error: unknown) {
+        if (isStale()) return;
         console.error('Could not load Plugin Manager:', error);
+        destroyScreenedTippies();
         content.replaceChildren(
             createTextElement(
                 'p',
@@ -293,7 +316,10 @@ function openPurchaseSheet(
     card.className = 'plugin-purchase-card';
     sheet.appendChild(card);
     let escapeBinding: { release: () => void } | null = null;
+    let cancelled = false;
+    const isCancelled = () => cancelled;
     const close = () => {
+        cancelled = true;
         escapeBinding?.release();
         sheet.remove();
     };
@@ -420,6 +446,7 @@ function openPurchaseSheet(
             current.package,
             current.grossCents || 0
         );
+        if (isCancelled()) return;
         if (result.outcome === 'unreachable') {
             error.hidden = false;
             error.textContent =
@@ -432,7 +459,8 @@ function openPurchaseSheet(
             error.hidden = false;
             error.textContent = 'Payment processing';
             pay.textContent = 'Waiting…';
-            const paid = await pollPluginPurchase(current.package);
+            const paid = await pollPluginPurchase(current.package, isCancelled);
+            if (isCancelled()) return;
             if (!paid) {
                 error.textContent =
                     'The payment is still processing. It will finish in the background.';
@@ -449,7 +477,8 @@ function openPurchaseSheet(
         if (result.outcome === 'requires_action') {
             window.open(result.hostedInvoiceUrl, '_blank');
             pay.textContent = 'Waiting for confirmation…';
-            const paid = await pollPluginPurchase(current.package);
+            const paid = await pollPluginPurchase(current.package, isCancelled);
+            if (isCancelled()) return;
             if (!paid) {
                 error.hidden = false;
                 error.textContent =
@@ -566,17 +595,23 @@ export async function requestPluginPurchase(
     }
 }
 
-async function pollPluginPurchase(packageName: string): Promise<{
+async function pollPluginPurchase(
+    packageName: string,
+    isCancelled: () => boolean = () => false
+): Promise<{
     invoicePdf?: string | null;
     hostedInvoiceUrl?: string | null;
 } | null> {
     for (let attempt = 0; attempt < 30; attempt += 1) {
+        if (isCancelled()) return null;
         await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (isCancelled()) return null;
         try {
             const response = await fetch(
                 `${resolveWebsiteURL()}/api/plugins/${encodeURIComponent(packageName)}/purchase`,
                 { credentials: 'include' }
             );
+            if (isCancelled()) return null;
             if (!response.ok) continue;
             const body = (await response.json()) as {
                 status?: string;

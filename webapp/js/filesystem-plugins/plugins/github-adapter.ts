@@ -199,6 +199,11 @@ export class GitHubAdapter implements FileSystemAdapter {
         for (const prKey of [...this.prCache.keys()]) {
             if (prKey.startsWith(`${key}#`)) this.prCache.delete(prKey);
         }
+        for (const shaKey of [...this.latestCommitShas.keys()]) {
+            if (shaKey.startsWith(`${key}@`)) {
+                this.latestCommitShas.delete(shaKey);
+            }
+        }
     }
 
     /** Discard buffered writes and deletes (e.g. when a save is cancelled). */
@@ -656,10 +661,14 @@ export class GitHubAdapter implements FileSystemAdapter {
 
     async readFile(path: string): Promise<string | Uint8Array> {
         const ctx = await this.resolvePath(path);
-        const pending = this.getPending(ctx.spec, ctx.pathRef)?.writes.get(
-            ctx.relative
-        );
-        if (pending) return pending;
+        const pending = this.getPending(ctx.spec, ctx.pathRef);
+        const pendingWrite = pending?.writes.get(ctx.relative);
+        if (pendingWrite) return pendingWrite;
+        if (pending?.deletes.has(ctx.relative)) {
+            throw new Error(
+                `${ctx.relative} is not in ${repositoryLabel(ctx.sourceSpec)} on ${ctx.gitRef}.`
+            );
+        }
         return this.readRepoFile(ctx, ctx.relative);
     }
 
@@ -940,14 +949,14 @@ export class GitHubAdapter implements FileSystemAdapter {
         }
         for (const path of deletes) pending.deletes.delete(path);
 
-        this.latestCommitShas.set(
-            `${repositoryKey(target)}@${target.branch}`,
-            commitSha
-        );
         this.forget(repository);
         if (!sameRepository(repository, target)) {
             this.forget(target);
         }
+        this.latestCommitShas.set(
+            `${repositoryKey(target)}@${target.branch}`,
+            commitSha
+        );
 
         console.log(
             `Committed ${writes.size} file(s) and removed ${deletes.size} on ${repositoryLabel(target)}@${target.branch}`

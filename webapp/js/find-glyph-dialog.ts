@@ -158,6 +158,7 @@ export class FindGlyphDialog {
     private pendingGlyphNames = new Set<string>();
     private previewRenderQueued = false;
     private renderedRange: { start: number; end: number } | null = null;
+    private openGeneration = 0;
     private readonly rowHeight = 68;
     private readonly overscanRows = 6;
     private escapeBinding: ModalEscapeBinding | null = null;
@@ -185,6 +186,7 @@ export class FindGlyphDialog {
             return;
         }
 
+        this.openGeneration += 1;
         this.glyphs = getCurrentFontGlyphs();
         this.selectionMode = options.selectionMode ?? 'single';
         const providedSelection = (options.selectedGlyphNames ?? []).filter(
@@ -266,6 +268,7 @@ export class FindGlyphDialog {
      * Close the Find Glyph dialog.
      */
     public close(): void {
+        this.openGeneration += 1;
         this.persistSearchMemory();
         this.escapeBinding?.release();
         this.escapeBinding = null;
@@ -906,6 +909,7 @@ export class FindGlyphDialog {
             return;
         }
 
+        const generation = this.openGeneration;
         glyphNames.forEach((glyphName) =>
             this.pendingGlyphNames.add(glyphName)
         );
@@ -916,6 +920,9 @@ export class FindGlyphDialog {
                 location: {},
                 flattenComponents: false
             });
+            if (generation !== this.openGeneration) {
+                return;
+            }
             if (response.error) {
                 throw new Error(response.error);
             }
@@ -929,13 +936,18 @@ export class FindGlyphDialog {
             );
             this.drawCachedPreviews();
         } catch (error) {
+            if (generation !== this.openGeneration) {
+                return;
+            }
             const message =
                 error instanceof Error ? error.message : String(error);
             console.warn('Could not render glyph previews', message);
         } finally {
-            glyphNames.forEach((glyphName) =>
-                this.pendingGlyphNames.delete(glyphName)
-            );
+            if (generation === this.openGeneration) {
+                glyphNames.forEach((glyphName) =>
+                    this.pendingGlyphNames.delete(glyphName)
+                );
+            }
         }
     }
 

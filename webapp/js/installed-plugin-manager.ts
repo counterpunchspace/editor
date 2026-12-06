@@ -350,7 +350,11 @@ export async function refreshPluginUpdateCount(): Promise<number> {
             await fontDestinationPluginManager.getInstalledWheelFiles();
         const paths = installed.map((file) => file.path);
         await applyBlockedPlugins(catalog.blocked, paths);
-        updateCount = countUpdates(catalog.plugins, paths);
+        const removedSet = new Set(
+            revokedWheelPaths({ blocked: catalog.blocked, revoked: [] }, paths)
+        );
+        const remainingPaths = paths.filter((path) => !removedSet.has(path));
+        updateCount = countUpdates(catalog.plugins, remainingPaths);
     } catch {
         updateCount = 0;
     }

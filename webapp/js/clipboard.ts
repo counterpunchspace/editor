@@ -900,7 +900,29 @@ function pasteDrawingsOntoGlyph(
     let skippedBraces = 0;
     for (const sourceDrawing of sourceDrawings) {
         const station = sourceDrawing.master;
+        const location = sourceDrawing.location;
+        const hasBraceLocation = !!location && Object.keys(location).length > 0;
+
         if (station.type === 'FreeFloating') {
+            if (
+                hasBraceLocation &&
+                !locationAxesExistInTarget(location, context.targetAxisKeys)
+            ) {
+                skippedBraces += 1;
+                continue;
+            }
+            const width =
+                typeof sourceDrawing.width === 'number' &&
+                Number.isFinite(sourceDrawing.width)
+                    ? sourceDrawing.width
+                    : 500;
+            const targetDrawing = context.targetGlyph.addDrawing(width, {
+                type: 'FreeFloating'
+            });
+            if (hasBraceLocation) {
+                targetDrawing.location = { ...location };
+            }
+            pasteDrawingContent(sourceDrawing, targetDrawing, context);
             continue;
         }
 
@@ -909,9 +931,6 @@ function pasteDrawingsOntoGlyph(
         if (!targetStation?.id) {
             continue;
         }
-
-        const location = sourceDrawing.location;
-        const hasBraceLocation = !!location && Object.keys(location).length > 0;
 
         if (station.type === 'DefaultForMaster') {
             const targetDrawing =
@@ -966,14 +985,6 @@ function pasteFeatureVariationOntoGlyph(
 
     for (const sourceDrawing of featureVariation.layers) {
         const station = sourceDrawing.master;
-        if (station.type === 'FreeFloating') {
-            continue;
-        }
-        const targetStation = context.targetStations[station.masterIndex];
-        if (!targetStation?.id) {
-            continue;
-        }
-
         const location = sourceDrawing.location;
         const hasBraceLocation = !!location && Object.keys(location).length > 0;
         if (
@@ -989,10 +1000,21 @@ function pasteFeatureVariationOntoGlyph(
             Number.isFinite(sourceDrawing.width)
                 ? sourceDrawing.width
                 : 500;
-        const targetDrawing = context.targetGlyph.addDrawing(width, {
-            type: 'AssociatedWithMaster',
-            master: targetStation.id
-        });
+        let targetDrawing: Drawing;
+        if (station.type === 'FreeFloating') {
+            targetDrawing = context.targetGlyph.addDrawing(width, {
+                type: 'FreeFloating'
+            });
+        } else {
+            const targetStation = context.targetStations[station.masterIndex];
+            if (!targetStation?.id) {
+                continue;
+            }
+            targetDrawing = context.targetGlyph.addDrawing(width, {
+                type: 'AssociatedWithMaster',
+                master: targetStation.id
+            });
+        }
         if (hasBraceLocation) {
             targetDrawing.location = { ...location };
         }
