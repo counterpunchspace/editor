@@ -10030,6 +10030,212 @@ test.describe('cloud collaboration fuzz', () => {
                             'FG-3 (Cycle 70): all 3 beh-ar edits (+6, +4, +3) converged across all 5 windows'
                         ).toBe(behArWidthBeforeFg3 + 13);
                     }
+                    // FG-1 (Cycle 71): WS -> HTTP `draining` timeout handoff
+                    // + follower edit during `draining` (mirror of FG-3).
+                    // `O2` already holds an open live WS on `beh-ar` from FG-3
+                    // Part 2; stub `_ws.send` to drop outbound frames so the
+                    // `+5` edit stays unacked, switch away to `p` to enter
+                    // `kind === 'draining'`, commit a follower `+2` edit while
+                    // draining, and verify the drain timer hands off both
+                    // edits cleanly to HTTP `POST /live`.
+                    {
+                        record(
+                            'WS->HTTP draining timeout handoff + follower edit (FG-1): O2 on beh-ar'
+                        );
+                        const readyForDrain = await o2Page.evaluate((docId) => {
+                            const s = (window as any).cloudPlugin?._liveSession;
+                            const st = s?.getGlyphTransportState?.(docId);
+                            return Boolean(
+                                st?.kind === 'socket' &&
+                                st.adapter?.isTransportSynced?.() === true &&
+                                st.adapter?._ws?.readyState === WebSocket.OPEN
+                            );
+                        }, behArDocIdFg3 as string);
+                        if (!readyForDrain) {
+                            await openFuzzGlyph(
+                                o2Page,
+                                'beh-ar',
+                                FUZZ_STATIONS[0].id
+                            );
+                            await waitForCloudLiveIdle(o2Page, 60000);
+                        }
+                        let fg1DrainPostLiveCount = 0;
+                        const fg1DrainRouteHandler = async (route: any) => {
+                            try {
+                                const req = route.request();
+                                const url = req.url();
+                                if (
+                                    req.method() === 'POST' &&
+                                    (url.includes(behArGlyphIdFg3) ||
+                                        url.includes(
+                                            encodeURIComponent(
+                                                behArDocIdFg3 as string
+                                            )
+                                        ))
+                                ) {
+                                    fg1DrainPostLiveCount += 1;
+                                }
+                                await route.fallback();
+                            } catch (err) {
+                                if (!isBenignRouteError(err)) {
+                                    throw err;
+                                }
+                            }
+                        };
+                        try {
+                            await o2Page.route(
+                                '**/live*',
+                                fg1DrainRouteHandler
+                            );
+                            const armed = await o2Page.evaluate((docId) => {
+                                const w = window as any;
+                                const s = w.cloudPlugin?._liveSession;
+                                const st = s?.getGlyphTransportState?.(docId);
+                                if (
+                                    !s ||
+                                    st?.kind !== 'socket' ||
+                                    !st.adapter?._ws ||
+                                    st.adapter._ws.readyState !== WebSocket.OPEN
+                                ) {
+                                    return false;
+                                }
+                                w.__fg1OrigDrainMs = s._glyphSocketDrainMs;
+                                w.__fg1StubbedWs = st.adapter._ws;
+                                w.__fg1OrigWsSend = st.adapter._ws.send;
+                                s._glyphSocketDrainMs = 2000;
+                                st.adapter._ws.send = () => {};
+                                return true;
+                            }, behArDocIdFg3 as string);
+                            expect(
+                                armed,
+                                'FG-1 (Cycle 71): armed beh-ar live WS drop + drain timeout on O2'
+                            ).toBe(true);
+                            await commitNonActiveHttpEdit(o2Page, 5);
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate((docId) => {
+                                            const s = (window as any)
+                                                .cloudPlugin?._liveSession;
+                                            const st =
+                                                s?.getGlyphTransportState?.(
+                                                    docId
+                                                );
+                                            const pending =
+                                                s?._wal?.pendingCountFor?.(
+                                                    docId
+                                                ) ?? 0;
+                                            const unacked =
+                                                st?.kind === 'socket'
+                                                    ? (st.adapter?.unacknowledgedOutboundPackets?.()
+                                                          ?.length ?? 0)
+                                                    : 0;
+                                            return pending > 0 || unacked > 0;
+                                        }, behArDocIdFg3 as string),
+                                    {
+                                        timeout: 10000,
+                                        intervals: [25, 50, 100],
+                                        message:
+                                            'FG-1 (Cycle 71): beh-ar edit queued as unacked WS packet before glyph switch'
+                                    }
+                                )
+                                .toBe(true);
+                            await openFuzzGlyph(
+                                o2Page,
+                                'p',
+                                FUZZ_STATIONS[0].id
+                            );
+                            const drainStateKind = await o2Page.evaluate(
+                                (docId) => {
+                                    const w = window as any;
+                                    w.cloudPlugin?.notifyActiveEditorGlyphRoom?.();
+                                    return (
+                                        w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                            docId
+                                        )?.kind ?? null
+                                    );
+                                },
+                                behArDocIdFg3 as string
+                            );
+                            expect(
+                                drainStateKind,
+                                'FG-1 (Cycle 71): switching away from unacked beh-ar entered GlyphTransportState draining'
+                            ).toBe('draining');
+                            await commitNonActiveHttpEdit(o2Page, 2);
+                            await waitForCloudLiveIdle(o2Page, 60000);
+                        } finally {
+                            await o2Page
+                                .evaluate(() => {
+                                    const w = window as any;
+                                    const s = w.cloudPlugin?._liveSession;
+                                    if (
+                                        s &&
+                                        typeof w.__fg1OrigDrainMs === 'number'
+                                    ) {
+                                        s._glyphSocketDrainMs =
+                                            w.__fg1OrigDrainMs;
+                                    }
+                                    if (
+                                        w.__fg1StubbedWs &&
+                                        typeof w.__fg1OrigWsSend === 'function'
+                                    ) {
+                                        w.__fg1StubbedWs.send =
+                                            w.__fg1OrigWsSend;
+                                    }
+                                    delete w.__fg1OrigDrainMs;
+                                    delete w.__fg1StubbedWs;
+                                    delete w.__fg1OrigWsSend;
+                                })
+                                .catch(() => {});
+                            await o2Page
+                                .unroute('**/live*', fg1DrainRouteHandler)
+                                .catch(() => {});
+                        }
+                        snapshot = await checkAll(
+                            'after FG-1 WS->HTTP draining timeout handoff',
+                            { convergeTimeout: 120000 }
+                        );
+                        const o2Fg1State = await o2Page.evaluate(() => {
+                            const s = (window as any).cloudPlugin?._liveSession;
+                            let httpOutboxCount = 0;
+                            const states: Map<string, any> | undefined =
+                                s?._transportStates;
+                            if (states) {
+                                for (const st of states.values()) {
+                                    const ob =
+                                        st?.kind === 'http'
+                                            ? st.outbox
+                                            : st?.pendingOutbox;
+                                    if (ob) {
+                                        httpOutboxCount += 1;
+                                    }
+                                }
+                            }
+                            return {
+                                pendingSyncCount: s?.pendingSyncCount ?? 0,
+                                httpOutboxCount,
+                                heldStagedSize: s?._wal?._heldStaged?.size ?? 0
+                            };
+                        });
+                        expect(
+                            fg1DrainPostLiveCount,
+                            'FG-1 (Cycle 71): draining timeout handed off unacked beh-ar edits to HTTP POST /live'
+                        ).toBeGreaterThan(0);
+                        expect(
+                            o2Fg1State,
+                            'FG-1 (Cycle 71): WAL, HTTP outboxes, and _heldStaged drained cleanly after WS->HTTP handoff'
+                        ).toEqual({
+                            pendingSyncCount: 0,
+                            httpOutboxCount: 0,
+                            heldStagedSize: 0
+                        });
+                        if (typeof behArWidthBeforeFg3 === 'number') {
+                            expect(
+                                (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                                'FG-1 (Cycle 71): WS->HTTP draining +5 and follower +2 edits converged across all 5 windows'
+                            ).toBe(behArWidthBeforeFg3 + 20);
+                        }
+                    }
                 }
                 // FG-3: staggered 401s across 3 concurrent glyph GET /live
                 // catch-up calls must coalesce to at most 1 `/api/room-token`
@@ -11875,6 +12081,352 @@ test.describe('cloud collaboration fuzz', () => {
                         (snapshot.glyphs['q'] as any)?.M1?.width,
                         'sparse eviction: q/M1 restored width converged across all 5 windows'
                     ).toBe(qWidthBeforeSparse);
+                }
+                step++;
+            }
+
+            // ── Phase 3f-linked (FG-2, Cycle 71): linked-window sparse eviction + remote edit + BroadcastChannel hydration + 503 retry + edit/undo/redo ─
+            {
+                const iPage = windows[3].page;
+                const l2Page = windows[4].page;
+                const behArWidthBeforeLinkedSparse = (
+                    snapshot.glyphs['beh-ar'] as any
+                )?.M1?.width as number | undefined;
+                record(
+                    'linked sparse eviction (FG-2): evict beh-ar on I + L2, remote edit +5 on M, hydrate via L2 with /pack 503 retry, edit +3 + undo + redo on L2'
+                );
+                await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
+                await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
+                await Promise.all(
+                    [iPage, l2Page].map((page) =>
+                        page.evaluate(async () => {
+                            const editor = (window as any).glyphCanvas
+                                ?.textRunEditor;
+                            if (editor) {
+                                editor.setTextBuffer?.('lnm');
+                                await editor.shapeText?.(true);
+                                await editor.selectGlyphByIndex?.(0, true);
+                            }
+                        })
+                    )
+                );
+                await expect
+                    .poll(
+                        () =>
+                            iPage.evaluate(() => {
+                                const cp = (window as any).cloudPlugin;
+                                return {
+                                    residentClosure:
+                                        cp?._residentClosureState?.kind ??
+                                        'idle',
+                                    overviewHydration:
+                                        cp?._overviewHydrationState?.kind ??
+                                        'idle'
+                                };
+                            }),
+                        {
+                            timeout: 10000,
+                            intervals: [50, 100, 200],
+                            message:
+                                'linked sparse eviction (FG-2): I resident-closure and overview-hydration idle before eviction'
+                        }
+                    )
+                    .toEqual({
+                        residentClosure: 'idle',
+                        overviewHydration: 'idle'
+                    });
+                let linkedPack503Left = 1;
+                const isBenignLinkedPackRouteError = (err: unknown) => {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                        msg
+                    );
+                };
+                const linkedPack503Handler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'POST' &&
+                            linkedPack503Left > 0
+                        ) {
+                            linkedPack503Left -= 1;
+                            await route.fulfill({
+                                status: 503,
+                                contentType: 'application/json',
+                                body: JSON.stringify({
+                                    code: 'state_unavailable',
+                                    retryable: true,
+                                    error: 'fuzz transient 503 on linked sparse pack hydrate'
+                                })
+                            });
+                            return;
+                        }
+                        await route.fallback();
+                    } catch (err) {
+                        if (!isBenignLinkedPackRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                try {
+                    const evicted = await iPage.evaluate(() => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const keepNames = ['.notdef', 'l', 'n', 'm', 'a'];
+                        const keepIds = keepNames
+                            .map((name) =>
+                                bridge
+                                    ?.glyphDocumentIdForName?.(name)
+                                    ?.replace(/^glyph:/, '')
+                            )
+                            .filter(Boolean);
+                        const behArDocId =
+                            bridge?.glyphDocumentIdForName?.('beh-ar') ?? null;
+                        bridge?.beginSparseWorkingSet?.(keepIds);
+                        bridge?.unloadCleanGlyphDocuments?.(keepIds, {
+                            ignorePeers: true
+                        });
+                        const liveIds: string[] =
+                            bridge?.listLiveGlyphDocumentIds?.() ?? [];
+                        w.windowSync?.broadcastSparseResidency?.({
+                            sparse: bridge?.hasSparseWorkingSet?.() === true,
+                            workingGlyphIds:
+                                bridge?.listSparseWorkingGlyphIds?.() ?? [],
+                            residentGlyphIds: liveIds.map((docId: string) =>
+                                docId.startsWith('glyph:')
+                                    ? docId.slice('glyph:'.length)
+                                    : docId
+                            ),
+                            previewOnly: false
+                        });
+                        return {
+                            behArDocId,
+                            iResident: behArDocId
+                                ? bridge?.hasResidentGlyphDocument?.(
+                                      behArDocId
+                                  ) === true
+                                : null
+                        };
+                    });
+                    expect(
+                        evicted.behArDocId,
+                        'linked sparse eviction (FG-2): resolved beh-ar document id on I'
+                    ).toBeTruthy();
+                    expect(
+                        evicted.iResident,
+                        'linked sparse eviction (FG-2): beh-ar evicted on main window I'
+                    ).toBe(false);
+                    await expect
+                        .poll(
+                            () =>
+                                l2Page.evaluate(
+                                    (docId) =>
+                                        (
+                                            window as any
+                                        ).patchSyncEngine?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    evicted.behArDocId as string
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'linked sparse eviction (FG-2): sparse-residency relay evicted beh-ar on linked window L2'
+                            }
+                        )
+                        .toBe(false);
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'width',
+                        glyph: 'beh-ar',
+                        master: 'M1',
+                        dw: 5
+                    });
+                    await waitForCloudLiveIdle(mainPage, 60000);
+                    await iPage.route('**/room/*/pack*', linkedPack503Handler);
+                    await l2Page.evaluate(async () => {
+                        const w = window as any;
+                        await w.windowSync?.requestHydration?.({
+                            glyphNames: ['beh-ar'],
+                            purpose: 'ui'
+                        });
+                    });
+                    expect(
+                        linkedPack503Left,
+                        'linked sparse eviction (FG-2): injected transient 503 on I /pack actually fired and recovered'
+                    ).toBe(0);
+                    await expect
+                        .poll(
+                            async () => {
+                                const [iState, l2State] = await Promise.all([
+                                    iPage.evaluate((docId) => {
+                                        const w = window as any;
+                                        return {
+                                            resident:
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            width:
+                                                w.currentFontModel
+                                                    ?.findGlyph?.('beh-ar')
+                                                    ?.findDrawingById?.('M1')
+                                                    ?.width ?? null
+                                        };
+                                    }, evicted.behArDocId as string),
+                                    l2Page.evaluate((docId) => {
+                                        const w = window as any;
+                                        return {
+                                            resident:
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            width:
+                                                w.currentFontModel
+                                                    ?.findGlyph?.('beh-ar')
+                                                    ?.findDrawingById?.('M1')
+                                                    ?.width ?? null
+                                        };
+                                    }, evicted.behArDocId as string)
+                                ]);
+                                return { iState, l2State };
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'linked sparse eviction (FG-2): beh-ar re-hydrated with M +5 width on both I and L2'
+                            }
+                        )
+                        .toEqual({
+                            iState: {
+                                resident: true,
+                                width:
+                                    typeof behArWidthBeforeLinkedSparse ===
+                                    'number'
+                                        ? behArWidthBeforeLinkedSparse + 5
+                                        : expect.any(Number)
+                            },
+                            l2State: {
+                                resident: true,
+                                width:
+                                    typeof behArWidthBeforeLinkedSparse ===
+                                    'number'
+                                        ? behArWidthBeforeLinkedSparse + 5
+                                        : expect.any(Number)
+                            }
+                        });
+                    await openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id);
+                    await applyFuzzEdit(l2Page, {
+                        kind: 'width',
+                        glyph: 'beh-ar',
+                        master: 'M1',
+                        dw: 3
+                    });
+                    await waitForCloudLiveIdle(iPage, 60000);
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    () =>
+                                        (window as any).currentFontModel
+                                            ?.findGlyph?.('beh-ar')
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'linked sparse eviction (FG-2): L2 +3 edit on re-hydrated beh-ar propagated to M'
+                            }
+                        )
+                        .toBe(
+                            typeof behArWidthBeforeLinkedSparse === 'number'
+                                ? behArWidthBeforeLinkedSparse + 8
+                                : expect.any(Number)
+                        );
+                    await applyFuzzEdit(l2Page, {
+                        kind: 'undo',
+                        glyph: 'beh-ar',
+                        master: 'M1'
+                    });
+                    await waitForCloudLiveIdle(iPage, 60000);
+                    if (typeof behArWidthBeforeLinkedSparse === 'number') {
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        () =>
+                                            (window as any).currentFontModel
+                                                ?.findGlyph?.('beh-ar')
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message:
+                                        'linked sparse eviction (FG-2): L2 undo reverted beh-ar width to +5 on M'
+                                }
+                            )
+                            .toBe(behArWidthBeforeLinkedSparse + 5);
+                    }
+                    await applyFuzzEdit(l2Page, {
+                        kind: 'redo',
+                        glyph: 'beh-ar',
+                        master: 'M1'
+                    });
+                    await waitForCloudLiveIdle(iPage, 60000);
+                } finally {
+                    await iPage
+                        .unroute('**/room/*/pack*', linkedPack503Handler)
+                        .catch(() => {});
+                    await iPage
+                        .evaluate(() => {
+                            (
+                                window as any
+                            ).patchSyncEngine?.setSparseResidency?.(false);
+                        })
+                        .catch(() => {});
+                    await l2Page
+                        .evaluate(() => {
+                            (
+                                window as any
+                            ).patchSyncEngine?.setSparseResidency?.(false);
+                        })
+                        .catch(() => {});
+                    await loadCatalogGlyphs(iPage);
+                    await iPage
+                        .evaluate(() => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const liveIds: string[] =
+                                bridge?.listLiveGlyphDocumentIds?.() ?? [];
+                            w.windowSync?.broadcastSparseResidency?.({
+                                sparse: false,
+                                workingGlyphIds: [],
+                                residentGlyphIds: liveIds.map(
+                                    (docId: string) =>
+                                        docId.startsWith('glyph:')
+                                            ? docId.slice('glyph:'.length)
+                                            : docId
+                                ),
+                                previewOnly: false
+                            });
+                        })
+                        .catch(() => {});
+                    await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
+                    await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
+                }
+                snapshot = await checkAll(
+                    'after FG-2 linked sparse eviction & hydration',
+                    { convergeTimeout: 180000 }
+                );
+                if (typeof behArWidthBeforeLinkedSparse === 'number') {
+                    expect(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                        'linked sparse eviction (FG-2): final beh-ar/M1 width (+5 from M, +3 redone from L2) converged across all 5 windows'
+                    ).toBe(behArWidthBeforeLinkedSparse + 8);
                 }
                 step++;
             }

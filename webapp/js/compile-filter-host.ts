@@ -137,6 +137,7 @@ interface CompileFilterPatchSyncBridge {
         }
     ) => void;
     endTransaction: () => void;
+    abortTransaction?: () => void;
 }
 
 interface CompileFilterRunResult {
@@ -171,17 +172,36 @@ function patchSyncBridge(): CompileFilterPatchSyncBridge | undefined {
 async function withPatchSyncTransaction<T>(
     label: string,
     compileEditType: string | null,
-    fn: () => Promise<T> | T
+    fn: (tx: { abort: () => void }) => Promise<T> | T
 ): Promise<{ result: T; hadBridge: boolean }> {
     const bridge = patchSyncBridge();
     bridge?.beginTransaction(label, null, {
         compileChangeSource: 'compile-filter',
         compileEditType
     });
+    let aborted = false;
+    const abortOrEnd = () => {
+        if (typeof bridge?.abortTransaction === 'function') {
+            bridge.abortTransaction();
+        } else {
+            bridge?.endTransaction();
+        }
+    };
     try {
-        return { result: await fn(), hadBridge: Boolean(bridge) };
-    } finally {
-        bridge?.endTransaction();
+        const result = await fn({
+            abort: () => {
+                aborted = true;
+            }
+        });
+        if (aborted) {
+            abortOrEnd();
+        } else {
+            bridge?.endTransaction();
+        }
+        return { result, hadBridge: Boolean(bridge) };
+    } catch (error) {
+        abortOrEnd();
+        throw error;
     }
 }
 
@@ -524,20 +544,31 @@ export async function onCompileFilterGuideChange(
         return false;
     }
     const filters = await ensureCompileFiltersDiscovered();
+    if (currentFontModel() !== font) {
+        return false;
+    }
     // The setting write is nested in here. A guide stamp does not compile,
     // so this commit does not stack a second compile on the one below.
     const { result: wrote } = await withPatchSyncTransaction(
         'Compile filter guide',
         'guide',
-        async () => {
+        async (tx) => {
             let changed = false;
             for (const info of filters) {
                 if (!ids.includes(info.id) || !info.hasGuide) {
                     continue;
                 }
+                if (currentFontModel() !== font) {
+                    tx.abort();
+                    return false;
+                }
                 const raw = await runHostPythonAsync(
                     `_cp_compile_filter_guide(${pythonString(info.id)}, ${pythonString(JSON.stringify(change))})`
                 );
+                if (currentFontModel() !== font) {
+                    tx.abort();
+                    return false;
+                }
                 if (raw === true || String(raw) === 'True') {
                     changed = true;
                 }
@@ -545,7 +576,7 @@ export async function onCompileFilterGuideChange(
             return changed;
         }
     );
-    if (wrote) {
+    if (wrote && currentFontModel() === font) {
         await recompileAfterCompileFilterChange();
     }
     return wrote;
@@ -1061,11 +1092,12 @@ export async function commitTransientAnchor(change: {
     const { result: wroteResult, hadBridge } = await withPatchSyncTransaction(
         'Move Harakat anchor',
         null,
-        async () => {
+        async (tx) => {
             const wrote = await runHostPythonAsync(
                 `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`
             );
             if (currentFontModel() !== fontBefore) {
+                tx.abort();
                 return false;
             }
             const decision = JSON.parse(String(wrote)) as {

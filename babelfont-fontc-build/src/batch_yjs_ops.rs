@@ -400,16 +400,35 @@ fn merge_json_map_entry(
     write_non_object_json_map_entry(txn, map, key, value)
 }
 
+/// Fixed-arity Babelfont tuple arrays (`(f64, f64)` / `(u16, u16)`).
+/// Mutating these in place via `diff_json_array` merges concurrent inserts into
+/// 3+ element `Y.Array`s, which breaks tuple deserialization. Replacing the
+/// `Y.Map` key atomically uses LWW so concurrent updates always converge to a
+/// single 2-element `Y.Array` (matching `ATOMIC_TUPLE_ARRAY_KEYS` in
+/// `webapp/js/change-bridge-ydoc.ts`).
+const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &["translation", "scale", "skew", "version"];
+
 /// Write `items` as `map[key]`. A stored Y.Array is edited in place, never
 /// replaced: a collaborator may be appending to it at the same time (an
 /// anchor added to `anchorOrder`), and a replacement would drop their entry
-/// while their item stays in the matching `*ById` map.
+/// while their item stays in the matching `*ById` map. Fixed-arity tuple
+/// arrays (`ATOMIC_TUPLE_ARRAY_KEYS`) are the exception and are replaced
+/// atomically so concurrent writes never duplicate elements.
 fn write_json_array_entry(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     key: &str,
     items: &[JsonValue],
 ) -> Result<(), JsValue> {
+    if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key) {
+        if map.get(txn, key).is_some()
+            && map_entry_equals(txn, map, key, &JsonValue::Array(items.to_vec()))?
+        {
+            return Ok(());
+        }
+        let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+        return fill_json_array(txn, &child, items);
+    }
     if let Some(yrs::types::Value::YArray(existing)) = map.get(txn, key) {
         return diff_json_array(txn, &existing, items);
     }
@@ -1220,7 +1239,7 @@ fn write_drawing_geometry(
     let shape_data =
         geometry_child_map(txn, layer_map, layer_id, DRAWING_SHAPE_DATA_KEY, may_create)?;
     for (shape_id, data) in split.shape_data {
-        set_json_map_entry(txn, &shape_data, &shape_id, &JsonValue::Object(data))?;
+        replace_json_map_entry(txn, &shape_data, &shape_id, &JsonValue::Object(data))?;
     }
     Ok(())
 }
@@ -1994,7 +2013,11 @@ fn encode_result_packets(
         .map(|(_, bytes)| bytes.clone())
         .unwrap_or_default();
     let result = Object::new();
-    set_js_prop(&result, "update", &Uint8Array::from(first_update.as_slice()))?;
+    set_js_prop(
+        &result,
+        "update",
+        &Uint8Array::from(first_update.as_slice()),
+    )?;
     let updates = JsArray::new();
     for (document_id, bytes) in &packets {
         let packet = Object::new();
@@ -3399,7 +3422,14 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
             // Existing axes stay as stored; existing stations and instances
             // only gain the new axis in their location. Each is edited in place,
             // so a collaborator's concurrent kerning or metrics edit survives.
-            write_keyed_list_value(txn, font_map, "axes", &plan.axes, "tag", KeptEntries::Untouched)?;
+            write_keyed_list_value(
+                txn,
+                font_map,
+                "axes",
+                &plan.axes,
+                "tag",
+                KeptEntries::Untouched,
+            )?;
             write_keyed_list_value(
                 txn,
                 font_map,
@@ -6071,5 +6101,201 @@ mod tests {
         assert!(stub.masters[0].kerning.is_empty());
         let stub_layer = interpolate_glyph_layer(&stub, "A", &mid_loc, true).unwrap();
         assert!((stub_layer.width - 600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn m71_atomic_tuple_array_keys_do_not_duplicate_on_concurrent_writes() {
+        use yrs::updates::decoder::Decode;
+        let base_doc = Doc::with_client_id(1);
+        let initial_shapes = vec![json!({
+            "id": "c1",
+            "reference": "A",
+            "transform": {
+                "translation": [0, 0],
+                "scale": [1, 1],
+                "skew": [0, 0]
+            }
+        })];
+        {
+            let layer_map = base_doc.get_or_insert_map("layer");
+            let meta_map = base_doc.get_or_insert_map("meta");
+            let mut txn = base_doc.transact_mut();
+            write_drawing_geometry(&mut txn, &layer_map, "M1", &initial_shapes, 1).unwrap();
+            replace_json_map_entry(&mut txn, &meta_map, "version", &json!([1, 0])).unwrap();
+        }
+        let base_state = base_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let doc_a = Doc::with_client_id(10);
+        let doc_b = Doc::with_client_id(20);
+        for doc in [&doc_a, &doc_b] {
+            let mut txn = doc.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&base_state).unwrap());
+        }
+
+        let update_a = {
+            let layer_map = doc_a.get_or_insert_map("layer");
+            let meta_map = doc_a.get_or_insert_map("meta");
+            let mut txn = doc_a.transact_mut();
+            let shapes_a = vec![json!({
+                "id": "c1",
+                "reference": "A",
+                "transform": {
+                    "translation": [10, 20],
+                    "scale": [1.2, 1.2],
+                    "skew": [0.1, 0.2]
+                }
+            })];
+            write_drawing_geometry(&mut txn, &layer_map, "M1", &shapes_a, 10).unwrap();
+            replace_json_map_entry(&mut txn, &meta_map, "version", &json!([2, 3])).unwrap();
+            txn.encode_update_v1()
+        };
+        let update_b = {
+            let layer_map = doc_b.get_or_insert_map("layer");
+            let meta_map = doc_b.get_or_insert_map("meta");
+            let mut txn = doc_b.transact_mut();
+            let shapes_b = vec![json!({
+                "id": "c1",
+                "reference": "A",
+                "transform": {
+                    "translation": [30, 40],
+                    "scale": [0.8, 0.8],
+                    "skew": [-0.1, -0.2]
+                }
+            })];
+            write_drawing_geometry(&mut txn, &layer_map, "M1", &shapes_b, 20).unwrap();
+            replace_json_map_entry(&mut txn, &meta_map, "version", &json!([4, 5])).unwrap();
+            txn.encode_update_v1()
+        };
+
+        {
+            let mut txn = doc_a.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_b).unwrap());
+        }
+        {
+            let mut txn = doc_b.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_a).unwrap());
+        }
+
+        let read_state = |doc: &Doc| -> (JsonValue, JsonValue) {
+            let txn = doc.transact();
+            let layer_map = txn.get_map("layer").unwrap();
+            let shape_data = match layer_map.get(&txn, DRAWING_SHAPE_DATA_KEY).unwrap() {
+                yrs::types::Value::YMap(m) => m,
+                _ => panic!("shapeDataById must be a YMap"),
+            };
+            let c1 = crate::yrs_value_to_json(shape_data.get(&txn, "c1").unwrap(), &txn).unwrap();
+            let meta_map = txn.get_map("meta").unwrap();
+            let version =
+                crate::yrs_value_to_json(meta_map.get(&txn, "version").unwrap(), &txn).unwrap();
+            (c1, version)
+        };
+
+        let (c1_a, ver_a) = read_state(&doc_a);
+        let (c1_b, ver_b) = read_state(&doc_b);
+        assert_eq!(c1_a, c1_b, "docs must converge on component shapeData");
+        assert_eq!(ver_a, ver_b, "docs must converge on version tuple");
+        assert_eq!(
+            c1_a["transform"]["translation"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(c1_a["transform"]["scale"].as_array().unwrap().len(), 2);
+        assert_eq!(c1_a["transform"]["skew"].as_array().unwrap().len(), 2);
+        assert_eq!(ver_a.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn m71_write_drawing_geometry_merges_disjoint_shape_data_fields_in_place() {
+        use yrs::updates::decoder::Decode;
+        let base_doc = Doc::with_client_id(1);
+        let initial_shapes = vec![json!({
+            "id": "c1",
+            "reference": "A",
+            "transform": {
+                "translation": [0, 0]
+            }
+        })];
+        {
+            let layer_map = base_doc.get_or_insert_map("layer");
+            let mut txn = base_doc.transact_mut();
+            write_drawing_geometry(&mut txn, &layer_map, "M1", &initial_shapes, 1).unwrap();
+        }
+        let base_state = base_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let doc_a = Doc::with_client_id(10);
+        let doc_b = Doc::with_client_id(20);
+        for doc in [&doc_a, &doc_b] {
+            let mut txn = doc.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&base_state).unwrap());
+        }
+
+        // Peer A edits a disjoint field (`format_specific`) on existing shapeDataById["c1"].
+        let update_a = {
+            let layer_map = doc_a.get_or_insert_map("layer");
+            let mut txn = doc_a.transact_mut();
+            let shape_data = match layer_map.get(&txn, DRAWING_SHAPE_DATA_KEY).unwrap() {
+                yrs::types::Value::YMap(m) => m,
+                _ => panic!("shapeDataById must be a YMap"),
+            };
+            let c1_map = match shape_data.get(&txn, "c1").unwrap() {
+                yrs::types::Value::YMap(m) => m,
+                _ => panic!("shapeDataById[c1] must be a YMap"),
+            };
+            replace_json_map_entry(
+                &mut txn,
+                &c1_map,
+                "format_specific",
+                &json!({ "com.example.tag": "kept" }),
+            )
+            .unwrap();
+            txn.encode_update_v1()
+        };
+
+        // Peer B concurrently runs write_drawing_geometry updating `transform.translation`.
+        let update_b = {
+            let layer_map = doc_b.get_or_insert_map("layer");
+            let mut txn = doc_b.transact_mut();
+            let shapes_b = vec![json!({
+                "id": "c1",
+                "reference": "A",
+                "transform": {
+                    "translation": [50, 60]
+                }
+            })];
+            write_drawing_geometry(&mut txn, &layer_map, "M1", &shapes_b, 20).unwrap();
+            txn.encode_update_v1()
+        };
+
+        {
+            let mut txn = doc_a.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_b).unwrap());
+        }
+        {
+            let mut txn = doc_b.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_a).unwrap());
+        }
+
+        for doc in [&doc_a, &doc_b] {
+            let txn = doc.transact();
+            let layer_map = txn.get_map("layer").unwrap();
+            let shape_data = match layer_map.get(&txn, DRAWING_SHAPE_DATA_KEY).unwrap() {
+                yrs::types::Value::YMap(m) => m,
+                _ => panic!("shapeDataById must be a YMap"),
+            };
+            let c1 = crate::yrs_value_to_json(shape_data.get(&txn, "c1").unwrap(), &txn).unwrap();
+            assert_eq!(
+                c1["transform"]["translation"],
+                json!([50, 60]),
+                "transform update must survive merge"
+            );
+            assert_eq!(
+                c1["format_specific"],
+                json!({ "com.example.tag": "kept" }),
+                "concurrent disjoint format_specific edit must not be wiped by write_drawing_geometry"
+            );
+        }
     }
 }

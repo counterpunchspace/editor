@@ -315,6 +315,9 @@ export class CloudDurableWal {
     private _changeListeners = new Set<() => void>();
     /** Keys of rows held only in memory because IndexedDB refused them. */
     private _unpersisted = new Set<string>();
+    /** Monotonic per-key write version to detect overlapping same-key appends. */
+    private _nextWriteVersion = 0;
+    private _latestWriteVersion = new Map<string, number>();
     /** Keys already acknowledged by the room whose IndexedDB delete failed. */
     private _pendingDeletes = new Set<string>();
     /**
@@ -477,6 +480,7 @@ export class CloudDurableWal {
             return false;
         }
         this._records.delete(key);
+        this._latestWriteVersion.delete(key);
         this._adjustRecordCounters(previous, -1);
         this._trackedRecordCount = this._records.size;
         this._recordsByDoc = null;
@@ -485,6 +489,7 @@ export class CloudDurableWal {
 
     private _clearRecords(): void {
         this._records.clear();
+        this._latestWriteVersion.clear();
         this._pendingCount = 0;
         this._unacknowledgedCount = 0;
         this._pendingByDoc.clear();
@@ -1092,13 +1097,37 @@ export class CloudDurableWal {
         return rows;
     }
 
-    private _markPersisted(writtenKeys?: Iterable<string>): void {
-        if (writtenKeys) {
-            for (const key of writtenKeys) {
-                this._unpersisted.delete(key);
+    private _markPersisted(
+        writtenRows?: Iterable<
+            string | (Pick<CloudWalRecord, 'updateBytes'> & { key: string })
+        >
+    ): void {
+        let hadSuperseded = false;
+        if (writtenRows) {
+            for (const entry of writtenRows) {
+                if (typeof entry === 'string') {
+                    this._unpersisted.delete(entry);
+                    continue;
+                }
+                const current = this._records.get(entry.key);
+                if (current && current.updateBytes !== entry.updateBytes) {
+                    // A newer append() for the same key superseded this row
+                    // while our IDB write was in flight (and our write may
+                    // have overwritten it in IDB). Keep it unpersisted so
+                    // recovery rewrites the newer bytes.
+                    this._unpersisted.add(entry.key);
+                    hadSuperseded = true;
+                } else {
+                    this._unpersisted.delete(entry.key);
+                }
             }
         } else {
             this._unpersisted.clear();
+        }
+        if (hadSuperseded && !this._isClosed()) {
+            this._unavailableState();
+            this._scheduleRecovery();
+            return;
         }
         if (
             this._isClosed() ||
@@ -1218,7 +1247,7 @@ export class CloudDurableWal {
         if (this._isClosed()) {
             return false;
         }
-        let writtenKeys: string[] = [];
+        let writtenRows: Array<CloudWalRecord & { key: string }> = [];
         try {
             if (this._pendingDeletes.size) {
                 const toDelete = [...this._pendingDeletes];
@@ -1230,7 +1259,7 @@ export class CloudDurableWal {
             const rows = this._unpersistedRows();
             if (rows.length) {
                 await this._putRowsWithRetry(rows);
-                writtenKeys = rows.map((row) => row.key);
+                writtenRows = rows;
             } else {
                 await this._probe();
             }
@@ -1247,10 +1276,12 @@ export class CloudDurableWal {
         if (this._isClosed()) {
             return false;
         }
-        if (writtenKeys.length) {
-            await this._cleanupAckedWrittenKeys(writtenKeys);
+        if (writtenRows.length) {
+            await this._cleanupAckedWrittenKeys(
+                writtenRows.map((row) => row.key)
+            );
         }
-        this._markPersisted(writtenKeys);
+        this._markPersisted(writtenRows);
         this._emitChange();
         return this.health === 'ready';
     }
@@ -1277,6 +1308,8 @@ export class CloudDurableWal {
         const stored = persistableRecord(
             seq !== undefined ? { ...record, seq } : record
         );
+        const writeVersion = ++this._nextWriteVersion;
+        this._latestWriteVersion.set(stored.key, writeVersion);
         const rowsToWrite = [
             stored,
             ...this._unpersistedRows().filter((row) => row.key !== stored.key)
@@ -1291,12 +1324,14 @@ export class CloudDurableWal {
             if (this._ackedKeys.has(stored.key)) {
                 return;
             }
-            this._putRecord(stored.key, stored);
-            this._unpersisted.add(stored.key);
-            this._unavailableState();
-            this._scheduleRecovery();
-            if (!this._isClosed()) {
-                this._emitChange();
+            if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+                this._putRecord(stored.key, stored);
+                this._unpersisted.add(stored.key);
+                this._unavailableState();
+                this._scheduleRecovery();
+                if (!this._isClosed()) {
+                    this._emitChange();
+                }
             }
             throw new CloudWalPersistError(error);
         }
@@ -1308,15 +1343,17 @@ export class CloudDurableWal {
         if (this._ackedKeys.has(stored.key)) {
             const prevHealth = this.health;
             this._markPersisted(
-                writtenKeys.filter((key) => key !== stored.key)
+                rowsToWrite.filter((row) => row.key !== stored.key)
             );
             if (!this._isClosed() && this.health !== prevHealth) {
                 this._emitChange();
             }
             return;
         }
-        this._putRecord(stored.key, stored);
-        this._markPersisted(writtenKeys);
+        if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+            this._putRecord(stored.key, stored);
+        }
+        this._markPersisted(rowsToWrite);
         if (!this._isClosed()) {
             this._emitChange();
         }

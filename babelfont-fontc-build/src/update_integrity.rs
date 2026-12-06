@@ -210,17 +210,20 @@ fn skip_item_content_and_len(decoder: &mut DecoderV1<'_>, info: u8) -> Result<u3
             let _ = decoder.read_string()?;
             Ok(1)
         }
-        BLOCK_ITEM_TYPE_REF_NUMBER => {
-            match decoder.read_type_ref()? {
-                TYPE_REFS_ARRAY | TYPE_REFS_MAP | TYPE_REFS_TEXT | TYPE_REFS_XML_FRAGMENT
-                | TYPE_REFS_XML_HOOK | TYPE_REFS_XML_TEXT | TYPE_REFS_DOC => Ok(1),
-                TYPE_REFS_XML_ELEMENT => {
-                    let _ = decoder.read_string()?;
-                    Ok(1)
-                }
-                _ => Err(ReadError::UnexpectedValue),
+        BLOCK_ITEM_TYPE_REF_NUMBER => match decoder.read_type_ref()? {
+            TYPE_REFS_ARRAY
+            | TYPE_REFS_MAP
+            | TYPE_REFS_TEXT
+            | TYPE_REFS_XML_FRAGMENT
+            | TYPE_REFS_XML_HOOK
+            | TYPE_REFS_XML_TEXT
+            | TYPE_REFS_DOC => Ok(1),
+            TYPE_REFS_XML_ELEMENT => {
+                let _ = decoder.read_string()?;
+                Ok(1)
             }
-        }
+            _ => Err(ReadError::UnexpectedValue),
+        },
         BLOCK_ITEM_ANY_REF_NUMBER => {
             let len = decoder.read_len()?;
             for _ in 0..len {
@@ -667,7 +670,10 @@ mod tests {
             let actual_tail = dec_actual.read_to_end().expect("actual tail").to_vec();
 
             assert_eq!(actual_len, expected_len, "{label}: length mismatch");
-            assert_eq!(actual_tail, expected_tail, "{label}: cursor offset mismatch");
+            assert_eq!(
+                actual_tail, expected_tail,
+                "{label}: cursor offset mismatch"
+            );
         };
 
         // 1. Deleted
