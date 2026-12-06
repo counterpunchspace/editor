@@ -812,4 +812,202 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
             global.structuredClone = originalStructuredClone;
         }
     });
+
+    test('CT-267: HTTP POST /live ack retires promoted pendingOutbox transaction from live CloudAdapter so _pendingOutboundPackets never deadlocks', async () => {
+        const originalIndexedDb = global.indexedDB;
+        const originalStructuredClone = global.structuredClone;
+        const cloudAdapterSupport = require('../js/cloud-adapter-support.ts');
+        let releaseHttpPublish;
+        const publishSpy = jest
+            .spyOn(cloudAdapterSupport, 'publishCloudDocumentUpdate')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        releaseHttpPublish = resolve;
+                    })
+            );
+        global.indexedDB = new IDBFactory();
+        if (typeof global.structuredClone !== 'function') {
+            global.structuredClone = (value) =>
+                JSON.parse(JSON.stringify(value));
+        }
+
+        const doc = new Y.Doc();
+        const bridge = fakeBridge(doc, GLYPH);
+        const wal = new CloudDurableWal();
+        await wal.load('asset-1');
+
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge,
+            bootstrapMode: 'skip'
+        });
+        session._wal = wal;
+        session._transitionWalLoad({ kind: 'loaded' });
+
+        // 1. Non-active glyph edit goes into WAL + HTTP outbox (in flight).
+        doc.getMap('kerning').set('A V', -40);
+        const update1 = Y.encodeStateAsUpdate(doc);
+        const env1 = envelope('tx-fg3-http-1');
+        const walRecord1 = walRow(GLYPH, 'tx-fg3-http-1', update1);
+        await wal.append(walRecord1);
+        session._queueHttpPacket(GLYPH, update1, env1, walRecord1);
+        session._pumpHttpPublishQueue();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(publishSpy).toHaveBeenCalledTimes(1);
+
+        const httpState = session._transportStates.get(GLYPH);
+        expect(httpState?.kind).toBe('http');
+
+        // 2. Glyph is promoted to a real CloudAdapter sharing the same WAL
+        //    while HTTP POST /live is still in flight; WAL restore pulls
+        //    tx-fg3-http-1 into adapter._pendingOutboundPackets.
+        const adapter = new CloudAdapter({
+            assetId: 'asset-1',
+            documentId: GLYPH,
+            wal,
+            routesOutboundElsewhere: () => session.routesOutboundOverHttp(GLYPH)
+        });
+        adapter._bridge = bridge;
+        session._transportStates.set(GLYPH, {
+            kind: 'connecting',
+            adapter,
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null,
+            pendingOutbox: httpState.outbox
+        });
+        await adapter._restorePersistentOutboxIntoBridge();
+        expect(adapter._pendingOutboundPackets).toHaveLength(1);
+        expect(adapter._pendingOutboundPackets[0].clientTransactionId).toBe(
+            'tx-fg3-http-1'
+        );
+
+        // 3. HTTP POST /live succeeds and deletes tx-fg3-http-1 from WAL.
+        releaseHttpPublish(true);
+        await session.flushPendingHttpPublishes();
+        expect(wal.pendingCountFor(GLYPH)).toBe(0);
+
+        // 4. Adapter must have retired tx-fg3-http-1 cleanly instead of
+        //    leaving it stuck in _pendingOutboundPackets with no WAL row.
+        expect(adapter._pendingOutboundPackets).toHaveLength(0);
+        expect(adapter.unacknowledgedOutboundPackets()).toHaveLength(0);
+        expect(adapter._pendingDurabilityMessages).toHaveLength(0);
+
+        // 5. Subsequent WS edit on the synced adapter must flush cleanly
+        //    (not blocked behind a zombie packet in sendableOutboxPrefix).
+        const sentFrames = [];
+        adapter._ws = {
+            readyState: 1,
+            send: (frame) => sentFrames.push(frame),
+            close: () => {}
+        };
+        adapter._transitionInitialSync({ kind: 'synced' });
+        const sv1 = Y.encodeStateVector(doc);
+        doc.getMap('kerning').set('T o', -60);
+        const update2 = Y.encodeStateAsUpdate(doc, sv1);
+        const {
+            collaborationMessageKey
+        } = require('../js/collaboration-message.ts');
+        const env2 = envelope('tx-fg3-ws-2');
+        await wal.append(walRow(GLYPH, collaborationMessageKey(env2), update2));
+        adapter._enqueueOutboundPacket(update2, env2);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(sentFrames.length).toBeGreaterThan(0);
+
+        adapter.disconnect();
+        session.disconnect();
+        wal.close();
+        publishSpy.mockRestore();
+        global.indexedDB = originalIndexedDb;
+        global.structuredClone = originalStructuredClone;
+    });
+
+    test('CT-267: retires HTTP-acked transaction if adapter restores from WAL while wal.acknowledge is still in flight', async () => {
+        const originalIndexedDb = global.indexedDB;
+        const originalStructuredClone = global.structuredClone;
+        const cloudAdapterSupport = require('../js/cloud-adapter-support.ts');
+        const publishSpy = jest
+            .spyOn(cloudAdapterSupport, 'publishCloudDocumentUpdate')
+            .mockResolvedValue(true);
+        global.indexedDB = new IDBFactory();
+        if (typeof global.structuredClone !== 'function') {
+            global.structuredClone = (value) =>
+                JSON.parse(JSON.stringify(value));
+        }
+
+        const doc = new Y.Doc();
+        const bridge = fakeBridge(doc, GLYPH);
+        const wal = new CloudDurableWal();
+        await wal.load('asset-1');
+
+        const session = new CloudLiveSession({
+            assetId: 'asset-1',
+            websiteBaseUrl: 'https://editor.example',
+            token: 'token',
+            roomUrl: 'wss://rooms.example/room/asset-1',
+            bridge,
+            bootstrapMode: 'skip'
+        });
+        session._wal = wal;
+        session._transitionWalLoad({ kind: 'loaded' });
+
+        doc.getMap('kerning').set('A V', -40);
+        const update1 = Y.encodeStateAsUpdate(doc);
+        const env1 = envelope('tx-fg3-wal-race');
+        const walRecord1 = walRow(GLYPH, 'tx-fg3-wal-race', update1);
+        await wal.append(walRecord1);
+
+        // Hold wal.acknowledge so a newly connecting adapter restores the row
+        // during the async IDB delete window.
+        let releaseAck;
+        let markAckEntered;
+        const ackEntered = new Promise((resolve) => {
+            markAckEntered = resolve;
+        });
+        const origAck = wal.acknowledge.bind(wal);
+        wal.acknowledge = jest.fn(async (record) => {
+            markAckEntered();
+            await new Promise((resolve) => {
+                releaseAck = resolve;
+            });
+            return origAck(record);
+        });
+
+        session._queueHttpPacket(GLYPH, update1, env1, walRecord1);
+        session._pumpHttpPublishQueue();
+        await ackEntered;
+
+        const adapter = new CloudAdapter({
+            assetId: 'asset-1',
+            documentId: GLYPH,
+            wal,
+            routesOutboundElsewhere: () => session.routesOutboundOverHttp(GLYPH)
+        });
+        adapter._bridge = bridge;
+        session._transportStates.set(GLYPH, {
+            kind: 'connecting',
+            adapter,
+            connectPromise: null,
+            attempt: 0,
+            retryTimer: null
+        });
+        await adapter._restorePersistentOutboxIntoBridge();
+        expect(adapter._pendingOutboundPackets).toHaveLength(1);
+
+        releaseAck();
+        await session.flushPendingHttpPublishes();
+        expect(wal.pendingCountFor(GLYPH)).toBe(0);
+        expect(adapter._pendingOutboundPackets).toHaveLength(0);
+
+        adapter.disconnect();
+        session.disconnect();
+        wal.close();
+        publishSpy.mockRestore();
+        global.indexedDB = originalIndexedDb;
+        global.structuredClone = originalStructuredClone;
+    });
 });

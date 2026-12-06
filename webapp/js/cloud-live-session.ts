@@ -2359,6 +2359,9 @@ export class CloudLiveSession {
         await this._wal.acknowledgeMany(this._options.assetId, documentId, [
             clientTransactionId
         ]);
+        this._liveOrConnectingAdapter(
+            documentId
+        )?.retireExternallyAcknowledgedTransactions?.([clientTransactionId]);
         this._emitPendingSyncCount();
     }
 
@@ -3555,6 +3558,17 @@ export class CloudLiveSession {
             // cannot drop it keeps it, and a later session sends it again
             // (the room answers that as a duplicate).
             outbox.packets.shift();
+            const ackedClientTxIds =
+                head.walRecord &&
+                head.walRecord.clientTransactionId !== head.clientTransactionId
+                    ? [
+                          head.clientTransactionId,
+                          head.walRecord.clientTransactionId
+                      ]
+                    : [head.clientTransactionId];
+            this._liveOrConnectingAdapter(
+                documentId
+            )?.retireExternallyAcknowledgedTransactions?.(ackedClientTxIds);
             if (head.walRecord) {
                 const recordToAck = head.walRecord;
                 this._rememberAckedClientTx(
@@ -3569,6 +3583,12 @@ export class CloudLiveSession {
                         error
                     );
                 });
+                // Also retire after the async WAL delete in case an adapter
+                // was created and restored this row before IndexedDB finished
+                // deleting it (CT-267).
+                this._liveOrConnectingAdapter(
+                    documentId
+                )?.retireExternallyAcknowledgedTransactions?.(ackedClientTxIds);
             }
             outbox.phase.attempts = 0;
             outbox.phase.refreshed = false;

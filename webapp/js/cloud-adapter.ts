@@ -2452,34 +2452,120 @@ export class CloudAdapter {
         void this._commitDurableTransactionDrop(clientTransactionIds);
     }
 
+    /**
+     * Retire transactions that another transport (such as the session's HTTP
+     * outbox) has already durably acknowledged and removed from the WAL.
+     * Without this, a copy kept in `_pendingOutboundPackets` (from WAL restore
+     * or WS->HTTP handover) would lose its WAL row and block
+     * `sendableOutboxPrefix` forever (CT-267).
+     */
+    retireExternallyAcknowledgedTransactions(
+        clientTransactionIds: string[]
+    ): void {
+        if (!clientTransactionIds.length || this._isDestroyed()) {
+            return;
+        }
+        const retired = new Set(clientTransactionIds);
+        let changed = this._retireInMemoryTransactions(retired);
+        for (const [seq, ack] of [...this._outboundInFlightAcks]) {
+            const remaining = ack.transactionIds.filter(
+                (id) => !retired.has(id)
+            );
+            if (remaining.length !== ack.transactionIds.length) {
+                changed = true;
+                if (remaining.length === 0) {
+                    this._outboundInFlightAcks.delete(seq);
+                    this._transientRefusedSeqs.delete(seq);
+                } else {
+                    ack.transactionIds = remaining;
+                }
+            }
+        }
+        if (
+            this._outboundQueueState.kind === 'sending-parted' &&
+            this._outboundQueueState.parted.baseTransactionId !== null &&
+            retired.has(this._outboundQueueState.parted.baseTransactionId)
+        ) {
+            this._clearPartedOutbound();
+            changed = true;
+        }
+        if (
+            this._outboundQueueState.kind === 'transient-hold' &&
+            this._pendingOutboundPackets.length === 0 &&
+            (this._outboundQueueState.inFlight?.length ?? 0) === 0
+        ) {
+            this._clearTransientHold();
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+        this._armOutboundAckTimeout();
+        this._flushDurableWaiters();
+        this._emitPendingSyncCountChange();
+        this._emitTransferActivity();
+        if (
+            this._pendingOutboundPackets.length > 0 &&
+            this._initialSyncState.kind === 'synced' &&
+            !this._isStopped() &&
+            !this._isReadOnly()
+        ) {
+            this.noteOutboundWalReady();
+        }
+    }
+
+    private _retireInMemoryTransactions(
+        durableTransactionIds: Set<string>
+    ): boolean {
+        const keepPacket = (packet: CloudOutboundUpdatePacket): boolean =>
+            !packet.clientTransactionId ||
+            !durableTransactionIds.has(packet.clientTransactionId);
+        let changed = false;
+        for (const id of durableTransactionIds) {
+            if (this._seqByTransactionId.delete(id)) {
+                changed = true;
+            }
+            if (this._pendingDurabilityMessageKeys.delete(id)) {
+                changed = true;
+            }
+            if (this._partedOutboundProgress.delete(id)) {
+                changed = true;
+            }
+        }
+        const inFlightBefore = this._currentInFlightPackets().length;
+        this._pruneInFlightPackets(keepPacket);
+        if (this._currentInFlightPackets().length !== inFlightBefore) {
+            changed = true;
+        }
+        const nextPending = this._pendingOutboundPackets.filter(keepPacket);
+        if (nextPending.length !== this._pendingOutboundPackets.length) {
+            this._setOutboundPackets(nextPending);
+            changed = true;
+        }
+        const nextDurability = this._pendingDurabilityMessages.filter(
+            (message) =>
+                !durableTransactionIds.has(collaborationMessageKey(message))
+        );
+        if (nextDurability.length !== this._pendingDurabilityMessages.length) {
+            this._pendingDurabilityMessages = nextDurability;
+            changed = true;
+        }
+        const nextAwaiting =
+            this._unsentRowsAwaitingRoomState.filter(keepPacket);
+        if (nextAwaiting.length !== this._unsentRowsAwaitingRoomState.length) {
+            this._unsentRowsAwaitingRoomState = nextAwaiting;
+            changed = true;
+        }
+        return changed;
+    }
+
     private async _commitDurableTransactionDrop(
         clientTransactionIds: string[]
     ): Promise<void> {
         // The room already durably acknowledged these transactions; retire them
         // from in-memory queues synchronously so a reconnect racing the IDB
         // delete cannot re-send them.
-        const durableTransactionIds = new Set(clientTransactionIds);
-        for (const id of durableTransactionIds) {
-            this._seqByTransactionId.delete(id);
-            this._pendingDurabilityMessageKeys.delete(id);
-        }
-        this._pruneInFlightPackets(
-            (packet) =>
-                !packet.clientTransactionId ||
-                !durableTransactionIds.has(packet.clientTransactionId)
-        );
-        this._setOutboundPackets(
-            this._pendingOutboundPackets.filter(
-                (packet) =>
-                    !packet.clientTransactionId ||
-                    !durableTransactionIds.has(packet.clientTransactionId)
-            )
-        );
-        this._pendingDurabilityMessages =
-            this._pendingDurabilityMessages.filter(
-                (message) =>
-                    !durableTransactionIds.has(collaborationMessageKey(message))
-            );
+        this._retireInMemoryTransactions(new Set(clientTransactionIds));
         try {
             await this._wal.acknowledgeMany(
                 this._assetId,
