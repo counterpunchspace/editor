@@ -2375,7 +2375,7 @@ describe('Fontra clipboard tagged MIME', () => {
         expect(selection).not.toBeNull();
         const json = stringifyFontraClipboardDocument(selection, {
             layerId: 'L1',
-            layerWidth: 500,
+            drawingWidth: 500,
             codePoints: [111]
         });
         const parsed = parseFontraClipboard(json);

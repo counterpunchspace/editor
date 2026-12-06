@@ -315,14 +315,19 @@ export function applyGeneratorBlocks(
     for (const block of blocks) {
         if (block.placement === 'prefix') {
             const current = prefixes[block.block];
-            if (current?.automatic === false) {
-                continue;
-            }
+            const stamp = generatorStamp(current);
             if (!block.code.trim()) {
-                if (current) {
+                if (current && stamp?.generator === generatorId) {
                     delete prefixes[block.block];
                     changed = true;
                 }
+                continue;
+            }
+            if (
+                current &&
+                (current.automatic !== true ||
+                    (stamp !== null && stamp.generator !== generatorId))
+            ) {
                 continue;
             }
             if (current?.code === block.code && current.automatic === true) {
@@ -416,17 +421,19 @@ export function applyGeneratorClasses(
     let changed = false;
     for (const item of classes) {
         const existing = current[item.name];
-        if (existing?.automatic === false) {
-            continue;
-        }
+        const stamp = generatorStamp(existing);
         if (!item.code.trim()) {
-            if (
-                existing &&
-                generatorStamp(existing)?.generator === generatorId
-            ) {
+            if (existing && stamp?.generator === generatorId) {
                 delete current[item.name];
                 changed = true;
             }
+            continue;
+        }
+        if (
+            existing &&
+            (existing.automatic !== true ||
+                (stamp !== null && stamp.generator !== generatorId))
+        ) {
             continue;
         }
         if (existing?.code === item.code && existing.automatic === true) {

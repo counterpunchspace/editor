@@ -579,7 +579,7 @@ export function stringifyFontraClipboardDocument(
     document: CounterpunchClipboardDocument,
     options?: {
         layerId?: string;
-        layerWidth?: number;
+        drawingWidth?: number;
         codePoints?: number[];
         glyphCodePoints?: Record<string, number[]>;
         /**
@@ -669,7 +669,7 @@ function buildFontraLayerGlyphs(
     document: CounterpunchSelectionClipboard,
     options?: {
         layerId?: string;
-        layerWidth?: number;
+        drawingWidth?: number;
         codePoints?: number[];
     }
 ): Record<string, unknown> {
@@ -682,7 +682,7 @@ function buildFontraLayerGlyphs(
                     layerName: drawingId,
                     location: {},
                     glyph: serializeStaticGlyph({
-                        width: options?.layerWidth,
+                        width: options?.drawingWidth,
                         paths: document.paths,
                         components: document.components,
                         anchors: document.anchors,

@@ -506,6 +506,8 @@ export function showGitHubRepositories(
     let repositories = [...options.repositories];
     const selectedRefs = new Map<string, GitHubRef | null>();
     const refsCache = new Map<string, RepoRefsCache>();
+    let renderVersion = 0;
+    const fontLoadSeq = new Map<string, number>();
     const dialog = openDialog({
         title: 'Open from GitHub',
         className: 'font-window-folder-fonts github-repositories-dialog'
@@ -600,6 +602,7 @@ export function showGitHubRepositories(
     const loadRefs = async (repository: GitHubRepository, index: number) => {
         const key = repoKey(repository);
         if (refsCache.has(key)) return;
+        const version = renderVersion;
         const client = new GitHubClient({
             token: options.credential?.token ?? null,
             owner: repository.owner,
@@ -612,6 +615,13 @@ export function showGitHubRepositories(
                 client.listTags(1)
             ]);
             refsCache.set(key, { branches, pulls, tags });
+            if (
+                version !== renderVersion ||
+                !repositories[index] ||
+                !sameRepository(repositories[index], repository)
+            ) {
+                return;
+            }
             const select = dialog.body.querySelector<HTMLSelectElement>(
                 `[data-ref-select="${index}"]`
             );
@@ -628,12 +638,21 @@ export function showGitHubRepositories(
             `[data-fonts="${index}"]`
         );
         if (!list) return;
+        const version = renderVersion;
+        const key = repoKey(repository);
+        const seq = (fontLoadSeq.get(key) ?? 0) + 1;
+        fontLoadSeq.set(key, seq);
+        const isStale = () =>
+            version !== renderVersion ||
+            fontLoadSeq.get(key) !== seq ||
+            !list.isConnected;
         list.innerHTML = '<div class="launcher-empty">Loading fonts…</div>';
-        const ref = selectedRefs.get(repoKey(repository)) ?? null;
+        const ref = selectedRefs.get(key) ?? null;
         try {
             const fonts = fontSourcesIn(
                 await listRepositoryFiles(options.credential, repository, ref)
             );
+            if (isStale()) return;
             list.innerHTML = fonts.length
                 ? ''
                 : '<div class="launcher-empty">No font sources in this repository.</div>';
@@ -653,6 +672,7 @@ export function showGitHubRepositories(
                 list.append(row);
             }
         } catch (error: unknown) {
+            if (isStale()) return;
             if (error instanceof GitHubRateLimitError) {
                 list.innerHTML = `<div class="launcher-empty">${escapeHtml(error.message)}</div>`;
                 const signedIn = await showGitHubRateLimitDialog(error);
@@ -668,6 +688,7 @@ export function showGitHubRepositories(
     };
 
     function render(): void {
+        renderVersion += 1;
         dialog.body.innerHTML = `
             ${
                 repositories.length

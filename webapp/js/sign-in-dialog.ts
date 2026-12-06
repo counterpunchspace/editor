@@ -135,6 +135,7 @@ export function showSignInDialog(
         let locked = false;
         let finished = false;
         let lastSubmitted = '';
+        let stepEpoch = 0;
         let resendTimer: ReturnType<typeof setInterval> | null = null;
 
         const showMessage = (kind: 'error' | 'info' | '', text: string) => {
@@ -193,13 +194,14 @@ export function showSignInDialog(
 
         const requestCode = async (): Promise<boolean> => {
             if (sending) return false;
+            const epoch = stepEpoch;
             sending = true;
             sendButton.disabled = true;
             sendButton.textContent = 'Sending…';
             resendButton.disabled = true;
             try {
                 const outcome = await options.api.requestCode(email);
-                if (finished) return false;
+                if (finished || epoch !== stepEpoch) return false;
                 if (!outcome.ok) {
                     showMessage('error', outcome.message);
                     if (outcome.retryAfterSeconds) {
@@ -218,6 +220,17 @@ export function showSignInDialog(
                         : "Check your inbox, and the spam folder if it isn't there."
                 );
                 return true;
+            } catch (error: unknown) {
+                if (!finished && epoch === stepEpoch) {
+                    stopResendCooldown();
+                    showMessage(
+                        'error',
+                        error instanceof Error && error.message
+                            ? error.message
+                            : 'Could not send a sign-in code. Try again.'
+                    );
+                }
+                return false;
             } finally {
                 sending = false;
                 sendButton.disabled = false;
@@ -227,6 +240,7 @@ export function showSignInDialog(
 
         const verify = async (code: string) => {
             if (verifying || locked || finished) return;
+            const epoch = stepEpoch;
             verifying = true;
             lastSubmitted = code;
             codeInput.readOnly = true;
@@ -234,7 +248,7 @@ export function showSignInDialog(
             verifyButton.textContent = 'Signing in…';
             try {
                 const outcome = await options.api.verifyCode(email, code);
-                if (finished) return;
+                if (finished || epoch !== stepEpoch) return;
                 if (outcome.ok) {
                     finish(true);
                     return;
@@ -244,13 +258,22 @@ export function showSignInDialog(
                     locked = true;
                     codeInput.disabled = true;
                 }
+            } catch (error: unknown) {
+                if (!finished && epoch === stepEpoch) {
+                    showMessage(
+                        'error',
+                        error instanceof Error && error.message
+                            ? error.message
+                            : 'Could not verify the code. Try again.'
+                    );
+                }
             } finally {
                 verifying = false;
                 if (!finished) {
                     codeInput.readOnly = false;
                     verifyButton.disabled = false;
                     verifyButton.textContent = 'Sign In';
-                    if (!locked) codeInput.select();
+                    if (!locked && epoch === stepEpoch) codeInput.select();
                 }
             }
         };
@@ -319,6 +342,7 @@ export function showSignInDialog(
             overlay,
             '[data-role="change-email"]'
         ).addEventListener('click', () => {
+            stepEpoch += 1;
             stopResendCooldown();
             codeForm.hidden = true;
             emailForm.hidden = false;
