@@ -7123,6 +7123,229 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // ── Phase 2e-gc-gap (FG-1 / CT-277): 3-writer GC-gap __sync.revision capture ─
+            // Sort the 3 independent direct-cloud windows (M, O2, I) by their
+            // live Y.Doc clientID on `p` ascending -> [wLow, wMid, wHigh].
+            // Hold wLow offline while it edits `p`, then let wMid edit `p` and
+            // wHigh overwrite wMid (turning u_mid into a GC'd ContentDeleted
+            // item directly to the left of u_high on both wMid and wHigh).
+            // When wLow reconnects, u_low integrates behind the ContentDeleted
+            // gap; wMid and wHigh must still capture wLow's losing
+            // __sync.revision token instead of pinning _glyphRevisionsAwaitingFetch.
+            {
+                const pDocId = await mainPage.evaluate(
+                    (name) =>
+                        (
+                            window as any
+                        ).patchSyncEngine?.glyphDocumentIdForName?.(name) ??
+                        null,
+                    P
+                );
+                const pGlyphId =
+                    typeof pDocId === 'string' && pDocId.startsWith('glyph:')
+                        ? pDocId.slice('glyph:'.length)
+                        : null;
+                expect(
+                    pGlyphId,
+                    'Phase 2e-gc-gap (FG-1): resolved glyphId for p'
+                ).toBeTruthy();
+                if (pDocId && pGlyphId) {
+                    const directPeers = [
+                        { win: windows[0], context: ownerContext },
+                        { win: windows[2], context: ownerSecondContext },
+                        { win: windows[3], context: inviteeContext }
+                    ];
+                    const peersWithClientId = await Promise.all(
+                        directPeers.map(async (peer) => {
+                            const clientId = await peer.win.page.evaluate(
+                                (glyphId) => {
+                                    const bridge = (window as any)
+                                        .patchSyncEngine;
+                                    const shard =
+                                        bridge?._glyphShards?.get?.(glyphId);
+                                    const doc =
+                                        shard?.kind === 'live'
+                                            ? shard.doc
+                                            : bridge?._wakeGlyphDoc?.(glyphId);
+                                    return typeof doc?.clientID === 'number'
+                                        ? doc.clientID
+                                        : null;
+                                },
+                                pGlyphId
+                            );
+                            return { ...peer, clientId };
+                        })
+                    );
+                    for (const peer of peersWithClientId) {
+                        expect(
+                            typeof peer.clientId,
+                            `Phase 2e-gc-gap (FG-1): ${peer.win.name} has live clientID on ${P}`
+                        ).toBe('number');
+                    }
+                    peersWithClientId.sort(
+                        (a, b) => (a.clientId ?? 0) - (b.clientId ?? 0)
+                    );
+                    const [wLow, wMid, wHigh] = peersWithClientId;
+                    const readSyncRev = (page: Page) =>
+                        page.evaluate(
+                            (glyphId) =>
+                                (
+                                    window as any
+                                ).patchSyncEngine?._readGlyphSyncRevision?.(
+                                    glyphId
+                                ) ?? null,
+                            pGlyphId
+                        );
+                    record(
+                        `GC-gap revision burst (FG-1 / CT-277): wLow=${wLow.win.name}(${wLow.clientId}), wMid=${wMid.win.name}(${wMid.clientId}), wHigh=${wHigh.win.name}(${wHigh.clientId})`
+                    );
+                    let lowRev: string | null = null;
+                    await wLow.context.setOffline(true);
+                    try {
+                        await applyFuzzEdit(
+                            wLow.win.page,
+                            {
+                                kind: 'guide',
+                                scope: 'drawing',
+                                glyph: P,
+                                master: 'M1',
+                                op: 'add',
+                                index: 0,
+                                name: 'gc-gap-low',
+                                x: 111,
+                                y: 211,
+                                angle: 0
+                            },
+                            { awaitCloud: false, skipOpen: true }
+                        );
+                        lowRev = await wLow.win.page.evaluate((glyphId) => {
+                            const bridge = (window as any).patchSyncEngine;
+                            bridge?._cloudHold?.flushAll?.();
+                            return (
+                                bridge?._readGlyphSyncRevision?.(glyphId) ??
+                                null
+                            );
+                        }, pGlyphId);
+                        expect(
+                            lowRev,
+                            'Phase 2e-gc-gap (FG-1): wLow produced __sync.revision'
+                        ).toBeTruthy();
+
+                        await applyFuzzEdit(
+                            wMid.win.page,
+                            {
+                                kind: 'guide',
+                                scope: 'drawing',
+                                glyph: P,
+                                master: 'M1',
+                                op: 'add',
+                                index: 0,
+                                name: 'gc-gap-mid',
+                                x: 222,
+                                y: 322,
+                                angle: 0
+                            },
+                            { skipOpen: true }
+                        );
+                        const midRev = await readSyncRev(wMid.win.page);
+                        expect(
+                            midRev,
+                            'Phase 2e-gc-gap (FG-1): wMid produced distinct __sync.revision'
+                        ).toBeTruthy();
+                        expect(midRev).not.toBe(lowRev);
+
+                        await expect
+                            .poll(() => readSyncRev(wHigh.win.page), {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'Phase 2e-gc-gap (FG-1): wHigh received u_mid before writing u_high'
+                            })
+                            .toBe(midRev);
+
+                        await applyFuzzEdit(
+                            wHigh.win.page,
+                            {
+                                kind: 'guide',
+                                scope: 'drawing',
+                                glyph: P,
+                                master: 'M1',
+                                op: 'add',
+                                index: 0,
+                                name: 'gc-gap-high',
+                                x: 333,
+                                y: 433,
+                                angle: 0
+                            },
+                            { skipOpen: true }
+                        );
+                        const highRev = await readSyncRev(wHigh.win.page);
+                        expect(
+                            highRev,
+                            'Phase 2e-gc-gap (FG-1): wHigh produced distinct __sync.revision'
+                        ).toBeTruthy();
+                        expect(highRev).not.toBe(midRev);
+
+                        await expect
+                            .poll(() => readSyncRev(wMid.win.page), {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'Phase 2e-gc-gap (FG-1): wMid received u_high (GC-ing u_mid)'
+                            })
+                            .toBe(highRev);
+                    } finally {
+                        await wLow.context.setOffline(false);
+                        record(
+                            `GC-gap revision burst (FG-1 / CT-277): ${wLow.win.name} back online`
+                        );
+                    }
+                    await waitForCloudLiveIdle(wLow.win.page, 120000);
+                    snapshot = await checkAll(
+                        'after 3-writer GC-gap revision burst (FG-1 / CT-277)',
+                        { convergeTimeout: 180000 }
+                    );
+                    for (const peer of [wMid, wHigh]) {
+                        const peerState = await peer.win.page.evaluate(
+                            ({ docId, rev }) => {
+                                const bridge = (window as any).patchSyncEngine;
+                                return {
+                                    hasLowRev:
+                                        bridge?.glyphHasCatchUpRevision?.(
+                                            docId,
+                                            rev
+                                        ) === true,
+                                    awaitingSize:
+                                        bridge?._glyphRevisionsAwaitingFetch
+                                            ?.size ?? 0
+                                };
+                            },
+                            { docId: pDocId, rev: lowRev as string }
+                        );
+                        expect(
+                            peerState,
+                            `Phase 2e-gc-gap (FG-1 / CT-277): ${peer.win.name} captured losing revision ${lowRev} across GC gap`
+                        ).toEqual({ hasLowRev: true, awaitingSize: 0 });
+                    }
+                    const pGuides: any[] =
+                        (snapshot.glyphs[P] as any)?.M1?.guides ?? [];
+                    for (const [name, x, y] of [
+                        ['gc-gap-low', 111, 211],
+                        ['gc-gap-mid', 222, 322],
+                        ['gc-gap-high', 333, 433]
+                    ] as const) {
+                        expect(
+                            pGuides.some(
+                                (g: any) =>
+                                    g[0] === name && g[1] === x && g[2] === y
+                            ),
+                            `Phase 2e-gc-gap (FG-1): guide ${name} survived across all 5 windows`
+                        ).toBe(true);
+                    }
+                    step++;
+                }
+            }
+
             // ── Phase 2f: asymmetric travel delays & jitter concurrent burst ─
             // O2 runs behind 250 ms CDP RTT and I has 120–380 ms seeded HTTP
             // jitter on /live and /shards/ while M and L1 stay at local RTT.
@@ -12906,6 +13129,307 @@ test.describe('cloud collaboration fuzz', () => {
                             ).patchSyncEngine?.waitForPendingCloudCommits?.();
                         });
                     }
+
+                    // FG-2 (Cycle 77 / CT-274): while O2 is in sparse mode, an
+                    // unloaded glyph with an in-flight GET /state catch-up must
+                    // settle cleanly without retry loops when M deletes the
+                    // glyph remotely before the catch-up finishes.
+                    const sparseDelCuName = `${FUZZ_NEW_GLYPH_PREFIX}sparse_del_cu`;
+                    record(
+                        `sparse deleted-unloaded catch-up (FG-2 / CT-274): M adds ${sparseDelCuName}, O2 holds in-flight /state catch-up while M deletes it`
+                    );
+                    const delCuMeta = await mainPage.evaluate(async (name) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        font.addGlyph(name, 'Base');
+                        bridge.beginTransaction(
+                            `Add ${name} outline for CT-274 test`,
+                            null,
+                            {
+                                compileChangeSource: 'outline-drag',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const g = font.findGlyph(name);
+                            for (const drawing of g?.drawings ?? []) {
+                                drawing.width = 420;
+                                const path = drawing.addPath(true);
+                                path.appendNode(40, 0, 'Line', false);
+                                path.appendNode(380, 0, 'Line', false);
+                                path.appendNode(380, 500, 'Line', false);
+                                path.appendNode(40, 500, 'Line', false);
+                            }
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                        const docId =
+                            bridge?.glyphDocumentIdForName?.(name) ?? null;
+                        return {
+                            docId,
+                            glyphId:
+                                typeof docId === 'string' &&
+                                docId.startsWith('glyph:')
+                                    ? docId.slice('glyph:'.length)
+                                    : null
+                        };
+                    }, sparseDelCuName);
+                    expect(
+                        delCuMeta.docId && delCuMeta.glyphId,
+                        'FG-2 (CT-274): M created scratch glyph with docId'
+                    ).toBeTruthy();
+                    if (delCuMeta.docId && delCuMeta.glyphId) {
+                        const delCuDocId = delCuMeta.docId;
+                        const delCuGlyphId = delCuMeta.glyphId;
+                        await expect
+                            .poll(
+                                () =>
+                                    o2Page.evaluate(
+                                        (name) =>
+                                            (
+                                                window as any
+                                            ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                                name
+                                            ) ?? null,
+                                        sparseDelCuName
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message:
+                                        'FG-2 (CT-274): O2 catalog observed scratch glyph'
+                                }
+                            )
+                            .toBe(delCuDocId);
+                        const o2ResidentBefore = await o2Page.evaluate(
+                            (docId) =>
+                                (
+                                    window as any
+                                ).patchSyncEngine?.hasResidentGlyphDocument?.(
+                                    docId
+                                ) === true,
+                            delCuDocId
+                        );
+                        expect(
+                            o2ResidentBefore,
+                            'FG-2 (CT-274): scratch glyph starts unloaded on sparse O2'
+                        ).toBe(false);
+
+                        let delCuStateHits = 0;
+                        let resolveStateSeen!: () => void;
+                        const stateSeenPromise = new Promise<void>(
+                            (resolve) => {
+                                resolveStateSeen = resolve;
+                            }
+                        );
+                        let releaseState!: () => void;
+                        const releaseStatePromise = new Promise<void>(
+                            (resolve) => {
+                                releaseState = resolve;
+                            }
+                        );
+                        let stateReleased = false;
+                        const releaseHeldState = () => {
+                            if (!stateReleased) {
+                                stateReleased = true;
+                                releaseState();
+                            }
+                        };
+                        const encodedDelCuDocId =
+                            encodeURIComponent(delCuDocId);
+                        const delCuStateHandler = async (route: any) => {
+                            try {
+                                const req = route.request();
+                                const url = req.url();
+                                if (
+                                    req.method() === 'GET' &&
+                                    (url.includes(encodedDelCuDocId) ||
+                                        url.includes(delCuDocId))
+                                ) {
+                                    delCuStateHits += 1;
+                                    if (delCuStateHits === 1) {
+                                        resolveStateSeen();
+                                        await releaseStatePromise;
+                                        await route.fulfill({
+                                            status: 404,
+                                            contentType: 'application/json',
+                                            body: JSON.stringify({
+                                                error: 'not_found'
+                                            })
+                                        });
+                                        return;
+                                    }
+                                }
+                                await route.fallback();
+                            } catch (err) {
+                                const msg =
+                                    err instanceof Error
+                                        ? err.message
+                                        : String(err);
+                                if (
+                                    !/Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                                        msg
+                                    )
+                                ) {
+                                    throw err;
+                                }
+                            }
+                        };
+                        await o2Page.route('**/state*', delCuStateHandler);
+                        try {
+                            const expectedRevision = await mainPage.evaluate(
+                                async ({ name, glyphId }) => {
+                                    const w = window as any;
+                                    const font = w.currentFontModel;
+                                    const bridge = w.patchSyncEngine;
+                                    bridge.beginTransaction(
+                                        `Bump ${name} width for CT-274 catch-up`,
+                                        null,
+                                        {
+                                            compileChangeSource:
+                                                'keyboard-sidebearing',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        const drawing = font
+                                            .findGlyph(name)
+                                            ?.findDrawingById?.('M1');
+                                        if (drawing) {
+                                            drawing.width = 445;
+                                        }
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    await bridge.waitForPendingCloudCommits?.();
+                                    return (
+                                        bridge?._readGlyphSyncRevision?.(
+                                            glyphId
+                                        ) ?? null
+                                    );
+                                },
+                                { name: sparseDelCuName, glyphId: delCuGlyphId }
+                            );
+                            expect(
+                                expectedRevision,
+                                'FG-2 (CT-274): M bumped scratch glyph revision'
+                            ).toBeTruthy();
+
+                            await o2Page.evaluate(
+                                ({ glyphId, rev }) => {
+                                    const cp = (window as any).cloudPlugin;
+                                    const map = rev
+                                        ? new Map([[glyphId, rev]])
+                                        : undefined;
+                                    cp?._enqueueGlyphCatchUp?.(
+                                        [glyphId],
+                                        { includeUnloaded: true },
+                                        map
+                                    );
+                                },
+                                {
+                                    glyphId: delCuGlyphId,
+                                    rev: expectedRevision
+                                }
+                            );
+                            await withinTime(
+                                stateSeenPromise,
+                                30000,
+                                'FG-2 (CT-274): O2 started GET /state catch-up for unloaded glyph'
+                            );
+
+                            await mainPage.evaluate(async (name) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                font.deleteGlyphs([name]);
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            }, sparseDelCuName);
+
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate(
+                                            (docId) =>
+                                                (
+                                                    window as any
+                                                ).patchSyncEngine?.isDeletedGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            delCuDocId
+                                        ),
+                                    {
+                                        timeout: 30000,
+                                        intervals: [50, 100, 200],
+                                        message:
+                                            'FG-2 (CT-274): O2 observed remote deletion while catch-up is in flight'
+                                    }
+                                )
+                                .toBe(true);
+
+                            releaseHeldState();
+
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate((docId) => {
+                                            const w = window as any;
+                                            const cp = w.cloudPlugin;
+                                            const bridge = w.patchSyncEngine;
+                                            const state =
+                                                cp?._glyphCatchUpStates?.get?.(
+                                                    docId
+                                                );
+                                            return {
+                                                settled:
+                                                    !state ||
+                                                    state.kind === 'idle',
+                                                attempts: state?.attempts ?? 0,
+                                                inFlight:
+                                                    bridge?._glyphCatchUpInFlight?.has?.(
+                                                        docId
+                                                    ) === true,
+                                                guardCount:
+                                                    bridge?.glyphCatchUpGuardCount ??
+                                                    0
+                                            };
+                                        }, delCuDocId),
+                                    {
+                                        timeout: 15000,
+                                        intervals: [50, 100, 200],
+                                        message:
+                                            'FG-2 (CT-274): O2 deleted-unloaded catch-up settled cleanly without retry loop'
+                                    }
+                                )
+                                .toEqual({
+                                    settled: true,
+                                    attempts: 0,
+                                    inFlight: false,
+                                    guardCount: 0
+                                });
+                            expect(
+                                delCuStateHits,
+                                'FG-2 (CT-274): catchUpCloudDocument exited without retrying deleted unloaded glyph'
+                            ).toBe(1);
+                            const o2DelCuSessionErrors = await o2Page.evaluate(
+                                () =>
+                                    (
+                                        window as any
+                                    ).cloudPlugin?._sessionErrors?.slice?.() ??
+                                    []
+                            );
+                            expect(
+                                o2DelCuSessionErrors,
+                                'FG-2 (CT-274): zero session errors on O2 after deleted unloaded catch-up'
+                            ).toEqual([]);
+                        } finally {
+                            releaseHeldState();
+                            await o2Page
+                                .unroute('**/state*', delCuStateHandler)
+                                .catch(() => {});
+                        }
+                    }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
                     await o2Page
@@ -12928,7 +13452,12 @@ test.describe('cloud collaboration fuzz', () => {
                                     await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                                 }
                             },
-                            [sparseTombName, sparseRenFrom, sparseRenTo]
+                            [
+                                sparseTombName,
+                                sparseRenFrom,
+                                sparseRenTo,
+                                `${FUZZ_NEW_GLYPH_PREFIX}sparse_del_cu`
+                            ]
                         )
                         .catch(() => {});
                     await loadCatalogGlyphs(o2Page);
