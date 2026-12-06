@@ -1021,14 +1021,18 @@ export class OpenedFont {
      * Save font using the source plugin's adapter
      */
     /** Every save, from any backend, shows the busy cursor while it runs. */
-    save(): Promise<void> {
-        return withLoadingCursor(() => this.saveToSource());
+    save(options?: {
+        stripOwned?: (fontJson: unknown) => unknown;
+    }): Promise<void> {
+        return withLoadingCursor(() => this.saveToSource(options));
     }
 
-    private async saveToSource(): Promise<void> {
+    private async saveToSource(options?: {
+        stripOwned?: (fontJson: unknown) => unknown;
+    }): Promise<void> {
         const folderFormat = folderSourceFormatForPath(this.path);
         if (folderFormat) {
-            await this.saveFolderSource(folderFormat);
+            await this.saveFolderSource(folderFormat, options);
             return;
         }
         const pluginId = this.sourcePlugin.getId();
@@ -1070,8 +1074,13 @@ export class OpenedFont {
             markManagedFileInternalWrite(pluginId, this.path);
             try {
                 const writable = await this.fileHandle.createWritable();
-                await writable.write(serializedFont);
-                await writable.close();
+                try {
+                    await writable.write(serializedFont);
+                    await writable.close();
+                } catch (writeError) {
+                    await writable.abort?.().catch(() => undefined);
+                    throw writeError;
+                }
             } catch (error) {
                 cancelManagedFileInternalWrite(pluginId, this.path);
                 if (error instanceof Error && error.name === 'SecurityError') {
@@ -1103,7 +1112,10 @@ export class OpenedFont {
      * a glyph edit rewrites that glyph's file. Files a save makes obsolete
      * (a deleted or renamed glyph's) are removed.
      */
-    private async saveFolderSource(format: FolderSourceFormat): Promise<void> {
+    private async saveFolderSource(
+        format: FolderSourceFormat,
+        options?: { stripOwned?: (fontJson: unknown) => unknown }
+    ): Promise<void> {
         const state = this.folderSource;
         if (!state) {
             throw new Error(
@@ -1129,6 +1141,7 @@ export class OpenedFont {
         const document = state.layout.document;
         let entries: FolderSourceEntries | null = null;
         const useCachedLocalSparse =
+            !options?.stripOwned &&
             window.fontManager?.isLocalSparseFont?.() === true;
         const glyphsSaveVersionField =
             format === 'glyphspackage' && this.glyphsSaveVersion != null
@@ -1157,7 +1170,10 @@ export class OpenedFont {
             } else {
                 entries = await serializeFolderSourceEntries(
                     format,
-                    this.folderSourceJson(new Set(plan.glyphs)),
+                    this.folderSourceJson(
+                        new Set(plan.glyphs),
+                        options?.stripOwned
+                    ),
                     {
                         glyphs: plan.glyphs,
                         fontLevel: plan.fontLevel,
@@ -1203,7 +1219,7 @@ export class OpenedFont {
             } else {
                 entries = (await serializeFolderSourceEntries(
                     format,
-                    this.folderSourceJson(null),
+                    this.folderSourceJson(null, options?.stripOwned),
                     { glyphs: null, fontLevel: true, layoutEntries, document },
                     this.glyphsSaveVersion
                 )) as FolderSourceEntries;
@@ -1256,17 +1272,22 @@ export class OpenedFont {
 
     /** The font as JSON for a folder save, with outlines only for `glyphs`. */
     private folderSourceJson(
-        glyphs: ReadonlySet<string> | null
-    ): BabelfontJsonParts {
+        glyphs: ReadonlySet<string> | null,
+        stripOwned?: (fontJson: unknown) => unknown
+    ): BabelfontJsonSource {
         assertBabelfontDrawingWidths(this.babelfontData, 'folderSourceJson');
         const allGlyphs: Babelfont.Glyph[] = this.babelfontData.glyphs || [];
         this.normalizeComponentTransformsForRust(
             glyphs ? allGlyphs.filter((g) => glyphs.has(g.name)) : allGlyphs
         );
-        return this.fontModel.toJSONParts({
+        const parts = this.fontModel.toJSONParts({
             compileFacing: false,
             glyphBodies: glyphs ?? undefined
         });
+        if (!stripOwned) {
+            return parts;
+        }
+        return JSON.stringify(stripOwned(jsonPartsToData(parts)));
     }
 }
 

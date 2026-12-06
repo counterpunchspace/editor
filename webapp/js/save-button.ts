@@ -143,17 +143,21 @@ class SaveButton {
             return;
         }
 
-        // A font with no file yet, or one whose format opens but doesn't
-        // save (.vfj, .sfd, .ttf), goes to Save As. Cloud and GitHub own the
-        // font's storage, so they save in place without a file handle.
+        // A font with no file yet, or one whose format opens but doesn’t
+        // save (.vfj, .sfd, .ttf), goes to Save As. Cloud, GitHub, saved
+        // Browser storage fonts, and folder sources (.ufo, .glyphspackage)
+        // save in place without a file handle.
         const currentFont = window.fontManager?.currentFont;
         const pluginId = currentFont?.sourcePlugin.getId();
-        const ownsStorage = pluginId === 'cloud' || pluginId === 'github';
-        if (
-            currentFont &&
-            !ownsStorage &&
-            (!currentFont.fileHandle || !savesInPlace(currentFont.path))
-        ) {
+        const hasBackingLocation =
+            pluginId === 'cloud' ||
+            pluginId === 'github' ||
+            (pluginId === 'memory' && currentFont?.path.startsWith('/')) ||
+            Boolean(currentFont?.fileHandle || currentFont?.folderSource);
+        const needsSaveAs =
+            !hasBackingLocation ||
+            (pluginId !== 'cloud' && !savesInPlace(currentFont?.path ?? ''));
+        if (currentFont && needsSaveAs) {
             if (!this.hasFontOpen()) return;
             await window.saveFontAs?.();
             return;

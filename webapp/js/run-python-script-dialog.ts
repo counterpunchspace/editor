@@ -448,22 +448,12 @@ async function refreshScripts(): Promise<void> {
 
 async function executePython(code: string, title: string): Promise<void> {
     if (!window.pyodide && typeof window.ensurePyodideReady === 'function') {
-        isRunning = true;
-        updateRunButtonState();
-        try {
-            await window.ensurePyodideReady();
-        } finally {
-            isRunning = false;
-            updateRunButtonState();
-        }
+        await window.ensurePyodideReady();
     }
     if (!window.pyodide) {
         alert('Python environment not ready yet');
         return;
     }
-
-    isRunning = true;
-    updateRunButtonState();
 
     try {
         if (window.term) {
@@ -501,9 +491,6 @@ async function executePython(code: string, title: string): Promise<void> {
                 );
             }
         }
-    } finally {
-        isRunning = false;
-        updateRunButtonState();
     }
 }
 
@@ -511,35 +498,45 @@ async function runScriptByPath(
     path: string,
     options?: { fresh?: boolean }
 ): Promise<boolean> {
-    let script = options?.fresh
-        ? undefined
-        : scripts.find((item) => item.path === path);
-    if (!script) {
-        await settingsFolder.initialize();
-        if (!settingsFolder.hasFolder()) {
-            alert('Select a Settings Folder to run scripts');
-            return false;
-        }
-        try {
-            const data = await settingsFolder.getAdapter().readFile(path);
-            script = buildScriptFromFile(path, decodeFileContent(data));
-        } catch (error) {
-            console.error('Failed to load script for run:', path, error);
-            alert('Failed to load script.');
-            return false;
-        }
+    if (isRunning) {
+        return false;
     }
+    isRunning = true;
+    updateRunButtonState();
+    try {
+        let script = options?.fresh
+            ? undefined
+            : scripts.find((item) => item.path === path);
+        if (!script) {
+            await settingsFolder.initialize();
+            if (!settingsFolder.hasFolder()) {
+                alert('Select a Settings Folder to run scripts');
+                return false;
+            }
+            try {
+                const data = await settingsFolder.getAdapter().readFile(path);
+                script = buildScriptFromFile(path, decodeFileContent(data));
+            } catch (error) {
+                console.error('Failed to load script for run:', path, error);
+                alert('Failed to load script.');
+                return false;
+            }
+        }
 
-    const title = displayTitle(script);
-    saveLastSelectedPath(script.path);
-    saveLastRun({ path: script.path, title });
-    selectedPath = script.path;
-    await executePython(script.content, title);
-    return true;
+        const title = displayTitle(script);
+        saveLastSelectedPath(script.path);
+        saveLastRun({ path: script.path, title });
+        selectedPath = script.path;
+        await executePython(script.content, title);
+        return true;
+    } finally {
+        isRunning = false;
+        updateRunButtonState();
+    }
 }
 
 async function runSelectedScript(): Promise<void> {
-    if (!selectedPath) {
+    if (!selectedPath || isRunning) {
         return;
     }
     closeDialog();

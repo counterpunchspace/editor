@@ -862,6 +862,19 @@ async function openFont(
     }
 }
 
+function needsStripOwnedFontData(
+    sourcePlugin: FilesystemPlugin | undefined,
+    targetPluginId: string
+): boolean {
+    return (
+        Boolean(sourcePlugin) &&
+        sourcePlugin!.getId() !== targetPluginId &&
+        typeof sourcePlugin!.stripOwnedFontData === 'function' &&
+        sourcePlugin!.stripOwnedFontData !==
+            FilesystemPlugin.prototype.stripOwnedFontData
+    );
+}
+
 /**
  * Save As into a .ufo or .glyphspackage folder: the font then lives there and
  * is saved there file by file. Saving over an existing folder replaces the
@@ -898,6 +911,15 @@ async function saveCurrentFontAsFolderSource(
         folderSource: currentFont.folderSource,
         sourceFileHash: currentFont.sourceFileHash
     };
+    const stripOwned = needsStripOwnedFontData(
+        previous.sourcePlugin,
+        plugin.getId()
+    )
+        ? (data: unknown) => previous.sourcePlugin.stripOwnedFontData!(data)
+        : undefined;
+    if (stripOwned && window.fontManager?.isLocalSparseFont?.()) {
+        await window.fontManager.hydrateAllLocalGlyphs();
+    }
     currentFont.path = targetPath;
     currentFont.sourcePlugin = plugin;
     currentFont.fileHandle = undefined;
@@ -906,7 +928,7 @@ async function saveCurrentFontAsFolderSource(
     currentFont.sourceFileHash = undefined;
     currentFont.folderSaveTracker.requireFullSave();
     try {
-        await currentFont.save();
+        await currentFont.save(stripOwned ? { stripOwned } : undefined);
     } catch (error) {
         Object.assign(currentFont, previous);
         throw error;
@@ -983,12 +1005,7 @@ async function saveCurrentFontAsIn(
         );
     } else {
         const sourcePlugin = currentFont.sourcePlugin;
-        const needsStripOwned =
-            Boolean(sourcePlugin) &&
-            sourcePlugin.getId() !== pluginId &&
-            typeof sourcePlugin.stripOwnedFontData === 'function' &&
-            sourcePlugin.stripOwnedFontData !==
-                FilesystemPlugin.prototype.stripOwnedFontData;
+        const needsStripOwned = needsStripOwnedFontData(sourcePlugin, pluginId);
         let serializedFont: string | Uint8Array<ArrayBuffer>;
         if (
             pluginId !== 'cloud' &&

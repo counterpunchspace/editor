@@ -864,8 +864,13 @@ async function writeOpfsFile(
         create: true
     });
     const writable = await file.createWritable();
-    await writable.write(data);
-    await writable.close();
+    try {
+        await writable.write(data);
+        await writable.close();
+    } catch (writeError) {
+        await writable.abort?.().catch(() => undefined);
+        throw writeError;
+    }
 }
 
 /**
@@ -1034,24 +1039,35 @@ function openCloudFontNotListed(): string | null {
     );
 }
 
+let refreshRequest = 0;
+
 async function refresh(): Promise<void> {
+    const request = ++refreshRequest;
     const [docs, recent, browser, credential] = await Promise.all([
         allDiskDocuments(),
         allRecentFonts(),
         readBrowserFonts(),
         loadGitHubCredential()
     ]);
-    githubCredential = credential;
+    if (request !== refreshRequest) return;
     // Public repositories stay visible when signed out; signed-in accounts
     // also see their own list.
-    githubRepositories = await loadVisibleGitHubRepositories(
+    const nextRepositories = await loadVisibleGitHubRepositories(
         credential?.login ?? null
     );
-    await Promise.all(
-        docs.map(async (doc) =>
-            chains.set(doc.id, await folderChain(doc).catch(() => []))
+    if (request !== refreshRequest) return;
+    const nextChains = await Promise.all(
+        docs.map(
+            async (doc) =>
+                [doc.id, await folderChain(doc).catch(() => [])] as const
         )
     );
+    if (request !== refreshRequest) return;
+    githubCredential = credential;
+    githubRepositories = nextRepositories;
+    for (const [id, chain] of nextChains) {
+        chains.set(id, chain);
+    }
     diskDocs = docs;
     recents = new Map(recent.map((font) => [font.key, font]));
     browserFonts = browser;
@@ -1109,6 +1125,7 @@ $('launcher-update-info').addEventListener('click', showUpdateInfo);
 
 const UPDATE_ACTIVATE_TIMEOUT_MS = 10 * 1000;
 let lastUpdateCheck = 0;
+let watchedRegistration: ServiceWorkerRegistration | null = null;
 
 // The offer stays in the left bar until the update is applied, here or in
 // another window.
@@ -1143,12 +1160,16 @@ async function checkForUpdate(): Promise<void> {
     try {
         const registration = await navigator.serviceWorker?.getRegistration();
         if (!registration || !navigator.serviceWorker.controller) return;
-        registration.addEventListener('updatefound', () => {
-            const installing = registration.installing;
-            installing?.addEventListener('statechange', () => {
-                if (installing.state === 'installed') void offerWaitingUpdate();
+        if (watchedRegistration !== registration) {
+            watchedRegistration = registration;
+            registration.addEventListener('updatefound', () => {
+                const installing = registration.installing;
+                installing?.addEventListener('statechange', () => {
+                    if (installing.state === 'installed')
+                        void offerWaitingUpdate();
+                });
             });
-        });
+        }
         await registration.update();
         await offerWaitingUpdate();
     } catch (error) {
