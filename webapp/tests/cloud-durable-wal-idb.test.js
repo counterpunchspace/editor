@@ -6,6 +6,7 @@
  * the synchronous hand mock in cloud-durable-wal.test.js.
  */
 const { IDBFactory } = require('fake-indexeddb');
+const Y = require('yjs');
 const {
     CloudDurableWal,
     walUpdateBytes
@@ -184,5 +185,129 @@ describe('CloudDurableWal on IndexedDB', () => {
         expect(
             reader.replayableRecords().map((row) => row.clientTransactionId)
         ).toEqual(['in-flight']);
+    });
+
+    test('CT-264: same-ms offline font-core WAL rows with inverted tx ids replay in causal order without ClockGapError', async () => {
+        const author = new Y.Doc();
+        author.clientID = 2170750552;
+        const map = author.getMap('font');
+        // Bring client 2170750552 to clock 58 (synced server state).
+        for (let i = 0; i < 58; i += 1) {
+            map.set(`k${i}`, i);
+        }
+        const serverState = Y.encodeStateAsUpdate(author);
+        const sv58 = Y.encodeStateVector(author);
+
+        // Offline edit 1 (clock 58): glyphOrder update, lexicographically larger txId.
+        map.set('glyphOrder', ['a', 'fuzz.waldep']);
+        const update58 = Y.encodeStateAsUpdate(author, sv58);
+        const sv59 = Y.encodeStateVector(author);
+
+        // Offline edit 2 (clock 59): kern groups update, lexicographically smaller txId.
+        map.set('first_kern_groups', { A: ['a'] });
+        const update59 = Y.encodeStateAsUpdate(author, sv59);
+
+        const { wal: writer } = await open();
+        const sameMs = 1_700_000_000_000;
+        await writer.append(
+            record('z-first-glyph-order', {
+                documentId: 'font-core',
+                updateBytes: update58,
+                createdAt: sameMs
+            })
+        );
+        await writer.append(
+            record('a-second-kern-groups', {
+                documentId: 'font-core',
+                updateBytes: update59,
+                createdAt: sameMs
+            })
+        );
+        writer.close();
+
+        const { wal: reader } = await open();
+        const rows = reader.recordsFor('font-core');
+        expect(rows.map((r) => r.clientTransactionId)).toEqual([
+            'z-first-glyph-order',
+            'a-second-kern-groups'
+        ]);
+        expect(
+            reader
+                .replayableRecords({ documentId: 'font-core' })
+                .map((r) => r.clientTransactionId)
+        ).toEqual(['z-first-glyph-order', 'a-second-kern-groups']);
+    });
+
+    test('CT-264: monotonic seq preserves append order across clock skew and across reopen', async () => {
+        const { wal: writer } = await open();
+        await writer.append(
+            record('z-first', { documentId: 'font-core', createdAt: 5000 })
+        );
+        // Wall clock stepped backward on the second edit.
+        await writer.append(
+            record('a-second', { documentId: 'font-core', createdAt: 4900 })
+        );
+        writer.close();
+
+        const { wal: reader } = await open();
+        expect(
+            reader.recordsFor('font-core').map((r) => r.clientTransactionId)
+        ).toEqual(['z-first', 'a-second']);
+
+        // Appending a third edit after reopen gets a higher seq than loaded rows.
+        await reader.append(
+            record('0-third', { documentId: 'font-core', createdAt: 4800 })
+        );
+        reader.close();
+
+        const { wal: reader2 } = await open();
+        expect(
+            reader2.recordsFor('font-core').map((r) => r.clientTransactionId)
+        ).toEqual(['z-first', 'a-second', '0-third']);
+    });
+
+    test('CT-264: legacy v4 WAL rows without seq and with equal createdAt still order by Yjs clock', async () => {
+        const author = new Y.Doc();
+        author.clientID = 2170750552;
+        const map = author.getMap('font');
+        map.set('base', 1);
+        const serverState = Y.encodeStateAsUpdate(author);
+        const sv1 = Y.encodeStateVector(author);
+        map.set('step1', 2);
+        const u1 = Y.encodeStateAsUpdate(author, sv1);
+        const sv2 = Y.encodeStateVector(author);
+        map.set('step2', 3);
+        const u2 = Y.encodeStateAsUpdate(author, sv2);
+
+        // Seed DB schema via a WAL open, then insert legacy rows without `seq`.
+        const { wal: init } = await open();
+        init.close();
+        const db = await new Promise((resolve, reject) => {
+            const req = global.indexedDB.open('counterpunch-cloud-outbox', 4);
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => resolve(req.result);
+        });
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('pending-transactions', 'readwrite');
+            const store = tx.objectStore('pending-transactions');
+            store.put({
+                ...record('z-legacy-1', { updateBytes: u1, createdAt: 1000 }),
+                key: 'asset-1:font-core:z-legacy-1'
+            });
+            store.put({
+                ...record('a-legacy-2', { updateBytes: u2, createdAt: 1000 }),
+                key: 'asset-1:font-core:a-legacy-2'
+            });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+
+        const { wal: reader } = await open();
+        const rows = reader.recordsFor('font-core');
+        expect(rows.map((r) => r.clientTransactionId)).toEqual([
+            'z-legacy-1',
+            'a-legacy-2'
+        ]);
     });
 });

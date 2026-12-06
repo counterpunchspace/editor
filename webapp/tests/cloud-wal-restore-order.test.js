@@ -4,12 +4,18 @@
  * kerning:0 refused this window's own unsent edit, which needed its earlier,
  * already acknowledged edit that only the room's state brings).
  */
+const { IDBFactory } = require('fake-indexeddb');
 const Y = require('yjs');
 const {
     applyUnsentRowsInOrder,
+    applyUnsentRowsWithTrace,
     classifyUnsentRow,
     unsentRowIsIntegrated
 } = require('../js/cloud-adapter-wal-restore.ts');
+const {
+    CloudDurableWal,
+    walUpdateBytes
+} = require('../js/cloud-durable-wal.ts');
 const {
     applyUpdateWithIntegrity,
     ClockGapError
@@ -711,5 +717,99 @@ describe('CloudLiveSession restores unsent HTTP rows after the glyph state', () 
                 undefined
         ).toBe(false);
         session.disconnect();
+    });
+
+    test('CT-264: reopened tab replays same-ms font-core WAL rows without ClockGapError', async () => {
+        const v8 = require('v8');
+        const originalIndexedDb = global.indexedDB;
+        const originalStructuredClone = global.structuredClone;
+        global.indexedDB = new IDBFactory();
+        if (typeof global.structuredClone !== 'function') {
+            const cloneInRealm = (value) => {
+                if (value === null || typeof value !== 'object') {
+                    return value;
+                }
+                if (ArrayBuffer.isView(value)) {
+                    return new Uint8Array(
+                        value.buffer,
+                        value.byteOffset,
+                        value.byteLength
+                    ).slice();
+                }
+                if (Array.isArray(value)) {
+                    return value.map(cloneInRealm);
+                }
+                const out = {};
+                for (const [k, val] of Object.entries(value)) {
+                    out[k] = cloneInRealm(val);
+                }
+                return out;
+            };
+            global.structuredClone = (value) =>
+                cloneInRealm(v8.deserialize(v8.serialize(value)));
+        }
+        try {
+            const author = new Y.Doc();
+            author.clientID = 2170750552;
+            const map = author.getMap('font');
+            for (let i = 0; i < 58; i += 1) {
+                map.set(`k${i}`, i);
+            }
+            const serverState = Y.encodeStateAsUpdate(author);
+            const sv58 = Y.encodeStateVector(author);
+
+            map.set('glyphOrder', ['a', 'fuzz.waldep']);
+            const update58 = Y.encodeStateAsUpdate(author, sv58);
+            const sv59 = Y.encodeStateVector(author);
+
+            map.set('first_kern_groups', { A: ['a'] });
+            const update59 = Y.encodeStateAsUpdate(author, sv59);
+
+            const writer = new CloudDurableWal();
+            await writer.load('asset-1');
+            const sameMs = 1_700_000_000_000;
+            await writer.append({
+                ...walRow('font-core', 'z-first-glyph-order', update58),
+                createdAt: sameMs
+            });
+            await writer.append({
+                ...walRow('font-core', 'a-second-kern-groups', update59),
+                createdAt: sameMs
+            });
+            writer.close();
+
+            const reader = new CloudDurableWal();
+            await reader.load('asset-1');
+            try {
+                const rows = reader.recordsFor('font-core');
+                const reopenedDoc = new Y.Doc();
+                Y.applyUpdate(reopenedDoc, serverState);
+                applyUnsentRowsWithTrace(rows, {
+                    documentId: 'font-core',
+                    doc: () => reopenedDoc,
+                    update: (row) => walUpdateBytes(row),
+                    apply: (_row, bytes) =>
+                        applyUpdateWithIntegrity(
+                            reopenedDoc,
+                            bytes,
+                            'font-core'
+                        ),
+                    stage: 'initial-sync',
+                    final: true
+                });
+                expect(reopenedDoc.getMap('font').get('glyphOrder')).toEqual([
+                    'a',
+                    'fuzz.waldep'
+                ]);
+                expect(
+                    reopenedDoc.getMap('font').get('first_kern_groups')
+                ).toEqual({ A: ['a'] });
+            } finally {
+                reader.close();
+            }
+        } finally {
+            global.indexedDB = originalIndexedDb;
+            global.structuredClone = originalStructuredClone;
+        }
     });
 });

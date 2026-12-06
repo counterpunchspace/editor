@@ -1,3 +1,4 @@
+import * as Y from 'yjs';
 import type { CollaborationMessageEnvelope } from './collaboration-message';
 import { Logger } from './logger';
 
@@ -30,6 +31,8 @@ export type CloudWalRecord = {
     attempts: number;
     updateBytes: Uint8Array;
     createdAt: number;
+    /** Monotonic per-WAL append sequence; breaks same-ms `createdAt` ties and resists clock skew. */
+    seq?: number;
     lastError?: string;
 };
 
@@ -194,6 +197,12 @@ function normalizeLoadedRecord(record: CloudWalRecord): CloudWalRecord | null {
               (id): id is string => typeof id === 'string' && id.length > 0
           )
         : [];
+    const seq =
+        typeof record.seq === 'number' &&
+        Number.isFinite(record.seq) &&
+        record.seq > 0
+            ? record.seq
+            : undefined;
     return {
         assetId: record.assetId,
         documentId: record.documentId,
@@ -210,8 +219,69 @@ function normalizeLoadedRecord(record: CloudWalRecord): CloudWalRecord | null {
         attempts: Number(record.attempts ?? 0),
         updateBytes,
         createdAt: Number(record.createdAt || Date.now()),
+        ...(seq !== undefined ? { seq } : {}),
         lastError: record.lastError
     };
+}
+
+function minClocksByClient(record: CloudWalRecord): Map<number, number> | null {
+    const bytes = walUpdateBytes(record);
+    if (!bytes.byteLength) {
+        return null;
+    }
+    try {
+        const decoded = Y.decodeUpdate(bytes) as {
+            structs?: Array<{ id?: { client: number; clock: number } }>;
+        };
+        const clocks = new Map<number, number>();
+        for (const struct of decoded.structs ?? []) {
+            if (struct instanceof Y.Skip || !struct?.id) {
+                continue;
+            }
+            const prev = clocks.get(struct.id.client);
+            if (prev === undefined || struct.id.clock < prev) {
+                clocks.set(struct.id.client, struct.id.clock);
+            }
+        }
+        return clocks.size > 0 ? clocks : null;
+    } catch {
+        return null;
+    }
+}
+
+function compareYjsCausalOrder(a: CloudWalRecord, b: CloudWalRecord): number {
+    if (a.documentId !== b.documentId) {
+        return 0;
+    }
+    const aClocks = minClocksByClient(a);
+    const bClocks = minClocksByClient(b);
+    if (!aClocks || !bClocks) {
+        return 0;
+    }
+    for (const [client, aClock] of aClocks) {
+        const bClock = bClocks.get(client);
+        if (bClock !== undefined && aClock !== bClock) {
+            return aClock - bClock;
+        }
+    }
+    return 0;
+}
+
+function compareWalRecords(a: CloudWalRecord, b: CloudWalRecord): number {
+    if (a.seq !== undefined && b.seq !== undefined && a.seq !== b.seq) {
+        return a.seq - b.seq;
+    }
+    if (a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
+    }
+    const causal = compareYjsCausalOrder(a, b);
+    if (causal !== 0) {
+        return causal;
+    }
+    if (a.seq !== b.seq) {
+        return a.seq === undefined ? -1 : 1;
+    }
+    return 0;
 }
 
 function persistableRecord(record: CloudWalRecord): CloudWalRecord & {
@@ -233,6 +303,7 @@ export class CloudDurableWal {
         loaded: false
     };
     private _records = new Map<string, CloudWalRecord>();
+    private _nextSeq = 1;
     private _pendingCount = 0;
     private _unacknowledgedCount = 0;
     private _pendingByDoc = new Map<string, number>();
@@ -512,7 +583,7 @@ export class CloudDurableWal {
         const list = documentId
             ? [...(this._getRecordsByDoc().get(documentId) ?? [])]
             : [...this._records.values()];
-        return list.sort((a, b) => a.createdAt - b.createdAt);
+        return list.sort(compareWalRecords);
     }
 
     /**
@@ -881,6 +952,15 @@ export class CloudDurableWal {
                 this._unpersisted.delete(key);
             }
         }
+        let maxSeq = 0;
+        for (const record of this._records.values()) {
+            if (typeof record.seq === 'number' && record.seq > maxSeq) {
+                maxSeq = record.seq;
+            }
+        }
+        if (maxSeq >= this._nextSeq) {
+            this._nextSeq = maxSeq + 1;
+        }
         this._lifecycle.loaded = true;
         this._ensurePeerChannel();
         if (this._unpersisted.size > 0 || this._pendingDeletes.size > 0) {
@@ -1157,10 +1237,23 @@ export class CloudDurableWal {
     }
 
     async append(record: CloudWalRecord): Promise<void> {
-        const stored = persistableRecord(record);
-        if (this._ackedKeys.has(stored.key)) {
+        const key = recordKey(record);
+        if (this._ackedKeys.has(key)) {
             return;
         }
+        const existing = this._records.get(key);
+        const seq =
+            typeof record.seq === 'number' &&
+            Number.isFinite(record.seq) &&
+            record.seq > 0
+                ? record.seq
+                : typeof existing?.seq === 'number' && existing.seq > 0
+                  ? existing.seq
+                  : this._nextSeq;
+        if (seq >= this._nextSeq) {
+            this._nextSeq = seq + 1;
+        }
+        const stored = persistableRecord({ ...record, seq });
         const rowsToWrite = [
             stored,
             ...this._unpersistedRows().filter((row) => row.key !== stored.key)
