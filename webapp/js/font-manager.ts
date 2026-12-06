@@ -65,7 +65,10 @@ import { sidebarErrorDisplay } from './sidebar-error-display';
 import type { FilesystemPlugin } from './filesystem-plugins';
 import type { FontModelReadyDetail } from './change-bridge-init';
 import { mapPool } from './filesystem-plugins/cloud-bounded-io';
-import { FONT_DEPS_DOCUMENT_ID } from './filesystem-plugins/cloud-document-set';
+import {
+    FONT_DEPS_DOCUMENT_ID,
+    glyphDocumentId
+} from './filesystem-plugins/cloud-document-set';
 import { catalogBucketOfDocument } from './filesystem-plugins/cloud-room-layout';
 import { normalizeCloudComponentTransform } from './filesystem-plugins/plugins/cloud-plugin-support';
 import {
@@ -4254,11 +4257,25 @@ class FontManager {
                 exported: resident.exported !== false
             };
         }
+        const bridge = window.patchSyncEngine;
+        // `findGlyphByCodepoint` above already checked every resident glyph's
+        // live codepoints, so any catalog entry whose shard is tombstoned or
+        // already resident is stale (deleted or re-encoded).
+        const isStaleCatalogGlyphId = (glyphId: string): boolean => {
+            const docId = glyphDocumentId(glyphId);
+            return Boolean(
+                bridge?.isTombstonedGlyphDocument?.(docId) ||
+                bridge?.hasResidentGlyphDocument?.(docId)
+            );
+        };
         if (this.localSparseHydrator?.isActive()) {
             const bootstrap = this.localSparseHydrator.getBootstrap();
             const ids = bootstrap.codepointIndex[String(codepoint)];
             if (ids && ids.length > 0) {
                 for (const id of ids) {
+                    if (isStaleCatalogGlyphId(id)) {
+                        continue;
+                    }
                     const entry = bootstrap.glyphCatalog[id];
                     if (entry?.name) {
                         return {
@@ -4270,32 +4287,52 @@ class FontManager {
             }
             return null;
         }
-        const rawCatalog = (
-            this.currentFont?.babelfontData as
-                | {
-                      glyph_catalog?: Record<
-                          string,
-                          {
-                              name?: string;
-                              codepoints?: number[];
-                              exported?: boolean;
-                          }
-                      >;
-                  }
-                | undefined
-        )?.glyph_catalog;
-        if (rawCatalog && typeof rawCatalog === 'object') {
-            for (const entry of Object.values(rawCatalog)) {
-                if (
-                    Array.isArray(entry?.codepoints) &&
-                    entry.codepoints.includes(codepoint) &&
-                    entry.name
-                ) {
+        const rawData = this.currentFont?.babelfontData as
+            | {
+                  glyphCatalog?: Record<
+                      string,
+                      {
+                          name?: string;
+                          codepoints?: number[];
+                          exported?: boolean;
+                          deleted?: boolean;
+                      }
+                  >;
+                  codepointIndex?: Record<string, string[]>;
+              }
+            | undefined;
+        const rawCatalog = rawData?.glyphCatalog;
+        if (!rawCatalog || typeof rawCatalog !== 'object') {
+            return null;
+        }
+        const indexedIds = rawData?.codepointIndex?.[String(codepoint)];
+        if (Array.isArray(indexedIds)) {
+            for (const id of indexedIds) {
+                if (isStaleCatalogGlyphId(id)) {
+                    continue;
+                }
+                const entry = rawCatalog[id];
+                if (entry?.name && entry.deleted !== true) {
                     return {
                         name: entry.name,
                         exported: entry.exported !== false
                     };
                 }
+            }
+            return null;
+        }
+        for (const [id, entry] of Object.entries(rawCatalog)) {
+            if (
+                entry?.deleted !== true &&
+                !isStaleCatalogGlyphId(id) &&
+                Array.isArray(entry?.codepoints) &&
+                entry.codepoints.includes(codepoint) &&
+                entry.name
+            ) {
+                return {
+                    name: entry.name,
+                    exported: entry.exported !== false
+                };
             }
         }
         return null;

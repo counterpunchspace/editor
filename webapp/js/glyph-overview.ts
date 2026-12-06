@@ -1094,7 +1094,14 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
         try {
-            await window.cloudPlugin?.hydrateOverviewGlyphs?.(seedNames);
+            if (window.fontManager?.isLocalSparseFont?.()) {
+                await window.fontManager.ensureSparseHydration?.({
+                    glyphNames: seedNames,
+                    purpose: 'ui'
+                });
+            } else {
+                await window.cloudPlugin?.hydrateOverviewGlyphs?.(seedNames);
+            }
             this.reconcileTileHydration();
         } catch (error) {
             const message =
@@ -2723,14 +2730,36 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
         const trimmed = rawValue.trim();
-        if (
-            trimmed &&
-            !isPlainNumericInputValue(trimmed) &&
-            window.cloudPlugin?.prepareMetricsKeyInput &&
-            !(await window.cloudPlugin.prepareMetricsKeyInput(trimmed))
-        ) {
-            this.updatePropertyPanel();
-            return;
+        if (trimmed && !isPlainNumericInputValue(trimmed)) {
+            if (window.fontManager?.isLocalSparseFont?.()) {
+                const missing =
+                    window.patchSyncEngine?.listNonResidentMetricsKeyReferences?.(
+                        trimmed
+                    ) ?? [];
+                if (missing.length > 0) {
+                    await window.fontManager.ensureSparseHydration?.({
+                        glyphNames: missing,
+                        purpose: 'ui'
+                    });
+                }
+                const stillMissing =
+                    window.patchSyncEngine?.listNonResidentMetricsKeyReferences?.(
+                        trimmed
+                    ) ?? [];
+                if (stillMissing.length > 0) {
+                    showNotice(
+                        `“${stillMissing[0]}” could not be loaded, so the metrics key was not changed.`
+                    );
+                    this.updatePropertyPanel();
+                    return;
+                }
+            } else if (
+                window.cloudPlugin?.prepareMetricsKeyInput &&
+                !(await window.cloudPlugin.prepareMetricsKeyInput(trimmed))
+            ) {
+                this.updatePropertyPanel();
+                return;
+            }
         }
         if (window.currentFontModel !== fontBefore) {
             this.updatePropertyPanel();

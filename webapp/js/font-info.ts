@@ -2181,21 +2181,25 @@ class FontInfoManager {
             }
         }
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Add compile filter', null, {
-            compileChangeSource: 'compile-filter',
-            compileEditType: null
-        });
         try {
-            const links = linkedCompileFilters(font);
-            if (!links.some((link) => link.id === pluginId)) {
-                setLinkedCompileFilters(font, [
-                    ...links,
-                    { id: pluginId, active: false }
-                ]);
+            bridge?.beginTransaction('Add compile filter', null, {
+                compileChangeSource: 'compile-filter',
+                compileEditType: null
+            });
+            try {
+                const links = linkedCompileFilters(font);
+                if (!links.some((link) => link.id === pluginId)) {
+                    setLinkedCompileFilters(font, [
+                        ...links,
+                        { id: pluginId, active: false }
+                    ]);
+                }
+                invalidateCompileFilterCache();
+            } finally {
+                bridge?.endTransaction();
             }
-            invalidateCompileFilterCache();
-        } finally {
-            bridge?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
         }
         await this.renderCompileFiltersContent();
         if (window.currentFontModel === font) {
@@ -2216,24 +2220,30 @@ class FontInfoManager {
             return;
         }
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction(
-            active ? 'Activate compile filter' : 'Deactivate compile filter',
-            null,
-            {
-                compileChangeSource: 'compile-filter',
-                compileEditType: null
-            }
-        );
         try {
-            setLinkedCompileFilters(
-                font,
-                linkedCompileFilters(font).map((link) =>
-                    link.id === pluginId ? { ...link, active } : link
-                )
+            bridge?.beginTransaction(
+                active
+                    ? 'Activate compile filter'
+                    : 'Deactivate compile filter',
+                null,
+                {
+                    compileChangeSource: 'compile-filter',
+                    compileEditType: null
+                }
             );
-            invalidateCompileFilterCache();
-        } finally {
-            bridge?.endTransaction();
+            try {
+                setLinkedCompileFilters(
+                    font,
+                    linkedCompileFilters(font).map((link) =>
+                        link.id === pluginId ? { ...link, active } : link
+                    )
+                );
+                invalidateCompileFilterCache();
+            } finally {
+                bridge?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
         }
         await this.renderCompileFiltersContent();
         if (window.currentFontModel === font) {
@@ -2251,20 +2261,24 @@ class FontInfoManager {
             return;
         }
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Remove compile filter', null, {
-            compileChangeSource: 'compile-filter',
-            compileEditType: null
-        });
         try {
-            setLinkedCompileFilters(
-                font,
-                linkedCompileFilters(font).filter(
-                    (link) => link.id !== pluginId
-                )
-            );
-            invalidateCompileFilterCache();
-        } finally {
-            bridge?.endTransaction();
+            bridge?.beginTransaction('Remove compile filter', null, {
+                compileChangeSource: 'compile-filter',
+                compileEditType: null
+            });
+            try {
+                setLinkedCompileFilters(
+                    font,
+                    linkedCompileFilters(font).filter(
+                        (link) => link.id !== pluginId
+                    )
+                );
+                invalidateCompileFilterCache();
+            } finally {
+                bridge?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
         }
         await this.renderCompileFiltersContent();
         if (window.currentFontModel === font) {
@@ -8993,15 +9007,22 @@ class FontInfoManager {
             return;
         }
         if (!box.checked) {
-            window.patchSyncEngine?.beginTransaction(
-                'Stop managing automatic features',
-                null,
-                { compileChangeSource: 'feature-code', compileEditType: null }
-            );
             try {
-                font.setCounterpunchManagesFeatures(false);
-            } finally {
-                window.patchSyncEngine?.endTransaction();
+                window.patchSyncEngine?.beginTransaction(
+                    'Stop managing automatic features',
+                    null,
+                    {
+                        compileChangeSource: 'feature-code',
+                        compileEditType: null
+                    }
+                );
+                try {
+                    font.setCounterpunchManagesFeatures(false);
+                } finally {
+                    window.patchSyncEngine?.endTransaction();
+                }
+            } catch (error) {
+                reportRefusedEdit(error);
             }
         } else {
             if (this.manageFeaturesModalOpen) {
@@ -9014,13 +9035,18 @@ class FontInfoManager {
                 if (window.currentFontModel !== font) {
                     return;
                 }
-                if (
-                    confirmed &&
-                    enableAutomaticFeatures('Manage automatic features')
-                ) {
-                    window.dispatchEvent(
-                        new CustomEvent('generatedFeaturesChanged')
-                    );
+                if (confirmed) {
+                    try {
+                        if (
+                            enableAutomaticFeatures('Manage automatic features')
+                        ) {
+                            window.dispatchEvent(
+                                new CustomEvent('generatedFeaturesChanged')
+                            );
+                        }
+                    } catch (error) {
+                        reportRefusedEdit(error);
+                    }
                 }
             } finally {
                 this.manageFeaturesModalOpen = false;
@@ -10437,28 +10463,46 @@ class FontInfoManager {
         }
 
         const historyTarget = this.getSelectedCodeHistoryTarget();
-        bridge.beginTransaction(label, historyTarget, {
-            compileChangeSource: 'feature-code',
-            compileEditType: 'feature'
-        });
         try {
-            bridge.applySyntheticChangeSet(
-                label,
-                [
+            bridge.beginTransaction(label, historyTarget, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature'
+            });
+            try {
+                bridge.applySyntheticChangeSet(
+                    label,
+                    [
+                        {
+                            op: 'set',
+                            path,
+                            oldValue: previousAutomatic,
+                            newValue: nextAutomatic
+                        }
+                    ],
                     {
-                        op: 'set',
-                        path,
-                        oldValue: previousAutomatic,
-                        newValue: nextAutomatic
+                        compileChangeSource: 'feature-code',
+                        compileEditType: 'feature'
                     }
-                ],
-                {
-                    compileChangeSource: 'feature-code',
-                    compileEditType: 'feature'
-                }
-            );
-        } finally {
-            bridge.endTransaction();
+                );
+            } finally {
+                bridge.endTransaction();
+            }
+        } catch (error) {
+            const revertedCodeData = {
+                ...codeData,
+                automatic: previousAutomatic
+            };
+            this.updateFeatureSourceHeader(revertedCodeData);
+            this.updateAutomaticControl(revertedCodeData);
+            this.setFeatureEditorEditable(!previousAutomatic);
+            const autoCheckbox = document.getElementById(
+                'feature-automatic-checkbox'
+            ) as HTMLInputElement | null;
+            if (autoCheckbox) {
+                autoCheckbox.checked = previousAutomatic;
+            }
+            reportRefusedEdit(error);
+            return;
         }
 
         // Update the indicator in the list
@@ -10497,20 +10541,25 @@ class FontInfoManager {
         }
 
         const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Reorder features', historyTarget, {
-            compileChangeSource: 'feature-code',
-            compileEditType: 'feature'
-        });
-
         let movedFeature;
 
         try {
-            // Reorder features in the font model
-            [movedFeature] = features.splice(originalDraggedIndex, 1);
+            bridge?.beginTransaction('Reorder features', historyTarget, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature'
+            });
+            try {
+                // Reorder features in the font model
+                [movedFeature] = features.splice(originalDraggedIndex, 1);
 
-            features.splice(adjustedTargetIndex, 0, movedFeature);
-        } finally {
-            bridge?.endTransaction();
+                features.splice(adjustedTargetIndex, 0, movedFeature);
+            } finally {
+                bridge?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.loadFeaturesList();
+            return;
         }
 
         if (!movedFeature) {
@@ -10742,17 +10791,23 @@ class FontInfoManager {
 
         const bridge = window.patchSyncEngine;
         window.fontManager?.setEditingCompileContext?.('feature-code', null);
-        bridge?.beginTransaction(options.label, options.historyTarget, {
-            compileChangeSource: 'feature-code',
-            compileEditType: 'feature'
-        });
         try {
-            if (!font.features) {
-                font.features = { prefixes: {}, classes: {}, features: [] };
+            bridge?.beginTransaction(options.label, options.historyTarget, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature'
+            });
+            try {
+                if (!font.features) {
+                    font.features = { prefixes: {}, classes: {}, features: [] };
+                }
+                options.mutate(font.features);
+            } finally {
+                bridge?.endTransaction();
             }
-            options.mutate(font.features);
-        } finally {
-            bridge?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.loadAllLists();
+            return;
         }
         if (!bridge) {
             window.fontManager?.currentFont?.markDirty('feature-code');

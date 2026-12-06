@@ -32,7 +32,11 @@ export function applyCompositionPlan(
             });
         }
         for (const glyph of plan.create) {
-            if (font.findGlyph(glyph.name)) {
+            if (
+                font._hasKnownGlyphName
+                    ? font._hasKnownGlyphName(glyph.name)
+                    : font.findGlyph(glyph.name)
+            ) {
                 continue;
             }
             const added = font.addGlyph(glyph.name, glyph.category);

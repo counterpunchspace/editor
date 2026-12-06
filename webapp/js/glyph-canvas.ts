@@ -2,6 +2,7 @@
 // Handles canvas-based glyph editing with pan/zoom and text rendering
 
 import { showNotice } from './font-windows/dialogs';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
     getHighestVisibleVerticalMetricValue,
     getLowestVisibleVerticalMetricValue,
@@ -1759,46 +1760,50 @@ class GlyphCanvas {
                 fontModel.invalidateReverseComponentIndex?.();
             }
         };
-        bridge?.beginTransaction('Paste glyphs', null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
         let result;
         try {
-            result = withSuppressedModelRecording(() =>
-                applyPasteGlyphsDocument(document, {
-                    font: fontModel,
-                    glyphExists: (name) =>
-                        typeof fontModel._hasKnownGlyphName === 'function'
-                            ? fontModel._hasKnownGlyphName(name)
-                            : !!fontModel.findGlyph?.(name)
-                })
-            );
-            if (result.error) {
-                rollbackAddedGlyphs();
-            } else {
-                let recordedGlyph = false;
-                for (const name of result.createdGlyphNames) {
-                    const glyph = fontModel.findGlyph?.(name);
-                    if (glyph && typeof bridge?.recordAdd === 'function') {
-                        bridge.recordAdd(['glyphs', name], glyph.toJSON());
-                        recordedGlyph = true;
+            bridge?.beginTransaction('Paste glyphs', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            try {
+                result = withSuppressedModelRecording(() =>
+                    applyPasteGlyphsDocument(document, {
+                        font: fontModel,
+                        glyphExists: (name) =>
+                            typeof fontModel._hasKnownGlyphName === 'function'
+                                ? fontModel._hasKnownGlyphName(name)
+                                : !!fontModel.findGlyph?.(name)
+                    })
+                );
+                if (result.error) {
+                    rollbackAddedGlyphs();
+                } else {
+                    let recordedGlyph = false;
+                    for (const name of result.createdGlyphNames) {
+                        const glyph = fontModel.findGlyph?.(name);
+                        if (glyph && typeof bridge?.recordAdd === 'function') {
+                            bridge.recordAdd(['glyphs', name], glyph.toJSON());
+                            recordedGlyph = true;
+                        }
+                    }
+
+                    // The bridge emits the authoritative identity refresh when the
+                    // transaction ends. Queue selection before that refresh rather
+                    // than racing it with a second local overview sync.
+                    if (recordedGlyph && result.createdGlyphNames.length > 0) {
+                        selectAndRevealCreatedGlyphs(result.createdGlyphNames);
+                        selectionQueuedForBridgeRefresh = true;
                     }
                 }
-
-                // The bridge emits the authoritative identity refresh when the
-                // transaction ends. Queue selection before that refresh rather
-                // than racing it with a second local overview sync.
-                if (recordedGlyph && result.createdGlyphNames.length > 0) {
-                    selectAndRevealCreatedGlyphs(result.createdGlyphNames);
-                    selectionQueuedForBridgeRefresh = true;
-                }
+            } finally {
+                bridge?.endTransaction();
             }
         } catch (error) {
             rollbackAddedGlyphs();
-            throw error;
-        } finally {
-            bridge?.endTransaction();
+            selectionQueuedForBridgeRefresh = false;
+            reportRefusedEdit(error);
+            return;
         }
 
         if (result.error) {
@@ -7094,27 +7099,33 @@ class GlyphCanvas {
             recomputeGlyphName?: string | null;
             afterRecompute?: () => void;
         }
-    ): { result: T; affectedGlyphNames: Set<string> } {
+    ): { result: T; affectedGlyphNames: Set<string> } | null {
         const affectedGlyphNames = new Set<string>(
             options?.recomputeGlyphName ? [options.recomputeGlyphName] : []
         );
-        window.patchSyncEngine?.beginTransaction(label, null, {
-            compileChangeSource,
-            compileEditType
-        });
         try {
-            const result = mutate();
-            if (options?.recomputeGlyphName) {
-                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                    new Set([options.recomputeGlyphName])
-                ) || []) {
-                    affectedGlyphNames.add(affectedGlyphName);
+            window.patchSyncEngine?.beginTransaction(label, null, {
+                compileChangeSource,
+                compileEditType
+            });
+            try {
+                const result = mutate();
+                if (options?.recomputeGlyphName) {
+                    for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                        new Set([options.recomputeGlyphName])
+                    ) || []) {
+                        affectedGlyphNames.add(affectedGlyphName);
+                    }
                 }
+                options?.afterRecompute?.();
+                return { result, affectedGlyphNames };
+            } finally {
+                window.patchSyncEngine?.endTransaction();
             }
-            options?.afterRecompute?.();
-            return { result, affectedGlyphNames };
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            return null;
         }
     }
 
@@ -7131,7 +7142,7 @@ class GlyphCanvas {
             return;
         }
 
-        this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Add guide',
             'keyboard-guide',
             'guide',
@@ -7143,6 +7154,9 @@ class GlyphCanvas {
                 });
             }
         );
+        if (!tx) {
+            return;
+        }
 
         const guideIndex = (drawing.guides?.length ?? 1) - 1;
         this.outlineEditor.selectedPoints = [];
@@ -7185,7 +7199,7 @@ class GlyphCanvas {
         }
 
         const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
-        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Add component',
             'keyboard-outline',
             null,
@@ -7225,6 +7239,10 @@ class GlyphCanvas {
                 }
             }
         );
+        if (!tx) {
+            return;
+        }
+        const { affectedGlyphNames } = tx;
 
         const shapeIndex = (activeDrawing.shapes?.length ?? 1) - 1;
         if (shapeIndex >= 0) {
@@ -7286,7 +7304,7 @@ class GlyphCanvas {
             }));
         const roundedX = Math.round(position.x);
         const roundedY = Math.round(position.y);
-        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Add anchor',
             'keyboard-anchor',
             null,
@@ -7304,6 +7322,10 @@ class GlyphCanvas {
                 }
             }
         );
+        if (!tx) {
+            return;
+        }
+        const { affectedGlyphNames } = tx;
 
         const anchorIndex = (activeDrawing.anchors?.length ?? 1) - 1;
         if (anchorIndex >= 0) {
@@ -7423,7 +7445,7 @@ class GlyphCanvas {
             return;
         }
 
-        this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Rename guide',
             'keyboard-guide',
             'guide',
@@ -7431,6 +7453,9 @@ class GlyphCanvas {
                 guide.name = nextName;
             }
         );
+        if (!tx) {
+            return;
+        }
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7463,7 +7488,7 @@ class GlyphCanvas {
             return;
         }
 
-        this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             field === 'angle' ? 'Set guide angle' : 'Set guide position',
             'keyboard-guide',
             'guide',
@@ -7475,6 +7500,9 @@ class GlyphCanvas {
                 }
             }
         );
+        if (!tx) {
+            return;
+        }
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7522,7 +7550,7 @@ class GlyphCanvas {
             : undefined;
 
         const selectedIndex = handle.index;
-        this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             isGlobal ? 'Make guide global' : 'Make guide local',
             'keyboard-guide',
             'guide',
@@ -7564,6 +7592,9 @@ class GlyphCanvas {
                 };
             }
         );
+        if (!tx) {
+            return;
+        }
 
         await this.finalizeGuidePropertyPanelMutation();
     }
@@ -7637,7 +7668,7 @@ class GlyphCanvas {
                 layerId: targetDrawing.id!
             }));
 
-        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Rename anchor',
             'keyboard-anchor',
             null,
@@ -7661,6 +7692,10 @@ class GlyphCanvas {
                 }
             }
         );
+        if (!tx) {
+            return;
+        }
+        const { affectedGlyphNames } = tx;
 
         await this.finalizeDrawingPropertyPanelMutation(
             'anchor',
@@ -7697,29 +7732,35 @@ class GlyphCanvas {
         const numericValue = Number(trimmedValue);
         let changed = false;
         const affectedGlyphNames = new Set<string>();
-        window.patchSyncEngine?.beginTransaction(label, null, {
-            compileChangeSource,
-            compileEditType: null
-        });
         let applied: boolean | null = null;
         try {
-            applied = applyToDrawing(drawing, numericValue);
-            if (applied) {
-                changed = true;
-            }
-            if (applied !== null) {
-                const glyphName = drawing.parent()?.name;
-                if (glyphName) {
-                    affectedGlyphNames.add(glyphName);
-                    for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                        new Set([glyphName])
-                    ) || []) {
-                        affectedGlyphNames.add(affectedGlyphName);
+            window.patchSyncEngine?.beginTransaction(label, null, {
+                compileChangeSource,
+                compileEditType: null
+            });
+            try {
+                applied = applyToDrawing(drawing, numericValue);
+                if (applied) {
+                    changed = true;
+                }
+                if (applied !== null) {
+                    const glyphName = drawing.parent()?.name;
+                    if (glyphName) {
+                        affectedGlyphNames.add(glyphName);
+                        for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                            new Set([glyphName])
+                        ) || []) {
+                            affectedGlyphNames.add(affectedGlyphName);
+                        }
                     }
                 }
+            } finally {
+                window.patchSyncEngine?.endTransaction();
             }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            return;
         }
         if (applied === null) {
             return;
@@ -7835,7 +7876,7 @@ class GlyphCanvas {
         }
 
         let changed = false;
-        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Set component automatic alignment',
             'keyboard-outline',
             null,
@@ -7861,6 +7902,10 @@ class GlyphCanvas {
             },
             { recomputeGlyphName: glyph.name }
         );
+        if (!tx) {
+            return;
+        }
+        const { affectedGlyphNames } = tx;
 
         if (!changed) {
             this.updatePropertyPanel();
@@ -7902,7 +7947,7 @@ class GlyphCanvas {
             return;
         }
 
-        const { affectedGlyphNames } = this.runDrawingPropertyPanelTransaction(
+        const tx = this.runDrawingPropertyPanelTransaction(
             'Set component anchor override',
             'keyboard-anchor',
             null,
@@ -7911,6 +7956,10 @@ class GlyphCanvas {
             },
             { recomputeGlyphName: glyphName }
         );
+        if (!tx) {
+            return;
+        }
+        const { affectedGlyphNames } = tx;
 
         await this.finalizeDrawingPropertyPanelMutation(
             'component',
@@ -7969,6 +8018,7 @@ class GlyphCanvas {
         side: 'left' | 'right',
         value: string
     ): Promise<void> {
+        const fontBefore = window.currentFontModel;
         const trimmedValue = value.trim();
 
         if (trimmedValue && !isPlainNumericInputValue(trimmedValue)) {
@@ -7992,6 +8042,11 @@ class GlyphCanvas {
             }
         }
 
+        if (window.currentFontModel !== fontBefore) {
+            this.updatePropertyPanel();
+            return;
+        }
+
         const drawing = this.getCurrentEditingDrawingModel();
         if (!drawing) {
             return;
@@ -8008,16 +8063,26 @@ class GlyphCanvas {
             return;
         }
 
-        if (
-            isPlainNumericInputValue(trimmedValue) &&
-            this.outlineEditor.setSidebearingValue(side, Number(trimmedValue))
-        ) {
-            this.updatePropertyPanel();
-            this.outlineEditor.performHitDetection(null);
-            if (!window.patchSyncEngine) {
-                this.render();
+        if (isPlainNumericInputValue(trimmedValue)) {
+            let appliedNumeric = false;
+            try {
+                appliedNumeric = this.outlineEditor.setSidebearingValue(
+                    side,
+                    Number(trimmedValue)
+                );
+            } catch (error) {
+                reportRefusedEdit(error);
+                this.updatePropertyPanel();
+                return;
             }
-            return;
+            if (appliedNumeric) {
+                this.updatePropertyPanel();
+                this.outlineEditor.performHitDetection(null);
+                if (!window.patchSyncEngine) {
+                    this.render();
+                }
+                return;
+            }
         }
 
         const previousWidth = drawing.width;
@@ -8026,7 +8091,18 @@ class GlyphCanvas {
         const previousChangeVersion = fontManager.currentFont?.changeVersion;
 
         this.setSidebearingKeyCompileContext();
-        const resolution = drawing.applySidebearingInput(side, value);
+        let resolution;
+        try {
+            resolution = drawing.applySidebearingInput(side, value);
+        } catch (error) {
+            fontManager.setEditingCompileContext(
+                previousChangeSource,
+                previousEditType
+            );
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            return;
+        }
         if (resolution.rejected) {
             fontManager.setEditingCompileContext(
                 previousChangeSource,
@@ -9072,30 +9148,36 @@ class GlyphCanvas {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction(
-            include
-                ? 'Add kern group membership'
-                : 'Remove kern group membership',
-            null,
-            {
-                compileChangeSource: 'keyboard-kerning-groups',
-                compileEditType: 'kerning-groups'
-            }
-        );
         try {
-            if (
-                !applyKerningGroupMembership(
-                    fontModel,
-                    side,
-                    [glyphName],
-                    normalizedGroupName,
-                    include
-                )
-            ) {
-                return;
+            window.patchSyncEngine?.beginTransaction(
+                include
+                    ? 'Add kern group membership'
+                    : 'Remove kern group membership',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-groups',
+                    compileEditType: 'kerning-groups'
+                }
+            );
+            try {
+                if (
+                    !applyKerningGroupMembership(
+                        fontModel,
+                        side,
+                        [glyphName],
+                        normalizedGroupName,
+                        include
+                    )
+                ) {
+                    return;
+                }
+            } finally {
+                window.patchSyncEngine?.endTransaction();
             }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            return;
         }
 
         this.scheduleTextModeKerningCompile('kerning-group-membership');

@@ -5661,6 +5661,338 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     )
                     .toBe(JSON.stringify(windows.map(() => width)));
+                // FG-1 (Cycle 62): linked-window (L1) multi-glyph duplicateGlyphs
+                // (Cmd+D) + Undo/Redo across all 5 windows, verifying glyphOrder
+                // adjacency, codepoint stripping, remapped background_layer_id,
+                // component/metrics-key/font-deps preservation, and shard
+                // tombstoning/resurrection.
+                {
+                    const dupReferencing = `${referencing}.001`;
+                    const dupRenamed = `${renamed}.001`;
+                    const dupCodepoint = 0xe777;
+                    record(
+                        `glyph lifecycle (FG-1): M adds background on ${referencing}/M1 and U+E777 on ${renamed}`
+                    );
+                    await mainPage.evaluate(
+                        async ({ comp, target, cp }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            bridge.beginTransaction(
+                                'Add background and codepoint for duplicateGlyphs',
+                                null,
+                                {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const compGlyph = font.findGlyph(comp);
+                                const compM1 =
+                                    compGlyph?.findDrawingById?.('M1');
+                                if (compGlyph && compM1) {
+                                    compGlyph.addBackgroundDrawing(compM1);
+                                }
+                                const targetGlyph = font.findGlyph(target);
+                                if (targetGlyph) {
+                                    targetGlyph.codepoints = [cp];
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        { comp: referencing, target: renamed, cp: dupCodepoint }
+                    );
+                    await converge(
+                        'glyph lifecycle (FG-1): setup bg and codepoint',
+                        90000
+                    );
+
+                    const verifyDuplicateInvariants = async (
+                        stage: string,
+                        snap: FuzzSnapshot
+                    ) => {
+                        const perWindow = await Promise.all(
+                            windows.map((win) =>
+                                win.page.evaluate(
+                                    ({ comp, target, dupComp, dupTarget }) => {
+                                        const w = window as any;
+                                        const font = w.currentFontModel;
+                                        const bridge = w.patchSyncEngine;
+                                        const order: string[] =
+                                            bridge?.fontMap
+                                                ?.get?.('glyphOrder')
+                                                ?.toArray?.() ?? [];
+                                        const srcComp = font.findGlyph(comp);
+                                        const dupCompG =
+                                            font.findGlyph(dupComp);
+                                        const srcTarget =
+                                            font.findGlyph(target);
+                                        const dupTargetG =
+                                            font.findGlyph(dupTarget);
+                                        const findM1 = (g: any) =>
+                                            g?.drawings?.find(
+                                                (d: any) =>
+                                                    d?.data?.master?.type ===
+                                                        'DefaultForMaster' &&
+                                                    d?.data?.master?.value ===
+                                                        'M1'
+                                            );
+                                        const srcM1 = findM1(srcComp);
+                                        const dupM1 = findM1(dupCompG);
+                                        const dupBgId =
+                                            dupM1?.data?.background_layer_id ??
+                                            null;
+                                        const dupBg = dupBgId
+                                            ? dupCompG?.findDrawingById?.(
+                                                  dupBgId
+                                              )
+                                            : null;
+                                        const firstShape = dupM1?.shapes?.[0];
+                                        const compRef =
+                                            firstShape?.asComponent?.()
+                                                ?.reference ??
+                                            firstShape?.data?.Component
+                                                ?.reference ??
+                                            null;
+                                        return {
+                                            compAdjacent:
+                                                order.indexOf(dupComp) ===
+                                                order.indexOf(comp) + 1,
+                                            targetAdjacent:
+                                                order.indexOf(dupTarget) ===
+                                                order.indexOf(target) + 1,
+                                            srcCodepoints: [
+                                                ...(srcTarget?.codepoints ?? [])
+                                            ],
+                                            dupCodepoints: [
+                                                ...(dupTargetG?.codepoints ??
+                                                    [])
+                                            ],
+                                            distinctM1Id:
+                                                Boolean(dupM1?.id) &&
+                                                dupM1.id !== srcM1?.id,
+                                            distinctBgId:
+                                                Boolean(dupBgId) &&
+                                                dupBgId !==
+                                                    (srcM1?.data
+                                                        ?.background_layer_id ??
+                                                        null),
+                                            bgBacklinkOk:
+                                                dupBg?.data?.is_background ===
+                                                    true &&
+                                                dupBg?.data
+                                                    ?.background_layer_id ===
+                                                    dupM1?.id,
+                                            dupM1Id: dupM1?.id ?? null,
+                                            dupBgId,
+                                            compRef,
+                                            rightMetricsKey:
+                                                dupCompG?.rightMetricsKey ??
+                                                null,
+                                            leftMetricsKey:
+                                                dupM1?.leftMetricsKey ?? null
+                                        };
+                                    },
+                                    {
+                                        comp: referencing,
+                                        target: renamed,
+                                        dupComp: dupReferencing,
+                                        dupTarget: dupRenamed
+                                    }
+                                )
+                            )
+                        );
+                        const refIds = perWindow[0];
+                        for (let i = 0; i < windows.length; i += 1) {
+                            const r = perWindow[i];
+                            const label = `glyph lifecycle (FG-1) ${stage} [${windows[i].name}]`;
+                            expect(r.compAdjacent, `${label}: comp order`).toBe(
+                                true
+                            );
+                            expect(
+                                r.targetAdjacent,
+                                `${label}: target order`
+                            ).toBe(true);
+                            expect(
+                                r.srcCodepoints,
+                                `${label}: source codepoints preserved`
+                            ).toEqual([dupCodepoint]);
+                            expect(
+                                r.dupCodepoints,
+                                `${label}: duplicate codepoints stripped`
+                            ).toEqual([]);
+                            expect(
+                                r.distinctM1Id,
+                                `${label}: remapped M1 id`
+                            ).toBe(true);
+                            expect(
+                                r.distinctBgId,
+                                `${label}: remapped background_layer_id`
+                            ).toBe(true);
+                            expect(
+                                r.bgBacklinkOk,
+                                `${label}: background backlink`
+                            ).toBe(true);
+                            expect(
+                                r.dupM1Id,
+                                `${label}: consistent dupM1Id`
+                            ).toBe(refIds.dupM1Id);
+                            expect(
+                                r.dupBgId,
+                                `${label}: consistent dupBgId`
+                            ).toBe(refIds.dupBgId);
+                            expect(
+                                r.compRef,
+                                `${label}: component reference`
+                            ).toBe(renamed);
+                            expect(
+                                r.rightMetricsKey,
+                                `${label}: rightMetricsKey`
+                            ).toBe(`=${renamed}`);
+                            expect(
+                                r.leftMetricsKey,
+                                `${label}: drawing leftMetricsKey`
+                            ).toBe(`==${renamed}`);
+                        }
+                        expect(
+                            snap.deps[dupReferencing]?.[renamed],
+                            `glyph lifecycle (FG-1) ${stage}: font-deps`
+                        ).toBe('both');
+                    };
+
+                    record(
+                        `glyph lifecycle (FG-1): L1 duplicates ${referencing} and ${renamed}`
+                    );
+                    const createdDupNames = await linkedPage.evaluate(
+                        ({ comp, target }) =>
+                            (window as any).currentFontModel
+                                .duplicateGlyphs([comp, target])
+                                .map((g: any) => g.name),
+                        { comp: referencing, target: renamed }
+                    );
+                    expect(
+                        createdDupNames.slice().sort(),
+                        'glyph lifecycle (FG-1): L1 created expected duplicate names'
+                    ).toEqual([dupReferencing, dupRenamed].sort());
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
+                    await expectPresence(
+                        'duplicated',
+                        [true, true],
+                        [dupReferencing, dupRenamed]
+                    );
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): duplicated'
+                    );
+                    await verifyDuplicateInvariants('duplicated', snapshot);
+
+                    record(
+                        `glyph lifecycle (FG-1): L1 undoes duplicateGlyphs(${referencing}, ${renamed})`
+                    );
+                    const dupUndone = await linkedPage.evaluate(() =>
+                        Boolean((window as any).patchSyncEngine.undo())
+                    );
+                    expect(
+                        dupUndone,
+                        'glyph lifecycle (FG-1): L1 undid multi-glyph duplicateGlyphs'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
+                    await expectPresence(
+                        'duplicate undone',
+                        [false, false],
+                        [dupReferencing, dupRenamed]
+                    );
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): duplicate undone'
+                    );
+                    expect(
+                        snapshot.deps[dupReferencing],
+                        'glyph lifecycle (FG-1): undone duplicate cleared font-deps'
+                    ).toBeUndefined();
+                    const orderHasDupsAfterUndo = await Promise.all(
+                        windows.map((win) =>
+                            win.page.evaluate(
+                                ({ dupComp, dupTarget }) => {
+                                    const order: string[] =
+                                        (window as any).patchSyncEngine?.fontMap
+                                            ?.get?.('glyphOrder')
+                                            ?.toArray?.() ?? [];
+                                    return (
+                                        order.includes(dupComp) ||
+                                        order.includes(dupTarget)
+                                    );
+                                },
+                                {
+                                    dupComp: dupReferencing,
+                                    dupTarget: dupRenamed
+                                }
+                            )
+                        )
+                    );
+                    expect(
+                        orderHasDupsAfterUndo,
+                        'glyph lifecycle (FG-1): undone duplicate removed from glyphOrder on all 5 windows'
+                    ).toEqual(windows.map(() => false));
+
+                    record(
+                        `glyph lifecycle (FG-1): L1 redoes duplicateGlyphs(${referencing}, ${renamed})`
+                    );
+                    const dupRedone = await linkedPage.evaluate(() =>
+                        Boolean((window as any).patchSyncEngine.redo())
+                    );
+                    expect(
+                        dupRedone,
+                        'glyph lifecycle (FG-1): L1 redid multi-glyph duplicateGlyphs'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
+                    await expectPresence(
+                        'duplicate redone',
+                        [true, true],
+                        [dupReferencing, dupRenamed]
+                    );
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): duplicate redone'
+                    );
+                    await verifyDuplicateInvariants('redone', snapshot);
+
+                    record(
+                        `glyph lifecycle (FG-1): L1 undoes duplicateGlyphs for Phase 2c cleanup`
+                    );
+                    const dupCleaned = await linkedPage.evaluate(() =>
+                        Boolean((window as any).patchSyncEngine.undo())
+                    );
+                    expect(
+                        dupCleaned,
+                        'glyph lifecycle (FG-1): L1 cleaned up duplicateGlyphs via undo'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
+                    await expectPresence(
+                        'duplicate cleaned up',
+                        [false, false],
+                        [dupReferencing, dupRenamed]
+                    );
+                    await converge(
+                        'glyph lifecycle (FG-1): duplicate cleaned up',
+                        90000
+                    );
+                }
                 record(
                     `glyph lifecycle: L2 deletes ${referencing} and ${renamed}`
                 );

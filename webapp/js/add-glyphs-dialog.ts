@@ -31,6 +31,7 @@ import {
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import type { FilesystemPlugin } from './filesystem-plugins/filesystem-plugin';
+import { loadSparseGlyphsAndDependents } from './sparse-rename';
 
 function glyphComposition(font: Font, name: string): string[] {
     const components = glyphComponentNames(font.findGlyph(name));
@@ -87,19 +88,106 @@ function selectableSetIds(nodes: CharacterSetNode[]): string[] {
     ]);
 }
 
+type SparseCatalogEntryLike = {
+    name?: unknown;
+    codepoints?: unknown;
+    deleted?: unknown;
+};
+
+function readSparseGlyphCatalog(
+    font: Font | null | undefined
+): Record<string, SparseCatalogEntryLike> | null {
+    const raw = (
+        font as unknown as {
+            _data?: { glyphCatalog?: Record<string, SparseCatalogEntryLike> };
+        }
+    )?._data?.glyphCatalog;
+    return raw && typeof raw === 'object' ? raw : null;
+}
+
+function findKnownGlyphNameByCodepoint(
+    font: Font | null | undefined,
+    codepoint: number
+): string | undefined {
+    if (!font || !Number.isFinite(codepoint) || codepoint < 0) {
+        return undefined;
+    }
+    const resident = font.findGlyphByCodepoint(codepoint);
+    if (resident?.name) {
+        return resident.name;
+    }
+    const catalog = readSparseGlyphCatalog(font);
+    if (!catalog) {
+        return undefined;
+    }
+    const knownNames = font._allKnownGlyphNames?.() ?? null;
+    for (const entry of Object.values(catalog)) {
+        if (
+            !entry ||
+            typeof entry !== 'object' ||
+            entry.deleted === true ||
+            typeof entry.name !== 'string' ||
+            !entry.name.length ||
+            font.findGlyph(entry.name) ||
+            (knownNames && !knownNames.has(entry.name))
+        ) {
+            continue;
+        }
+        if (
+            Array.isArray(entry.codepoints) &&
+            entry.codepoints.includes(codepoint)
+        ) {
+            return entry.name;
+        }
+    }
+    return undefined;
+}
+
 function indexFontCoverage(font: Font | null | undefined): {
     codepoints: Set<number>;
     names: Set<string>;
 } {
     const codepoints = new Set<number>();
     const names = new Set<string>();
+    const residentNames = new Set<string>();
     for (const glyph of font?.glyphs || []) {
         if (glyph.name) {
             names.add(glyph.name);
+            residentNames.add(glyph.name);
         }
         for (const codepoint of glyph.codepoints || []) {
             if (codepoint >= 0) {
                 codepoints.add(codepoint);
+            }
+        }
+    }
+    const knownNames = font?._allKnownGlyphNames?.() ?? null;
+    if (knownNames) {
+        for (const name of knownNames) {
+            names.add(name);
+        }
+    }
+    const catalog = readSparseGlyphCatalog(font);
+    if (catalog) {
+        for (const entry of Object.values(catalog)) {
+            if (
+                !entry ||
+                typeof entry !== 'object' ||
+                entry.deleted === true ||
+                typeof entry.name !== 'string' ||
+                !entry.name.length ||
+                residentNames.has(entry.name) ||
+                (knownNames && !knownNames.has(entry.name))
+            ) {
+                continue;
+            }
+            names.add(entry.name);
+            if (Array.isArray(entry.codepoints)) {
+                for (const codepoint of entry.codepoints) {
+                    if (typeof codepoint === 'number' && codepoint >= 0) {
+                        codepoints.add(codepoint);
+                    }
+                }
             }
         }
     }
@@ -1153,7 +1241,9 @@ export class AddGlyphsDialog {
     private recordIsPresent(record: ListedGlyph): boolean {
         const font = window.currentFontModel;
         if (typeof record.codepoint === 'number' && record.codepoint >= 0) {
-            return Boolean(font?.findGlyphByCodepoint(record.codepoint));
+            return Boolean(
+                findKnownGlyphNameByCodepoint(font, record.codepoint)
+            );
         }
         return Boolean(
             font?._hasKnownGlyphName
@@ -1348,7 +1438,7 @@ export class AddGlyphsDialog {
         );
         const existing =
             typeof record.codepoint === 'number' && record.codepoint >= 0
-                ? font?.findGlyphByCodepoint(record.codepoint)
+                ? findKnownGlyphNameByCodepoint(font, record.codepoint)
                 : hasKnownName;
         const nameCollision = hasKnownName;
         const row = document.createElement('button');
@@ -1630,7 +1720,7 @@ export class AddGlyphsDialog {
             const encoded =
                 typeof record.codepoint === 'number' &&
                 record.codepoint >= 0 &&
-                font.findGlyphByCodepoint(record.codepoint);
+                Boolean(findKnownGlyphNameByCodepoint(font, record.codepoint));
             return !encoded && !existingNames.has(record.glyph_name);
         });
         if (additions.length === 0) {
@@ -1640,6 +1730,9 @@ export class AddGlyphsDialog {
         const plugin = this.getSourcePlugin();
         if (plugin) {
             const gate = await plugin.canAddGlyphs(additions.length);
+            if (window.currentFontModel !== font) {
+                return;
+            }
             if (!gate.allowed) {
                 this.showQuotaError(
                     gate.reason || 'Glyph limit reached for this font.'
@@ -1654,6 +1747,9 @@ export class AddGlyphsDialog {
             const { applyCompositionPlan } =
                 await import('./skills/composition-applicator');
             const { managedInputs } = await import('./skills/managed-features');
+            if (window.currentFontModel !== font) {
+                return;
+            }
             const output = compositionOutputSetting(
                 font.getPluginSetting(
                     'space.counterpunch.ccmp',
@@ -1676,7 +1772,7 @@ export class AddGlyphsDialog {
                 output,
                 {
                     glyphNameForCodepoint: (codepoint) =>
-                        font.findGlyphByCodepoint(codepoint)?.name,
+                        findKnownGlyphNameByCodepoint(font, codepoint),
                     hasGlyph: (name) =>
                         Boolean(
                             font._hasKnownGlyphName
@@ -1707,16 +1803,53 @@ export class AddGlyphsDialog {
                     'decomposition'
                 )
             );
+            if (window.currentFontModel !== font) {
+                return;
+            }
             if (plan.supportingCount && this.confirmButton) {
                 this.confirmButton.textContent = `Add ${additions.length} Glyphs + ${plan.supportingCount} supporting`;
             }
             const gateCount = plan.create.length || additions.length;
             if (plugin) {
                 const supportGate = await plugin.canAddGlyphs(gateCount);
+                if (window.currentFontModel !== font) {
+                    return;
+                }
                 if (!supportGate.allowed) {
                     this.showQuotaError(
                         supportGate.reason ||
                             'Glyph limit reached for this font.'
+                    );
+                    return;
+                }
+            }
+            const existingTargets = [
+                ...new Set([
+                    ...plan.clearShells,
+                    ...plan.composites.map((composite) => composite.name),
+                    ...(plan.deletes ?? [])
+                ])
+            ].filter((name) =>
+                Boolean(
+                    font._hasKnownGlyphName
+                        ? font._hasKnownGlyphName(name)
+                        : font.findGlyph(name)
+                )
+            );
+            if (existingTargets.length > 0) {
+                const { missingTargets, blockers } =
+                    await loadSparseGlyphsAndDependents(existingTargets);
+                if (window.currentFontModel !== font) {
+                    return;
+                }
+                const unresolved = [
+                    ...new Set([...missingTargets, ...blockers])
+                ];
+                if (unresolved.length > 0) {
+                    const shown = unresolved.slice(0, 5).join(', ');
+                    const more = unresolved.length > 5 ? ', …' : '';
+                    this.showQuotaError(
+                        `Adding glyphs has to wait until the affected glyphs are loaded (${shown}${more}).`
                     );
                     return;
                 }
