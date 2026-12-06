@@ -15215,9 +15215,6 @@ export class PatchSyncEngine {
             );
         }
 
-        this._appendChangeLogEntries(changeLogEntries);
-        const localUpdateLogIndexBeforeCommit = this._lastLocalUpdateLogIndex;
-
         this._pushApplyKind(ApplyKind.ManualEmit);
         try {
             // The worker's bytes never go out themselves: applying them here
@@ -15257,6 +15254,12 @@ export class PatchSyncEngine {
                     this._originForDocument(documentId, scopeInfo.origin)
                 );
             }
+            // Append to history only after every document update succeeded so
+            // a pre-apply refusal (e.g. ClockGapError) or write error never
+            // leaves phantom uncommitted entries in _changeLog.
+            this._appendChangeLogEntries(changeLogEntries);
+            const localUpdateLogIndexBeforeCommit =
+                this._lastLocalUpdateLogIndex;
             // Reads back what this window generated and just wrote.
             this._withGlyphModelRebuild(
                 'read-back',

@@ -936,26 +936,37 @@ export class CloudDurableWal {
                     : []
         );
         this._clearRecords();
+        let maxSeq = 0;
         for (const record of records) {
             const key = recordKey(record);
             if (!this._ackedKeys.has(key)) {
                 this._putRecord(key, record);
+                if (typeof record.seq === 'number' && record.seq > maxSeq) {
+                    maxSeq = record.seq;
+                }
             }
         }
-        for (const [key, record] of existingForAsset) {
-            if (!this._records.has(key) || this._unpersisted.has(key)) {
-                this._putRecord(key, record);
+        const toMerge = existingForAsset
+            .filter(
+                ([key]) =>
+                    !this._records.has(key) ||
+                    this._unpersisted.has(key) ||
+                    this._records.get(key)?.seq === undefined
+            )
+            .sort(([, a], [, b]) => compareWalRecords(a, b));
+        for (const [key, record] of toMerge) {
+            let merged = record;
+            if (merged.seq === undefined || merged.seq <= maxSeq) {
+                maxSeq += 1;
+                merged = { ...merged, seq: maxSeq };
+            } else if (merged.seq > maxSeq) {
+                maxSeq = merged.seq;
             }
+            this._putRecord(key, merged);
         }
         for (const key of [...this._unpersisted]) {
             if (!this._records.has(key)) {
                 this._unpersisted.delete(key);
-            }
-        }
-        let maxSeq = 0;
-        for (const record of this._records.values()) {
-            if (typeof record.seq === 'number' && record.seq > maxSeq) {
-                maxSeq = record.seq;
             }
         }
         if (maxSeq >= this._nextSeq) {
@@ -1150,21 +1161,29 @@ export class CloudDurableWal {
     private async _cleanupAckedWrittenKeys(
         writtenKeys: string[]
     ): Promise<void> {
-        const acked = writtenKeys.filter((key) => this._ackedKeys.has(key));
-        if (!acked.length) {
-            return;
-        }
-        try {
-            await this._deleteKeysWithRetry(acked);
-            for (const key of acked) {
-                this._pendingDeletes.delete(key);
+        const cleaned = new Set<string>();
+        while (true) {
+            const acked = writtenKeys.filter(
+                (key) => !cleaned.has(key) && this._ackedKeys.has(key)
+            );
+            if (!acked.length) {
+                return;
             }
-        } catch {
             for (const key of acked) {
-                this._pendingDeletes.add(key);
+                cleaned.add(key);
             }
-            this._unavailableState();
-            this._scheduleRecovery();
+            try {
+                await this._deleteKeysWithRetry(acked);
+                for (const key of acked) {
+                    this._pendingDeletes.delete(key);
+                }
+            } catch {
+                for (const key of acked) {
+                    this._pendingDeletes.add(key);
+                }
+                this._unavailableState();
+                this._scheduleRecovery();
+            }
         }
     }
 
@@ -1249,11 +1268,15 @@ export class CloudDurableWal {
                 ? record.seq
                 : typeof existing?.seq === 'number' && existing.seq > 0
                   ? existing.seq
-                  : this._nextSeq;
-        if (seq >= this._nextSeq) {
+                  : this._lifecycle.loaded
+                    ? this._nextSeq
+                    : undefined;
+        if (seq !== undefined && seq >= this._nextSeq) {
             this._nextSeq = seq + 1;
         }
-        const stored = persistableRecord({ ...record, seq });
+        const stored = persistableRecord(
+            seq !== undefined ? { ...record, seq } : record
+        );
         const rowsToWrite = [
             stored,
             ...this._unpersistedRows().filter((row) => row.key !== stored.key)

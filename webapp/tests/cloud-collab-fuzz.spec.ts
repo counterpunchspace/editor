@@ -8926,6 +8926,9 @@ test.describe('cloud collaboration fuzz', () => {
                     pContour !== undefined && pNodesBefore.length >= 3;
                 const pN0YBefore = canCheckP ? pNodesBefore[0][1] : 0;
                 const pN2YBefore = canCheckP ? pNodesBefore[2][1] : 0;
+                const behArWidthBefore = (snapshot.glyphs['beh-ar'] as any)?.M1
+                    ?.width;
+                let behArWalBurstDocId: string | null = null;
                 record('tab close: O2 offline');
                 await ownerSecondContext.setOffline(true);
                 try {
@@ -8983,6 +8986,79 @@ test.describe('cloud collaboration fuzz', () => {
                             bridge.endTransaction();
                         }
                     }, walDepGlyph);
+                    // FG-1 (Cycle 70 / CT-264): same-ms 4-transaction burst on
+                    // unkeyed `beh-ar` so all 4 WAL records share the same
+                    // `createdAt` ms and form a causal Yjs clock chain on one
+                    // document before tab close + reopen.
+                    record(
+                        'tab close (FG-1): O2 commits 4 same-ms WAL transactions on beh-ar'
+                    );
+                    const walBurstResult = await windows[2].page.evaluate(
+                        () => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.('beh-ar');
+                            const m1 = glyph?.findDrawingById?.('M1');
+                            const docId =
+                                bridge?.glyphDocumentIdForName?.('beh-ar') ??
+                                null;
+                            if (!bridge || !glyph || !m1 || !docId) {
+                                return { ok: false, docId };
+                            }
+                            const runTx = (
+                                label: string,
+                                compileChangeSource: string,
+                                fn: () => void
+                            ) => {
+                                bridge.beginTransaction(label, null, {
+                                    compileChangeSource,
+                                    compileEditType: null
+                                });
+                                try {
+                                    fn();
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            };
+                            runTx(
+                                'WAL same-ms burst 1',
+                                'keyboard-sidebearing',
+                                () => {
+                                    m1.width = (m1.width ?? 0) + 3;
+                                }
+                            );
+                            runTx(
+                                'WAL same-ms burst 2',
+                                'keyboard-sidebearing',
+                                () => {
+                                    m1.width = (m1.width ?? 0) + 5;
+                                }
+                            );
+                            runTx('WAL same-ms burst 3', 'outline-edit', () => {
+                                for (const d of glyph.drawings ?? []) {
+                                    if (!d.isBackground) {
+                                        d.addAnchor(100, 200, 'fuzz.walburst');
+                                    }
+                                }
+                            });
+                            runTx('WAL same-ms burst 4', 'outline-edit', () => {
+                                const anchor = (m1.anchors ?? []).find(
+                                    (a: any) => a.name === 'fuzz.walburst'
+                                );
+                                if (anchor) {
+                                    anchor.x = 140;
+                                    anchor.y = 260;
+                                }
+                            });
+                            return { ok: true, docId };
+                        }
+                    );
+                    expect(
+                        walBurstResult.ok,
+                        'tab close (FG-1): committed 4 same-ms WAL transactions on beh-ar'
+                    ).toBe(true);
+                    behArWalBurstDocId = walBurstResult.docId;
                     await expect
                         .poll(
                             () =>
@@ -9023,6 +9099,19 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         )
                         .toBe(true);
+                    const behArWalRecordCount = await windows[2].page.evaluate(
+                        (docId) =>
+                            (
+                                window as any
+                            ).cloudPlugin?._liveSession?._wal?.recordsFor?.(
+                                docId
+                            )?.length ?? 0,
+                        behArWalBurstDocId
+                    );
+                    expect(
+                        behArWalRecordCount,
+                        'tab close (FG-1): WAL holds all 4 same-ms records for beh-ar before close'
+                    ).toBeGreaterThanOrEqual(4);
                     preCloseO2Trace = await readCollabTrace(
                         windows[2].page
                     ).catch(() => null);
@@ -9083,6 +9172,20 @@ test.describe('cloud collaboration fuzz', () => {
                         pNodesAfter[2][1],
                         'tab close: M online glyph edit survived'
                     ).toBe(pN2YBefore - 11);
+                }
+                if (typeof behArWidthBefore === 'number') {
+                    expect(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                        'tab close (FG-1): same-ms 4-tx WAL width burst survived in order'
+                    ).toBe(behArWidthBefore + 8);
+                    const walBurstAnchor = (
+                        ((snapshot.glyphs['beh-ar'] as any)?.M1?.anchors ??
+                            []) as Array<[string, number, number]>
+                    ).find((a) => a[0] === 'fuzz.walburst');
+                    expect(
+                        walBurstAnchor,
+                        'tab close (FG-1): same-ms 4-tx WAL anchor add+move survived in causal order'
+                    ).toEqual(['fuzz.walburst', 140, 260]);
                 }
                 step++;
             }
@@ -9756,6 +9859,171 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after offline HTTP-outbox wake', {
                     convergeTimeout: 120000
                 });
+                // FG-3 (Cycle 70 / CT-263): ambiguous post-apply POST /live
+                // abort (server applies, response dropped -> idempotent
+                // clientTransactionId retry) + mid-flight HTTP->WS
+                // pendingOutbox promotion handoff on unkeyed `beh-ar`.
+                {
+                    record(
+                        'ambiguous POST /live abort + HTTP->WS pendingOutbox promotion (FG-3): O2 on beh-ar'
+                    );
+                    const behArWidthBeforeFg3 = (
+                        snapshot.glyphs['beh-ar'] as any
+                    )?.M1?.width;
+                    const behArDocIdFg3 = await o2Page.evaluate(
+                        () =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                'beh-ar'
+                            ) ?? null
+                    );
+                    expect(
+                        typeof behArDocIdFg3 === 'string' &&
+                            behArDocIdFg3.startsWith('glyph:'),
+                        'FG-3 (Cycle 70): resolved beh-ar document id on O2'
+                    ).toBe(true);
+                    const behArGlyphIdFg3 = (behArDocIdFg3 as string).slice(
+                        'glyph:'.length
+                    );
+                    let ambiguousPostDropLeft = 1;
+                    let ambiguousServerStatus = 0;
+                    let holdPromotionPostLeft = 1;
+                    let markPromotionPostEntered!: () => void;
+                    const promotionPostEntered = new Promise<void>(
+                        (resolve) => {
+                            markPromotionPostEntered = resolve;
+                        }
+                    );
+                    let releasePromotionPost!: () => void;
+                    const promotionPostReleased = new Promise<void>(
+                        (resolve) => {
+                            releasePromotionPost = resolve;
+                        }
+                    );
+                    const fg3BehArRouteHandler = async (route: any) => {
+                        try {
+                            const req = route.request();
+                            const url = req.url();
+                            const isBehArPost =
+                                req.method() === 'POST' &&
+                                (url.includes(behArGlyphIdFg3) ||
+                                    url.includes(
+                                        encodeURIComponent(
+                                            behArDocIdFg3 as string
+                                        )
+                                    ));
+                            if (isBehArPost && ambiguousPostDropLeft > 0) {
+                                ambiguousPostDropLeft -= 1;
+                                const response = await route.fetch();
+                                ambiguousServerStatus = response.status();
+                                await route.abort('failed');
+                                return;
+                            }
+                            if (isBehArPost && holdPromotionPostLeft > 0) {
+                                holdPromotionPostLeft -= 1;
+                                markPromotionPostEntered();
+                                await promotionPostReleased;
+                                await route.fallback();
+                                return;
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    try {
+                        await o2Page.route('**/live*', fg3BehArRouteHandler);
+                        // Part 1: ambiguous post-apply POST /live abort
+                        await commitNonActiveHttpEdit(o2Page, 6);
+                        await waitForCloudLiveIdle(o2Page, 60000);
+                        expect(
+                            ambiguousPostDropLeft,
+                            'FG-3 (Cycle 70): ambiguous post-apply POST /live abort actually fired'
+                        ).toBe(0);
+                        expect(
+                            ambiguousServerStatus,
+                            'FG-3 (Cycle 70): server applied POST /live before response abort'
+                        ).toBe(200);
+                        const afterAmbiguous = await o2Page.evaluate(() => {
+                            const s = (window as any).cloudPlugin?._liveSession;
+                            return {
+                                pendingSyncCount: s?.pendingSyncCount ?? 0,
+                                heldStagedSize: s?._wal?._heldStaged?.size ?? 0
+                            };
+                        });
+                        expect(
+                            afterAmbiguous,
+                            'FG-3 (Cycle 70): ambiguous POST /live retry drained WAL and _heldStaged cleanly'
+                        ).toEqual({ pendingSyncCount: 0, heldStagedSize: 0 });
+                        // Part 2: mid-flight HTTP->WS pendingOutbox promotion
+                        await commitNonActiveHttpEdit(o2Page, 4);
+                        await withinTime(
+                            promotionPostEntered,
+                            30000,
+                            'FG-3 (Cycle 70): beh-ar POST /live entered in-flight hold'
+                        );
+                        await openFuzzGlyph(
+                            o2Page,
+                            'beh-ar',
+                            FUZZ_STATIONS[0].id
+                        );
+                        await commitNonActiveHttpEdit(o2Page, 3);
+                        releasePromotionPost();
+                    } finally {
+                        releasePromotionPost();
+                        await o2Page
+                            .unroute('**/live*', fg3BehArRouteHandler)
+                            .catch(() => {});
+                    }
+                    await waitForCloudLiveIdle(o2Page, 60000);
+                    snapshot = await checkAll(
+                        'after FG-3 ambiguous POST /live & HTTP->WS promotion',
+                        { convergeTimeout: 120000 }
+                    );
+                    const o2Fg3State = await o2Page.evaluate(() => {
+                        const s = (window as any).cloudPlugin?._liveSession;
+                        let httpOutboxCount = 0;
+                        const states: Map<string, any> | undefined =
+                            s?._transportStates;
+                        if (states) {
+                            for (const st of states.values()) {
+                                const ob =
+                                    st?.kind === 'http'
+                                        ? st.outbox
+                                        : st?.pendingOutbox;
+                                if (ob) {
+                                    httpOutboxCount += 1;
+                                }
+                            }
+                        }
+                        return {
+                            pendingSyncCount: s?.pendingSyncCount ?? 0,
+                            httpOutboxCount,
+                            heldStagedSize: s?._wal?._heldStaged?.size ?? 0
+                        };
+                    });
+                    expect(
+                        holdPromotionPostLeft,
+                        'FG-3 (Cycle 70): mid-flight HTTP->WS promotion hold actually fired'
+                    ).toBe(0);
+                    expect(
+                        o2Fg3State,
+                        'FG-3 (Cycle 70): WAL, HTTP outboxes, and _heldStaged drained cleanly after HTTP->WS promotion'
+                    ).toEqual({
+                        pendingSyncCount: 0,
+                        httpOutboxCount: 0,
+                        heldStagedSize: 0
+                    });
+                    if (typeof behArWidthBeforeFg3 === 'number') {
+                        expect(
+                            (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                            'FG-3 (Cycle 70): all 3 beh-ar edits (+6, +4, +3) converged across all 5 windows'
+                        ).toBe(behArWidthBeforeFg3 + 13);
+                    }
+                }
                 // FG-3: staggered 401s across 3 concurrent glyph GET /live
                 // catch-up calls must coalesce to at most 1 `/api/room-token`
                 // refresh via `staleToken` check in `_refreshCredentialsOnce`.
@@ -13097,6 +13365,9 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                 };
+                const behArWidthBeforePhase4 = (
+                    snapshot.glyphs['beh-ar'] as any
+                )?.M1?.width;
                 record('L2 reload (while I has unsent cloud edit)');
                 try {
                     await inviteePage.route(
@@ -13125,6 +13396,66 @@ test.describe('cloud collaboration fuzz', () => {
                         awaitCloud: false
                     });
                     inviteeLinkedErrors.length = 0;
+                    // FG-2 (Cycle 70 / CW-211, CW-211b): hook I's
+                    // `windowSync._send` so the moment I posts `full-state-end`,
+                    // it emits 2 real live transactions on unkeyed `beh-ar/M1`
+                    // (`+7`, then `+9`) right into L2's `full-state-end` ->
+                    // `fontLoaded` -> `seedWorkerDocumentSet` bootstrap window.
+                    await inviteePage.evaluate(() => {
+                        const w = window as any;
+                        const ws = w.windowSync;
+                        if (!ws || typeof ws._send !== 'function') return;
+                        const origSend = ws._send.bind(ws);
+                        w.__fuzzOrigWindowSyncSend = origSend;
+                        w.__fuzzFullStateEndLiveEditsFired = 0;
+                        let triggered = false;
+                        ws._send = function (message: any) {
+                            const result = origSend(message);
+                            if (
+                                !triggered &&
+                                message?.type === 'full-state-end'
+                            ) {
+                                triggered = true;
+                                const commitBehArDelta = (
+                                    deltaWidth: number,
+                                    label: string
+                                ) => {
+                                    const bridge = w.patchSyncEngine;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.('beh-ar')
+                                        ?.findDrawingById?.('M1');
+                                    if (!bridge || !drawing) return;
+                                    bridge.beginTransaction(label, null, {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    });
+                                    try {
+                                        drawing.width =
+                                            (drawing.width ?? 0) + deltaWidth;
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    w.__fuzzFullStateEndLiveEditsFired += 1;
+                                };
+                                queueMicrotask(() =>
+                                    commitBehArDelta(
+                                        7,
+                                        'Fuzz mid-seed live edit 1'
+                                    )
+                                );
+                                setTimeout(
+                                    () =>
+                                        commitBehArDelta(
+                                            9,
+                                            'Fuzz mid-seed live edit 2'
+                                        ),
+                                    0
+                                );
+                            }
+                            return result;
+                        };
+                    });
                     // Inject a stray mid-stream `full-state-glyphs` message
                     // from a foreign transferId while L2 is reloading into
                     // `requested` state (verifies #2103.5: L2 must ignore
@@ -13151,7 +13482,43 @@ test.describe('cloud collaboration fuzz', () => {
                         await waitForFullStateSync(inviteeLinkedPage);
                     } finally {
                         clearInterval(strayTimer);
+                        await inviteePage
+                            .evaluate(() => {
+                                const w = window as any;
+                                if (
+                                    w.windowSync &&
+                                    typeof w.__fuzzOrigWindowSyncSend ===
+                                        'function'
+                                ) {
+                                    w.windowSync._send =
+                                        w.__fuzzOrigWindowSyncSend;
+                                }
+                                delete w.__fuzzOrigWindowSyncSend;
+                            })
+                            .catch(() => {});
                     }
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate(
+                                    () =>
+                                        (window as any)
+                                            .__fuzzFullStateEndLiveEditsFired ??
+                                        0
+                                ),
+                            {
+                                timeout: 10000,
+                                message:
+                                    'FG-2 (Cycle 70): both mid-seed live edits fired on I full-state-end'
+                            }
+                        )
+                        .toBe(2);
+                    await inviteePage
+                        .evaluate(() => {
+                            delete (window as any)
+                                .__fuzzFullStateEndLiveEditsFired;
+                        })
+                        .catch(() => {});
                     await waitForBridgeReady(inviteeLinkedPage);
                     await waitForWindowSyncReady(inviteeLinkedPage);
                     await installEditingFontCompileTracker(inviteeLinkedPage);
@@ -13207,6 +13574,12 @@ test.describe('cloud collaboration fuzz', () => {
                     )
                     .toEqual({ kind: 'linked-alive', readOnly: false });
                 snapshot = await checkAll('after L2 reload');
+                if (typeof behArWidthBeforePhase4 === 'number') {
+                    expect(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                        'FG-2 (Cycle 70): both mid-seed live edits (+7, +9) converged across all 5 windows'
+                    ).toBe(behArWidthBeforePhase4 + 16);
+                }
             }
             // A linked window learns from main whether it may edit; after a
             // reload that takes a moment, and it must not stay read-only.
