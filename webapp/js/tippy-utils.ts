@@ -328,6 +328,8 @@ export interface CursorContextMenuOptions {
     ) => void | Promise<void>;
     onMenuShown?: (menu: HTMLElement) => void;
     deferActionToFrame?: boolean;
+    offset?: [number, number];
+    zIndex?: number;
 }
 
 /**
@@ -348,8 +350,9 @@ export function attachCursorContextMenu(
         placement: 'right-start',
         theme: getTheme(),
         arrow: false,
-        offset: [0, 4],
+        offset: options.offset ?? [0, 4],
         hideOnClick: false,
+        ...(options.zIndex !== undefined ? { zIndex: options.zIndex } : {}),
         getReferenceClientRect: () => target.getBoundingClientRect(),
         onShown: (instance) => {
             const menu = instance.popper.querySelector(

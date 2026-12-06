@@ -1,7 +1,7 @@
 // Glyph Overview Filters
 // Manages hierarchical filter sidebar with Python plugin-based dynamic filters
 
-import tippy, { Instance as TippyInstance } from 'tippy.js';
+import type { Instance as TippyInstance } from 'tippy.js';
 import 'tippy.js/dist/tippy.css';
 import { Logger } from './logger';
 import { NativeAdapter } from './file-system-adapter';
@@ -15,12 +15,7 @@ import {
     SETTINGS_FOLDER_PATHS,
     SETTINGS_FOLDER_SOURCE_ID
 } from './settings-folder';
-import {
-    getOrCreateBackdrop,
-    addTippyBackdropSupport,
-    getTheme,
-    setupMenuKeyboardNav
-} from './tippy-utils';
+import { attachCursorContextMenu } from './tippy-utils';
 import {
     buildGlyphFilterLegendGroups,
     sortGlyphFilterGroupNames,
@@ -2224,54 +2219,39 @@ export class GlyphOverviewFilterManager {
     /**
      * Add a user filter to the user filters tree structure
      */
+    private ensureUserFolderNode(folderPath: string): TreeNode {
+        const parts = folderPath.split('/');
+        let currentNode = this.userFiltersNode;
+        for (let i = 0; i < parts.length; i++) {
+            const part = parts[i];
+            if (!currentNode.children.has(part)) {
+                currentNode.children.set(part, {
+                    path: `user/${parts.slice(0, i + 1).join('/')}`,
+                    displayName: part,
+                    children: new Map(),
+                    plugins: [],
+                    expanded: true
+                });
+            }
+            currentNode = currentNode.children.get(part)!;
+        }
+        return currentNode;
+    }
+
     private addUserFilterToTree(
         filter: GlyphFilterPlugin,
         folderPath: string
     ): void {
         if (!folderPath) {
-            // Add directly to user filters root
             this.userFiltersNode.plugins.push(filter);
             return;
         }
-
-        // Navigate/create path in user filters tree
-        const parts = folderPath.split('/');
-        let currentNode = this.userFiltersNode;
-
-        for (let i = 0; i < parts.length; i++) {
-            const part = parts[i];
-            if (!currentNode.children.has(part)) {
-                currentNode.children.set(part, {
-                    path: `user/${parts.slice(0, i + 1).join('/')}`,
-                    displayName: part,
-                    children: new Map(),
-                    plugins: [],
-                    expanded: true
-                });
-            }
-            currentNode = currentNode.children.get(part)!;
-        }
-
-        currentNode.plugins.push(filter);
+        this.ensureUserFolderNode(folderPath).plugins.push(filter);
     }
 
     /** Add an (empty) folder, relative to Filters/, to the user tree. */
     private addUserFolderToTree(folderPath: string): void {
-        const parts = folderPath.split('/');
-        let currentNode = this.userFiltersNode;
-        for (let i = 0; i < parts.length; i++) {
-            const part = parts[i];
-            if (!currentNode.children.has(part)) {
-                currentNode.children.set(part, {
-                    path: `user/${parts.slice(0, i + 1).join('/')}`,
-                    displayName: part,
-                    children: new Map(),
-                    plugins: [],
-                    expanded: true
-                });
-            }
-            currentNode = currentNode.children.get(part)!;
-        }
+        this.ensureUserFolderNode(folderPath);
     }
 
     /** Folders under Filters/, relative to it, down to the nesting limit. */
@@ -2688,97 +2668,34 @@ export class GlyphOverviewFilterManager {
             </div>
         `;
 
-        const backdrop = getOrCreateBackdrop('user-filter-context-backdrop');
-
-        const tippyInstance = tippy(element, {
-            content: menuHtml,
-            allowHTML: true,
-            trigger: 'manual',
-            interactive: true,
-            placement: 'right-start',
-            theme: getTheme(),
-            arrow: false,
+        const tippyInstance = attachCursorContextMenu(element, {
+            backdropClass: 'user-filter-context-backdrop',
             offset: [0, 0],
-            appendTo: document.body,
-            hideOnClick: false,
             zIndex: 9999,
-            getReferenceClientRect: null as any,
-            onShown: (instance) => {
-                const menu = instance.popper.querySelector('.plugin-menu');
-                if (!menu) return;
-
-                // Setup keyboard navigation
-                setupMenuKeyboardNav(menu);
-
-                // Skip if handlers already set up
-                if ((menu as any)._handlersSetup) return;
-                (menu as any)._handlersSetup = true;
-
-                menu.querySelectorAll('.plugin-menu-item').forEach(
-                    (menuItem: any) => {
-                        menuItem.addEventListener('click', async () => {
-                            const action = menuItem.getAttribute('data-action');
-
-                            // Hide menu immediately
-                            instance.hide();
-                            backdrop.classList.remove('visible');
-                            element.classList.remove('context-menu-active');
-
-                            switch (action) {
-                                case 'edit-filter':
-                                    await this.openFilterEditor(filePath);
-                                    break;
-                                case 'open-script-editor':
-                                    await this.openFilterInScriptEditor(
-                                        filePath
-                                    );
-                                    break;
-                                case 'rename':
-                                    await this.renameFilter(plugin, element);
-                                    break;
-                                case 'delete':
-                                    await this.deleteFilter(plugin);
-                                    break;
-                            }
-                        });
-                    }
-                );
+            buildHtml: () => menuHtml,
+            onAction: async (action) => {
+                switch (action) {
+                    case 'edit-filter':
+                        await this.openFilterEditor(filePath);
+                        break;
+                    case 'open-script-editor':
+                        await this.openFilterInScriptEditor(filePath);
+                        break;
+                    case 'rename':
+                        await this.renameFilter(plugin, element);
+                        break;
+                    case 'delete':
+                        await this.deleteFilter(plugin);
+                        break;
+                }
             }
         });
 
         this.tippyInstances.push(tippyInstance);
 
-        addTippyBackdropSupport(tippyInstance, backdrop, {
-            targetElement: element,
-            activeClass: 'context-menu-active'
-        });
-
         element.addEventListener('dblclick', (e) => {
             e.preventDefault();
             void this.openFilterEditor(filePath);
-        });
-
-        // Right-click to show context menu
-        element.addEventListener('contextmenu', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-
-            // Position at mouse cursor
-            tippyInstance.setProps({
-                getReferenceClientRect: () => ({
-                    width: 0,
-                    height: 0,
-                    top: e.clientY,
-                    bottom: e.clientY,
-                    left: e.clientX,
-                    right: e.clientX,
-                    x: e.clientX,
-                    y: e.clientY,
-                    toJSON: () => ({})
-                })
-            });
-
-            tippyInstance.show();
         });
     }
 
@@ -3517,52 +3434,52 @@ export class GlyphOverviewFilterManager {
             return;
         }
 
-        if (plugin.keyword === 'com.context.encoded') {
+        const classifyBy = (
+            classify: (
+                glyph: (typeof namedGlyphs)[number]
+            ) => GlyphClassification['groups'] | null
+        ) => {
             for (const glyph of namedGlyphs) {
-                const groups = classifyEncodedGlyph(
-                    glyph as { codepoints?: readonly number[] }
-                );
+                const groups = classify(glyph);
                 if (groups) {
                     plugin.classifications.set(glyph.name, { groups });
                 } else {
                     plugin.classifications.delete(glyph.name);
                 }
             }
+        };
+
+        if (plugin.keyword === 'com.context.encoded') {
+            classifyBy((glyph) =>
+                classifyEncodedGlyph(
+                    glyph as { codepoints?: readonly number[] }
+                )
+            );
             return;
         }
 
         if (plugin.keyword === 'com.context.unencoded') {
-            for (const glyph of namedGlyphs) {
+            classifyBy((glyph) => {
                 const codepoints = (glyph as { codepoints?: readonly number[] })
                     .codepoints;
-                if (!Array.isArray(codepoints) || codepoints.length === 0) {
-                    plugin.classifications.set(glyph.name, { groups: [] });
-                } else {
-                    plugin.classifications.delete(glyph.name);
-                }
-            }
+                return !Array.isArray(codepoints) || codepoints.length === 0
+                    ? []
+                    : null;
+            });
             return;
         }
 
         if (plugin.keyword === 'com.context.incompatible_outlines') {
-            for (const glyph of namedGlyphs) {
-                if (!(glyph as { isCompatible?: unknown }).isCompatible) {
-                    plugin.classifications.set(glyph.name, { groups: [] });
-                } else {
-                    plugin.classifications.delete(glyph.name);
-                }
-            }
+            classifyBy((glyph) =>
+                !(glyph as { isCompatible?: unknown }).isCompatible ? [] : null
+            );
             return;
         }
 
         if (plugin.keyword === 'com.context.auto_qa_issues') {
-            for (const glyph of namedGlyphs) {
-                if ((glyph as { hasQaIssues?: unknown }).hasQaIssues) {
-                    plugin.classifications.set(glyph.name, { groups: [] });
-                } else {
-                    plugin.classifications.delete(glyph.name);
-                }
-            }
+            classifyBy((glyph) =>
+                (glyph as { hasQaIssues?: unknown }).hasQaIssues ? [] : null
+            );
             return;
         }
 
@@ -4919,59 +4836,20 @@ export class GlyphOverviewFilterManager {
                 </div>
             </div>
         `;
-        const backdrop = getOrCreateBackdrop('user-filter-context-backdrop');
-        const tippyInstance = tippy(element, {
-            content: menuHtml,
-            allowHTML: true,
-            trigger: 'manual',
-            interactive: true,
-            placement: 'right-start',
-            theme: getTheme(),
-            arrow: false,
+        const tippyInstance = attachCursorContextMenu(element, {
+            backdropClass: 'user-filter-context-backdrop',
             offset: [0, 0],
-            appendTo: document.body,
-            hideOnClick: false,
             zIndex: 9999,
-            onShown: (instance) => {
-                const menu =
-                    instance.popper.querySelector<HTMLElement>('.plugin-menu');
-                if (!menu || menu.dataset.handlersSetup) return;
-                menu.dataset.handlersSetup = 'true';
-                setupMenuKeyboardNav(menu);
-                menu.querySelectorAll<HTMLElement>('.plugin-menu-item').forEach(
-                    (menuItem) => {
-                        menuItem.addEventListener('click', () => {
-                            instance.hide();
-                            backdrop.classList.remove('visible');
-                            element.classList.remove('context-menu-active');
-                            const action = menuItem.dataset.action;
-                            if (action === 'new-subfolder') {
-                                void this.promptNewUserFolder(
-                                    node,
-                                    openContent()
-                                );
-                            } else if (action === 'delete-folder') {
-                                void this.deleteUserFilterFolder(node);
-                            }
-                        });
-                    }
-                );
+            buildHtml: () => menuHtml,
+            onAction: (action) => {
+                if (action === 'new-subfolder') {
+                    void this.promptNewUserFolder(node, openContent());
+                } else if (action === 'delete-folder') {
+                    void this.deleteUserFilterFolder(node);
+                }
             }
         });
         this.tippyInstances.push(tippyInstance);
-        addTippyBackdropSupport(tippyInstance, backdrop, {
-            targetElement: element,
-            activeClass: 'context-menu-active'
-        });
-        element.addEventListener('contextmenu', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            tippyInstance.setProps({
-                getReferenceClientRect: () =>
-                    new DOMRect(event.clientX, event.clientY, 0, 0)
-            });
-            tippyInstance.show();
-        });
     }
 
     /** Select a user filter in the sidebar, e.g. one the editor just created. */

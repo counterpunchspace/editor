@@ -4,6 +4,7 @@
 import { Logger } from './logger';
 import { extractFeatureIssuesFromCompilationError } from './feature-error-parser';
 import { buildErrorReportPayload } from './state-manager';
+import { escapeHtml } from './ui/escape-html';
 
 const console = new Logger('SidebarErrorDisplay');
 
@@ -84,16 +85,19 @@ export class SidebarErrorDisplay {
                     word-wrap: break-word;
                     overflow-wrap: break-word;
                     hyphens: auto;
-                ">Feature code error: ${this.escapeHtml(featureErrorDetails.message)}</div>`
+                ">Feature code error: ${escapeHtml(featureErrorDetails.message)}</div>`
             : '';
 
+        const messages =
+            parsedError.messages.length > 0
+                ? parsedError.messages
+                : [parsedError.fallback];
         const renderedMessages = featureErrorDetails
             ? renderedFeatureParsingMessage
-            : parsedError.messages.length > 0
-              ? parsedError.messages
-                    .map(
-                        (message) =>
-                            `<div style="
+            : messages
+                  .map(
+                      (message) =>
+                          `<div style="
                                     font-size: 12px;
                                     color: var(--text-secondary);
                                     line-height: 1.5;
@@ -110,27 +114,9 @@ export class SidebarErrorDisplay {
                                     max-width: 100%;
                                     max-height: 220px;
                                     overflow: auto;
-                                ">${this.escapeHtml(message)}</div>`
-                    )
-                    .join('')
-              : `<div style="
-                        font-size: 12px;
-                        color: var(--text-secondary);
-                        line-height: 1.5;
-                        text-align: left;
-                        white-space: pre-wrap;
-                        user-select: text;
-                        word-wrap: break-word;
-                        overflow-wrap: break-word;
-                        hyphens: auto;
-                        background: var(--background-secondary);
-                        border: 1px solid var(--border-primary);
-                        border-radius: 6px;
-                        padding: 8px 10px;
-                        max-width: 100%;
-                        max-height: 220px;
-                        overflow: auto;
-                    ">${this.escapeHtml(parsedError.fallback)}</div>`;
+                                ">${escapeHtml(message)}</div>`
+                  )
+                  .join('');
 
         const fallbackLocation = featureErrorDetails
             ? null
@@ -148,47 +134,39 @@ export class SidebarErrorDisplay {
                     border: 1px solid var(--border-primary);
                     border-radius: 6px;
                     padding: 8px 10px;
-                ">Likely in ${this.escapeHtml(fallbackLocation.type)}: <strong>${this.escapeHtml(fallbackLocation.label)}</strong></div>`
+                ">Likely in ${escapeHtml(fallbackLocation.type)}: <strong>${escapeHtml(fallbackLocation.label)}</strong></div>`
             : '';
 
         const copyableMessage = featureErrorDetails
             ? `Feature code error: ${featureErrorDetails.message}`
             : parsedError.copyText;
 
+        const renderActionButton = (id: string, label: string) =>
+            `<button id="${id}" style="
+                margin-top: 4px;
+                padding: 6px 10px;
+                border-radius: 6px;
+                border: 1px solid var(--border-primary);
+                background: var(--background-secondary);
+                color: var(--text-primary);
+                font-size: 12px;
+                cursor: pointer;
+            ">${label}</button>`;
+
         const renderedOpenButton = hasResolvedFeatureTarget
-            ? `<button id="sidebar-open-feature-error-btn" style="
-                    margin-top: 4px;
-                    padding: 6px 10px;
-                    border-radius: 6px;
-                    border: 1px solid var(--border-primary);
-                    background: var(--background-secondary);
-                    color: var(--text-primary);
-                    font-size: 12px;
-                    cursor: pointer;
-                ">Open in Features</button>`
+            ? renderActionButton(
+                  'sidebar-open-feature-error-btn',
+                  'Open in Features'
+              )
             : '';
-
-        const renderedCopyMessageButton = `<button id="sidebar-copy-error-message-btn" style="
-                margin-top: 4px;
-                padding: 6px 10px;
-                border-radius: 6px;
-                border: 1px solid var(--border-primary);
-                background: var(--background-secondary);
-                color: var(--text-primary);
-                font-size: 12px;
-                cursor: pointer;
-            ">Copy Error Message</button>`;
-
-        const renderedCopyButton = `<button id="sidebar-copy-error-report-btn" style="
-                margin-top: 4px;
-                padding: 6px 10px;
-                border-radius: 6px;
-                border: 1px solid var(--border-primary);
-                background: var(--background-secondary);
-                color: var(--text-primary);
-                font-size: 12px;
-                cursor: pointer;
-            ">Copy Error Report</button>`;
+        const renderedCopyMessageButton = renderActionButton(
+            'sidebar-copy-error-message-btn',
+            'Copy Error Message'
+        );
+        const renderedCopyButton = renderActionButton(
+            'sidebar-copy-error-report-btn',
+            'Copy Error Report'
+        );
 
         window.fontInfoManager?.showFeatureCompilationError?.(errorInput);
 
@@ -270,40 +248,54 @@ export class SidebarErrorDisplay {
         const copyMessageButton = this.errorContainer.querySelector(
             '#sidebar-copy-error-message-btn'
         ) as HTMLButtonElement | null;
-        copyMessageButton?.addEventListener('click', async () => {
-            await this.copyErrorMessage(copyableMessage, copyMessageButton);
+        copyMessageButton?.addEventListener('click', () => {
+            void this.copyWithFeedback(
+                copyMessageButton,
+                'Copy Error Message',
+                'copy error message',
+                copyableMessage
+            );
         });
 
         const copyButton = this.errorContainer.querySelector(
             '#sidebar-copy-error-report-btn'
         ) as HTMLButtonElement | null;
-        copyButton?.addEventListener('click', async () => {
-            await this.copyErrorReport(errorInput, copyButton);
+        copyButton?.addEventListener('click', () => {
+            void this.copyWithFeedback(
+                copyButton,
+                'Copy Error Report',
+                'copy error report',
+                buildErrorReportPayload(
+                    errorInput,
+                    'editor.compilation.sidebar',
+                    'sidebar-error-display'
+                )
+            );
         });
 
         // Show error container
         this.errorContainer.style.display = 'block';
     }
 
-    /**
-     * Copy the current sidebar message text.
-     */
-    private async copyErrorMessage(
-        message: string,
-        button: HTMLButtonElement
+    private async copyWithFeedback(
+        button: HTMLButtonElement,
+        defaultLabel: string,
+        errorContext: string,
+        payload: string | Promise<unknown>
     ): Promise<void> {
-        const originalLabel = button.textContent || 'Copy Error Message';
+        const originalLabel = button.textContent || defaultLabel;
         button.disabled = true;
         button.textContent = 'Copying...';
 
         try {
-            await navigator.clipboard.writeText(message);
+            const text =
+                typeof payload === 'string'
+                    ? payload
+                    : JSON.stringify(await payload, null, 2);
+            await navigator.clipboard.writeText(text);
             this.setCopyButtonFeedback(button, 'Copied', originalLabel);
         } catch (error) {
-            console.error(
-                '[SidebarError] Failed to copy error message:',
-                error
-            );
+            console.error(`[SidebarError] Failed to ${errorContext}:`, error);
             this.setCopyButtonFeedback(button, 'Copy failed', originalLabel);
         }
     }
@@ -343,33 +335,6 @@ export class SidebarErrorDisplay {
 
         this.normalContent = [];
         this.stickyErrorVisible = false;
-    }
-
-    /**
-     * Copy a runtime-style error report for the current sidebar error.
-     */
-    private async copyErrorReport(
-        errorInput: unknown,
-        button: HTMLButtonElement
-    ): Promise<void> {
-        const originalLabel = button.textContent || 'Copy Error Report';
-        button.disabled = true;
-        button.textContent = 'Copying...';
-
-        try {
-            const payload = await buildErrorReportPayload(
-                errorInput,
-                'editor.compilation.sidebar',
-                'sidebar-error-display'
-            );
-            await navigator.clipboard.writeText(
-                JSON.stringify(payload, null, 2)
-            );
-            this.setCopyButtonFeedback(button, 'Copied', originalLabel);
-        } catch (error) {
-            console.error('[SidebarError] Failed to copy error report:', error);
-            this.setCopyButtonFeedback(button, 'Copy failed', originalLabel);
-        }
     }
 
     /**
@@ -436,15 +401,6 @@ export class SidebarErrorDisplay {
             fallback: fallbackText || 'Compilation failed.',
             copyText: fallbackText || 'Compilation failed.'
         };
-    }
-
-    /**
-     * Escape HTML to prevent XSS
-     */
-    private escapeHtml(text: string): string {
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
     }
 }
 

@@ -4447,42 +4447,38 @@ export class GlyphCanvasRenderer {
             if (segmentPreview) {
                 const previewOffRadius = pointSize * controlRatio + strokePad;
                 const previewOnRadius = pointSize + strokePad;
+                const strokePreviewHandle = (
+                    a: { x: number; y: number },
+                    b: { x: number; y: number }
+                ) =>
+                    this.strokeTrimmedHandleLine(
+                        a.x,
+                        a.y,
+                        b.x,
+                        b.y,
+                        previewOnRadius,
+                        previewOffRadius
+                    );
                 this.ctx.strokeStyle = idleHandleLine;
                 this.ctx.lineWidth = 1 * invScale;
                 segmentPreview.segments.forEach((segment) => {
                     if (segment.type === 'quadratic') {
-                        this.strokeTrimmedHandleLine(
-                            segment.points[0].x,
-                            segment.points[0].y,
-                            segment.points[1].x,
-                            segment.points[1].y,
-                            previewOnRadius,
-                            previewOffRadius
+                        strokePreviewHandle(
+                            segment.points[0],
+                            segment.points[1]
                         );
-                        this.strokeTrimmedHandleLine(
-                            segment.points[2].x,
-                            segment.points[2].y,
-                            segment.points[1].x,
-                            segment.points[1].y,
-                            previewOnRadius,
-                            previewOffRadius
+                        strokePreviewHandle(
+                            segment.points[2],
+                            segment.points[1]
                         );
                     } else if (segment.type === 'cubic') {
-                        this.strokeTrimmedHandleLine(
-                            segment.points[0].x,
-                            segment.points[0].y,
-                            segment.points[1].x,
-                            segment.points[1].y,
-                            previewOnRadius,
-                            previewOffRadius
+                        strokePreviewHandle(
+                            segment.points[0],
+                            segment.points[1]
                         );
-                        this.strokeTrimmedHandleLine(
-                            segment.points[3].x,
-                            segment.points[3].y,
-                            segment.points[2].x,
-                            segment.points[2].y,
-                            previewOnRadius,
-                            previewOffRadius
+                        strokePreviewHandle(
+                            segment.points[3],
+                            segment.points[2]
                         );
                     }
                 });
@@ -5688,114 +5684,56 @@ export class GlyphCanvasRenderer {
             orientation: 'horizontal' | 'vertical';
         }> = [];
 
+        // Only draw over inked areas (even-indexed segments), skip counters (odd-indexed segments)
+        const drawSegments = (
+            intersections: { x: number; y: number }[],
+            orientation: 'horizontal' | 'vertical',
+            measureDistance: (
+                p1: { x: number; y: number },
+                p2: { x: number; y: number }
+            ) => number
+        ) => {
+            for (let i = 0; i < intersections.length - 1; i += 2) {
+                const p1 = transformToWorld(intersections[i]);
+                const p2 = transformToWorld(intersections[i + 1]);
+                this.ctx.beginPath();
+                this.ctx.moveTo(p1.x, p1.y);
+                this.ctx.lineTo(p2.x, p2.y);
+                this.ctx.stroke();
+                labelsToRender.push({
+                    x: (p1.x + p2.x) / 2,
+                    y: (p1.y + p2.y) / 2,
+                    distance: measureDistance(p1, p2),
+                    orientation
+                });
+            }
+        };
+
         if (
             this.glyphCanvas.measurementTool.isDragging &&
             horizontalIntersections.length > 0
         ) {
-            // User-defined line: draw measurements along the line
-            // Only draw over inked areas (even-indexed segments), skip counters (odd-indexed segments)
-            for (let i = 0; i < horizontalIntersections.length - 1; i++) {
-                // Skip odd-indexed segments (these are over counters/white space)
-                if (i % 2 !== 0) continue;
-
-                const p1 = transformToWorld(horizontalIntersections[i]);
-                const p2 = transformToWorld(horizontalIntersections[i + 1]);
-
-                // Draw line between consecutive intersection points
-                this.ctx.beginPath();
-                this.ctx.moveTo(p1.x, p1.y);
-                this.ctx.lineTo(p2.x, p2.y);
-                this.ctx.stroke();
-
-                // Calculate distance and midpoint (Euclidean distance for user-defined line)
-                const dx = p2.x - p1.x;
-                const dy = p2.y - p1.y;
-                const distance = Math.sqrt(dx * dx + dy * dy);
-                const midX = (p1.x + p2.x) / 2;
-                const midY = (p1.y + p2.y) / 2;
-
-                // Store label data for later rendering
-                labelsToRender.push({
-                    x: midX,
-                    y: midY,
-                    distance,
-                    orientation: 'horizontal'
-                });
-            }
+            drawSegments(horizontalIntersections, 'horizontal', (p1, p2) =>
+                Math.hypot(p2.x - p1.x, p2.y - p1.y)
+            );
         } else {
-            // Crosshair mode: draw horizontal and vertical measurements separately
-            // Only draw over inked areas (even-indexed segments), skip counters (odd-indexed segments)
-            for (let i = 0; i < horizontalIntersections.length - 1; i++) {
-                // Skip odd-indexed segments (these are over counters/white space)
-                if (i % 2 !== 0) continue;
-
-                const p1 = transformToWorld(horizontalIntersections[i]);
-                const p2 = transformToWorld(horizontalIntersections[i + 1]);
-
-                // Draw line between consecutive intersection points
-                this.ctx.beginPath();
-                this.ctx.moveTo(p1.x, p1.y);
-                this.ctx.lineTo(p2.x, p2.y);
-                this.ctx.stroke();
-
-                // Calculate distance and midpoint
-                const distance = Math.abs(p2.x - p1.x);
-                const midX = (p1.x + p2.x) / 2;
-                const midY = (p1.y + p2.y) / 2;
-
-                // Store label data for later rendering
-                labelsToRender.push({
-                    x: midX,
-                    y: midY,
-                    distance,
-                    orientation: 'horizontal'
-                });
-            }
-
-            // Draw vertical measurements
-            // Only draw over inked areas (even-indexed segments), skip counters (odd-indexed segments)
-            for (let i = 0; i < verticalIntersections.length - 1; i++) {
-                // Skip odd-indexed segments (these are over counters/white space)
-                if (i % 2 !== 0) continue;
-
-                const p1 = transformToWorld(verticalIntersections[i]);
-                const p2 = transformToWorld(verticalIntersections[i + 1]);
-
-                // Draw line between consecutive intersection points
-                this.ctx.beginPath();
-                this.ctx.moveTo(p1.x, p1.y);
-                this.ctx.lineTo(p2.x, p2.y);
-                this.ctx.stroke();
-
-                // Calculate distance and midpoint
-                const distance = Math.abs(p2.y - p1.y);
-                const midX = (p1.x + p2.x) / 2;
-                const midY = (p1.y + p2.y) / 2;
-
-                // Store label data for later rendering
-                labelsToRender.push({
-                    x: midX,
-                    y: midY,
-                    distance,
-                    orientation: 'vertical'
-                });
-            }
+            drawSegments(horizontalIntersections, 'horizontal', (p1, p2) =>
+                Math.abs(p2.x - p1.x)
+            );
+            drawSegments(verticalIntersections, 'vertical', (p1, p2) =>
+                Math.abs(p2.y - p1.y)
+            );
         }
 
         // Draw intersection dots in world coordinates
         this.ctx.fillStyle = colors.MEASUREMENT_TOOL_DOT;
-        for (const intersection of horizontalIntersections) {
-            const worldPos = transformToWorld(intersection);
-            this.ctx.beginPath();
-            this.ctx.arc(worldPos.x, worldPos.y, dotRadius, 0, Math.PI * 2);
-            this.ctx.fill();
-        }
-
-        for (const intersection of verticalIntersections) {
-            const worldPos = transformToWorld(intersection);
-            this.ctx.beginPath();
-            this.ctx.arc(worldPos.x, worldPos.y, dotRadius, 0, Math.PI * 2);
-            this.ctx.fill();
+        for (const list of [horizontalIntersections, verticalIntersections]) {
+            for (const intersection of list) {
+                const worldPos = transformToWorld(intersection);
+                this.ctx.beginPath();
+                this.ctx.arc(worldPos.x, worldPos.y, dotRadius, 0, Math.PI * 2);
+                this.ctx.fill();
+            }
         }
 
         // Draw labels on top of everything

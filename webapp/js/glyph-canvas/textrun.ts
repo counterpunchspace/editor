@@ -766,82 +766,35 @@ export class TextRunEditor {
 
         // Check each cluster
         for (const cluster of clusters) {
-            if (cluster.isRTL) {
-                // RTL: start position is at RIGHT edge, end position is at LEFT edge
-                const rightEdge = cluster.x + cluster.width;
-                const leftEdge = cluster.x;
+            const startX = cluster.isRTL
+                ? cluster.x + cluster.width
+                : cluster.x;
+            const endX = cluster.isRTL ? cluster.x : cluster.x + cluster.width;
+            const dir = cluster.isRTL ? -1 : 1;
 
-                // Distance to start position (right edge)
-                const distStart = Math.abs(glyphX - rightEdge);
-                if (distStart < closestDist) {
-                    closestDist = distStart;
-                    closestPos = cluster.start;
-                }
+            const distStart = Math.abs(glyphX - startX);
+            if (distStart < closestDist) {
+                closestDist = distStart;
+                closestPos = cluster.start;
+            }
 
-                // Distance to end position (left edge)
-                const distEnd = Math.abs(glyphX - leftEdge);
-                if (distEnd < closestDist) {
-                    closestDist = distEnd;
-                    closestPos = cluster.end;
-                }
+            const distEnd = Math.abs(glyphX - endX);
+            if (distEnd < closestDist) {
+                closestDist = distEnd;
+                closestPos = cluster.end;
+            }
 
-                // Intermediate positions if multi-character cluster
-                if (
-                    !cluster.isAtomicCluster &&
-                    cluster.end - cluster.start > 1
-                ) {
-                    for (let i = cluster.start + 1; i < cluster.end; i++) {
-                        const progress =
-                            (i - cluster.start) / (cluster.end - cluster.start);
-                        // RTL: interpolate from right to left
-                        const intermediateX =
-                            rightEdge - cluster.width * progress;
-                        const distIntermediate = Math.abs(
-                            glyphX - intermediateX
-                        );
-                        if (distIntermediate < closestDist) {
-                            closestDist = distIntermediate;
-                            closestPos = i;
-                        }
-                    }
-                }
-            } else {
-                // LTR: start position is at LEFT edge, end position is at RIGHT edge
-                const leftEdge = cluster.x;
-                const rightEdge = cluster.x + cluster.width;
-
-                // Distance to start position (left edge)
-                const distStart = Math.abs(glyphX - leftEdge);
-                if (distStart < closestDist) {
-                    closestDist = distStart;
-                    closestPos = cluster.start;
-                }
-
-                // Distance to end position (right edge)
-                const distEnd = Math.abs(glyphX - rightEdge);
-                if (distEnd < closestDist) {
-                    closestDist = distEnd;
-                    closestPos = cluster.end;
-                }
-
-                // Intermediate positions if multi-character cluster
-                if (
-                    !cluster.isAtomicCluster &&
-                    cluster.end - cluster.start > 1
-                ) {
-                    for (let i = cluster.start + 1; i < cluster.end; i++) {
-                        const progress =
-                            (i - cluster.start) / (cluster.end - cluster.start);
-                        // LTR: interpolate from left to right
-                        const intermediateX =
-                            leftEdge + cluster.width * progress;
-                        const distIntermediate = Math.abs(
-                            glyphX - intermediateX
-                        );
-                        if (distIntermediate < closestDist) {
-                            closestDist = distIntermediate;
-                            closestPos = i;
-                        }
+            // Intermediate positions if multi-character cluster
+            if (!cluster.isAtomicCluster && cluster.end - cluster.start > 1) {
+                for (let i = cluster.start + 1; i < cluster.end; i++) {
+                    const progress =
+                        (i - cluster.start) / (cluster.end - cluster.start);
+                    const intermediateX =
+                        startX + dir * cluster.width * progress;
+                    const distIntermediate = Math.abs(glyphX - intermediateX);
+                    if (distIntermediate < closestDist) {
+                        closestDist = distIntermediate;
+                        closestPos = i;
                     }
                 }
             }
@@ -1210,18 +1163,16 @@ export class TextRunEditor {
         this.call('cursormoved');
     }
 
-    moveCursorLeftWithSelection() {
-        // Start selection if none exists
+    private moveCursorWithSelection(direction: 'backward' | 'forward') {
         if (!this.hasSelection()) {
             this.selectionStart = this.cursorPosition;
         }
-
-        // Move cursor
-        this.moveCursorLogicalBackward();
-
-        // Update selection end
+        if (direction === 'backward') {
+            this.moveCursorLogicalBackward();
+        } else {
+            this.moveCursorLogicalForward();
+        }
         this.selectionEnd = this.cursorPosition;
-
         if (this.hasSelection()) {
             const range = this.getSelectionRange();
             console.log(
@@ -1231,34 +1182,16 @@ export class TextRunEditor {
                 `[${range.start}-${range.end}]`
             );
         }
-
         this.call('cursormoved');
         this.call('render');
     }
 
+    moveCursorLeftWithSelection() {
+        this.moveCursorWithSelection('backward');
+    }
+
     moveCursorRightWithSelection() {
-        // Start selection if none exists
-        if (!this.hasSelection()) {
-            this.selectionStart = this.cursorPosition;
-        }
-
-        // Move cursor
-        this.moveCursorLogicalForward();
-
-        // Update selection end
-        this.selectionEnd = this.cursorPosition;
-
-        if (this.hasSelection()) {
-            const range = this.getSelectionRange();
-            console.log(
-                '[TextRun]',
-                'Selection:',
-                `"${this.textBuffer.slice(range.start, range.end)}"`,
-                `[${range.start}-${range.end}]`
-            );
-        }
-        this.call('cursormoved');
-        this.call('render');
+        this.moveCursorWithSelection('forward');
     }
 
     extendSelectionTo(position: number) {
@@ -1296,6 +1229,26 @@ export class TextRunEditor {
         }
     }
 
+    private deleteSelectedTextRange(logLabel?: string): boolean {
+        if (!this.hasSelection()) {
+            return false;
+        }
+        const range = this.getSelectionRange();
+        if (logLabel) {
+            console.log(
+                logLabel,
+                `"${this.textBuffer.slice(range.start, range.end)}"`,
+                `[${range.start}-${range.end}]`
+            );
+        }
+        this.textBuffer =
+            this.textBuffer.slice(0, range.start) +
+            this.textBuffer.slice(range.end);
+        this.cursorPosition = range.start;
+        this.clearSelection();
+        return true;
+    }
+
     async cutSelection() {
         if (!this.hasSelection()) {
             return;
@@ -1305,18 +1258,7 @@ export class TextRunEditor {
         await this.copySelection();
 
         // Then delete
-        const range = this.getSelectionRange();
-        console.log(
-            '[TextRun]',
-            'Cutting selection:',
-            `"${this.textBuffer.slice(range.start, range.end)}"`,
-            `[${range.start}-${range.end}]`
-        );
-        this.textBuffer =
-            this.textBuffer.slice(0, range.start) +
-            this.textBuffer.slice(range.end);
-        this.cursorPosition = range.start;
-        this.clearSelection();
+        this.deleteSelectedTextRange('[TextRun] Cutting selection:');
         this.reshapeAndRender();
     }
 
@@ -1367,14 +1309,7 @@ export class TextRunEditor {
 
     insertText(text: string) {
         // If there's a selection, delete it first
-        if (this.hasSelection()) {
-            const range = this.getSelectionRange();
-            this.textBuffer =
-                this.textBuffer.slice(0, range.start) +
-                this.textBuffer.slice(range.end);
-            this.cursorPosition = range.start;
-            this.clearSelection();
-        }
+        this.deleteSelectedTextRange();
 
         // Insert text at cursor position
         const inserted = normalizeTextNewlines(text);
@@ -1450,139 +1385,82 @@ export class TextRunEditor {
             this.findFirstGlyphAtClusterPosition(shiftedClusterStart);
     }
 
-    deleteBackward() {
-        console.log('=== Delete Backward (Backspace) ===');
+    private deleteCharacter(direction: 'backward' | 'forward') {
+        const isBackward = direction === 'backward';
+        const reshapeSource = isBackward ? ('backspace' as const) : undefined;
+        console.log(
+            isBackward
+                ? '=== Delete Backward (Backspace) ==='
+                : '=== Delete Forward (Delete key) ==='
+        );
         this.logCursorState();
 
-        // If there's a selection, delete it
-        if (this.hasSelection()) {
-            const range = this.getSelectionRange();
-            console.log(
-                'Deleting selection:',
-                `"${this.textBuffer.slice(range.start, range.end)}"`,
-                `[${range.start}-${range.end}]`
-            );
-            this.textBuffer =
-                this.textBuffer.slice(0, range.start) +
-                this.textBuffer.slice(range.end);
-            this.cursorPosition = range.start;
-            this.clearSelection();
+        if (this.deleteSelectedTextRange('Deleting selection:')) {
+            this.reshapeAndRender(reshapeSource);
+            return;
+        }
 
-            this.reshapeAndRender('backspace');
-        } else if (this.cursorPosition > 0) {
-            const token = this.findExplicitGlyphTokenForBackspace(
-                this.cursorPosition
-            );
-            if (token) {
-                console.log(
-                    '[TextRun]',
-                    `Deleting explicit glyph token ${token.name} at [${token.start}-${token.end}]`
-                );
-                this.textBuffer =
-                    this.textBuffer.slice(0, token.start) +
-                    this.textBuffer.slice(token.end);
-                this.cursorPosition = token.start;
-                this.reshapeAndRender('backspace');
-                return;
-            }
+        if (
+            isBackward
+                ? this.cursorPosition <= 0
+                : this.cursorPosition >= this.textBuffer.length
+        ) {
+            return;
+        }
 
-            const escapedSlash = this.findEscapedSlashForBackspace(
-                this.cursorPosition
-            );
-            if (escapedSlash) {
-                this.textBuffer =
-                    this.textBuffer.slice(0, escapedSlash.start) +
-                    this.textBuffer.slice(escapedSlash.end);
-                this.cursorPosition = escapedSlash.start;
-                this.reshapeAndRender('backspace');
-                return;
-            }
-
-            // Backspace always deletes the character BEFORE cursor (position - 1)
+        const token = isBackward
+            ? this.findExplicitGlyphTokenForBackspace(this.cursorPosition)
+            : this.findExplicitGlyphTokenForDelete(this.cursorPosition);
+        if (token) {
             console.log(
                 '[TextRun]',
-                'Deleting char at position',
-                this.cursorPosition - 1,
-                ':',
-                this.textBuffer[this.cursorPosition - 1]
+                `Deleting explicit glyph token ${token.name} at [${token.start}-${token.end}]`
             );
             this.textBuffer =
-                this.textBuffer.slice(0, this.cursorPosition - 1) +
-                this.textBuffer.slice(this.cursorPosition);
-            this.cursorPosition--;
-
-            this.reshapeAndRender('backspace');
+                this.textBuffer.slice(0, token.start) +
+                this.textBuffer.slice(token.end);
+            this.cursorPosition = token.start;
+            this.reshapeAndRender(reshapeSource);
+            return;
         }
+
+        const escapedSlash = isBackward
+            ? this.findEscapedSlashForBackspace(this.cursorPosition)
+            : this.findEscapedSlashForDelete(this.cursorPosition);
+        if (escapedSlash) {
+            this.textBuffer =
+                this.textBuffer.slice(0, escapedSlash.start) +
+                this.textBuffer.slice(escapedSlash.end);
+            this.cursorPosition = escapedSlash.start;
+            this.reshapeAndRender(reshapeSource);
+            return;
+        }
+
+        const deleteAt = isBackward
+            ? this.cursorPosition - 1
+            : this.cursorPosition;
+        console.log(
+            '[TextRun]',
+            'Deleting char at position',
+            deleteAt,
+            ':',
+            this.textBuffer[deleteAt]
+        );
+        this.textBuffer =
+            this.textBuffer.slice(0, deleteAt) +
+            this.textBuffer.slice(deleteAt + 1);
+        this.cursorPosition = isBackward
+            ? this.cursorPosition - 1
+            : Math.min(this.cursorPosition, this.textBuffer.length);
+        this.reshapeAndRender(reshapeSource);
+    }
+
+    deleteBackward() {
+        this.deleteCharacter('backward');
     }
 
     deleteForward() {
-        console.log('=== Delete Forward (Delete key) ===');
-        this.logCursorState();
-
-        // If there's a selection, delete it
-        if (this.hasSelection()) {
-            const range = this.getSelectionRange();
-            console.log(
-                'Deleting selection:',
-                `"${this.textBuffer.slice(range.start, range.end)}"`,
-                `[${range.start}-${range.end}]`
-            );
-            this.textBuffer =
-                this.textBuffer.slice(0, range.start) +
-                this.textBuffer.slice(range.end);
-            this.cursorPosition = range.start;
-            this.clearSelection();
-
-            this.reshapeAndRender();
-        } else if (this.cursorPosition < this.textBuffer.length) {
-            const token = this.findExplicitGlyphTokenForDelete(
-                this.cursorPosition
-            );
-            if (token) {
-                console.log(
-                    '[TextRun]',
-                    `Deleting explicit glyph token ${token.name} at [${token.start}-${token.end}]`
-                );
-                this.textBuffer =
-                    this.textBuffer.slice(0, token.start) +
-                    this.textBuffer.slice(token.end);
-                this.cursorPosition = token.start;
-                this.reshapeAndRender();
-                return;
-            }
-
-            const escapedSlash = this.findEscapedSlashForDelete(
-                this.cursorPosition
-            );
-            if (escapedSlash) {
-                this.textBuffer =
-                    this.textBuffer.slice(0, escapedSlash.start) +
-                    this.textBuffer.slice(escapedSlash.end);
-                this.cursorPosition = escapedSlash.start;
-                this.reshapeAndRender();
-                return;
-            }
-
-            // Delete key always deletes the character AT cursor (position)
-            console.log(
-                '[TextRun]',
-                'Deleting char at position',
-                this.cursorPosition,
-                ':',
-                this.textBuffer[this.cursorPosition]
-            );
-            this.textBuffer =
-                this.textBuffer.slice(0, this.cursorPosition) +
-                this.textBuffer.slice(this.cursorPosition + 1);
-
-            // Cursor stays at same logical position
-            // But we need to ensure it doesn't exceed text length
-            if (this.cursorPosition > this.textBuffer.length) {
-                this.cursorPosition = this.textBuffer.length;
-            }
-
-            this.reshapeAndRender();
-        }
+        this.deleteCharacter('forward');
     }
 
     /**

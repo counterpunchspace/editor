@@ -99,14 +99,6 @@ function drawingMetadata(
     return { glyphName, drawingIds: [drawingId] };
 }
 
-function pushUniqueChange(
-    changes: GlyphFilterChange[],
-    type: GlyphFilterEventType,
-    metadata: Record<string, string | string[] | number | boolean | null>
-): void {
-    changes.push({ type, metadata });
-}
-
 function classifyShapesArrayContents(value: unknown): {
     hasPaths: boolean;
     hasComponents: boolean;
@@ -141,86 +133,76 @@ function deriveDrawingSubtreeChanges(
 } {
     const changes: GlyphFilterChange[] = [];
     const meta = drawingMetadata(glyphName, drawingId);
+    const single = (
+        type: GlyphFilterEventType,
+        mayAffectCompatibility: boolean
+    ) => ({ changes: [{ type, metadata: meta }], mayAffectCompatibility });
     const field = rest[0];
 
     // Whole-drawing write / structural drawing add-remove.
     if (!field) {
-        pushUniqueChange(changes, 'glyph.drawings.changed', meta);
-        const snapshots = [entry.oldValue, entry.newValue];
-        let mayAffectCompatibility = true;
-        for (const snapshot of snapshots) {
+        changes.push({ type: 'glyph.drawings.changed', metadata: meta });
+        for (const snapshot of [entry.oldValue, entry.newValue]) {
             if (!isRecord(snapshot)) {
                 continue;
             }
             const shapeInfo = classifyShapesArrayContents(snapshot.shapes);
             if (shapeInfo.hasPaths) {
-                pushUniqueChange(changes, 'glyph.paths.changed', meta);
+                changes.push({ type: 'glyph.paths.changed', metadata: meta });
             }
             if (shapeInfo.hasComponents) {
-                pushUniqueChange(changes, 'glyph.components.changed', meta);
+                changes.push({
+                    type: 'glyph.components.changed',
+                    metadata: meta
+                });
             }
             if (Array.isArray(snapshot.anchors) && snapshot.anchors.length) {
-                pushUniqueChange(changes, 'glyph.anchors.changed', meta);
+                changes.push({ type: 'glyph.anchors.changed', metadata: meta });
             }
             if (Array.isArray(snapshot.guides) && snapshot.guides.length) {
-                pushUniqueChange(changes, 'glyph.guides.changed', meta);
+                changes.push({ type: 'glyph.guides.changed', metadata: meta });
             }
             if ('width' in snapshot) {
-                pushUniqueChange(changes, 'glyph.metrics.changed', meta);
+                changes.push({ type: 'glyph.metrics.changed', metadata: meta });
             }
             if ('location' in snapshot) {
-                pushUniqueChange(
-                    changes,
-                    'glyph.drawing.location.changed',
-                    meta
-                );
+                changes.push({
+                    type: 'glyph.drawing.location.changed',
+                    metadata: meta
+                });
             }
         }
         // Drawing membership always can affect the compatibility set.
-        return { changes, mayAffectCompatibility };
-    }
-
-    if (field === 'location') {
-        pushUniqueChange(changes, 'glyph.drawing.location.changed', meta);
-        return { changes, mayAffectCompatibility: false };
-    }
-
-    if (field === 'width') {
-        pushUniqueChange(changes, 'glyph.metrics.changed', meta);
-        return { changes, mayAffectCompatibility: false };
-    }
-
-    if (field === 'anchors') {
-        pushUniqueChange(changes, 'glyph.anchors.changed', meta);
-        // Fingerprints include anchor names, so compatibility may toggle.
         return { changes, mayAffectCompatibility: true };
     }
 
-    if (field === 'guides') {
-        pushUniqueChange(changes, 'glyph.guides.changed', meta);
-        return { changes, mayAffectCompatibility: false };
+    switch (field) {
+        case 'location':
+            return single('glyph.drawing.location.changed', false);
+        case 'width':
+            return single('glyph.metrics.changed', false);
+        case 'anchors':
+            // Fingerprints include anchor names, so compatibility may toggle.
+            return single('glyph.anchors.changed', true);
+        case 'guides':
+            return single('glyph.guides.changed', false);
+        case 'format_specific':
+            return METRICS_KEY_SUFFIXES.some((suffix) =>
+                entry.path.endsWith(suffix)
+            )
+                ? single('glyph.metrics-key.changed', false)
+                : { changes, mayAffectCompatibility: false };
+        case 'shapes':
+            return deriveShapesSubtreeChanges(
+                glyphName,
+                drawingId,
+                rest.slice(1),
+                entry
+            );
+        default:
+            // Unknown drawing field: treat as a structural drawing change.
+            return single('glyph.drawings.changed', true);
     }
-
-    if (field === 'format_specific') {
-        const fullPath = entry.path;
-        if (METRICS_KEY_SUFFIXES.some((suffix) => fullPath.endsWith(suffix))) {
-            pushUniqueChange(changes, 'glyph.metrics-key.changed', meta);
-        }
-        return { changes, mayAffectCompatibility: false };
-    }
-
-    if (field === 'shapes') {
-        return deriveShapesSubtreeChanges(
-            glyphName,
-            drawingId,
-            rest.slice(1),
-            entry
-        );
-    }
-
-    // Unknown drawing field: treat as a structural drawing change.
-    pushUniqueChange(changes, 'glyph.drawings.changed', meta);
-    return { changes, mayAffectCompatibility: true };
 }
 
 /**
@@ -237,21 +219,25 @@ function deriveShapesSubtreeChanges(
 } {
     const changes: GlyphFilterChange[] = [];
     const meta = drawingMetadata(glyphName, drawingId);
+    const single = (
+        type: GlyphFilterEventType,
+        mayAffectCompatibility: boolean
+    ) => ({ changes: [{ type, metadata: meta }], mayAffectCompatibility });
 
     // Entire shapes array replaced.
     if (rest.length === 0) {
         const oldInfo = classifyShapesArrayContents(entry.oldValue);
         const newInfo = classifyShapesArrayContents(entry.newValue);
         if (oldInfo.hasPaths || newInfo.hasPaths) {
-            pushUniqueChange(changes, 'glyph.paths.changed', meta);
+            changes.push({ type: 'glyph.paths.changed', metadata: meta });
         }
         if (oldInfo.hasComponents || newInfo.hasComponents) {
-            pushUniqueChange(changes, 'glyph.components.changed', meta);
+            changes.push({ type: 'glyph.components.changed', metadata: meta });
         }
         // Ambiguous empty→empty: still signal paths as the safer default for
         // outline-affecting shape-list churn when typed content is unknown.
         if (changes.length === 0) {
-            pushUniqueChange(changes, 'glyph.paths.changed', meta);
+            changes.push({ type: 'glyph.paths.changed', metadata: meta });
         }
         return { changes, mayAffectCompatibility: true };
     }
@@ -271,58 +257,40 @@ function deriveShapesSubtreeChanges(
         const touchedComponent = values.some(isComponentShapeValue);
         const touchedPath = values.some(isPathShapeValue);
         if (touchedComponent) {
-            pushUniqueChange(changes, 'glyph.components.changed', meta);
+            changes.push({ type: 'glyph.components.changed', metadata: meta });
         }
         if (touchedPath || (!touchedComponent && !touchedPath)) {
             // Untyped shape write still counts as path geometry churn when we
             // cannot prove it is a component.
-            pushUniqueChange(changes, 'glyph.paths.changed', meta);
+            changes.push({ type: 'glyph.paths.changed', metadata: meta });
         }
         return { changes, mayAffectCompatibility: true };
     }
 
-    if (shapeProperty === 'reference') {
-        pushUniqueChange(changes, 'glyph.component.reference.changed', meta);
-        return { changes, mayAffectCompatibility: true };
+    switch (shapeProperty) {
+        case 'reference':
+            return single('glyph.component.reference.changed', true);
+        case 'transform':
+            // Transforms are excluded from outline fingerprints.
+            return single('glyph.component.transform.changed', false);
+        case 'nodes':
+        case 'closed':
+        case 'format_specific':
+        case 'Path':
+            return single('glyph.paths.changed', true);
+        case 'Component':
+            return single('glyph.components.changed', true);
+        default:
+            // Nested property on an existing shape: classify by old/new shape
+            // when available, otherwise assume path geometry.
+            return single(
+                isComponentShapeValue(entry.oldValue) ||
+                    isComponentShapeValue(entry.newValue)
+                    ? 'glyph.components.changed'
+                    : 'glyph.paths.changed',
+                true
+            );
     }
-
-    if (shapeProperty === 'transform') {
-        pushUniqueChange(changes, 'glyph.component.transform.changed', meta);
-        // Transforms are excluded from outline fingerprints.
-        return { changes, mayAffectCompatibility: false };
-    }
-
-    if (shapeProperty === 'nodes' || shapeProperty === 'closed') {
-        pushUniqueChange(changes, 'glyph.paths.changed', meta);
-        return { changes, mayAffectCompatibility: true };
-    }
-
-    if (shapeProperty === 'format_specific') {
-        pushUniqueChange(changes, 'glyph.paths.changed', meta);
-        return { changes, mayAffectCompatibility: true };
-    }
-
-    // Bare wrapped-container write (shapes.0.Component / shapes.0.Path).
-    if (shapeProperty === 'Component') {
-        pushUniqueChange(changes, 'glyph.components.changed', meta);
-        return { changes, mayAffectCompatibility: true };
-    }
-    if (shapeProperty === 'Path') {
-        pushUniqueChange(changes, 'glyph.paths.changed', meta);
-        return { changes, mayAffectCompatibility: true };
-    }
-
-    // Nested property on an existing shape: classify by old/new shape when
-    // available, otherwise assume path geometry.
-    if (
-        isComponentShapeValue(entry.oldValue) ||
-        isComponentShapeValue(entry.newValue)
-    ) {
-        pushUniqueChange(changes, 'glyph.components.changed', meta);
-    } else {
-        pushUniqueChange(changes, 'glyph.paths.changed', meta);
-    }
-    return { changes, mayAffectCompatibility: true };
 }
 
 /**
@@ -339,196 +307,113 @@ export function deriveGlyphFilterChangesFromCommittedEntry(
     }
 ): GlyphFilterEntryDerivation {
     const path = getPathSegments(entry.path);
-    const changes: GlyphFilterChange[] = [];
-    const compatibilityCheckGlyphNames: string[] = [];
-    const lifecycleChanges: GlyphFilterLifecycleChange[] = [];
-    let stationsChanged = false;
+    const result: GlyphFilterEntryDerivation = {
+        changes: [],
+        compatibilityCheckGlyphNames: [],
+        stationsChanged: false,
+        lifecycleChanges: []
+    };
 
     if (path[0] === 'masters') {
         // Kerning lives on stations but cannot change outline compatibility;
         // treating it as a station change rechecked every glyph per kern edit.
-        stationsChanged = path[2] !== 'kerning';
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
+        result.stationsChanged = path[2] !== 'kerning';
+        return result;
     }
 
     if (path[0] !== 'glyphs' || !path[1]) {
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
+        return result;
     }
 
     const glyphName = path[1];
 
-    if (path.length === 2 && entry.op === 'add') {
-        lifecycleChanges.push({ kind: 'created', glyphName });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (path.length === 2 && entry.op === 'remove') {
-        lifecycleChanges.push({ kind: 'deleted', glyphName });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
+    if (path.length === 2 && (entry.op === 'add' || entry.op === 'remove')) {
+        result.lifecycleChanges.push({
+            kind: entry.op === 'add' ? 'created' : 'deleted',
+            glyphName
+        });
+        return result;
     }
 
     const field = path[2];
-    if (!field) {
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'name') {
-        lifecycleChanges.push({
-            kind: 'renamed',
-            glyphName: String(entry.newValue || glyphName),
-            previousGlyphName: String(entry.oldValue || glyphName)
-        });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'codepoints') {
-        pushUniqueChange(changes, 'glyph.unicode.changed', {
-            glyphName,
-            unicode: firstCodepoint(entry.newValue),
-            previousUnicode: firstCodepoint(entry.oldValue)
-        });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'category') {
-        pushUniqueChange(changes, 'glyph.category.changed', { glyphName });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'exported') {
-        pushUniqueChange(changes, 'glyph.export.changed', { glyphName });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'production_name') {
-        pushUniqueChange(changes, 'glyph.production-name.changed', {
-            glyphName
-        });
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'format_specific') {
-        if (
-            METRICS_KEY_SUFFIXES.some((suffix) => entry.path.endsWith(suffix))
-        ) {
-            pushUniqueChange(changes, 'glyph.metrics-key.changed', {
-                glyphName
+    switch (field) {
+        case 'name':
+            result.lifecycleChanges.push({
+                kind: 'renamed',
+                glyphName: String(entry.newValue || glyphName),
+                previousGlyphName: String(entry.oldValue || glyphName)
             });
-        }
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
-    }
-
-    if (field === 'layers') {
-        const drawingId = path[3];
-        // glyphs.<name>.layers  (rare bulk write)
-        if (!drawingId) {
-            pushUniqueChange(changes, 'glyph.drawings.changed', { glyphName });
-            compatibilityCheckGlyphNames.push(glyphName);
-            return {
-                changes,
-                compatibilityCheckGlyphNames,
-                stationsChanged,
-                lifecycleChanges
-            };
-        }
-
-        // glyphs.<name>.layers.<id> add/remove
-        if (
-            path.length === 4 &&
-            (entry.op === 'add' || entry.op === 'remove')
-        ) {
-            pushUniqueChange(changes, 'glyph.drawings.changed', {
+            break;
+        case 'codepoints':
+            result.changes.push({
+                type: 'glyph.unicode.changed',
+                metadata: {
+                    glyphName,
+                    unicode: firstCodepoint(entry.newValue),
+                    previousUnicode: firstCodepoint(entry.oldValue)
+                }
+            });
+            break;
+        case 'category':
+            result.changes.push({
+                type: 'glyph.category.changed',
+                metadata: { glyphName }
+            });
+            break;
+        case 'exported':
+            result.changes.push({
+                type: 'glyph.export.changed',
+                metadata: { glyphName }
+            });
+            break;
+        case 'production_name':
+            result.changes.push({
+                type: 'glyph.production-name.changed',
+                metadata: { glyphName }
+            });
+            break;
+        case 'format_specific':
+            if (
+                METRICS_KEY_SUFFIXES.some((suffix) =>
+                    entry.path.endsWith(suffix)
+                )
+            ) {
+                result.changes.push({
+                    type: 'glyph.metrics-key.changed',
+                    metadata: { glyphName }
+                });
+            }
+            break;
+        case 'layers': {
+            const drawingId = path[3];
+            // glyphs.<name>.layers (rare bulk write) or glyphs.<name>.layers.<id> add/remove
+            if (
+                !drawingId ||
+                (path.length === 4 &&
+                    (entry.op === 'add' || entry.op === 'remove'))
+            ) {
+                result.changes.push({
+                    type: 'glyph.drawings.changed',
+                    metadata: drawingMetadata(glyphName, drawingId)
+                });
+                result.compatibilityCheckGlyphNames.push(glyphName);
+                break;
+            }
+            const drawingResult = deriveDrawingSubtreeChanges(
                 glyphName,
-                drawingIds: [drawingId]
-            });
-            compatibilityCheckGlyphNames.push(glyphName);
-            return {
-                changes,
-                compatibilityCheckGlyphNames,
-                stationsChanged,
-                lifecycleChanges
-            };
+                drawingId,
+                path.slice(4),
+                entry
+            );
+            result.changes.push(...drawingResult.changes);
+            if (drawingResult.mayAffectCompatibility) {
+                result.compatibilityCheckGlyphNames.push(glyphName);
+            }
+            break;
         }
-
-        const drawingResult = deriveDrawingSubtreeChanges(
-            glyphName,
-            drawingId,
-            path.slice(4),
-            entry
-        );
-        changes.push(...drawingResult.changes);
-        if (drawingResult.mayAffectCompatibility) {
-            compatibilityCheckGlyphNames.push(glyphName);
-        }
-        return {
-            changes,
-            compatibilityCheckGlyphNames,
-            stationsChanged,
-            lifecycleChanges
-        };
     }
 
-    return {
-        changes,
-        compatibilityCheckGlyphNames,
-        stationsChanged,
-        lifecycleChanges
-    };
+    return result;
 }
 
 /** Deduplicate filter changes by type + metadata identity. */
