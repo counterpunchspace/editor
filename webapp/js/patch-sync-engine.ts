@@ -18016,11 +18016,14 @@ export class PatchSyncEngine {
     ): WorkerReplayTarget[] {
         const { resettleDerivedDrawings } = prepared;
         this._replayHistoryEntries(prepared, direction, committed);
-        // Recompose stale automatic origin drawings first so dependent
-        // composites and metrics-key followers settle against the updated
-        // origin outline/width rather than the pre-recompose snapshot.
+        // Recompose stale automatic origin drawings and origin metrics keys
+        // first so dependent composites and metrics-key followers settle
+        // against the updated origin outline/width rather than the
+        // pre-recompose snapshot.
         const recomposed =
             this._recomposeStaleAutomaticDrawingsAfterReplay(item);
+        const originMetricsRecomputed =
+            this._recomputeOriginMetricsKeysAfterReplay(item);
         const settled = resettleDerivedDrawings
             ? this._resettleDerivedDrawingsAfterOriginReplay(item)
             : this._reflowDependentsAfterReplay(item);
@@ -18028,10 +18031,12 @@ export class PatchSyncEngine {
             this._recomposeAutomaticLigaturesAfterKerningReplay(item);
         const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(item);
         return recomposed.length ||
+            originMetricsRecomputed.length ||
             kerningRecomposed.length ||
             metricsRecomputed.length
             ? normalizeWorkerReplayTargets([
                   ...recomposed,
+                  ...originMetricsRecomputed,
                   ...settled,
                   ...kerningRecomposed,
                   ...metricsRecomputed
@@ -18213,6 +18218,155 @@ export class PatchSyncEngine {
             recomposed.push(target);
         }
         return recomposed;
+    }
+
+    /**
+     * When undo or redo changes an origin drawing's outline, components, or
+     * sidebearing (e.g. undoing an earlier transform after a collaborator added
+     * a drawing- or glyph-level metrics key on the same drawing), recompute
+     * the origin drawing's own metrics keys before settling downstream
+     * dependents so both the origin drawing and its followers stay consistent.
+     */
+    private _recomputeOriginMetricsKeysAfterReplay(
+        item: HistoryStackItem
+    ): WorkerReplayTarget[] {
+        const fontModel = this._getResettleFontModel() as Unsafe;
+        if (
+            !fontModel ||
+            typeof fontModel.recomputeMetricsKeys !== 'function'
+        ) {
+            return [];
+        }
+        const originEntries = item.entries.filter(
+            (entry) =>
+                !isDerivedDrawingChangePath(
+                    entry.path,
+                    item.originatingGlyphName
+                )
+        );
+        const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
+        if (
+            !editKinds.has('outline') &&
+            !editKinds.has('component') &&
+            !editKinds.has('sidebearing')
+        ) {
+            return [];
+        }
+        const originTargets = this._collectOriginDrawingTargets(
+            item,
+            originEntries
+        ).filter((target) => target.glyphName && target.layerId);
+        if (!originTargets.length) {
+            return [];
+        }
+
+        const metadataGlyphNames = new Set<string>();
+        for (const entry of item.entries) {
+            if (isSidebearingKeyMetadataPath(entry.path)) {
+                const glyphName = deriveGlyphNameFromPath(entry.path);
+                if (glyphName) {
+                    metadataGlyphNames.add(glyphName);
+                }
+            }
+        }
+        if (metadataGlyphNames.size > 0) {
+            for (const glyphName of metadataGlyphNames) {
+                this._patchGlyphFromYDoc(glyphName);
+            }
+            fontModel.invalidateMetricsKeyDependencyEntries?.();
+        }
+        const unpatchedTargets = metadataGlyphNames.size
+            ? originTargets.filter(
+                  (target) => !metadataGlyphNames.has(target.glyphName)
+              )
+            : originTargets;
+        if (unpatchedTargets.length) {
+            this._syncPatchedDrawingTargetsFromYDoc(unpatchedTargets);
+        }
+
+        const eligibleTargets: WorkerReplayTarget[] = [];
+        const originGlyphNames = new Set<string>();
+        for (const target of originTargets) {
+            const drawing = fontModel
+                .findGlyph?.(target.glyphName)
+                ?.findDrawingById?.(target.layerId);
+            if (
+                !drawing ||
+                drawing.is_background ||
+                drawing.isAutomaticAlignedDrawing?.()
+            ) {
+                continue;
+            }
+            drawing.invalidateContentCaches?.();
+            eligibleTargets.push(target);
+            originGlyphNames.add(target.glyphName);
+        }
+        if (!originGlyphNames.size) {
+            return [];
+        }
+
+        const recomputedGlyphNames: Set<string> = this.runWithoutRecording(
+            () =>
+                fontModel.recomputeMetricsKeys(originGlyphNames, {
+                    allowedGlyphNames: originGlyphNames,
+                    skipAutomaticCompositeRebuild: true,
+                    skipInitialAutomaticCompositeRebuild: true
+                }) ?? new Set<string>()
+        );
+        if (!recomputedGlyphNames.size) {
+            return [];
+        }
+
+        const written: WorkerReplayTarget[] = [];
+        const seen = new Set<string>();
+        const persistTarget = (
+            target: WorkerReplayTarget,
+            recordAsDependent: boolean
+        ): void => {
+            const key = `${target.glyphName}\0${target.layerId}`;
+            if (seen.has(key)) {
+                return;
+            }
+            seen.add(key);
+            if (
+                !this._applySettledDrawingFromFontJson(
+                    target.glyphName,
+                    target.layerId
+                )
+            ) {
+                return;
+            }
+            written.push(target);
+            if (
+                recordAsDependent &&
+                !historyItemWritesDrawing(item, target) &&
+                this._historyReplaySession.kind === 'replaying'
+            ) {
+                this._historyReplaySession.dependentTargets.push(target);
+            }
+        };
+
+        for (const target of eligibleTargets) {
+            if (!recomputedGlyphNames.has(target.glyphName)) {
+                continue;
+            }
+            persistTarget(target, false);
+            const fgDrawing = this._getFontJsonDrawing(
+                target.glyphName,
+                target.layerId
+            );
+            const bgId =
+                typeof fgDrawing?.background_layer_id === 'string'
+                    ? fgDrawing.background_layer_id
+                    : null;
+            if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
+                persistTarget(
+                    { glyphName: target.glyphName, layerId: bgId },
+                    true
+                );
+            }
+        }
+        return written;
     }
 
     /**

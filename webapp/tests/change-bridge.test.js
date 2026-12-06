@@ -14643,4 +14643,337 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             bridgeB.destroy();
         }
     });
+
+    test('undoing an outline edit recomputes the origin drawing’s own collaborator-added drawing metrics key (Seed 75003 step 178)', () => {
+        const makeFont = () => ({
+            axes: [],
+            masters: [{ id: 'M2', name: 'Bold', location: {} }],
+            glyphs: [
+                {
+                    name: 'o',
+                    codepoints: [111],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 509,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 0, nodetype: 'Line' },
+                                        { x: 450, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    codepoints: [112],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 444,
+                            format_specific: {},
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 259, y: 0, nodetype: 'Line' },
+                                        { x: 259, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const bridgeI = new ChangeBridge('win-seed-75003-I');
+        const bridgeO2 = new ChangeBridge('win-seed-75003-O2');
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        const prevFontManager = window.fontManager;
+        try {
+            const jsonI = makeFont();
+            const jsonO2 = makeFont();
+            bridgeI.initFromJson(jsonI);
+            bridgeO2.setFontJson(jsonO2);
+            bridgeO2.applyDocumentSetState(bridgeI.encodeDocumentSet());
+
+            let fontModelI = Font.fromData(jsonI);
+            let fontModelO2 = Font.fromData(jsonO2);
+
+            const relay = (from, to, refreshModel) => {
+                from.onLocalUpdate((update, msg, entries, documentId) => {
+                    to.applyRemoteUpdate(
+                        update,
+                        entries,
+                        msg ? [msg] : undefined,
+                        documentId,
+                        { captureInUndo: false, fromCollaborator: true }
+                    );
+                    refreshModel();
+                });
+            };
+            relay(bridgeI, bridgeO2, () => {
+                fontModelO2 = Font.fromData(jsonO2);
+            });
+            relay(bridgeO2, bridgeI, () => {
+                fontModelI = Font.fromData(jsonI);
+            });
+
+            // Step 159: I scales p/M2 outline (right edge 259 -> 269) while p/M2 has no right metrics key.
+            window.changeBridge = bridgeI;
+            window.patchSyncEngine = bridgeI;
+            window.fontManager = { currentFont: { fontModel: fontModelI } };
+            bridgeI.beginTransaction('Transform', 'layer', {
+                compileChangeSource: 'outline-edit',
+                compileEditType: 'outline',
+                originatingGlyphName: 'p',
+                originatingLayerId: 'M2'
+            });
+            const pM2I = fontModelI.findGlyph('p').findDrawingById('M2');
+            pM2I.paths[0].nodes[1].x = 269;
+            pM2I.paths[0].nodes[2].x = 269;
+            bridgeI.endTransaction();
+            expect(jsonI.glyphs[1].layers[0].width).toBe(444);
+            expect(jsonO2.glyphs[1].layers[0].shapes[0].nodes[1].x).toBe(269);
+
+            // Step 175: O2 sets drawing-level right metrics key "==o" on p/M2 (o/M2 RSB = 59 -> p/M2 width = 269 + 59 = 328).
+            window.changeBridge = bridgeO2;
+            window.patchSyncEngine = bridgeO2;
+            window.fontManager = { currentFont: { fontModel: fontModelO2 } };
+            const pM2O2 = fontModelO2.findGlyph('p').findDrawingById('M2');
+            pM2O2.applySidebearingInput('right', '==o');
+            expect(jsonO2.glyphs[1].layers[0].width).toBe(328);
+            expect(jsonI.glyphs[1].layers[0].width).toBe(328);
+            expect(
+                fontModelI.findGlyph('p').findDrawingById('M2').rightMetricsKey
+            ).toBe('==o');
+
+            // Step 178: I undoes Transform on p/M2. Outline reverts to maxX = 259;
+            // active drawing-level key "==o" must recompute p/M2 width to 259 + 59 = 318 (RSB = 59), not leave 328 (RSB = 69).
+            window.changeBridge = bridgeI;
+            window.patchSyncEngine = bridgeI;
+            window.fontManager = { currentFont: { fontModel: fontModelI } };
+            const undone = bridgeI.undo('p', 'M2');
+            expect(undone).not.toBeNull();
+            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[1].x).toBe(259);
+            expect(jsonI.glyphs[1].layers[0].width).toBe(318);
+            expect(
+                bridgeI.getYValue(['glyphs', 'p', 'layers', 'M2', 'width'])
+            ).toBe(318);
+            expect(jsonO2.glyphs[1].layers[0].width).toBe(318);
+            expect(
+                bridgeO2.getYValue(['glyphs', 'p', 'layers', 'M2', 'width'])
+            ).toBe(318);
+
+            // Redo must likewise recompute p/M2 width back to 269 + 59 = 328 (RSB = 59).
+            const redone = bridgeI.redo('p', 'M2');
+            expect(redone).not.toBeNull();
+            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[1].x).toBe(269);
+            expect(jsonI.glyphs[1].layers[0].width).toBe(328);
+            expect(jsonO2.glyphs[1].layers[0].width).toBe(328);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+            window.fontManager = prevFontManager;
+            bridgeI.destroy();
+            bridgeO2.destroy();
+        }
+    });
+
+    test('undoing an outline edit with collaborator-added left metrics key shifts paired materialized background and resettles downstream dependents', () => {
+        const makeFont = () => ({
+            axes: [],
+            masters: [{ id: 'M2', name: 'Bold', location: {} }],
+            glyphs: [
+                {
+                    name: 'o',
+                    codepoints: [111],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 80, y: 0, nodetype: 'Line' },
+                                        { x: 420, y: 0, nodetype: 'Line' },
+                                        { x: 420, y: 500, nodetype: 'Line' },
+                                        { x: 80, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    codepoints: [112],
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 400,
+                            background_layer_id: 'bg-M2',
+                            format_specific: {},
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 350, y: 0, nodetype: 'Line' },
+                                        { x: 350, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            id: 'bg-M2',
+                            is_background: true,
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 400,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 350, y: 0, nodetype: 'Line' },
+                                        { x: 350, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    name: 'r',
+                    codepoints: [114],
+                    category: 'Base',
+                    format_specific: { metric_left: '=p' },
+                    layers: [
+                        {
+                            id: 'M2',
+                            master: { type: 'DefaultForMaster', master: 'M2' },
+                            width: 350,
+                            shapes: [
+                                {
+                                    closed: true,
+                                    nodes: [
+                                        { x: 50, y: 0, nodetype: 'Line' },
+                                        { x: 300, y: 0, nodetype: 'Line' },
+                                        { x: 300, y: 500, nodetype: 'Line' },
+                                        { x: 50, y: 500, nodetype: 'Line' }
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const bridgeI = new ChangeBridge('win-seed-75003-left-I');
+        const bridgeO2 = new ChangeBridge('win-seed-75003-left-O2');
+        const prevBridge = window.changeBridge;
+        const prevEngine = window.patchSyncEngine;
+        const prevFontManager = window.fontManager;
+        try {
+            const jsonI = makeFont();
+            const jsonO2 = makeFont();
+            bridgeI.initFromJson(jsonI);
+            bridgeO2.setFontJson(jsonO2);
+            bridgeO2.applyDocumentSetState(bridgeI.encodeDocumentSet());
+
+            let fontModelI = Font.fromData(jsonI);
+            let fontModelO2 = Font.fromData(jsonO2);
+
+            const relay = (from, to, refreshModel) => {
+                from.onLocalUpdate((update, msg, entries, documentId) => {
+                    to.applyRemoteUpdate(
+                        update,
+                        entries,
+                        msg ? [msg] : undefined,
+                        documentId,
+                        { captureInUndo: false, fromCollaborator: true }
+                    );
+                    refreshModel();
+                });
+            };
+            relay(bridgeI, bridgeO2, () => {
+                fontModelO2 = Font.fromData(jsonO2);
+            });
+            relay(bridgeO2, bridgeI, () => {
+                fontModelI = Font.fromData(jsonI);
+            });
+
+            // I moves p/M2 left edge from 50 -> 80 (now matching o/M2's LSB = 80).
+            window.changeBridge = bridgeI;
+            window.patchSyncEngine = bridgeI;
+            window.fontManager = { currentFont: { fontModel: fontModelI } };
+            bridgeI.beginTransaction('Move left edge', 'layer', {
+                compileChangeSource: 'outline-edit',
+                compileEditType: 'outline',
+                originatingGlyphName: 'p',
+                originatingLayerId: 'M2'
+            });
+            const pM2I = fontModelI.findGlyph('p').findDrawingById('M2');
+            pM2I.paths[0].nodes[0].x = 80;
+            pM2I.paths[0].nodes[3].x = 80;
+            bridgeI.endTransaction();
+
+            // O2 adds drawing-level left metrics key "==o" on p/M2. Because p/M2 LSB is already 80,
+            // O2 only writes the metrics key (no shape conflict with I's edit).
+            window.changeBridge = bridgeO2;
+            window.patchSyncEngine = bridgeO2;
+            window.fontManager = { currentFont: { fontModel: fontModelO2 } };
+            const pM2O2 = fontModelO2.findGlyph('p').findDrawingById('M2');
+            pM2O2.applySidebearingInput('left', '==o');
+            expect(
+                fontModelI.findGlyph('p').findDrawingById('M2').leftMetricsKey
+            ).toBe('==o');
+
+            // I undoes moving p/M2 left edge (50 -> 80):
+            // Undo restores left edge to 50, then "==o" must shift p/M2 by +30 (to [80, 380], width 430, RSB 50)
+            // and shift paired background bg-M2 by +30 (to [80, 380]).
+            window.changeBridge = bridgeI;
+            window.patchSyncEngine = bridgeI;
+            window.fontManager = { currentFont: { fontModel: fontModelI } };
+            const undone = bridgeI.undo('p', 'M2');
+            expect(undone).not.toBeNull();
+            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[0].x).toBe(80);
+            expect(jsonI.glyphs[1].layers[0].shapes[0].nodes[1].x).toBe(380);
+            expect(jsonI.glyphs[1].layers[0].width).toBe(430);
+            expect(jsonI.glyphs[1].layers[1].shapes[0].nodes[0].x).toBe(80);
+            expect(jsonI.glyphs[2].layers[0].shapes[0].nodes[0].x).toBe(80);
+            expect(jsonO2.glyphs[1].layers[0].shapes[0].nodes[0].x).toBe(80);
+            expect(jsonO2.glyphs[1].layers[0].width).toBe(430);
+            expect(jsonO2.glyphs[1].layers[1].shapes[0].nodes[0].x).toBe(80);
+            expect(jsonO2.glyphs[2].layers[0].shapes[0].nodes[0].x).toBe(80);
+        } finally {
+            window.changeBridge = prevBridge;
+            window.patchSyncEngine = prevEngine;
+            window.fontManager = prevFontManager;
+            bridgeI.destroy();
+            bridgeO2.destroy();
+        }
+    });
 });
