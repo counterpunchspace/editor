@@ -9,6 +9,7 @@ import {
 } from './babelfont-model';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import { fingerprintFontJsonParts } from './font-json-fingerprint';
+import { isReadOnlyFontError } from './glyph-canvas/edit-refusal-notice';
 import { runHostPythonAsync } from './skills/host-python';
 
 const { waitForFontEditorReady } = require('./editor-startup-ready.js');
@@ -442,18 +443,27 @@ export async function retireLegacyCompileFilterGuides(): Promise<void> {
     if (!font || legacyGuidesRetiredFor.has(font)) {
         return;
     }
-    legacyGuidesRetiredFor.add(font);
+    if (window.cloudPlugin?.canMutateCurrentAsset?.() === false) {
+        return;
+    }
     const hasLegacyGuide = (font.stations || []).some((station) =>
         (station.guides || []).some(
             (guide) => guide?.name === 'min_top_harakat'
         )
     );
     if (!hasLegacyGuide) {
+        legacyGuidesRetiredFor.add(font);
         return;
     }
-    await withPatchSyncTransaction('Remove Harakat guides', null, () => {
-        retireHarakatGuides(font);
-    });
+    legacyGuidesRetiredFor.add(font);
+    try {
+        await withPatchSyncTransaction('Remove Harakat guides', null, () => {
+            retireHarakatGuides(font);
+        });
+    } catch (error) {
+        legacyGuidesRetiredFor.delete(font);
+        throw error;
+    }
 }
 
 async function runCompileFilterLifecycleHook(
@@ -967,7 +977,13 @@ export async function queryTransientAnchors(
     ) {
         return [];
     }
-    await retireLegacyCompileFilterGuides();
+    try {
+        await retireLegacyCompileFilterGuides();
+    } catch (error) {
+        if (!isReadOnlyFontError(error)) {
+            throw error;
+        }
+    }
     await ensureCompileFiltersDiscovered();
     const raw = await runHostPythonAsync(
         `_cp_compile_filter_transient_anchors(${pythonString(glyphName)}, ${pythonString(drawingId)})`
@@ -1041,6 +1057,7 @@ export async function commitTransientAnchor(change: {
     if (!hasPythonGlobal(pyodide(), '_cp_compile_filter_transient_anchor')) {
         return false;
     }
+    const fontBefore = currentFontModel();
     const { result: wroteResult, hadBridge } = await withPatchSyncTransaction(
         'Move Harakat anchor',
         null,
@@ -1048,6 +1065,9 @@ export async function commitTransientAnchor(change: {
             const wrote = await runHostPythonAsync(
                 `_cp_compile_filter_transient_anchor(${pythonString(JSON.stringify(change))})`
             );
+            if (currentFontModel() !== fontBefore) {
+                return false;
+            }
             const decision = JSON.parse(String(wrote)) as {
                 ok?: boolean;
                 y?: number;

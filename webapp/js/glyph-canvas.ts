@@ -1272,6 +1272,7 @@ class GlyphCanvas {
             }
         );
     private textModeKerningCompileListenerArmed = false;
+    private textModeKerningCompileListener: (() => void) | null = null;
     /** Canvas pointer moves: drag handling, then hover detection. */
     private readonly pointerMoves = new LatestSamplePump<MouseEvent>(
         (event) => {
@@ -6991,27 +6992,36 @@ class GlyphCanvas {
                 layerId: targetDrawing.id!
             }));
         const affectedGlyphNames = new Set<string>([glyphName]);
-        window.patchSyncEngine?.beginTransaction(
-            'Replace component reference',
-            null,
-            { compileChangeSource: 'keyboard-outline', compileEditType: null }
-        );
         try {
-            for (const targetComponent of targetComponents) {
-                if (targetComponent?.isComponent()) {
-                    targetComponent.asComponent().reference = reference;
+            window.patchSyncEngine?.beginTransaction(
+                'Replace component reference',
+                null,
+                {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
                 }
-            }
-            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                new Set([glyphName])
-            ) || []) {
-                affectedGlyphNames.add(affectedGlyphName);
-            }
-            this.outlineEditor.prepareComponentStructuralChange(
-                structuralDrawingTargets
             );
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+            try {
+                for (const targetComponent of targetComponents) {
+                    if (targetComponent?.isComponent()) {
+                        targetComponent.asComponent().reference = reference;
+                    }
+                }
+                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                    new Set([glyphName])
+                ) || []) {
+                    affectedGlyphNames.add(affectedGlyphName);
+                }
+                this.outlineEditor.prepareComponentStructuralChange(
+                    structuralDrawingTargets
+                );
+            } finally {
+                window.patchSyncEngine?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            return;
         }
 
         await this.finalizeDrawingPropertyPanelMutation(
@@ -9683,7 +9693,7 @@ class GlyphCanvas {
             }
         } catch (error) {
             revertOverlayToAuthoritative();
-            throw error;
+            reportRefusedEdit(error);
         } finally {
             if (session.focusCanvas) {
                 const active = document.activeElement as HTMLElement | null;
@@ -9721,10 +9731,23 @@ class GlyphCanvas {
         ) {
             drag.written = write.value;
         }
-        void this.commitTextModeKerningValueDirectly(
-            write.value,
-            write.context
-        );
+        try {
+            const wrote = this.commitTextModeKerningValueDirectly(
+                write.value,
+                write.context
+            );
+            if (!wrote) {
+                this.disarmTextModeKerningCompileListener();
+                this.textModeKerningWrites.cancel();
+            }
+        } catch (error) {
+            this.disarmTextModeKerningCompileListener();
+            this.textModeKerningWrites.cancel();
+            reportRefusedEdit(error);
+            this.updatePropertyPanel();
+            this.render();
+            return;
+        }
         if (write.focusCanvas) {
             // Blur before rebuilding the panel so restoreActivePropertyInput
             // does not steal focus back from the canvas.
@@ -9745,30 +9768,42 @@ class GlyphCanvas {
             return;
         }
         this.textModeKerningCompileListenerArmed = true;
-        window.addEventListener(
-            'editingFontCompiled',
-            () => {
-                this.textModeKerningCompileListenerArmed = false;
-                const drag = this.textModeKerningHandleDrag;
-                if (drag) {
-                    drag.shaped = drag.written;
-                }
-                this.textModeKerningWrites.settle();
-            },
-            { once: true }
-        );
+        const onCompiled = () => {
+            this.textModeKerningCompileListenerArmed = false;
+            this.textModeKerningCompileListener = null;
+            const drag = this.textModeKerningHandleDrag;
+            if (drag) {
+                drag.shaped = drag.written;
+            }
+            this.textModeKerningWrites.settle();
+        };
+        this.textModeKerningCompileListener = onCompiled;
+        window.addEventListener('editingFontCompiled', onCompiled, {
+            once: true
+        });
     }
 
-    private async commitTextModeKerningValueDirectly(
+    private disarmTextModeKerningCompileListener(): void {
+        if (this.textModeKerningCompileListener) {
+            window.removeEventListener(
+                'editingFontCompiled',
+                this.textModeKerningCompileListener
+            );
+            this.textModeKerningCompileListener = null;
+        }
+        this.textModeKerningCompileListenerArmed = false;
+    }
+
+    private commitTextModeKerningValueDirectly(
         nextValue: number | null,
         context: TextModeKerningContext
-    ): Promise<void> {
+    ): boolean {
         if (
             !context.station ||
             !context.selectedFirstKey ||
             !context.selectedSecondKey
         ) {
-            return;
+            return false;
         }
 
         this.writeTextModeKerningPairValue(
@@ -9791,6 +9826,7 @@ class GlyphCanvas {
             );
         this.textModeKerningDraftValue =
             nextValue === null ? '' : String(nextValue);
+        return true;
     }
 
     /**

@@ -5823,15 +5823,21 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                 markFontDirty();
                 return;
             }
+            const oldNodetype = this.data.nodetype;
             const oldNodes = path
                 .toJSON()
                 .nodes.map((node) => cloneNodeData(node));
             this.data.nodetype = value;
-            recordGranularNodesChange(
-                path.getPath(),
-                oldNodes,
-                path.toJSON().nodes
-            );
+            try {
+                recordGranularNodesChange(
+                    path.getPath(),
+                    oldNodes,
+                    path.toJSON().nodes
+                );
+            } catch (error) {
+                this.data.nodetype = oldNodetype;
+                throw error;
+            }
         } else {
             this.data.nodetype = value;
             markFontDirty();
@@ -5858,15 +5864,21 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                 markFontDirty();
                 return;
             }
+            const oldSmooth = this.data.smooth;
             const oldNodes = path
                 .toJSON()
                 .nodes.map((node) => cloneNodeData(node));
             this.data.smooth = value;
-            recordGranularNodesChange(
-                path.getPath(),
-                oldNodes,
-                path.toJSON().nodes
-            );
+            try {
+                recordGranularNodesChange(
+                    path.getPath(),
+                    oldNodes,
+                    path.toJSON().nodes
+                );
+            } catch (error) {
+                this.data.smooth = oldSmooth;
+                throw error;
+            }
         } else {
             this.data.smooth = value;
             markFontDirty();
@@ -5938,6 +5950,21 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         );
     }
 
+    private _commitNodes(
+        oldNodes: Babelfont.Node[],
+        nextNodes: Babelfont.Node[]
+    ): void {
+        this.data.nodes = nextNodes;
+        this._nodeWrappers = null;
+        try {
+            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+        } catch (error) {
+            this.data.nodes = oldNodes;
+            this._nodeWrappers = null;
+            throw error;
+        }
+    }
+
     set nodes(value: Babelfont.Node[]) {
         assertModelMutationAllowed();
         this.withDrawingFingerprintChangeEvent(() => {
@@ -5945,9 +5972,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             const old = this.getMutableNodeArray().map((node) =>
                 cloneNodeData(node)
             );
-            this.data.nodes = value;
-            this._nodeWrappers = null; // Invalidate cache
-            recordGranularNodesChange(this.getPath(), old, value);
+            this._commitNodes(old, value);
         });
     }
 
@@ -6084,7 +6109,13 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
 
             nodeArray.splice(index, 0, nodeData);
             this._nodeWrappers = null; // Invalidate cache
-            recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+            try {
+                recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+            } catch (error) {
+                nodeArray.splice(index, 1);
+                this._nodeWrappers = null;
+                throw error;
+            }
             const inserted = new Node(nodeArray, index, this);
             const drawing = this.parent()?.parent();
             recomputeMetricsKeysForModelDrawing(
@@ -6111,7 +6142,13 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
 
             nodeArray.splice(index, 1);
             this._nodeWrappers = null; // Invalidate cache
-            recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+            try {
+                recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+            } catch (error) {
+                nodeArray.splice(index, 0, removedNode);
+                this._nodeWrappers = null;
+                throw error;
+            }
             const drawing = this.parent()?.parent();
             recomputeMetricsKeysForModelDrawing(
                 drawing instanceof Drawing ? drawing : null
@@ -6175,9 +6212,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 }
             }
 
-            this.data.nodes = mutation.nodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, mutation.nodes);
+            this._commitNodes(oldNodes, mutation.nodes);
             return mutation.insertedNodeIndex;
         });
     }
@@ -6240,9 +6275,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 insertedNodeIndex = nextNodes.length - 1;
             }
 
-            this.data.nodes = nextNodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+            this._commitNodes(oldNodes, nextNodes);
             return insertedNodeIndex;
         });
     }
@@ -6427,13 +6460,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
 
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            this.data.nodes = splitNodes.firstNodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(
-                this.getPath(),
-                oldNodes,
-                splitNodes.firstNodes
-            );
+            this._commitNodes(oldNodes, splitNodes.firstNodes);
 
             return {
                 nodes: splitNodes.secondNodes,
@@ -6472,11 +6499,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             ];
             const nextNodes = normalizePathNodeArray(rotated, true);
 
-            this.data.nodes = nextNodes;
-            this._nodeWrappers = null;
-
-            const basePath = this.getPath();
-            recordGranularNodesChange(basePath, oldNodes, nextNodes);
+            this._commitNodes(oldNodes, nextNodes);
 
             return true;
         });
@@ -6572,11 +6595,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 });
             }
 
-            this.data.nodes = normalizedNodes;
-            this._nodeWrappers = null;
-
-            const basePath = this.getPath();
-            recordGranularNodesChange(basePath, oldNodes, normalizedNodes);
+            this._commitNodes(oldNodes, normalizedNodes);
 
             return true;
         });
@@ -6609,9 +6628,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
 
             const oldNodes = nodeArray.map((node) => cloneNodeData(node));
-            this.data.nodes = nextNodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+            this._commitNodes(oldNodes, nextNodes);
             return true;
         });
     }
@@ -6670,10 +6687,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 };
             }
 
-            this.data.nodes = mutation.nodes;
-            this._nodeWrappers = null;
-
-            recordGranularNodesChange(this.getPath(), oldNodes, mutation.nodes);
+            this._commitNodes(oldNodes, mutation.nodes);
             return {
                 insertedNodeIndex: mutation.insertedNodeIndex,
                 changed: true,
@@ -6736,9 +6750,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                 return false;
             }
 
-            this.data.nodes = mergedNodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, mergedNodes);
+            this._commitNodes(oldNodes, mergedNodes);
             return true;
         });
     }
@@ -6797,9 +6809,7 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
 
             const mergedNodes = stripBatchDeleteTracking(trackedNodes);
-            this.data.nodes = mergedNodes;
-            this._nodeWrappers = null;
-            recordGranularNodesChange(this.getPath(), oldNodes, mergedNodes);
+            this._commitNodes(oldNodes, mergedNodes);
             return true;
         });
     }

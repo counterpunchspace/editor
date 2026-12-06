@@ -2166,22 +2166,22 @@ class FontInfoManager {
         if (!font) {
             return;
         }
-        // The id list is its own commit. Defaults and leftover guides
-        // commit separately so this item stays the compile-filters key.
-        await retireLegacyCompileFilterGuides();
-        if (window.currentFontModel !== font) {
-            return;
-        }
-        if (pluginId === 'de.yanone.harakat' || pluginId === 'harakat') {
-            ensureHarakatMinimums(font);
-        } else {
-            await setupCompileFilter(pluginId);
+        const bridge = window.patchSyncEngine;
+        try {
+            // The id list is its own commit. Defaults and leftover guides
+            // commit separately so this item stays the compile-filters key.
+            await retireLegacyCompileFilterGuides();
             if (window.currentFontModel !== font) {
                 return;
             }
-        }
-        const bridge = window.patchSyncEngine;
-        try {
+            if (pluginId === 'de.yanone.harakat' || pluginId === 'harakat') {
+                ensureHarakatMinimums(font);
+            } else {
+                await setupCompileFilter(pluginId);
+                if (window.currentFontModel !== font) {
+                    return;
+                }
+            }
             bridge?.beginTransaction('Add compile filter', null, {
                 compileChangeSource: 'compile-filter',
                 compileEditType: null
@@ -2256,12 +2256,12 @@ class FontInfoManager {
         if (!font) {
             return;
         }
-        await takedownCompileFilter(pluginId);
-        if (window.currentFontModel !== font) {
-            return;
-        }
         const bridge = window.patchSyncEngine;
         try {
+            await takedownCompileFilter(pluginId);
+            if (window.currentFontModel !== font) {
+                return;
+            }
             bridge?.beginTransaction('Remove compile filter', null, {
                 compileChangeSource: 'compile-filter',
                 compileEditType: null

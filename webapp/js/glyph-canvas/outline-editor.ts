@@ -14821,9 +14821,15 @@ export class OutlineEditor {
                     x: drag.x,
                     y: drag.y,
                     defaultX: drag.defaultX
-                }).then(() => {
-                    this.reloadTransientAnchors();
-                });
+                }).then(
+                    () => {
+                        this.reloadTransientAnchors();
+                    },
+                    (error) => {
+                        reportRefusedEdit(error);
+                        this.reloadTransientAnchors();
+                    }
+                );
             }
             this.resetDragGestureState();
             this.glyphCanvas.render();
@@ -16169,6 +16175,8 @@ export class OutlineEditor {
                     generation
                 };
             }
+            reportRefusedEdit(error);
+            this.reloadTransientAnchors();
             return;
         }
         if (this.getTransientKeyboardCommitState().generation !== generation) {
