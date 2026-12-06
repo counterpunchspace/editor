@@ -6376,7 +6376,7 @@ test.describe('cloud collaboration fuzz', () => {
                         (snapshot.glyphs.o as any)?.[stationId!]?.width
                     );
                     const markerKey = 'com.counterpunch.fuzz.reinterpMarker';
-                    const markerValue = `kept-${seed}`;
+                    const markerValue = `kept-${SEED}`;
                     record(
                         'station lifecycle (FG-1): concurrent O2 reinterpolateDrawings (wght 550) vs I idieresis/Mid component format_specific edit'
                     );
