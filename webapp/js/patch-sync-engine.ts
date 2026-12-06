@@ -6985,6 +6985,41 @@ export class PatchSyncEngine {
         );
     }
 
+    /**
+     * Drop a resident glyph shard that is already tombstoned in the catalog
+     * and holds no glyph data so it does not linger after a hydrate-vs-delete
+     * race.
+     */
+    unloadDeletedEmptyGlyphDocument(documentId: string): boolean {
+        const glyphId = glyphIdFromDocumentId(documentId);
+        if (
+            !glyphId ||
+            !this._hasHeldGlyphDoc(glyphId) ||
+            !this._isTombstonedGlyphDocument(documentId) ||
+            !this.isEmptyGlyphDocument(documentId)
+        ) {
+            return false;
+        }
+        const name = this._glyphNameById.get(glyphId);
+        if (
+            this._glyphHasRetainedLocalState(glyphId, name) ||
+            this.hasGlyphCatchUp(documentId) ||
+            this.isDocumentIdBroken(documentId)
+        ) {
+            return false;
+        }
+        const shard = this._glyphShards.get(glyphId);
+        if (shard?.kind === 'live' && isDocumentBroken(shard.doc)) {
+            return false;
+        }
+        this._teardownGlyphShard(glyphId);
+        this._forgetGlyphNameForId(glyphId);
+        this._deleteGlyphNameIfOwned(name, glyphId);
+        this._sparseWorkingGlyphIds.delete(glyphId);
+        this._workerDocumentUnloadCallback?.([documentId]);
+        return true;
+    }
+
     private _unloadCleanGlyphDocuments(
         keepIds: Iterable<string>,
         options?: { ignorePeers?: boolean }

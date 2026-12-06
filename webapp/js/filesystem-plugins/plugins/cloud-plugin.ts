@@ -3053,8 +3053,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 : activeEditorGlyphNames().filter(
                       (name) => !!name && name !== 'undefined'
                   );
-        const isDeletedOrEmptied = (documentId: string): boolean =>
+        const isDeletedGlyph = (documentId: string): boolean =>
             bridge.isDeletedGlyphDocument?.(documentId) === true ||
+            bridge.isTombstonedGlyphDocument?.(documentId) === true;
+        const isDeletedOrEmptied = (documentId: string): boolean =>
+            isDeletedGlyph(documentId) ||
             bridge.isEmptyGlyphDocument?.(documentId) === true;
         const { seedIds: rawSeedIds, layoutIds: rawLayoutIds } =
             resolveHydrationSeeds({
@@ -3251,9 +3254,43 @@ export class CloudPlugin extends FilesystemPlugin {
                             documentId: string;
                             update: Uint8Array;
                         }> = [];
+                        let refreshedCatalog = false;
+                        const isDeletedAfterRefresh = (
+                            documentId: string
+                        ): boolean => {
+                            if (isDeletedGlyph(documentId)) {
+                                return true;
+                            }
+                            if (!refreshedCatalog) {
+                                refreshedCatalog = true;
+                                bridge.refreshOwnedCatalogFromYDoc?.();
+                                return isDeletedGlyph(documentId);
+                            }
+                            return false;
+                        };
+                        const skipDeleted = (
+                            glyphId: string,
+                            documentId: string
+                        ): void => {
+                            if (!deletedDuringHydrate.has(documentId)) {
+                                deletedDuringHydrate.add(documentId);
+                                recordCollabTrace(
+                                    'hydrate-skip',
+                                    [idToName.get(glyphId) ?? documentId],
+                                    { documentId, reason: 'deleted-in-flight' }
+                                );
+                            }
+                            bridge.unloadDeletedEmptyGlyphDocument?.(
+                                documentId
+                            );
+                        };
                         for (const glyphId of glyphIds) {
                             const documentId = glyphDocumentId(glyphId);
-                            if (deletedDuringHydrate.has(documentId)) {
+                            if (
+                                deletedDuringHydrate.has(documentId) ||
+                                isDeletedGlyph(documentId)
+                            ) {
+                                skipDeleted(glyphId, documentId);
                                 continue;
                             }
                             if (skipLinkedRelay) {
@@ -3265,6 +3302,10 @@ export class CloudPlugin extends FilesystemPlugin {
                                         documentId
                                     ) === true
                                 ) {
+                                    if (isDeletedAfterRefresh(documentId)) {
+                                        skipDeleted(glyphId, documentId);
+                                        continue;
+                                    }
                                     throw new Error(
                                         `Hydrated shard is empty: ${documentId}`
                                     );
@@ -3273,9 +3314,22 @@ export class CloudPlugin extends FilesystemPlugin {
                                 const bytes =
                                     bridge.encodeDocumentState?.(documentId);
                                 if (!bytes?.byteLength) {
+                                    if (isDeletedAfterRefresh(documentId)) {
+                                        skipDeleted(glyphId, documentId);
+                                        continue;
+                                    }
                                     throw new Error(
                                         `Hydrated shard is empty: ${documentId}`
                                     );
+                                }
+                                if (
+                                    bridge.isEmptyGlyphDocument?.(
+                                        documentId
+                                    ) === true &&
+                                    isDeletedAfterRefresh(documentId)
+                                ) {
+                                    skipDeleted(glyphId, documentId);
+                                    continue;
                                 }
                                 relayBatch.push({ documentId, update: bytes });
                             }
