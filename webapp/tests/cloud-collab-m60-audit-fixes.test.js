@@ -3,6 +3,10 @@
  */
 const { CloudAdapter } = require('../js/cloud-adapter');
 const { CloudDurableWal } = require('../js/cloud-durable-wal');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const {
+    readFontDepsIndex
+} = require('../js/filesystem-plugins/cloud-font-deps');
 const {
     CloudPlugin
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
@@ -182,5 +186,111 @@ describe('Cycle 60 cloud/collab audit fixes', () => {
         plugin._sparsePreviewOnly = true;
         plugin._disconnectCurrent();
         expect(plugin.isSparsePreviewOnly()).toBe(true);
+    });
+
+    test('PM-276: syncFontDepsFromFontJson fast path resolves resident target glyphs not yet projected into glyphCatalog', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    id: 'g-a',
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: 'g-new',
+                    name: 'fuzz.new',
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: 'g-comp',
+                    name: 'fuzz.comp',
+                    format_specific: { metric_right: '=fuzz.new' },
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            format_specific: { metric_left: '=fuzz.new' },
+                            shapes: [
+                                {
+                                    reference: 'fuzz.new',
+                                    transform: {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0]
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            // Cloud catalog has `a` and `fuzz.comp`, but collaborator's deferred
+            // catalog projection for `fuzz.new` has not arrived yet.
+            glyphCatalog: {
+                'g-a': {
+                    glyphId: 'g-a',
+                    name: 'a',
+                    codepoints: [],
+                    latestGlyphRevision: '1',
+                    generation: 1
+                },
+                'g-comp': {
+                    glyphId: 'g-comp',
+                    name: 'fuzz.comp',
+                    codepoints: [],
+                    latestGlyphRevision: '1',
+                    generation: 1
+                }
+            }
+        };
+
+        const bridge = new PatchSyncEngine();
+        bridge.initFromJson(fontJson);
+        try {
+            bridge.syncCloudOwnedProjection({
+                glyphCatalog: {
+                    'g-a': {
+                        glyphId: 'g-a',
+                        name: 'a',
+                        codepoints: [],
+                        latestGlyphRevision: '1',
+                        generation: 1
+                    },
+                    'g-comp': {
+                        glyphId: 'g-comp',
+                        name: 'fuzz.comp',
+                        codepoints: [],
+                        latestGlyphRevision: '1',
+                        generation: 1
+                    }
+                },
+                codepointIndex: {}
+            });
+            expect(bridge._glyphIdByName.get('fuzz.new')).toBe('g-new');
+            expect(bridge._fontJson.glyphCatalog?.['g-new']).toBeUndefined();
+            bridge.syncFontDepsFromFontJson(bridge._fontJson, ['fuzz.comp']);
+            const deps = readFontDepsIndex(bridge.depsDoc.getMap('deps'));
+            expect(deps.edges['g-comp']?.['g-new']).toBe('both');
+        } finally {
+            bridge.destroy();
+        }
     });
 });

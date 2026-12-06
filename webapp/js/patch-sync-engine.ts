@@ -6652,10 +6652,31 @@ export class PatchSyncEngine {
                         glyphId: string;
                         name: string;
                     }> | null = null;
+                    let seenMissing: Set<string> | null = null;
+                    // Include any live resident glyph not yet projected into
+                    // `glyphCatalog` (e.g. a collaborator's newly added target
+                    // glyph caught up before its deferred `catalog:*` write).
+                    for (const [name, glyphId] of this._glyphIdByName) {
+                        if (
+                            name &&
+                            glyphId &&
+                            !cachedIndex.idByName.has(name) &&
+                            !this.isDeletedGlyphDocument(
+                                glyphDocumentId(glyphId)
+                            )
+                        ) {
+                            (seenMissing ??= new Set()).add(name);
+                            (missingFromCatalog ??= []).push({ glyphId, name });
+                        }
+                    }
                     for (const name of glyphNames) {
-                        if (!cachedIndex.idByName.has(name)) {
+                        if (
+                            !cachedIndex.idByName.has(name) &&
+                            !seenMissing?.has(name)
+                        ) {
                             const resolved = resolveGlyphAndId(name);
                             if (resolved) {
+                                (seenMissing ??= new Set()).add(name);
                                 (missingFromCatalog ??= []).push({
                                     glyphId: resolved.sourceId,
                                     name
