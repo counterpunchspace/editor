@@ -18,7 +18,12 @@
 
 const fs = require('fs');
 const path = require('path');
+const Y = require('yjs');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const {
+    GLYPH_SYNC_MAP_KEY,
+    GLYPH_SYNC_REVISION_KEY
+} = require('../js/filesystem-plugins/cloud-document-set');
 const {
     rebasePythonExecutionBaseline
 } = require('../js/python-execution-baseline');
@@ -275,6 +280,111 @@ describe('Cycle 56 Sync, Model & UI Audit Fixes', () => {
             engine._recordAppliedGlyphRevision(glyphId, 'peer:1');
             expect(engine.glyphHasCatchUpRevision(docId, 'peer:3')).toBe(true);
             engine.destroy();
+        });
+
+        test('CT-277: captures losing LWW __sync.revision integrated behind a GCd ContentDeleted item in 3+-writer concurrent burst', () => {
+            const seed = new Y.Doc({ gc: true });
+            seed.clientID = 1;
+            seed.getMap(GLYPH_SYNC_MAP_KEY).set(
+                GLYPH_SYNC_REVISION_KEY,
+                'seed:0'
+            );
+            const seedBytes = Y.encodeStateAsUpdate(seed);
+
+            const makePeerUpdate = (clientID, rev) => {
+                const peer = new Y.Doc({ gc: true });
+                peer.clientID = clientID;
+                Y.applyUpdate(peer, seedBytes);
+                const sv = Y.encodeStateVector(peer);
+                peer.getMap(GLYPH_SYNC_MAP_KEY).set(
+                    GLYPH_SYNC_REVISION_KEY,
+                    rev
+                );
+                const update = Y.encodeStateAsUpdate(peer, sv);
+                peer.destroy();
+                return update;
+            };
+
+            const u100 = makePeerUpdate(100, 'peer-100:1');
+            const u300 = makePeerUpdate(300, 'peer-300:1');
+            const u500 = makePeerUpdate(500, 'peer-500:1');
+
+            const localDoc = new Y.Doc({ gc: true });
+            localDoc.clientID = 999;
+            Y.applyUpdate(localDoc, seedBytes);
+
+            const engine = Object.create(PatchSyncEngine.prototype);
+            engine._encodedDocCache = new WeakMap();
+            engine._docUpdateUnsubById = new Map();
+            engine._outbox = new Map();
+            engine._applyKind = 'local';
+            engine._isLocalEditOrigin = () => false;
+            engine._appliedGlyphRevisions = new Map();
+            engine._glyphRevisionsAwaitingFetch = new Map();
+            engine._glyphRevisionFeed = new Map();
+            engine._glyphRevisionFeedArrival = new Map();
+            engine._glyphRevisionFeedListeners = new Set();
+            engine._isTombstonedGlyphDocument = () => false;
+            engine._hasHeldGlyphDoc = (id) => id === 'id-p';
+            engine._readGlyphSyncRevision = (id) =>
+                id === 'id-p'
+                    ? localDoc
+                          .getMap(GLYPH_SYNC_MAP_KEY)
+                          .get(GLYPH_SYNC_REVISION_KEY)
+                    : null;
+
+            engine._bindDocUpdates(localDoc, 'glyph:id-p');
+            try {
+                // Apply u300 then u500: u500 wins LWW and Yjs GC turns u300 into
+                // a ContentDeleted Item between u500 and any lower-clientID write.
+                Y.applyUpdate(localDoc, u300, 'remote');
+                Y.applyUpdate(localDoc, u500, 'remote');
+
+                // Announce peer-100:1 on the revision feed first (pins awaiting fetch).
+                engine._applyReadyGlyphRevisions(
+                    [{ glyphId: 'id-p', revision: 'peer-100:1', arrival: 1 }],
+                    false,
+                    false,
+                    true
+                );
+                expect(
+                    engine._glyphRevisionsAwaitingFetch
+                        .get('id-p')
+                        ?.has('peer-100:1')
+                ).toBe(true);
+
+                // Now apply u100 (envelope-less incremental delta): clientID 100
+                // integrates to the left of GC'd u300 (ContentDeleted).
+                Y.applyUpdate(localDoc, u100, 'remote');
+
+                // Must record peer-100:1 despite the ContentDeleted gap and clear awaiting fetch.
+                expect(engine._glyphRevisionsAwaitingFetch.has('id-p')).toBe(
+                    false
+                );
+                expect(
+                    engine.glyphHasCatchUpRevision('glyph:id-p', 'peer-100:1')
+                ).toBe(true);
+
+                // Also verify feed arriving AFTER u100 does not re-pin it.
+                const u050 = makePeerUpdate(50, 'peer-050:1');
+                Y.applyUpdate(localDoc, u050, 'remote');
+                engine._applyReadyGlyphRevisions(
+                    [{ glyphId: 'id-p', revision: 'peer-050:1', arrival: 2 }],
+                    false,
+                    false,
+                    true
+                );
+                expect(engine._glyphRevisionsAwaitingFetch.has('id-p')).toBe(
+                    false
+                );
+                expect(
+                    engine.glyphHasCatchUpRevision('glyph:id-p', 'peer-050:1')
+                ).toBe(true);
+            } finally {
+                engine._docUpdateUnsubById.get('glyph:id-p')?.();
+                localDoc.destroy();
+                seed.destroy();
+            }
         });
     });
 

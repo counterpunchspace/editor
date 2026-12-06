@@ -2311,9 +2311,12 @@ export class PatchSyncEngine {
         let beforeObserverCallsHandler: ((tr: Y.Transaction) => void) | null =
             null;
         if (glyphId) {
-            // Capture losing LWW `__sync.revision` tokens before Yjs GC turns
-            // deleted items into `Y.GC` structs. Walking `item.left` stops at
-            // the first non-ContentAny (e.g. `Y.GC`) struct, keeping this O(1).
+            // Capture every `__sync.revision` token integrated in this
+            // transaction before Yjs GC turns losing LWW items into
+            // `ContentDeleted`/`Y.GC`. Scanning only newly added structs in
+            // `tr.beforeState..tr.afterState` via `doc.store.clients` is
+            // O(log N + k) and never stops at earlier `ContentDeleted` items
+            // in `syncMap._map.get('revision').left`.
             const syncMap = doc.getMap(GLYPH_SYNC_MAP_KEY);
             beforeObserverCallsHandler = (tr: Y.Transaction) => {
                 if (
@@ -2326,24 +2329,52 @@ export class PatchSyncEngine {
                 ) {
                     return;
                 }
-                let item: Y.Item | null =
-                    (
-                        syncMap as unknown as {
-                            _map?: Map<string, Y.Item>;
-                        }
-                    )._map?.get(GLYPH_SYNC_REVISION_KEY) ?? null;
-                while (item) {
-                    const arr = (item.content as { arr?: unknown[] } | null)
-                        ?.arr;
-                    if (!Array.isArray(arr)) {
-                        break;
+                for (const [client, afterClock] of tr.afterState.entries()) {
+                    const beforeClock = tr.beforeState.get(client) ?? 0;
+                    if (afterClock <= beforeClock) {
+                        continue;
                     }
-                    for (const value of arr) {
-                        if (typeof value === 'string' && value) {
-                            this._recordAppliedGlyphRevision(glyphId, value);
+                    const structs = doc.store.clients.get(client);
+                    if (!structs || structs.length === 0) {
+                        continue;
+                    }
+                    let lo = 0;
+                    let hi = structs.length;
+                    while (lo < hi) {
+                        const mid = (lo + hi) >>> 1;
+                        const s = structs[mid];
+                        if (s.id.clock + s.length <= beforeClock) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
                         }
                     }
-                    item = item.left;
+                    for (let i = lo; i < structs.length; i++) {
+                        const s = structs[i];
+                        if (s.id.clock >= afterClock) {
+                            break;
+                        }
+                        if (
+                            !(s instanceof Y.Item) ||
+                            s.parent !== syncMap ||
+                            s.parentSub !== GLYPH_SYNC_REVISION_KEY
+                        ) {
+                            continue;
+                        }
+                        const arr = (s.content as { arr?: unknown[] } | null)
+                            ?.arr;
+                        if (!Array.isArray(arr)) {
+                            continue;
+                        }
+                        for (const value of arr) {
+                            if (typeof value === 'string' && value) {
+                                this._recordAppliedGlyphRevision(
+                                    glyphId,
+                                    value
+                                );
+                            }
+                        }
+                    }
                 }
             };
             doc.on('beforeObserverCalls', beforeObserverCallsHandler);
