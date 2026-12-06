@@ -1,4 +1,5 @@
 import { Logger } from '../logger';
+import { reportRefusedEdit } from '../glyph-canvas/edit-refusal-notice';
 import {
     createPluginSettingControl,
     isPluginSetting,
@@ -100,11 +101,14 @@ class PluginSettingsRegistry {
 
     renderTarget(container: HTMLElement, target: string): void {
         container.replaceChildren();
+        const rerender = () => this.renderTarget(container, target);
         for (const plugin of this.pluginsForTarget(target)) {
             this.appendSettings(
                 container,
                 plugin,
-                plugin.settings.filter((setting) => setting.target === target)
+                plugin.settings.filter((setting) => setting.target === target),
+                undefined,
+                rerender
             );
         }
     }
@@ -125,7 +129,8 @@ class PluginSettingsRegistry {
             plugin.settings.filter(
                 (setting) => setting.target !== 'add-glyphs'
             ),
-            onChange
+            onChange,
+            () => this.render(container, pluginId, onChange)
         );
     }
 
@@ -133,7 +138,8 @@ class PluginSettingsRegistry {
         container: HTMLElement,
         plugin: RegisteredPluginSettings,
         settings: PluginSetting[],
-        onChange?: () => void
+        onChange?: () => void,
+        onRefused?: () => void
     ): void {
         const font = window.currentFontModel;
         if (!font) {
@@ -146,7 +152,16 @@ class PluginSettingsRegistry {
                     get: (id) =>
                         font.getPluginSetting(pluginId, id) ?? setting.default,
                     set: (id, value) => {
-                        font.setPluginSetting(pluginId, id, value);
+                        if (window.currentFontModel !== font) {
+                            return;
+                        }
+                        try {
+                            font.setPluginSetting(pluginId, id, value);
+                        } catch (error) {
+                            reportRefusedEdit(error);
+                            onRefused?.();
+                            return;
+                        }
                         onChange?.();
                     }
                 })

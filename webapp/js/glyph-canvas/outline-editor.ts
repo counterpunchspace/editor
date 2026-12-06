@@ -14051,6 +14051,9 @@ export class OutlineEditor {
             });
         }
 
+        if (!this.checkOutlineWriteAllowed('Scale selection')) {
+            return;
+        }
         this.selectionResizeSnapshot = {
             bounds,
             handle,
@@ -14550,8 +14553,25 @@ export class OutlineEditor {
         }
     }
 
+    private abortActiveDragTransaction(): void {
+        if (typeof window.patchSyncEngine?.abortTransaction === 'function') {
+            window.patchSyncEngine.abortTransaction();
+        } else {
+            window.patchSyncEngine?.endTransaction();
+        }
+    }
+
     _updateDraggedGuide(deltaX: number, deltaY: number): void {
         if (!this.isDraggingGuide || !this.selectedGuideHandle) {
+            return;
+        }
+        if (!this.checkOutlineWriteAllowed('Drag guide')) {
+            this.isDraggingGuide = false;
+            this._hasMoved = false;
+            this._preDragDesc = null;
+            this._dragType = null;
+            this.resetInteractionState();
+            this.abortActiveDragTransaction();
             return;
         }
 
@@ -14571,8 +14591,19 @@ export class OutlineEditor {
                 return;
             }
 
-            modelGuide.pos.x += localDeltaX;
-            modelGuide.pos.y += localDeltaY;
+            try {
+                modelGuide.pos.x += localDeltaX;
+                modelGuide.pos.y += localDeltaY;
+            } catch (error) {
+                this.isDraggingGuide = false;
+                this._hasMoved = false;
+                this._preDragDesc = null;
+                this._dragType = null;
+                this.resetInteractionState();
+                this.abortActiveDragTransaction();
+                reportRefusedEdit(error);
+                return;
+            }
 
             if (currentDrawingData) {
                 if (!currentDrawingData.guides) {
@@ -14605,8 +14636,18 @@ export class OutlineEditor {
             return;
         }
 
-        guide.pos.x += deltaX;
-        guide.pos.y += deltaY;
+        try {
+            guide.pos.x += deltaX;
+            guide.pos.y += deltaY;
+        } catch (error) {
+            this.isDraggingGuide = false;
+            this._hasMoved = false;
+            this._preDragDesc = null;
+            this._dragType = null;
+            this.resetInteractionState();
+            this.abortActiveDragTransaction();
+            reportRefusedEdit(error);
+        }
     }
 
     _updateDraggedPoints(
@@ -14965,6 +15006,13 @@ export class OutlineEditor {
                 return;
             }
             window.patchSyncEngine?.endTransaction();
+            dragTransactionEnded = true;
+        };
+        const abortDragTransaction = () => {
+            if (dragTransactionEnded) {
+                return;
+            }
+            this.abortActiveDragTransaction();
             dragTransactionEnded = true;
         };
 
@@ -15396,8 +15444,11 @@ export class OutlineEditor {
                     );
                 }
             } catch (error) {
-                endDragTransaction();
-                throw error;
+                abortDragTransaction();
+                reportRefusedEdit(error);
+                this.syncCurrentExactDrawingDataFromModel();
+                this.glyphCanvas.updatePropertyPanel();
+                this.glyphCanvas.render();
             } finally {
                 // Always clear the worker overlay after Yjs so drag-2 cannot
                 // inherit a prior physical generation (sidebearing + anchor).
@@ -20173,6 +20224,9 @@ export class OutlineEditor {
         // recomputeMetricsKeys pass doesn't re-derive the width back to the
         // keyed value (BUG: typing `60` over an existing `=50` left the key
         // intact and snapped back).
+        if (!this.checkOutlineWriteAllowed('Set sidebearing')) {
+            return false;
+        }
         const bridge = window.patchSyncEngine;
         const hasTransaction = typeof bridge?.beginTransaction === 'function';
         if (hasTransaction) {
@@ -20181,6 +20235,7 @@ export class OutlineEditor {
                 compileEditType: null
             });
         }
+        let failed = false;
         try {
             const drawing = this.getSelectionScopeDrawingModel(
                 this.getCurrentDrawingId()
@@ -20234,9 +20289,16 @@ export class OutlineEditor {
                 },
                 this.getCommittedCompileMetadata('keyboard-sidebearing')
             );
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
             if (hasTransaction) {
-                bridge.endTransaction();
+                if (failed && typeof bridge.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge.endTransaction();
+                }
             }
         }
         return true;
@@ -21369,6 +21431,9 @@ export class OutlineEditor {
             const preMoveDesc = this.getCurrentKeyboardSelectionHistoryDesc();
             if (nudge) {
                 e.preventDefault();
+                if (!this.checkOutlineWriteAllowed('Arrow key')) {
+                    return;
+                }
                 this.ensureGlyphModelRebuildSubscription();
                 this.capturePreviewEditBaseline();
                 this.queueKeyboardPreviewMovement(() => {

@@ -5500,7 +5500,10 @@ class GlyphCanvas {
                     featureVariation?.axisRules || [],
                     !!featureVariation
                 );
-                if (axisRules === null) {
+                if (
+                    axisRules === null ||
+                    window.currentFontModel !== fontModel
+                ) {
                     return;
                 }
 
@@ -5514,6 +5517,7 @@ class GlyphCanvas {
                         '[GlyphCanvas] Could not update variation settings:',
                         error
                     );
+                    reportRefusedEdit(error);
                 }
             };
 
@@ -5551,6 +5555,7 @@ class GlyphCanvas {
                 featureVariation: FeatureVariationGlyph
             ): Promise<void> => {
                 if (
+                    window.currentFontModel !== fontModel ||
                     !window.confirm('Remove this variation from all drawings?')
                 ) {
                     return;
@@ -5559,7 +5564,12 @@ class GlyphCanvas {
                 const wasSelected =
                     this.outlineEditor.getSelectedRootFeatureVariationId() ===
                     featureVariation.id;
-                sourceGlyph.removeFeatureVariation(featureVariation);
+                try {
+                    sourceGlyph.removeFeatureVariation(featureVariation);
+                } catch (error) {
+                    reportRefusedEdit(error);
+                    return;
+                }
 
                 if (wasSelected) {
                     await selectFeatureVariation(null);
