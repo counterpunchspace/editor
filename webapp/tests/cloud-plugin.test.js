@@ -3613,7 +3613,8 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
             expect(replaceSparseWorkingGlyphIds).not.toHaveBeenCalled();
             expect(noteGlyphRevisionFetched).toHaveBeenCalledWith(
                 'gone-resident',
-                'rev-del'
+                'rev-del',
+                { applied: false }
             );
             expect(plugin._glyphCatchUpStates.size).toBe(0);
         } finally {

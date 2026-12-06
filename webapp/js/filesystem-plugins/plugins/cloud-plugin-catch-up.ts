@@ -1160,12 +1160,20 @@ export const cloudPluginCatchUpMethods = {
                 );
             }
         }
-        if ((resident && modeled && current) || settledDeletion) {
+        if (resident && modeled && current) {
             markGlyphCatchUpSettled(
                 this._glyphCatchUpStates,
                 bridge,
                 target.documentId,
                 target.expectedRevision
+            );
+        } else if (settledDeletion) {
+            markGlyphCatchUpSettled(
+                this._glyphCatchUpStates,
+                bridge,
+                target.documentId,
+                target.expectedRevision,
+                { applied: false }
             );
         } else if (glyphId) {
             const state = getOrCreateActiveCatchUpState(

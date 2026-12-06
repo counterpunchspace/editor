@@ -156,7 +156,7 @@ function ensureGroupsForPairSide(
     } else {
         fontModel.second_kern_groups = groups;
     }
-    return groups;
+    return getGroupsForPairSide(fontModel, pairSide) ?? groups;
 }
 
 export function applyKerningGroupMembership(

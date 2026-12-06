@@ -138,8 +138,14 @@ export function snapshotResidentGlyphsByName(
 
 function isCloudFontActive(): boolean {
     const cloudPlugin = window.cloudPlugin as
-        { isConnected?: () => boolean } | undefined;
-    return Boolean(cloudPlugin?.isConnected?.());
+        { activeAssetId?: string | null } | undefined;
+    const currentFont = window.fontManager?.currentFont as
+        { isCloudBacked?: () => boolean } | undefined;
+    return Boolean(
+        cloudPlugin?.activeAssetId ||
+        currentFont?.isCloudBacked?.() ||
+        window.windowRole?.isLinkedWindow?.()
+    );
 }
 
 function createScopedOrFullFontSnapshot(): {

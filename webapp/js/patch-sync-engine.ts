@@ -10167,6 +10167,7 @@ export class PatchSyncEngine {
         newVal: unknown
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
+        this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident([...path, prop], oldVal, newVal);
 
@@ -10195,6 +10196,7 @@ export class PatchSyncEngine {
      */
     recordAdd(path: (string | number)[], value: unknown): void {
         if (this._suppressRecording || this._isSyncing) return;
+        this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident(path, undefined, value);
 
@@ -10241,6 +10243,7 @@ export class PatchSyncEngine {
      */
     recordRemove(path: (string | number)[], oldValue: unknown): void {
         if (this._suppressRecording || this._isSyncing) return;
+        this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident(path, oldValue, undefined);
 
@@ -10297,6 +10300,7 @@ export class PatchSyncEngine {
         if (!renames.length || this._suppressRecording || this._isSyncing) {
             return;
         }
+        this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
 
         const prepared = renames.map(({ oldName, newName }) => {
@@ -10409,6 +10413,7 @@ export class PatchSyncEngine {
                       (operation) => operation.compileEditType !== undefined
                   )?.compileEditType
         );
+        this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
 
         if (!operations.some((operation) => operation.path.length > 0)) {
@@ -11230,6 +11235,7 @@ export class PatchSyncEngine {
         }
 
         assertCompileStamp(compileChangeSource, compileEditType);
+        this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
 
         const uniqueTargets = normalizeWorkerReplayTargets(drawingTargets);
@@ -11301,6 +11307,7 @@ export class PatchSyncEngine {
             return;
         }
         assertCompileStamp(compileChangeSource, compileEditType);
+        this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
 
         const uniqueTargets: DrawingSnapshotSyncTarget[] = [];
@@ -12339,6 +12346,7 @@ export class PatchSyncEngine {
             return;
 
         assertCompileStamp(compileChangeSource, compileEditType);
+        this._assertLocalWriteAllowed(label ? `edit “${label}”` : 'edit');
         assertCloudAssetMutable();
 
         const uniqueGlyphNames = Array.from(

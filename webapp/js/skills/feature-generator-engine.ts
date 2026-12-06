@@ -290,6 +290,8 @@ class FeatureGeneratorEngine {
             return;
         }
         try {
+            bridge.assertLocalWriteAllowed?.('edit “Regenerate feature”');
+            let changed = false;
             bridge.beginTransaction('Regenerate feature', null, {
                 compileChangeSource: 'feature-code',
                 compileEditType: null
@@ -297,14 +299,21 @@ class FeatureGeneratorEngine {
             try {
                 const operations = this.runGenerators(
                     MANUAL_BATCH(),
-                    generatorId
+                    generatorId,
+                    { mutateModel: false }
                 );
                 if (operations[0]) {
                     font.features = operations[0]
                         .newValue as typeof font.features;
+                    changed = true;
                 }
             } finally {
                 bridge.endTransaction();
+            }
+            if (changed) {
+                window.dispatchEvent(
+                    new CustomEvent('generatedFeaturesChanged')
+                );
             }
         } catch (error) {
             reportRefusedEdit(error);
@@ -334,20 +343,32 @@ class FeatureGeneratorEngine {
             return;
         }
         try {
+            bridge.assertLocalWriteAllowed?.(
+                'edit “Update generated features”'
+            );
+            let changed = false;
             bridge.beginTransaction('Update generated features', null, {
                 compileChangeSource: 'feature-code',
                 compileEditType: null
             });
             try {
                 for (const batch of batches) {
-                    const operations = this.runGenerators(batch);
+                    const operations = this.runGenerators(batch, undefined, {
+                        mutateModel: false
+                    });
                     if (operations[0]) {
                         font.features = operations[0]
                             .newValue as typeof font.features;
+                        changed = true;
                     }
                 }
             } finally {
                 bridge.endTransaction();
+            }
+            if (changed) {
+                window.dispatchEvent(
+                    new CustomEvent('generatedFeaturesChanged')
+                );
             }
         } catch (error) {
             console.warn('Deferred feature generation skipped:', error);
@@ -418,7 +439,8 @@ class FeatureGeneratorEngine {
 
     private runGenerators(
         batch: FeatureBatch,
-        onlyGeneratorId?: string
+        onlyGeneratorId?: string,
+        options?: { mutateModel?: boolean }
     ): TransactionBufferedOperation[] {
         const font = window.currentFontModel;
         if (!font) {
@@ -435,14 +457,16 @@ class FeatureGeneratorEngine {
         }
         const features = result.features;
         const oldValue = font.features;
-        // The returned operation updates the sync document. The Features panel
-        // reads the live model, which the setters never touched.
-        withSuppressedModelRecording(() => {
-            font.features = features as typeof font.features;
-        });
-        // The Features list only reloads on fontModelSync, which local
-        // commits do not send. Tell that panel the model changed.
-        window.dispatchEvent(new CustomEvent('generatedFeaturesChanged'));
+        if (options?.mutateModel !== false) {
+            // The returned operation updates the sync document. The Features panel
+            // reads the live model, which the setters never touched.
+            withSuppressedModelRecording(() => {
+                font.features = features as typeof font.features;
+            });
+            // The Features list only reloads on fontModelSync, which local
+            // commits do not send. Tell that panel the model changed.
+            window.dispatchEvent(new CustomEvent('generatedFeaturesChanged'));
+        }
         return [
             {
                 op: 'set',
