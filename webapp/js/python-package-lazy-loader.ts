@@ -14,23 +14,19 @@
         pandas: 'pandas'
     };
 
-    // Currently installing packages (to prevent duplicate installs)
-    const installingPackages = new Set<string>();
+    // Currently installing packages (shared promise so concurrent runs await completion)
+    const installingPackages = new Map<string, Promise<void>>();
 
     /**
-     * Check if code imports any lazy-loadable packages
+     * Check if code imports any lazy-loadable packages not yet installed
      * @param {string} code - Python code to scan
-     * @returns {string[]} - Array of package names that need to be installed
+     * @returns {string[]} - Array of package names that need to be installed or awaited
      */
     function detectRequiredPackages(code: string): string[] {
         const required: string[] = [];
 
         for (const [packageName, pipName] of Object.entries(lazyPackages)) {
-            // Skip if already installed or currently installing
-            if (
-                installedPackages.has(packageName) ||
-                installingPackages.has(packageName)
-            ) {
+            if (installedPackages.has(packageName)) {
                 continue;
             }
 
@@ -52,7 +48,7 @@
     }
 
     /**
-     * Install required packages
+     * Install required packages (or wait for any in-flight install of the same package)
      * @param {string[]} packages - Array of package names to install
      */
     async function installPackages(packages: string[]): Promise<void> {
@@ -60,9 +56,31 @@
             return;
         }
 
-        // Mark as installing
-        packages.forEach((pkg) => installingPackages.add(pkg));
+        const pendingPromises: Promise<void>[] = [];
+        const toInstall: string[] = [];
+        for (const pkg of packages) {
+            const inFlight = installingPackages.get(pkg);
+            if (inFlight) {
+                pendingPromises.push(inFlight);
+            } else if (!installedPackages.has(pkg)) {
+                toInstall.push(pkg);
+            }
+        }
 
+        if (toInstall.length > 0) {
+            const installPromise = runPackageInstall(toInstall);
+            toInstall.forEach((pkg) =>
+                installingPackages.set(pkg, installPromise)
+            );
+            pendingPromises.push(installPromise);
+        }
+
+        if (pendingPromises.length > 0) {
+            await Promise.all(pendingPromises);
+        }
+    }
+
+    async function runPackageInstall(packages: string[]): Promise<void> {
         console.log(
             '[LazyLoader]',
             `Installing packages on-demand: ${packages.join(', ')}`
@@ -175,68 +193,88 @@
         console.log('[LazyLoader]', '🔧 Installing lazy package loader...');
 
         // Save existing hook
-        const existingBeforeHook = window.beforePythonExecution;
+        const existingBeforeHook = window.beforePythonExecution as
+            | ((code?: string, options?: { sync?: boolean }) => unknown)
+            | undefined;
 
-        // Install our hook
-        window.beforePythonExecution = async function (code?: string) {
-            const hookStartTime = performance.now();
-            let historyContext: Window['pythonExecutionHistoryContext'] = null;
+        // Install our hook. Sync calls (pyodide.runPython) must stay synchronous
+        // and forward `{ sync: true }` so local-sparse hydration never leaks an
+        // unclosed async transaction (PM-250).
+        window.beforePythonExecution = function (
+            code?: string,
+            options?: { sync?: boolean }
+        ) {
+            if (options?.sync) {
+                return typeof existingBeforeHook === 'function'
+                    ? (existingBeforeHook(
+                          code,
+                          options
+                      ) as Window['pythonExecutionHistoryContext'])
+                    : null;
+            }
 
-            // Call existing hook first. Its context belongs to this run.
-            if (typeof existingBeforeHook === 'function') {
-                const existingHookStart = performance.now();
-                const returned = await existingBeforeHook(code);
-                if (
-                    returned &&
-                    typeof returned === 'object' &&
-                    'beforeFontDataJson' in returned
-                ) {
-                    historyContext = returned;
+            return (async () => {
+                const hookStartTime = performance.now();
+                let historyContext: Window['pythonExecutionHistoryContext'] =
+                    null;
+
+                // Call existing hook first. Its context belongs to this run.
+                if (typeof existingBeforeHook === 'function') {
+                    const existingHookStart = performance.now();
+                    const returned = await existingBeforeHook(code, options);
+                    if (
+                        returned &&
+                        typeof returned === 'object' &&
+                        'beforeFontDataJson' in returned
+                    ) {
+                        historyContext =
+                            returned as Window['pythonExecutionHistoryContext'];
+                    }
+                    const existingHookDuration =
+                        performance.now() - existingHookStart;
+                    if (existingHookDuration > 10) {
+                        console.log(
+                            '[LazyLoader]',
+                            `⏱️ Existing hook took ${existingHookDuration.toFixed(1)}ms`
+                        );
+                    }
                 }
-                const existingHookDuration =
-                    performance.now() - existingHookStart;
-                if (existingHookDuration > 10) {
+
+                // Only check if we have code to analyze
+                if (!code || typeof code !== 'string') {
+                    return historyContext;
+                }
+
+                // Detect and install required packages
+                const detectionStart = performance.now();
+                const required = detectRequiredPackages(code);
+                const detectionDuration = performance.now() - detectionStart;
+
+                console.log(
+                    '[LazyLoader]',
+                    `📦 Package detection: ${detectionDuration.toFixed(1)}ms, found: [${required.join(', ') || 'none'}], installed: [${[...installedPackages].join(', ') || 'none'}]`
+                );
+
+                if (required.length > 0) {
+                    const installStart = performance.now();
+                    await installPackages(required);
+                    const installDuration = performance.now() - installStart;
                     console.log(
                         '[LazyLoader]',
-                        `⏱️ Existing hook took ${existingHookDuration.toFixed(1)}ms`
+                        `⏱️ Package installation took ${installDuration.toFixed(1)}ms`
                     );
                 }
-            }
 
-            // Only check if we have code to analyze
-            if (!code || typeof code !== 'string') {
+                const totalDuration = performance.now() - hookStartTime;
+                if (totalDuration > 10) {
+                    console.log(
+                        '[LazyLoader]',
+                        `⏱️ Total beforePythonExecution hook: ${totalDuration.toFixed(1)}ms`
+                    );
+                }
                 return historyContext;
-            }
-
-            // Detect and install required packages
-            const detectionStart = performance.now();
-            const required = detectRequiredPackages(code);
-            const detectionDuration = performance.now() - detectionStart;
-
-            console.log(
-                '[LazyLoader]',
-                `📦 Package detection: ${detectionDuration.toFixed(1)}ms, found: [${required.join(', ') || 'none'}], installed: [${[...installedPackages].join(', ') || 'none'}]`
-            );
-
-            if (required.length > 0) {
-                const installStart = performance.now();
-                await installPackages(required);
-                const installDuration = performance.now() - installStart;
-                console.log(
-                    '[LazyLoader]',
-                    `⏱️ Package installation took ${installDuration.toFixed(1)}ms`
-                );
-            }
-
-            const totalDuration = performance.now() - hookStartTime;
-            if (totalDuration > 10) {
-                console.log(
-                    '[LazyLoader]',
-                    `⏱️ Total beforePythonExecution hook: ${totalDuration.toFixed(1)}ms`
-                );
-            }
-            return historyContext;
-        };
+            })();
+        } as typeof window.beforePythonExecution;
 
         console.log(
             '[LazyLoader]',

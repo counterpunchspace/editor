@@ -479,8 +479,14 @@ handover.addEventListener(
         if (data?.type !== 'request' || !api || data.key !== api.documentKey)
             return;
         if (data.instance === api.instance) return;
+        const manager = window.fontManager;
+        const font = manager?.currentFont ?? null;
         const dirty =
-            window.fontManager?.currentFont?.hasUnsavedChanges === true;
+            window.saveButton?.isSaving === true ||
+            (font !== null &&
+                (font.hasUnsavedChanges === true ||
+                    manager?.shouldShowDirtyState?.(font) === true ||
+                    manager?.hasUnsyncedChanges?.(font) === true));
         handover.postMessage({
             type: 'reply',
             key: data.key,

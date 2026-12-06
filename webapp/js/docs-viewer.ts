@@ -116,6 +116,7 @@ export class DocsViewer {
     private pages = new Map<string, PageRecord>();
     private currentId: string | null = null;
     private loadPromise: Promise<void> | null = null;
+    private showPageGeneration = 0;
     private animationTimer: number | null = null;
 
     constructor() {
@@ -341,7 +342,10 @@ export class DocsViewer {
             return;
         }
         if (!this.loadPromise) {
-            this.loadPromise = this.loadManifest();
+            this.loadPromise = this.loadManifest().catch((error) => {
+                this.loadPromise = null;
+                throw error;
+            });
         }
         await this.loadPromise;
     }
@@ -436,11 +440,15 @@ export class DocsViewer {
             this.articleEl.textContent = `Unknown documentation page: ${id}`;
             return;
         }
+        const generation = ++this.showPageGeneration;
         this.currentId = id;
         setDocsPageId(id);
         this.highlightToc();
 
         const markdown = await this.fetchText(handbookUrl(page.path));
+        if (generation !== this.showPageGeneration) {
+            return;
+        }
         this.articleEl.innerHTML = this.renderMarkdown(markdown, page.path);
 
         this.rewriteMedia(page.path);

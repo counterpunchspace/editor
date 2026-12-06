@@ -4673,8 +4673,18 @@ export class GlyphOverviewFilterManager {
             for (const file of filters) {
                 filterChatRegistry.remove(file.path);
             }
-            if (inside(this.activeFilter?.filePath)) {
-                this.clearActiveFilter();
+            if (this.activeFilters.some((p) => inside(p.filePath))) {
+                const remaining = this.activeFilters.filter(
+                    (p) => !inside(p.filePath)
+                );
+                if (remaining.length === 0) {
+                    this.clearActiveFilter();
+                } else {
+                    this.activeFilters = remaining;
+                    this.updateActiveItemClasses();
+                    this.saveActiveState();
+                    this.applyCachedFilterResults(this.activeFilter!);
+                }
             }
             await this.discoverUserFilters(true);
         } catch (error) {
@@ -4936,8 +4946,29 @@ export class GlyphOverviewFilterManager {
                     return;
                 }
                 newName = `${normalizeFilterName(newName)}.py`;
-                await adapter.renameItem(filePath, newName, false);
-                filterChatRegistry.rename(filePath, `${folder}/${newName}`);
+                const targetPath = `${folder}/${newName}`;
+                markManagedFileInternalWrite(
+                    SETTINGS_FOLDER_SOURCE_ID,
+                    filePath
+                );
+                markManagedFileInternalWrite(
+                    SETTINGS_FOLDER_SOURCE_ID,
+                    targetPath
+                );
+                try {
+                    await adapter.renameItem(filePath, newName, false);
+                } catch (renameError) {
+                    cancelManagedFileInternalWrite(
+                        SETTINGS_FOLDER_SOURCE_ID,
+                        filePath
+                    );
+                    cancelManagedFileInternalWrite(
+                        SETTINGS_FOLDER_SOURCE_ID,
+                        targetPath
+                    );
+                    throw renameError;
+                }
+                filterChatRegistry.rename(filePath, targetPath);
                 console.log(
                     '[GlyphOverviewFilters] Renamed:',
                     filePath,
@@ -4945,7 +4976,25 @@ export class GlyphOverviewFilterManager {
                     newName
                 );
 
-                // File system observer will detect the rename and refresh automatically
+                // Refresh directly via managed-file event so OPFS and browsers
+                // without FileSystemObserver stay in sync while suppressing
+                // duplicate FileSystemObserver echoes.
+                const relative = (path: string) =>
+                    path.slice(this.USER_FILTERS_PATH.length + 1).split('/');
+                dispatchManagedFileChanged({
+                    pluginId: SETTINGS_FOLDER_SOURCE_ID,
+                    source: 'glyph-filter-editor',
+                    paths: [filePath, targetPath],
+                    records: [
+                        {
+                            type: 'moved',
+                            changedHandle: { name: newName },
+                            relativePathMovedFrom: relative(filePath),
+                            relativePathComponents: relative(targetPath)
+                        }
+                    ],
+                    internalWrite: true
+                });
             } catch (error: any) {
                 console.error(
                     '[GlyphOverviewFilters] Error renaming filter:',
@@ -5000,7 +5049,16 @@ export class GlyphOverviewFilterManager {
         const adapter = this.filterStore();
 
         try {
-            await adapter.deleteItem(filePath, false);
+            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+            try {
+                await adapter.deleteItem(filePath, false);
+            } catch (deleteError) {
+                cancelManagedFileInternalWrite(
+                    SETTINGS_FOLDER_SOURCE_ID,
+                    filePath
+                );
+                throw deleteError;
+            }
             console.log('[GlyphOverviewFilters] Deleted:', filePath);
             filterChatRegistry.remove(filePath);
 
@@ -5019,8 +5077,10 @@ export class GlyphOverviewFilterManager {
                 }
             }
 
-            // File system observer will automatically detect the deletion and refresh
-            // No need to manually call discoverUserFilters() here
+            // Refresh directly so OPFS and browsers without FileSystemObserver
+            // remove the deleted filter immediately; internal-write suppresses
+            // duplicate FileSystemObserver echoes.
+            await this.discoverUserFilters(true);
         } catch (error: any) {
             console.error(
                 '[GlyphOverviewFilters] Error deleting filter:',
