@@ -5734,10 +5734,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         const findM1 = (g: any) =>
                                             g?.drawings?.find(
                                                 (d: any) =>
-                                                    d?.data?.master?.type ===
-                                                        'DefaultForMaster' &&
-                                                    d?.data?.master?.value ===
-                                                        'M1'
+                                                    d?.getStation?.()?.id ===
+                                                    'M1'
                                             );
                                         const srcM1 = findM1(srcComp);
                                         const dupM1 = findM1(dupCompG);
