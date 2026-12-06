@@ -7,6 +7,7 @@
 
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
+import { escapeHtml } from './ui/escape-html';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
 import { getTheme } from './tippy-utils';
 import { isFileSystemAccessSupported } from './file-system-adapter';
@@ -283,6 +284,8 @@ function renderFolderSection(
               ? '<p class="folder-permissions-status-note">Access granted.</p>'
               : '';
 
+    const safePathLabel = escapeHtml(folderPathLabel(status));
+
     return `
         <section class="folder-permissions-section">
             <div class="folder-permissions-section-header">
@@ -293,7 +296,7 @@ function renderFolderSection(
             <div class="folder-permissions-section-body">${bodyHtml}</div>
             <div class="folder-permissions-folder-row">
                 ${action}
-                <span class="folder-permissions-path" title="${folderPathLabel(status)}">${folderPathLabel(status)}</span>
+                <span class="folder-permissions-path" title="${safePathLabel}">${safePathLabel}</span>
             </div>
             ${stateNote}
         </section>
@@ -324,16 +327,18 @@ export function getFolderPermissionsDialogCopy(
 
 async function paintDialog(): Promise<void> {
     const host = getHost();
-    if (!host.dialogOverlay) {
+    const overlay = host.dialogOverlay;
+    if (!overlay) {
         return;
     }
     const status = await refreshFolderSetupStatus();
+    if (host.dialogOverlay !== overlay || !overlay.isConnected) {
+        return;
+    }
     const pickerAvailable = isFileSystemAccessSupported();
     const copy = getFolderPermissionsDialogCopy(status, pickerAvailable);
-    const title = host.dialogOverlay.querySelector('#folder-permissions-title');
-    const content = host.dialogOverlay.querySelector(
-        '.folder-permissions-content'
-    );
+    const title = overlay.querySelector('#folder-permissions-title');
+    const content = overlay.querySelector('.folder-permissions-content');
 
     if (title) {
         title.textContent = copy.title;
@@ -358,9 +363,9 @@ async function paintDialog(): Promise<void> {
 
     destroyInfoTippys();
     bindInfoButton(
-        host.dialogOverlay.querySelector('[data-folder-info="settings"]'),
+        overlay.querySelector('[data-folder-info="settings"]'),
         SETTINGS_INFO_HTML,
-        host.dialogOverlay
+        overlay
     );
 }
 

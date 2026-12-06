@@ -505,6 +505,7 @@ export class FontDestinationPluginManager {
                     `Installed wheel ${wheel.name} did not expose Font Destination metadata for pluginId ${manifest.pluginId}. Check entry point ${manifest.entryPoint}.`
                 );
             }
+            await this.removeSupersededWheels(adapter, wheelPath);
         } catch (error: unknown) {
             try {
                 await this.uninstallWheelFromPyodide(wheelPath);
@@ -556,6 +557,39 @@ export class FontDestinationPluginManager {
                 await adapter.deleteItem(wheelPath, false);
             }
             throw error;
+        }
+        await this.removeSupersededWheels(adapter, wheelPath);
+    }
+
+    private async removeSupersededWheels(
+        adapter: FileSystemAdapter,
+        keepWheelPath: string
+    ): Promise<void> {
+        const targetDistribution = getWheelDistributionName(keepWheelPath);
+        if (!targetDistribution) {
+            return;
+        }
+        let installedWheels: FileInfo[];
+        try {
+            installedWheels = await this.getInstalledWheelFiles();
+        } catch {
+            return;
+        }
+        for (const file of installedWheels) {
+            if (
+                file.path === keepWheelPath ||
+                getWheelDistributionName(file.path) !== targetDistribution
+            ) {
+                continue;
+            }
+            try {
+                await adapter.deleteItem(file.path, false);
+            } catch (cleanupError: unknown) {
+                console.warn(
+                    `Could not delete superseded plugin wheel ${file.path}:`,
+                    getErrorMessage(cleanupError)
+                );
+            }
         }
     }
 

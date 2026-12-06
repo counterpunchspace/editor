@@ -507,8 +507,13 @@ async function executePython(code: string, title: string): Promise<void> {
     }
 }
 
-async function runScriptByPath(path: string): Promise<boolean> {
-    let script = scripts.find((item) => item.path === path);
+async function runScriptByPath(
+    path: string,
+    options?: { fresh?: boolean }
+): Promise<boolean> {
+    let script = options?.fresh
+        ? undefined
+        : scripts.find((item) => item.path === path);
     if (!script) {
         await settingsFolder.initialize();
         if (!settingsFolder.hasFolder()) {
@@ -547,7 +552,7 @@ export async function reRunLastPythonScript(): Promise<void> {
         await openRunPythonScriptDialog();
         return;
     }
-    await runScriptByPath(lastRun.path);
+    await runScriptByPath(lastRun.path, { fresh: true });
 }
 
 function closeDialog(): void {
@@ -695,6 +700,8 @@ function ensureDom(): void {
     window.addEventListener('settingsFolderAccessChanged', () => {
         if (isOpen) {
             void refreshScripts();
+        } else {
+            scripts = [];
         }
     });
 }

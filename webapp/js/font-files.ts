@@ -1034,6 +1034,7 @@ async function saveCurrentFontAsIn(
     options: { exists: boolean }
 ): Promise<void> {
     const pluginId = plugin.getId();
+    const previousSourcePluginId = currentFont.sourcePlugin?.getId?.();
     const adapter = plugin.getAdapter();
     if (pluginId === 'cloud' && window.fontManager?.isLocalSparseFont?.()) {
         await window.fontManager.hydrateAllLocalGlyphs();
@@ -1115,6 +1116,13 @@ async function saveCurrentFontAsIn(
             fontLevel: true
         });
         currentFont.folderSaveTracker.reset();
+    }
+    if (previousSourcePluginId === 'cloud' && pluginId !== 'cloud') {
+        window.cloudPlugin?.disconnectFromRoom?.();
+    } else if (previousSourcePluginId === 'disk' && pluginId !== 'disk') {
+        (
+            pluginRegistry.get('disk') as DiskPlugin | undefined
+        )?.detachDocument?.();
     }
     currentFont.needsRecompile = false;
     currentFont.hasUnsavedChanges = false;

@@ -783,16 +783,19 @@ export function openAddAxisDialog(
                 ? `Check step ${firstBad} to continue.`
                 : '';
             const count = stationsBlocked ? 0 : model.newStations().length;
+            const axisOnlyBlocked =
+                live.errors[1].length > 0 ||
+                !Number.isFinite(model.existingAt) ||
+                !Number.isFinite(model.existingUserValue()) ||
+                (model.separate && live.errors[3].length > 0);
             const commit = $<HTMLButtonElement>('commit');
             commit.textContent = count
                 ? `Add axis and ${count} station${count > 1 ? 's' : ''}`
                 : 'Add axis';
-            commit.disabled =
-                liveErrors > 0 && (count > 0 || live.errors[1].length > 0);
+            commit.disabled = count > 0 ? liveErrors > 0 : axisOnlyBlocked;
             const axisOnly = $<HTMLButtonElement>('axis-only');
             axisOnly.hidden = count === 0;
-            axisOnly.disabled =
-                live.errors[1].length > 0 || !Number.isFinite(model.existingAt);
+            axisOnly.disabled = axisOnlyBlocked;
             $<HTMLButtonElement>('back').disabled = page === 1;
             $<HTMLButtonElement>('next').disabled = page === 3;
         };

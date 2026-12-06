@@ -66,12 +66,17 @@ export function installedVersionFromFilename(
     paths: string[]
 ): string | null {
     const prefix = packageName.replaceAll('-', '_') + '-';
-    const match = paths
-        .map((path) => path.split('/').pop() || '')
-        .find((name) => name.startsWith(prefix) && name.endsWith('.whl'));
-    if (!match) return null;
-    const version = match.slice(prefix.length).split('-')[0];
-    return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(version) ? version : null;
+    let highest: string | null = null;
+    for (const path of paths) {
+        const name = path.split('/').pop() || '';
+        if (!name.startsWith(prefix) || !name.endsWith('.whl')) continue;
+        const version = name.slice(prefix.length).split('-')[0];
+        if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) continue;
+        if (!highest || comparePluginVersions(version, highest) > 0) {
+            highest = version;
+        }
+    }
+    return highest;
 }
 
 export function pluginAction(input: {

@@ -18,6 +18,8 @@ const console = new Logger('ShareButton');
 
 let shareDialogOverlay: HTMLDivElement | null = null;
 let shareDialogEscapeBinding: ModalEscapeBinding | null = null;
+let shareDialogSessionGen = 0;
+let shareRefreshSeq = 0;
 
 type ShareRole = 'editor' | 'viewer';
 type PreviousOwnerPolicy = ShareRole | 'remove';
@@ -101,19 +103,21 @@ function formatPreviousOwnerPolicy(
 function renderMemberRow(
     member: CloudAssetMember,
     canManage: boolean,
-    ownerUserId: string
+    ownerUserId: string,
+    isSubmitting: boolean
 ): string {
     const isOwner = member.userId === ownerUserId || member.role === 'owner';
+    const disabled = isSubmitting ? ' disabled' : '';
     const controls =
         canManage && !isOwner
             ? `
             <form class="share-dialog-form" data-user-id="${escapeHtml(member.userId)}" data-share-role-form>
-                <select class="dialog-input" name="role">
+                <select class="dialog-input" name="role"${disabled}>
                     <option value="editor" ${member.role === 'editor' ? 'selected' : ''}>Editor</option>
                     <option value="viewer" ${member.role === 'viewer' ? 'selected' : ''}>Viewer</option>
                 </select>
-                <button type="submit" class="dialog-button">Update</button>
-                <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="remove-member" data-user-id="${escapeHtml(member.userId)}">Remove</button>
+                <button type="submit" class="dialog-button"${disabled}>Update</button>
+                <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="remove-member" data-user-id="${escapeHtml(member.userId)}"${disabled}>Remove</button>
             </form>
         `
             : '';
@@ -135,8 +139,10 @@ function renderMemberRow(
 
 function renderInvitationRow(
     invitation: CloudAssetInvitation,
-    canManage: boolean
+    canManage: boolean,
+    isSubmitting: boolean
 ): string {
+    const disabled = isSubmitting ? ' disabled' : '';
     return `
         <li class="share-dialog-row">
             <div>
@@ -147,14 +153,16 @@ function renderInvitationRow(
                     · Sent ${escapeHtml(formatTimestamp(invitation.lastSentAt || invitation.createdAt))}
                 </p>
             </div>
-            ${canManage ? `<button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="revoke-invite" data-invitation-id="${escapeHtml(invitation.id)}">Revoke</button>` : ''}
+            ${canManage ? `<button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="revoke-invite" data-invitation-id="${escapeHtml(invitation.id)}"${disabled}>Revoke</button>` : ''}
         </li>
     `;
 }
 
 function renderOwnershipTransferCard(
-    ownershipTransfer: CloudOwnershipTransfer
+    ownershipTransfer: CloudOwnershipTransfer,
+    isSubmitting: boolean
 ): string {
+    const disabled = isSubmitting ? ' disabled' : '';
     return `
         <div class="share-dialog-row">
             <div>
@@ -166,7 +174,7 @@ function renderOwnershipTransferCard(
                     ${ownershipTransfer.expiresAt ? ` · Expires ${escapeHtml(formatTimestamp(ownershipTransfer.expiresAt))}` : ''}
                 </p>
             </div>
-            <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="cancel-transfer">Cancel</button>
+            <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="cancel-transfer"${disabled}>Cancel</button>
         </div>
     `;
 }
@@ -259,7 +267,7 @@ function renderShareDialog(): void {
                         <section class="share-dialog-section">
                             <h4>Transfer ownership</h4>
                             <p>If they accept, you keep the selected access or are removed.</p>
-                            ${ownershipTransfer ? renderOwnershipTransferCard(ownershipTransfer) : '<p>No pending transfer.</p>'}
+                            ${ownershipTransfer ? renderOwnershipTransferCard(ownershipTransfer, shareDialogState.isSubmitting) : '<p>No pending transfer.</p>'}
                             <form class="share-dialog-form" data-share-transfer-form>
                                 <input class="dialog-input" type="email" name="email" placeholder="new-owner@example.com" value="${escapeHtml(shareDialogState.transferEmail)}" ${shareDialogState.isSubmitting ? 'disabled' : ''} required />
                                 <select class="dialog-input" name="previousOwnerRole" ${shareDialogState.isSubmitting ? 'disabled' : ''}>
@@ -290,7 +298,7 @@ function renderShareDialog(): void {
                         <h4>People with access</h4>
                         <p>${shareState.members.length} member${shareState.members.length === 1 ? '' : 's'}</p>
                         <ul class="share-dialog-people">
-                            ${shareState.members.length ? shareState.members.map((member) => renderMemberRow(member, canManage, ownerUserId)).join('') : '<li>No members found.</li>'}
+                            ${shareState.members.length ? shareState.members.map((member) => renderMemberRow(member, canManage, ownerUserId, shareDialogState.isSubmitting)).join('') : '<li>No members found.</li>'}
                         </ul>
                     </section>
                     `
@@ -304,7 +312,7 @@ function renderShareDialog(): void {
                         <h4>Pending invites</h4>
                         <p>${shareState.invitations.length} pending</p>
                         <ul class="share-dialog-people">
-                            ${shareState.invitations.length ? shareState.invitations.map((invitation) => renderInvitationRow(invitation, canManage)).join('') : '<li>No pending invites.</li>'}
+                            ${shareState.invitations.length ? shareState.invitations.map((invitation) => renderInvitationRow(invitation, canManage, shareDialogState.isSubmitting)).join('') : '<li>No pending invites.</li>'}
                         </ul>
                     </section>
                     `
@@ -431,6 +439,7 @@ function openShareDialog(): void {
     }
 
     ensureShareDialog();
+    shareDialogSessionGen += 1;
     shareDialogState = {
         isOpen: true,
         isLoading: true,
@@ -457,6 +466,7 @@ function openShareDialog(): void {
 }
 
 function closeShareDialog(): void {
+    shareDialogSessionGen += 1;
     shareDialogEscapeBinding?.release();
     shareDialogEscapeBinding = null;
     shareDialogState.isOpen = false;
@@ -477,6 +487,8 @@ async function refreshShareDialogState(options?: {
         return;
     }
 
+    const sessionGen = shareDialogSessionGen;
+    const refreshSeq = ++shareRefreshSeq;
     shareDialogState.isLoading = true;
     shareDialogState.error = null;
     if (options?.notice !== undefined) {
@@ -486,6 +498,13 @@ async function refreshShareDialogState(options?: {
 
     try {
         const shareState = await cloudPlugin.getShareState();
+        if (
+            sessionGen !== shareDialogSessionGen ||
+            refreshSeq !== shareRefreshSeq ||
+            !shareDialogState.isOpen
+        ) {
+            return;
+        }
         shareDialogState.shareState = shareState;
         shareDialogState.isLoading = false;
         shareDialogState.error = null;
@@ -496,6 +515,13 @@ async function refreshShareDialogState(options?: {
             shareDialogState.latestTransferUrl = null;
         }
     } catch (error) {
+        if (
+            sessionGen !== shareDialogSessionGen ||
+            refreshSeq !== shareRefreshSeq ||
+            !shareDialogState.isOpen
+        ) {
+            return;
+        }
         shareDialogState.isLoading = false;
         shareDialogState.error = (error as Error).message;
     }
@@ -512,6 +538,9 @@ async function runShareMutation(options: {
         notice: string;
     }>;
 }): Promise<void> {
+    if (shareDialogState.isSubmitting) {
+        return;
+    }
     if (options.confirmMessage && !confirm(options.confirmMessage)) {
         return;
     }
@@ -521,6 +550,7 @@ async function runShareMutation(options: {
         return;
     }
 
+    const sessionGen = shareDialogSessionGen;
     options.beforeSubmit?.();
     shareDialogState.isSubmitting = true;
     shareDialogState.error = null;
@@ -529,9 +559,15 @@ async function runShareMutation(options: {
 
     try {
         const refreshOptions = await options.run(cloudPlugin);
+        if (sessionGen !== shareDialogSessionGen || !shareDialogState.isOpen) {
+            return;
+        }
         shareDialogState.isSubmitting = false;
         await refreshShareDialogState(refreshOptions);
     } catch (error) {
+        if (sessionGen !== shareDialogSessionGen || !shareDialogState.isOpen) {
+            return;
+        }
         shareDialogState.isSubmitting = false;
         shareDialogState.error = (error as Error).message;
         renderShareDialog();

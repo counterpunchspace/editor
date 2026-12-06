@@ -97,6 +97,7 @@ interface AceEditorInstance extends AceEditorLike {
 }
 
 let openEditor: GlyphFilterEditor | null = null;
+let openingEditor = false;
 
 export type OpenGlyphFilterEditorOptions = {
     /** An existing filter file; omit for a new filter. */
@@ -128,32 +129,40 @@ export async function openGlyphFilterEditor(
         openEditor.focus();
         return;
     }
-    const filePath = options.filePath ?? null;
-    const folder = filePath
-        ? filePath.slice(0, filePath.lastIndexOf('/'))
-        : undefined;
-    const existingNames =
-        await glyphOverviewFilterManager.listFilterNamesInFolder(folder);
-    let name: string;
-    let code: string;
-    if (filePath) {
-        name = normalizeFilterName(
-            filePath.slice(filePath.lastIndexOf('/') + 1)
-        );
-        code = await glyphOverviewFilterManager.readFilterFile(filePath);
-    } else {
-        name = await glyphOverviewFilterManager.getFreeFilterName();
-        code = createGlyphFilterTemplate(name);
+    if (openingEditor) {
+        return;
     }
-    openEditor = new GlyphFilterEditor({
-        filePath,
-        name,
-        code,
-        existingNames,
-        description: filePath ? undefined : options.description,
-        confirmDiscard: options.confirmDiscard ?? true
-    });
-    openEditor.mount();
+    openingEditor = true;
+    try {
+        const filePath = options.filePath ?? null;
+        const folder = filePath
+            ? filePath.slice(0, filePath.lastIndexOf('/'))
+            : undefined;
+        const existingNames =
+            await glyphOverviewFilterManager.listFilterNamesInFolder(folder);
+        let name: string;
+        let code: string;
+        if (filePath) {
+            name = normalizeFilterName(
+                filePath.slice(filePath.lastIndexOf('/') + 1)
+            );
+            code = await glyphOverviewFilterManager.readFilterFile(filePath);
+        } else {
+            name = await glyphOverviewFilterManager.getFreeFilterName();
+            code = createGlyphFilterTemplate(name);
+        }
+        openEditor = new GlyphFilterEditor({
+            filePath,
+            name,
+            code,
+            existingNames,
+            description: filePath ? undefined : options.description,
+            confirmDiscard: options.confirmDiscard ?? true
+        });
+        openEditor.mount();
+    } finally {
+        openingEditor = false;
+    }
 }
 
 /** Unfold the open editor's list of found glyphs. */
@@ -1109,7 +1118,9 @@ class GlyphFilterEditor {
         this.glyphView?.destroy();
         this.ace.destroy();
         this.overlay.remove();
-        openEditor = null;
+        if (openEditor === this) {
+            openEditor = null;
+        }
         /** The filter editor closed, by OK (`saved`) or Cancel. */
         window.dispatchEvent(
             new CustomEvent<GlyphFilterEditorClosedDetail>(
