@@ -1,3 +1,4 @@
+const Y = require('yjs');
 const {
     AddAxisModel,
     listShort,
@@ -6,6 +7,8 @@ const {
 const {
     buildInterpolationRustBatchOperations
 } = require('../js/babelfont-model');
+const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const fontManager = require('../js/font-manager').default;
 
 const weightFont = {
     axes: [{ tag: 'wght', name: 'Weight' }],
@@ -277,5 +280,173 @@ describe('buildInterpolationRustBatchOperations', () => {
                 newValue: [{ id: 'i' }]
             }
         ]);
+    });
+
+    test('normalizes null oldValue from Rust BatchValueOperation::to_json to undefined', () => {
+        const operations = buildInterpolationRustBatchOperations({
+            changedGlyphs: [],
+            layerTargets: [],
+            layerOperations: [],
+            axesOperation: { oldValue: null, newValue: [{ tag: 'slnt' }] },
+            mastersOperation: { oldValue: null, newValue: [{ id: 'M1' }] },
+            instancesOperation: { oldValue: null, newValue: [] }
+        });
+        expect(operations).toEqual([
+            {
+                op: 'set',
+                path: ['axes'],
+                oldValue: undefined,
+                newValue: [{ tag: 'slnt' }]
+            },
+            {
+                op: 'set',
+                path: ['masters'],
+                oldValue: undefined,
+                newValue: [{ id: 'M1' }]
+            },
+            {
+                op: 'set',
+                path: ['instances'],
+                oldValue: undefined,
+                newValue: []
+            }
+        ]);
+    });
+
+    test('FontManager.parseWorkerBatchMetadata normalizes JSON null oldValue to undefined', () => {
+        const parsed = fontManager.parseWorkerBatchMetadata(
+            JSON.stringify({
+                changedGlyphs: [],
+                layerTargets: [],
+                layerOperations: [],
+                axesOperation: { oldValue: null, newValue: [{ tag: 'slnt' }] },
+                mastersOperation: { oldValue: null, newValue: [{ id: 'M1' }] },
+                instancesOperation: { oldValue: null, newValue: [] }
+            })
+        );
+        expect(parsed.axesOperation).toEqual({
+            oldValue: undefined,
+            newValue: [{ tag: 'slnt' }]
+        });
+        expect(parsed.mastersOperation).toEqual({
+            oldValue: undefined,
+            newValue: [{ id: 'M1' }]
+        });
+        expect(parsed.instancesOperation).toEqual({
+            oldValue: undefined,
+            newValue: []
+        });
+    });
+
+    test('undoing addAxisWithStationCopies when font-core had no instances key deletes instances instead of writing null', () => {
+        const engine = new PatchSyncEngine('owner-2');
+        try {
+            const fontJson = {
+                upm: 1000,
+                version: [1, 0],
+                axes: [
+                    {
+                        id: 'wght',
+                        tag: 'wght',
+                        name: { dflt: 'Weight' },
+                        min: 400,
+                        default: 400,
+                        max: 700
+                    }
+                ],
+                masters: [
+                    {
+                        id: 'M1',
+                        name: { dflt: 'Regular' },
+                        location: { wght: 400 }
+                    },
+                    {
+                        id: 'M2',
+                        name: { dflt: 'Bold' },
+                        location: { wght: 700 }
+                    }
+                ],
+                glyphs: []
+            };
+            engine.initFromJson(fontJson);
+            // Matches a room where `instances` was absent (fresh font or after
+            // undoing an add-instance edit).
+            expect(engine.fontMap.has('instances')).toBe(false);
+
+            // Simulate the Rust add_axis_with_master_copies_yjs core update
+            // which creates fontMap['instances'] = Y.Array([]) and returns
+            // metadata with instancesOperation.oldValue === null.
+            const workerDoc = new Y.Doc();
+            Y.applyUpdate(workerDoc, Y.encodeStateAsUpdate(engine.yDoc));
+            const beforeSv = Y.encodeStateVector(workerDoc);
+            const nextAxes = [
+                ...fontJson.axes,
+                {
+                    id: 'slnt',
+                    tag: 'slnt',
+                    name: { dflt: 'Slant' },
+                    min: -12,
+                    default: 0,
+                    max: 0
+                }
+            ];
+            const nextMasters = [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: { wght: 400, slnt: 0 }
+                },
+                {
+                    id: 'M2',
+                    name: { dflt: 'Bold' },
+                    location: { wght: 700, slnt: 0 }
+                }
+            ];
+            workerDoc.transact(() => {
+                const fontMap = workerDoc.getMap('font');
+                fontMap.set('instances', new Y.Array());
+            });
+            const coreUpdate = Y.encodeStateAsUpdate(workerDoc, beforeSv);
+
+            const operations = buildInterpolationRustBatchOperations({
+                changedGlyphs: [],
+                layerTargets: [],
+                layerOperations: [],
+                axesOperation: {
+                    oldValue: fontJson.axes,
+                    newValue: nextAxes
+                },
+                mastersOperation: {
+                    oldValue: fontJson.masters,
+                    newValue: nextMasters
+                },
+                instancesOperation: {
+                    oldValue: null,
+                    newValue: []
+                }
+            });
+
+            engine.applyLocalGeneratedYjsUpdate(
+                coreUpdate,
+                operations,
+                'Add slnt axis with station copies'
+            );
+            expect(engine.fontMap.has('instances')).toBe(true);
+
+            // Undo must delete `instances` (restoring pre-edit state), never
+            // write `null` which breaks Babelfont serde deserialization.
+            const undone = engine.undo(undefined, undefined, undefined, 'font');
+            expect(undone).toBeTruthy();
+            expect(engine.fontMap.get('instances')).toBeUndefined();
+            expect(engine.fontMap.has('instances')).toBe(false);
+            expect(engine.fontMap.toJSON().instances).toBeUndefined();
+
+            // Redo restores the empty instances array cleanly.
+            const redone = engine.redo(undefined, undefined, undefined, 'font');
+            expect(redone).toBeTruthy();
+            expect(engine.fontMap.toJSON().instances).toEqual([]);
+        } finally {
+            engine.destroy();
+        }
     });
 });

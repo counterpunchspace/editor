@@ -2267,30 +2267,29 @@ class FontManager {
                   };
               })
             : [];
-        const stationsOperation =
-            rawMetadata.mastersOperation &&
-            typeof rawMetadata.mastersOperation === 'object'
-                ? (rawMetadata.mastersOperation as {
-                      oldValue?: unknown;
-                      newValue: unknown;
-                  })
-                : null;
-        const axesOperation =
-            rawMetadata.axesOperation &&
-            typeof rawMetadata.axesOperation === 'object'
-                ? (rawMetadata.axesOperation as {
-                      oldValue?: unknown;
-                      newValue: unknown;
-                  })
-                : null;
-        const instancesOperation =
-            rawMetadata.instancesOperation &&
-            typeof rawMetadata.instancesOperation === 'object'
-                ? (rawMetadata.instancesOperation as {
-                      oldValue?: unknown;
-                      newValue: unknown;
-                  })
-                : null;
+        // Rust's BatchValueOperation serializes Option::None as JSON null when
+        // a top-level list key (axes, masters, instances) was absent from
+        // font-core; normalize to undefined so undo deletes the key instead of
+        // writing null.
+        const parseValueOperation = (
+            raw: unknown
+        ): { oldValue?: unknown; newValue: unknown } | null => {
+            if (!raw || typeof raw !== 'object') {
+                return null;
+            }
+            const record = raw as { oldValue?: unknown; newValue: unknown };
+            return {
+                oldValue: record.oldValue ?? undefined,
+                newValue: record.newValue
+            };
+        };
+        const stationsOperation = parseValueOperation(
+            rawMetadata.mastersOperation
+        );
+        const axesOperation = parseValueOperation(rawMetadata.axesOperation);
+        const instancesOperation = parseValueOperation(
+            rawMetadata.instancesOperation
+        );
 
         return {
             changedGlyphs,

@@ -3603,7 +3603,7 @@ export function buildInterpolationRustBatchOperations(
         operations.push({
             op: 'set',
             path: ['axes'],
-            oldValue: metadata.axesOperation.oldValue,
+            oldValue: metadata.axesOperation.oldValue ?? undefined,
             newValue: metadata.axesOperation.newValue
         });
     }
@@ -3612,7 +3612,7 @@ export function buildInterpolationRustBatchOperations(
         operations.push({
             op: 'set',
             path: ['masters'],
-            oldValue: metadata.mastersOperation.oldValue,
+            oldValue: metadata.mastersOperation.oldValue ?? undefined,
             newValue: metadata.mastersOperation.newValue
         });
     }
@@ -3621,7 +3621,7 @@ export function buildInterpolationRustBatchOperations(
         operations.push({
             op: 'set',
             path: ['instances'],
-            oldValue: metadata.instancesOperation.oldValue,
+            oldValue: metadata.instancesOperation.oldValue ?? undefined,
             newValue: metadata.instancesOperation.newValue
         });
     }
