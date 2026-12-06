@@ -7036,9 +7036,9 @@ test.describe('cloud collaboration fuzz', () => {
                             90000
                         );
                         record(
-                            `concurrent undo (FG-1 / PM-325): I sets drawing right metrics key ==o on ${behGlyph}/M1`
+                            `concurrent undo (FG-1 / PM-325): O2 sets drawing right metrics key ==o on ${behGlyph}/M1`
                         );
-                        await applyFuzzEdit(inviteePage, {
+                        await applyFuzzEdit(ownerSecondPage, {
                             kind: 'metrics-key',
                             glyph: behGlyph,
                             master: 'M1',
@@ -7105,7 +7105,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toBe(widthAfterKey);
                     } finally {
                         if (metricsKeySet) {
-                            await applyFuzzEdit(inviteePage, {
+                            await applyFuzzEdit(ownerSecondPage, {
                                 kind: 'metrics-key',
                                 glyph: behGlyph,
                                 master: 'M1',
