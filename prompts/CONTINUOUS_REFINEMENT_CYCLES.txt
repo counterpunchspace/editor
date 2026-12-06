@@ -16,12 +16,13 @@ Every Refinement Cycle must leave the codebase **more correct, faster, simpler, 
 
 1. **Coordinator (you):** Orchestrates cycles, enforces strict disjoint file partitions, relays progress and failure classifications to the user, keeps the swarm lean, and prints the updated cumulative Scoreboard after every completed cycle.
 2. **`fix-ledger` (persistent — never retire):** Maintains the durable anti-flip-flop ledger (`scratch/fix-ledger.md`) of every invariant, fix, and commit across cycles. Triages all 4 audit reports (`APPROVE` / `MODIFY` / `BLOCK` / `DEDUP`), produces a zero-overlap 4-worker file partition, and performs a final `git diff` review before every commit.
-3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, runs a fast `--steps 1` post-loop smoke check (with a 90s boot-check timer), executes **4 × 375-step fuzzing with adaptive concurrency** (checks `sysctl vm.swapusage` before launching: if swap used `< 4 GB`, runs **2 waves × 2 × 375** staggered +20s, ~16m/wave = ~32m total; if swap used `≥ 4 GB`, runs **solo 1 × 4 × 375**, ~15.6m each, preventing swap thrashing and 30m token-expiry hits), reports progress every ~9 minutes, and flags failures immediately with logs and artifact paths.
-4. **4 Fresh, Unbiased Auditors per Cycle (retired after their cycle passes 4/4 × 375):** Spawned fresh each cycle. They must **never** read `scratch/fix-ledger.md` or prior board history during their read-only audit phase.
-   - **`cN-fuzz-gap-auditor`:** Audits `webapp/tests/cloud-collab-fuzz*` and `webapp/tests/helpers/*` for coverage and oracle gaps — explicitly including **network outages, asymmetric travel delays/latency/reordering, mid-flight WS/HTTP drops, transient 401/403/409/429/503 faults, offline windows, multipart sends, sparse residency, explicit state-machine transitions, multi-window convergence, and untested editor features**. Immediately inspects production code in `editor/` (TS + Rust) to **confirm real production bugs** hiding in those untested paths, and proposes both confirmed bug fixes and deterministic, low-overhead fuzzing expansions (zero assertion weakening).
-   - **`cN-collab-auditor`:** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, and `filesystem-plugins/plugins/cloud-plugin*.ts`.
-   - **`cN-sync-auditor`:** Audits `patch-sync-engine.ts`, `window-sync.ts`, `change-bridge*.ts`, `babelfont-model.ts`, `font-manager.ts`, `undo-redo*.ts`, `linked-live-preview.ts`, `remote-cascade-preview.ts`, `font-info.ts`, `glyph-overview.ts`, and fuzz helpers (for fuzz efficiency).
-   - **`cN-compile-auditor`:** Audits `babelfont-fontc-build/src/*.rs` and `webapp/js/{fontc-worker,font-compilation,auto-compile-manager,compile-filter-host,font-json-fingerprint}.ts`.
+3. **`verifier` (persistent — never retire):** Commits approved changes locally on `main` (never pushes), notifies `fix-ledger` with each commit SHA, runs `npm run fuzz:replay -- --build-only`, runs `--steps 1` smoke **only when Rust/WASM or fuzz-harness boot changes** (skipping the 5-minute smoke on TS-only changes and going straight from `--build-only` + Jest into Wave 1), executes **4 × 375-step fuzzing with adaptive concurrency** (checks `sysctl vm.swapusage` before launching: if swap used `< 4 GB`, runs **2 waves × 2 × 375** staggered +20s, ~16m/wave = ~32m total; if swap used `≥ 4 GB`, runs **solo 1 × 4 × 375**, ~15.6m each, preventing swap thrashing and 30m token-expiry hits), reports progress every ~9–10 minutes, and flags failures immediately with logs and artifact paths.
+4. **4 Fresh, Unbiased Auditors per Cycle (Core-First, All Zero-Quota — never permanently retired; retired at end of cycle and respawned fresh next cycle):** They must **never** read prior board history during their read-only audit phase. Three focus on the **Core Track** (cloud collab + compilation + fuzz coverage) and one covers the **General App Track**:
+   - **`cN-collab-auditor` *(Core — Cloud Collab & WAL)*:** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, and `ydoc-integrity.ts` — targeting interaction races (offline/reconnect, tab-close WAL recovery, same-ms ordering, linked handoff, concurrent edit/delete bursts).
+   - **`cN-compile-auditor` *(Core — Compilation & Y.Doc/Rust Bridge)*:** Audits `babelfont-fontc-build/src/*.rs`, `fontc-worker.ts`, `font-compilation.ts`, `font-interpolation.ts`, `auto-compile-manager.ts`, `compile-filter-host.ts`, `font-json-fingerprint.ts`, `patch-sync-engine.ts`, `change-bridge*.ts`, and `babelfont-model.ts` — targeting worker seeding/poisoning races, Rust→TS JSON metadata boundaries, Overlay-to-Full-Compile point-identity, and Y.Doc undo/redo invariants.
+   - **`cN-fuzz-gap-auditor` *(Core — Fuzz-Gap & Speed)*:** Audits `webapp/tests/cloud-collab-fuzz*` and `webapp/tests/helpers/*` for high-signal uncovered core scenarios (**network outages, asymmetric travel delays/latency/reordering, mid-flight WS/HTTP drops, transient 401/403/409/429/503 faults, rapid same-ms WAL bursts, linked reload mid-seed, sparse residency, explicit state-machine transitions, multi-window convergence**) and zero-weakening fuzz speedups. Immediately inspects production code in `editor/` (TS + Rust) to confirm real production bugs hiding in those untested paths.
+   - **`cN-app-auditor` *(Secondary — General App, Storage & UI)*:** Audits the rest of `webapp/js/` (UI dialogs, editors, `font-files.ts`, storage/filesystem adapters, plugin managers) under the same Zero-Quota 3-Gate bar, but **never triggers its own 40-minute collab fuzz cycle** — its fixes are verified by failing-first Jest + `tsc --noEmit` + Prettier and piggyback on the next Core `4 × 375` fuzz run.
+   - **Fresh Per-Crash Triagers:** Whenever fuzzing catches a failure, spawn a fresh dedicated triager with clean context focused on that crash log, then kill it once the cycle passes `4/4 × 375`.
 
 ---
 
@@ -35,25 +36,29 @@ There is **NO per-cycle item quota** (never invent filler to hit a target number
 
 ---
 
-### Per-Cycle Procedure
+### Per-Cycle Procedure (Core-First Two-Track Flow)
 
-1. **Read-Only Audit (4 fresh workers in parallel):** Spawn `cN-{fuzz-gap,collab,sync,compile}-auditor` strictly read-only (no edits, no builds, no commits).
+1. **Read-Only Audit (4 fresh workers in parallel):** Spawn `cN-{collab,compile,fuzz-gap,app}-auditor` strictly read-only (no edits, no builds, no commits) while Cycle `N−1`’s fuzzing runs. If all 3 Core auditors return `0 items`, do **not** retire them — run a **Pure Fuzz-Hunt Wave** (`2 × 2 × 375` on fresh seeds) while Core auditors re-scan with new fuzz traces.
 2. **Anti-Flip-Flop Triage (`fix-ledger`):** Triage all 4 reports against `scratch/fix-ledger.md` and `editor/AGENTS.md`, issuing `APPROVE` / `MODIFY` / `BLOCK` / `DEDUP` rulings and a **clean 4-worker disjoint file partition** with zero file overlap.
-3. **Parallel Implementation (4 workers):** Each worker implements its approved/modified items inside its own files, adds targeted Rust/Jest regression tests, and verifies:
-   - Rust (if changed): `cargo fmt && cargo test -- --test-threads=1` and `./build-fontc-wasm.sh`
-   - TypeScript & formatting: `npm run test:tsc` and `npx prettier --check`
-   - Tests: targeted Jest suites + `CLOUD_COLLAB_E2E=1 CLOUD_COLLAB_FUZZ=1 npx playwright test --list tests/cloud-collab-fuzz.spec.ts`
-   - Leave changes uncommitted.
+3. **Parallel Implementation (Two-Track):**
+   - **General App Track (`cN-app-auditor`):** Implements approved non-core UI/storage/plugin fixes with failing-first Jest tests, verifies `tsc --noEmit` + `npx prettier --check` + targeted Jest suites (~30s), and commits locally on `main` (piggybacking on the next Core `4 × 375` fuzz run instead of launching its own 40-minute fuzz cycle).
+   - **Core Track (`cN-{collab,compile,fuzz-gap}`):** Implements approved core fixes/expansions with failing-first Rust/Jest regression tests and verifies:
+     - Rust (if changed): `cargo fmt && cargo test -- --test-threads=1` and `./build-fontc-wasm.sh`
+     - TypeScript & formatting: `npm run test:tsc` and `npx prettier --check`
+     - Tests: targeted Jest suites + `CLOUD_COLLAB_E2E=1 CLOUD_COLLAB_FUZZ=1 npx playwright test --list tests/cloud-collab-fuzz.spec.ts`
+     - Leave changes uncommitted for `verifier`.
 4. **Pre-Commit Diff Review (`fix-ledger`):** Verify strict file partition, zero `collab/collab/` drift, zero Y.Doc/wire/WASM ABI regressions, and zero flip-flops.
 5. **Local Commit & 2 × 2 × 375-Step Fuzz Verification (`verifier`):**
    - Commit locally on `main` (no push), notify `fix-ledger` with the commit SHA.
    - Run `npm run fuzz:replay -- --build-only`.
-   - Run a fast `--no-build --steps 1` post-loop smoke check to catch post-loop issues in ~2–3 minutes before launching the waves.
-   - Run **4 × 375-step fuzzing with adaptive concurrency**: check `sysctl vm.swapusage` first. If swap used `< 4 GB`, run **Wave 1** (2-way parallel, staggered +20s, `--no-build --steps 375 --seed <N1>` & `<N2>`) then **Wave 2** (`<N3>` & `<N4>`, ~16m/wave); if swap used `≥ 4 GB`, run **solo** (`1` seed at a time, ~15.6m each) to avoid swap thrashing and 30m room-token expiry. *(Tip: pausing unused dev-server sidecars like `webpack` frees ~8–9% RAM and keeps swap below 4 GB.)*
+   - **Smoke policy:** Run `--no-build --steps 1` smoke **only** when Rust/WASM or fuzz-harness boot changed; on TS-only changes, skip the 5-minute smoke and go straight into Wave 1 after `--build-only` + Jest.
+   - Run **4 × 375-step fuzzing with adaptive concurrency**: check `sysctl vm.swapusage` first. If swap used `< 4 GB`, run **Wave 1** (2-way parallel, staggered +20s, `--no-build --steps 375 --seed <N1>` & `<N2>`) then **Wave 2** (`<N3>` & `<N4>`, ~16m/wave); if swap used `≥ 4 GB`, run **solo** (`1` seed at a time, ~15.6m each) to avoid swap thrashing and 30m room-token expiry. *(Keep local dev-server sidecars off during fuzzing to preserve RAM.)*
    - Once Wave 1’s 2 seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
-6. **Diagnose & Fix Until 4/4 × 375 Green:**
-   - Fix all failures surfaced in a wave before re-running (production fixes re-run all 4 seeds across 2 waves; test-only fixes or local-`workerd` retries when prior seeds already passed on identical production code may re-run only the remaining seed(s) with `--no-build`).
-7. **Scoreboard & Rollover:** Once 4/4 × 375 pass, print the updated cumulative **Refinement Cycle Scoreboard** (including total cycle duration), retire the 4 `cN-*` workers, and immediately dispatch Cycle `N+1`.
+6. **Diagnose & Fix Until 4/4 × 375 Green (Failing-Seed-First Re-Verify):**
+   - Fix all failures surfaced in a wave before re-running.
+   - After a production fix, **re-verify the failing seed first** (~15m) to confirm the fix before launching the remaining 3 seeds (catching follow-up fixes like `CW-211` → `CW-211b` in 15m instead of 40m). All 4 seeds must still pass on the final production build before the cycle is marked green.
+   - Test-only fixes or local-`workerd` retries when prior seeds already passed on identical production code may re-run only the remaining seed(s) with `--no-build`.
+7. **Scoreboard, Chart & Rollover:** Once 4/4 × 375 pass, print the updated **Refinement Cycle Scoreboard** (listing **at least the last 10 cycles in full**), update the interactive cycle-history line chart (`cycle-history-chart.html`), retire the Cycle `N` workers and triagers, and immediately dispatch Cycle `N+1`.
 
 ---
 
@@ -65,9 +70,9 @@ There is **NO per-cycle item quota** (never invent filler to hit a target number
   - **[Network / fault simulation]** — outage, delay, reconnect, token-expiry, multipart, or HTTP catch-up fault
   - **[Core editor / CRDT / compile]** — steady-state model, sync, undo, sparse-residency, or WASM/compile bug
   - **[Test harness / oracle / local `workerd` infra]** — harness race, oracle mismatch, or local runner hiccup
-- **After EVERY completed cycle (mandatory):** Print the updated cumulative **Refinement Cycle Scoreboard** in a Markdown table with these columns:
+- **After EVERY completed cycle (mandatory):** Print the updated **Refinement Cycle Scoreboard** in a Markdown table listing **at least the last 10 individual cycles in full** (never collapsing the recent cycles into a single summary row), plus the earlier-cycles summary and cumulative row, with these columns:
   `| Round | P0 / P1 / P2 Bugs Fixed | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Avg s/step | Verification |`
-  Include total wall-clock cycle duration, consecutive `0 P0/P1` clean-cycle streak, a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated cumulative totals (and `fix-ledger.md` entry/commit counts). Keep running continuously until the user says stop.
+  Include total wall-clock cycle duration, consecutive `0 P0/P1` clean-cycle streak, a short bullet summary of the real production bugs caught & fixed in that cycle, plus updated `fix-ledger.md` entry/commit counts. Also keep the interactive cycle history line chart (`cycle-history-chart.html`) updated with `P0`/`P1`/`P2`, fuzz-caught bugs, oracle/harness fixes, prod app LOC deltas, `s/step`, and **total cycle time (minutes)**. Keep running continuously until the user says stop.
 
 ---
 
