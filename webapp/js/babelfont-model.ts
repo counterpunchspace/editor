@@ -5032,7 +5032,7 @@ function cloneSerializableHistoryValue(
     return undefined;
 }
 
-function unwrapLiveMutableValue<T>(value: T): T {
+export function unwrapLiveMutableValue<T>(value: T): T {
     if (!value || typeof value !== 'object') {
         return value;
     }
@@ -5153,12 +5153,17 @@ function getPreciseLiveMutableValue<T>(
                 }
 
                 if (typeof result === 'function') {
+                    const useRawTarget =
+                        target instanceof Map ||
+                        target instanceof Set ||
+                        (Array.isArray(target) &&
+                            (key === 'indexOf' ||
+                                key === 'lastIndexOf' ||
+                                key === 'includes'));
                     return (...args: unknown[]) =>
                         Reflect.apply(
                             result,
-                            target instanceof Map || target instanceof Set
-                                ? target
-                                : receiver,
+                            useRawTarget ? target : receiver,
                             args.map(unwrapLiveMutableValue)
                         );
                 }

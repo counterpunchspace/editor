@@ -5678,6 +5678,111 @@ test.describe('cloud collaboration fuzz', () => {
                     [false, false, false],
                     [added, renamed, referencing]
                 );
+                // FG-1 (Cycle 61): linked-window multi-glyph deleteGlyphs Undo
+                // + Redo across all 5 windows, verifying tombstoned shard
+                // resurrection/re-tombstoning, glyphOrder, component/metrics-key
+                // font-deps, LTR/RTL kerning, and kerning groups.
+                record(
+                    `glyph lifecycle (FG-1): L2 undoes deleteGlyphs(${referencing}, ${renamed})`
+                );
+                const deleteUndone = await inviteeLinkedPage.evaluate(() =>
+                    Boolean((window as any).patchSyncEngine.undo())
+                );
+                expect(
+                    deleteUndone,
+                    'glyph lifecycle (FG-1): L2 undid multi-glyph deleteGlyphs'
+                ).toBe(true);
+                await inviteePage.evaluate(async () => {
+                    await (
+                        window as any
+                    ).patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expectPresence(
+                    'delete undone',
+                    [false, true, true],
+                    [added, renamed, referencing]
+                );
+                snapshot = await checkAll('glyph lifecycle: delete undone');
+                expect(
+                    (snapshot.glyphs[renamed] as any)?.[station]?.width,
+                    'glyph lifecycle (FG-1): undone delete restored edited width'
+                ).toBe(width);
+                expect(
+                    (snapshot.glyphs[referencing] as any)?.M1?.shapes?.[0]
+                        ?.reference,
+                    'glyph lifecycle (FG-1): undone delete restored component reference'
+                ).toBe(renamed);
+                expect(
+                    (snapshot.props[referencing] as any)?.rightMetricsKey,
+                    'glyph lifecycle (FG-1): undone delete restored rightMetricsKey'
+                ).toBe(`=${renamed}`);
+                expect(
+                    (snapshot.props[referencing] as any)?.layers?.M1?.[4],
+                    'glyph lifecycle (FG-1): undone delete restored drawing leftMetricsKey'
+                ).toBe(`==${renamed}`);
+                expect(
+                    snapshot.kerning.M1?.[`${renamed}:o`],
+                    'glyph lifecycle (FG-1): undone delete restored LTR kerning pair'
+                ).toBe(-25);
+                expect(
+                    snapshot.kerningRtl.M1?.[`${renamed}:alef-ar`],
+                    'glyph lifecycle (FG-1): undone delete restored RTL kerning pair'
+                ).toBe(-35);
+                expect(
+                    snapshot.groups.first?.L ?? [],
+                    'glyph lifecycle (FG-1): undone delete restored first kerning group'
+                ).toContain(renamed);
+                expect(
+                    snapshot.groups.second?.BEH ?? [],
+                    'glyph lifecycle (FG-1): undone delete restored second kerning group'
+                ).toContain(renamed);
+                expect(
+                    snapshot.deps[referencing]?.[renamed],
+                    'glyph lifecycle (FG-1): undone delete restored font-deps'
+                ).toBe('both');
+
+                record(
+                    `glyph lifecycle (FG-1): L2 redoes deleteGlyphs(${referencing}, ${renamed})`
+                );
+                const deleteRedone = await inviteeLinkedPage.evaluate(() =>
+                    Boolean((window as any).patchSyncEngine.redo())
+                );
+                expect(
+                    deleteRedone,
+                    'glyph lifecycle (FG-1): L2 redid multi-glyph deleteGlyphs'
+                ).toBe(true);
+                await inviteePage.evaluate(async () => {
+                    await (
+                        window as any
+                    ).patchSyncEngine.waitForPendingCloudCommits?.();
+                });
+                await expectPresence(
+                    'delete redone',
+                    [false, false, false],
+                    [added, renamed, referencing]
+                );
+                snapshot = await checkAll('glyph lifecycle: delete redone');
+                expect(
+                    snapshot.deps[referencing],
+                    'glyph lifecycle (FG-1): redone delete cleared font-deps'
+                ).toBeUndefined();
+                expect(
+                    snapshot.kerning.M1?.[`${renamed}:o`],
+                    'glyph lifecycle (FG-1): redone delete cleared LTR kerning pair'
+                ).toBeUndefined();
+                expect(
+                    snapshot.kerningRtl.M1?.[`${renamed}:alef-ar`],
+                    'glyph lifecycle (FG-1): redone delete cleared RTL kerning pair'
+                ).toBeUndefined();
+                expect(
+                    snapshot.groups.first?.L ?? [],
+                    'glyph lifecycle (FG-1): redone delete cleared first kerning group'
+                ).not.toContain(renamed);
+                expect(
+                    snapshot.groups.second?.BEH ?? [],
+                    'glyph lifecycle (FG-1): redone delete cleared second kerning group'
+                ).not.toContain(renamed);
+
                 record(`glyph lifecycle: O2 adds ${renamed} again`);
                 await ownerSecondPage.evaluate((name) => {
                     (window as any).currentFontModel.addGlyph(name, 'Base');

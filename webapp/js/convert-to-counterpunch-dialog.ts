@@ -6,6 +6,7 @@
 
 import type { Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
+import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { attachOutcomePreviewTippy } from './tippy-utils';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import {
@@ -124,6 +125,12 @@ async function computePreflights(): Promise<Preflights> {
     if (!font) {
         return result;
     }
+    if (window.fontManager?.isLocalSparseFont?.()) {
+        await window.fontManager.hydrateAllLocalGlyphs?.();
+        if (window.currentFontModel !== font) {
+            return result;
+        }
+    }
     result.components = font.preflightManualComponentConversion();
     const [rename, features] = await Promise.all([
         planGlyphRenamesForFont(font).catch((error) => {
@@ -138,6 +145,9 @@ async function computePreflights(): Promise<Preflights> {
                 return null;
             })
     ]);
+    if (window.currentFontModel !== font) {
+        return result;
+    }
     result.rename = rename;
     result.features = features;
     return result;
@@ -156,40 +166,55 @@ async function runConvertToCounterpunch(
     if (selected.has('features')) {
         await featureGeneratorEngine.ensureReady();
     }
+    if (window.currentFontModel !== fontModel) {
+        return;
+    }
     const summary: ConvertSummary = {};
     const renames =
         selected.has('rename') && fontModel
             ? (await planGlyphRenamesForFont(fontModel)).renames
             : null;
+    if (window.currentFontModel !== fontModel) {
+        return;
+    }
 
-    window.patchSyncEngine?.beginTransaction('Convert to Counterpunch', null, {
-        compileChangeSource: 'model-edit',
-        compileEditType: null
-    });
     try {
-        // Rename first so components and generators see the final names.
-        if (renames) {
-            if (renames.size) {
-                fontModel.renameGlyphs(renames);
+        window.patchSyncEngine?.beginTransaction(
+            'Convert to Counterpunch',
+            null,
+            {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
             }
-            summary.renamedCount = renames.size;
-        }
-        if (selected.has('components')) {
-            const result =
-                fontModel.convertMatchingManualComponentsToAutomatic();
-            summary.convertedCount = result.convertedGlyphNames.size;
-            summary.compositeCount = result.compositeGlyphCount;
-        }
-        if (selected.has('features')) {
-            const preview = featureGeneratorEngine.previewTakeover();
-            fontModel.setCounterpunchManagesFeatures(true);
-            if (preview && featureGeneratorEngine.applyTakeover()) {
-                summary.replacedFeatureCount = preview.removed.length;
+        );
+        try {
+            // Rename first so components and generators see the final names.
+            if (renames) {
+                if (renames.size) {
+                    fontModel.renameGlyphs(renames);
+                }
+                summary.renamedCount = renames.size;
             }
+            if (selected.has('components')) {
+                const result =
+                    fontModel.convertMatchingManualComponentsToAutomatic();
+                summary.convertedCount = result.convertedGlyphNames.size;
+                summary.compositeCount = result.compositeGlyphCount;
+            }
+            if (selected.has('features')) {
+                const preview = featureGeneratorEngine.previewTakeover();
+                fontModel.setCounterpunchManagesFeatures(true);
+                if (preview && featureGeneratorEngine.applyTakeover()) {
+                    summary.replacedFeatureCount = preview.removed.length;
+                }
+            }
+            console.log(formatConvertToCounterpunchSummary(summary));
+        } finally {
+            window.patchSyncEngine?.endTransaction();
         }
-        console.log(formatConvertToCounterpunchSummary(summary));
-    } finally {
-        window.patchSyncEngine?.endTransaction();
+    } catch (error) {
+        reportRefusedEdit(error);
+        return;
     }
 
     void window.glyphCanvas?.outlineEditor?.fetchDrawingData?.(true);

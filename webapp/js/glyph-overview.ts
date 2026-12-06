@@ -2752,26 +2752,30 @@ class GlyphOverview extends GlyphOverviewView {
 
         const bridge = window.patchSyncEngine;
         const label = getSidebearingTransactionLabel(side);
-        bridge?.beginTransaction(label, null, {
-            compileChangeSource: 'keyboard-sidebearing',
-            compileEditType: null
-        });
         try {
-            for (const drawing of drawings) {
-                const resolution = drawing.applySidebearingInput(
-                    side,
-                    rawValue
-                );
-                if (resolution?.rejected) {
-                    // The same key is refused for every drawing.
-                    if (resolution.error) {
-                        showNotice(resolution.error);
+            bridge?.beginTransaction(label, null, {
+                compileChangeSource: 'keyboard-sidebearing',
+                compileEditType: null
+            });
+            try {
+                for (const drawing of drawings) {
+                    const resolution = drawing.applySidebearingInput(
+                        side,
+                        rawValue
+                    );
+                    if (resolution?.rejected) {
+                        // The same key is refused for every drawing.
+                        if (resolution.error) {
+                            showNotice(resolution.error);
+                        }
+                        break;
                     }
-                    break;
                 }
+            } finally {
+                bridge?.endTransaction();
             }
-        } finally {
-            bridge?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
         }
 
         this.updatePropertyPanel();
@@ -2826,6 +2830,7 @@ class GlyphOverview extends GlyphOverviewView {
         } catch (error) {
             console.error('Could not rename glyph', error);
             this.pendingSelectGlyphNames = null;
+            reportRefusedEdit(error);
             this.updatePropertyPanel();
         }
     }
@@ -2873,14 +2878,22 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction('Set glyph Unicode', null, {
-            compileChangeSource: 'font-info',
-            compileEditType: null
-        });
         try {
-            glyph.codepoints = next.length > 0 ? next : undefined;
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+            window.patchSyncEngine?.beginTransaction(
+                'Set glyph Unicode',
+                null,
+                {
+                    compileChangeSource: 'font-info',
+                    compileEditType: null
+                }
+            );
+            try {
+                glyph.codepoints = next.length > 0 ? next : undefined;
+            } finally {
+                window.patchSyncEngine?.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
         }
 
         this.updatePropertyPanel();
@@ -2897,30 +2910,34 @@ class GlyphOverview extends GlyphOverviewView {
             return;
         }
 
-        window.patchSyncEngine?.beginTransaction(
-            include
-                ? 'Add kern group membership'
-                : 'Remove kern group membership',
-            null,
-            {
-                compileChangeSource: 'keyboard-kerning-groups',
-                compileEditType: 'kerning-groups'
-            }
-        );
         try {
-            if (
-                !applyKerningGroupMembership(
-                    fontModel,
-                    pairSide,
-                    glyphNames,
-                    groupName,
-                    include
-                )
-            ) {
-                return;
+            window.patchSyncEngine?.beginTransaction(
+                include
+                    ? 'Add kern group membership'
+                    : 'Remove kern group membership',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-groups',
+                    compileEditType: 'kerning-groups'
+                }
+            );
+            try {
+                if (
+                    !applyKerningGroupMembership(
+                        fontModel,
+                        pairSide,
+                        glyphNames,
+                        groupName,
+                        include
+                    )
+                ) {
+                    return;
+                }
+            } finally {
+                window.patchSyncEngine?.endTransaction();
             }
-        } finally {
-            window.patchSyncEngine?.endTransaction();
+        } catch (error) {
+            reportRefusedEdit(error);
         }
 
         this.updatePropertyPanel();

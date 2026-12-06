@@ -1,4 +1,5 @@
 import { Logger } from '../logger';
+import { reportRefusedEdit } from '../glyph-canvas/edit-refusal-notice';
 import { joinPathWithGlyphSeparator } from '../change-log';
 import {
     deriveGlyphFilterChangesFromCommittedEntry,
@@ -226,7 +227,7 @@ export function generatorMatches(
 class FeatureGeneratorEngine {
     private generators: FeatureGeneratorInfo[] = [];
     private ready: Promise<void> | null = null;
-    private pending: FeatureBatch[] = [];
+    private pending: Array<{ font: unknown; batch: FeatureBatch }> = [];
     readonly diagnostics: { entries: DiagnosticEntry[] } = { entries: [] };
 
     ensureReady(): Promise<void> {
@@ -260,7 +261,7 @@ class FeatureGeneratorEngine {
         }
         if (!window.pyodide || !this.generators.length) {
             if (batch.lifecycle.length || Object.keys(batch.intents).length) {
-                this.pending.push(batch);
+                this.pending.push({ font: window.currentFontModel, batch });
                 void this.ensureReady().catch((error) => {
                     console.warn(
                         'Deferred feature generator init failed:',
@@ -273,50 +274,83 @@ class FeatureGeneratorEngine {
         return this.runGenerators(batch);
     }
 
-    regenerate(generatorId: string): void {
-        const bridge = window.patchSyncEngine;
+    async regenerate(generatorId: string): Promise<void> {
         const font = window.currentFontModel;
-        if (!bridge || !font) {
+        if (!font) {
             return;
         }
-        bridge.beginTransaction('Regenerate feature', null, {
-            compileChangeSource: 'feature-code',
-            compileEditType: null
-        });
-        try {
-            const operations = this.runGenerators(MANUAL_BATCH(), generatorId);
-            if (operations[0]) {
-                font.features = operations[0].newValue as typeof font.features;
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+            if (window.currentFontModel !== font) {
+                return;
             }
-        } finally {
-            bridge.endTransaction();
+        }
+        const bridge = window.patchSyncEngine;
+        if (!bridge) {
+            return;
+        }
+        try {
+            bridge.beginTransaction('Regenerate feature', null, {
+                compileChangeSource: 'feature-code',
+                compileEditType: null
+            });
+            try {
+                const operations = this.runGenerators(
+                    MANUAL_BATCH(),
+                    generatorId
+                );
+                if (operations[0]) {
+                    font.features = operations[0]
+                        .newValue as typeof font.features;
+                }
+            } finally {
+                bridge.endTransaction();
+            }
+        } catch (error) {
+            reportRefusedEdit(error);
         }
     }
 
     async flushPending(): Promise<void> {
-        if (
-            !this.pending.length ||
-            !window.currentFontModel ||
-            !window.patchSyncEngine
-        ) {
+        const font = window.currentFontModel;
+        if (!this.pending.length || !font) {
             return;
         }
-        const batches = this.pending.splice(0);
-        const bridge = window.patchSyncEngine;
-        bridge.beginTransaction('Update generated features', null, {
-            compileChangeSource: 'feature-code',
-            compileEditType: null
-        });
-        try {
-            for (const batch of batches) {
-                const operations = this.runGenerators(batch);
-                if (operations[0]) {
-                    window.currentFontModel.features = operations[0]
-                        .newValue as typeof window.currentFontModel.features;
-                }
+        const batches = this.pending
+            .splice(0)
+            .filter((entry) => entry.font === font)
+            .map((entry) => entry.batch);
+        if (!batches.length) {
+            return;
+        }
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+            if (window.currentFontModel !== font) {
+                return;
             }
-        } finally {
-            bridge.endTransaction();
+        }
+        const bridge = window.patchSyncEngine;
+        if (!bridge) {
+            return;
+        }
+        try {
+            bridge.beginTransaction('Update generated features', null, {
+                compileChangeSource: 'feature-code',
+                compileEditType: null
+            });
+            try {
+                for (const batch of batches) {
+                    const operations = this.runGenerators(batch);
+                    if (operations[0]) {
+                        font.features = operations[0]
+                            .newValue as typeof font.features;
+                    }
+                }
+            } finally {
+                bridge.endTransaction();
+            }
+        } catch (error) {
+            console.warn('Deferred feature generation skipped:', error);
         }
     }
 

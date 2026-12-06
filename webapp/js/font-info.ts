@@ -25,6 +25,7 @@ import type { Babelfont } from './babelfont';
 import {
     cloneJsonValue,
     isDeepEqual,
+    unwrapLiveMutableValue,
     type Font as BabelfontModelFont
 } from './babelfont-model';
 import type { StationTopologyGate } from './filesystem-plugins/filesystem-plugin';
@@ -3793,7 +3794,7 @@ class FontInfoManager {
             ?.addEventListener('click', () => {
                 const stamp = this.selectedGeneratorStamp();
                 if (stamp) {
-                    featureGeneratorEngine.regenerate(stamp.generator);
+                    void featureGeneratorEngine.regenerate(stamp.generator);
                 }
             });
         this.initFeatureSourcePopup();
@@ -6765,6 +6766,7 @@ class FontInfoManager {
                       }
                   ) => void;
                   runWithoutRecording?: <T>(fn: () => T) => T;
+                  captureYDocFontJson?: () => Record<string, unknown>;
               }
             | undefined;
 
@@ -6783,44 +6785,62 @@ class FontInfoManager {
                   : null;
 
         if (bridge) {
-            bridge.beginTransaction(options.label, null, {
-                compileChangeSource: 'font-info',
-                compileEditType: null
-            });
+            let appliedLocal = false;
             try {
-                if (bridge.runWithoutRecording) {
-                    bridge.runWithoutRecording(() => options.applyLocal());
-                } else {
-                    options.applyLocal();
-                }
+                bridge.beginTransaction(options.label, null, {
+                    compileChangeSource: 'font-info',
+                    compileEditType: null
+                });
+                try {
+                    const operations = options.changes.map((c) =>
+                        options.stampOperations
+                            ? {
+                                  op: c.op ?? ('set' as const),
+                                  path: c.path,
+                                  compileChangeSource,
+                                  compileEditType,
+                                  oldValue: c.oldValue,
+                                  newValue: c.newValue
+                              }
+                            : {
+                                  op: c.op ?? ('set' as const),
+                                  path: c.path,
+                                  oldValue: c.oldValue,
+                                  newValue: c.newValue
+                              }
+                    );
+                    if (options.omitCallOptions) {
+                        bridge.applySyntheticChangeSet(
+                            options.label,
+                            operations
+                        );
+                    } else {
+                        bridge.applySyntheticChangeSet(
+                            options.label,
+                            operations,
+                            {
+                                compileChangeSource,
+                                compileEditType
+                            }
+                        );
+                    }
 
-                const operations = options.changes.map((c) =>
-                    options.stampOperations
-                        ? {
-                              op: c.op ?? ('set' as const),
-                              path: c.path,
-                              compileChangeSource,
-                              compileEditType,
-                              oldValue: c.oldValue,
-                              newValue: c.newValue
-                          }
-                        : {
-                              op: c.op ?? ('set' as const),
-                              path: c.path,
-                              oldValue: c.oldValue,
-                              newValue: c.newValue
-                          }
-                );
-                if (options.omitCallOptions) {
-                    bridge.applySyntheticChangeSet(options.label, operations);
-                } else {
-                    bridge.applySyntheticChangeSet(options.label, operations, {
-                        compileChangeSource,
-                        compileEditType
-                    });
+                    if (bridge.runWithoutRecording) {
+                        bridge.runWithoutRecording(() => options.applyLocal());
+                    } else {
+                        options.applyLocal();
+                    }
+                    appliedLocal = true;
+                } finally {
+                    bridge.endTransaction();
                 }
-            } finally {
-                bridge.endTransaction();
+            } catch (error) {
+                if (appliedLocal) {
+                    this.restoreCurrentFontFromYDoc(bridge);
+                }
+                reportRefusedEdit(error);
+                options.refresh?.();
+                return;
             }
         } else {
             options.applyLocal();
@@ -6829,6 +6849,45 @@ class FontInfoManager {
         }
 
         options.refresh?.();
+    }
+
+    private restoreCurrentFontFromYDoc(bridge: {
+        captureYDocFontJson?: () => Record<string, unknown>;
+    }): void {
+        const currentFont = window.fontManager?.currentFont as
+            | {
+                  babelfontData?: unknown;
+                  fontModel?: {
+                      invalidateReverseComponentIndex?: () => void;
+                  } | null;
+                  syncJsonFromModel?: () => void;
+              }
+            | undefined;
+        if (
+            typeof bridge.captureYDocFontJson !== 'function' ||
+            !currentFont?.babelfontData ||
+            typeof currentFont.babelfontData !== 'object'
+        ) {
+            return;
+        }
+        try {
+            const restored = bridge.captureYDocFontJson();
+            if (!restored || typeof restored !== 'object') {
+                return;
+            }
+            const target = currentFont.babelfontData as Record<string, unknown>;
+            for (const key of Object.keys(target)) {
+                if (!Object.prototype.hasOwnProperty.call(restored, key)) {
+                    delete target[key];
+                }
+            }
+            Object.assign(target, restored);
+            currentFont.fontModel?.invalidateReverseComponentIndex?.();
+            currentFont.syncJsonFromModel?.();
+            window.dispatchEvent(new CustomEvent('fontModelSync'));
+        } catch {
+            // Best-effort rollback when endTransaction rejects.
+        }
     }
 
     private applyLocalRecordNameFieldValue(
@@ -9730,7 +9789,7 @@ class FontInfoManager {
         } else if (action === 'regenerate') {
             const stamp = generatorStamp(this.codeDataFor(type, key));
             if (stamp) {
-                featureGeneratorEngine.regenerate(stamp.generator);
+                void featureGeneratorEngine.regenerate(stamp.generator);
             }
         } else if (action === 'mark-automatic') {
             this.closePluginSettingsForm();
@@ -10243,18 +10302,44 @@ class FontInfoManager {
             });
         }
 
-        bridge.beginTransaction('Edit feature code', historyTarget, {
-            compileChangeSource: 'feature-code',
-            compileEditType: 'feature'
-        });
+        let appliedCode = false;
         try {
-            applyCode();
-            bridge.applySyntheticChangeSet('Edit feature code', operations, {
+            bridge.beginTransaction('Edit feature code', historyTarget, {
                 compileChangeSource: 'feature-code',
                 compileEditType: 'feature'
             });
-        } finally {
-            bridge.endTransaction();
+            try {
+                bridge.applySyntheticChangeSet(
+                    'Edit feature code',
+                    operations,
+                    {
+                        compileChangeSource: 'feature-code',
+                        compileEditType: 'feature'
+                    }
+                );
+                applyCode();
+                appliedCode = true;
+            } finally {
+                bridge.endTransaction();
+            }
+        } catch (error) {
+            if (appliedCode) {
+                codeData.code = previousCode;
+                if (previousAutomatic) {
+                    codeData.automatic = previousAutomatic;
+                }
+            }
+            if (autoCheckbox && previousAutomatic) {
+                autoCheckbox.checked = previousAutomatic;
+            }
+            if (previousAutomatic) {
+                this.updateAutomaticControl({
+                    ...codeData,
+                    automatic: previousAutomatic
+                });
+            }
+            reportRefusedEdit(error);
+            this.refreshVisibleFeatureContent();
         }
     }
 
@@ -10851,7 +10936,13 @@ class FontInfoManager {
                         type === 'prefix'
                             ? fontBefore.features?.prefixes
                             : fontBefore.features?.classes;
-                    if (!map || map[String(key)] !== codeData) return;
+                    if (
+                        !map ||
+                        unwrapLiveMutableValue(map[String(key)]) !==
+                            unwrapLiveMutableValue(codeData)
+                    ) {
+                        return;
+                    }
                     this.closePluginSettingsForm();
                     this.selectItem(type, key);
                 }
@@ -10900,7 +10991,13 @@ class FontInfoManager {
             type === 'prefix'
                 ? fontBefore.features?.prefixes
                 : fontBefore.features?.classes;
-        if (!map || map[name] !== codeData) return;
+        if (
+            !map ||
+            unwrapLiveMutableValue(map[name]) !==
+                unwrapLiveMutableValue(codeData)
+        ) {
+            return;
+        }
         const names = this.featureItemNames(type);
         const position = names.indexOf(name);
         const neighbor = names[position + 1] ?? names[position - 1];
