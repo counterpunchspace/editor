@@ -489,7 +489,6 @@ export class CloudDurableWal {
 
     private _clearRecords(): void {
         this._records.clear();
-        this._latestWriteVersion.clear();
         this._pendingCount = 0;
         this._unacknowledgedCount = 0;
         this._pendingByDoc.clear();
@@ -1325,6 +1324,10 @@ export class CloudDurableWal {
                 return;
             }
             if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+                if (stored.seq === undefined && this._lifecycle.loaded) {
+                    stored.seq = this._nextSeq;
+                    this._nextSeq += 1;
+                }
                 this._putRecord(stored.key, stored);
                 this._unpersisted.add(stored.key);
                 this._unavailableState();
@@ -1351,6 +1354,10 @@ export class CloudDurableWal {
             return;
         }
         if (this._latestWriteVersion.get(stored.key) === writeVersion) {
+            if (stored.seq === undefined && this._lifecycle.loaded) {
+                stored.seq = this._nextSeq;
+                this._nextSeq += 1;
+            }
             this._putRecord(stored.key, stored);
         }
         this._markPersisted(rowsToWrite);
@@ -1476,6 +1483,7 @@ export class CloudDurableWal {
         }
         this._peerChannel?.close();
         this._peerChannel = null;
+        this._latestWriteVersion.clear();
         this._changeListeners.clear();
     }
 }

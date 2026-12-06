@@ -6356,6 +6356,204 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'station guides stayed attached to station IDs across reorder'
                 ).toBe(guidesBeforeReorder);
+                // FG-1 (Cycle 72): concurrent Rust WASM batch
+                // `reinterpolateDrawings()` (`reinterpolate_master_layers_yjs`)
+                // on O2 vs disjoint remote `format_specific` edit on
+                // `idieresis/Mid`'s component shape on I.
+                {
+                    const m1OWidth = Number(
+                        (snapshot.glyphs.o as any)?.M1?.width
+                    );
+                    const m2OWidth = Number(
+                        (snapshot.glyphs.o as any)?.M2?.width
+                    );
+                    const wghtT =
+                        (550 - FUZZ_STATIONS[0].wght) /
+                        (FUZZ_STATIONS[1].wght - FUZZ_STATIONS[0].wght);
+                    const expectedOMidWidth =
+                        m1OWidth + (m2OWidth - m1OWidth) * wghtT;
+                    const oMidWidthBefore = Number(
+                        (snapshot.glyphs.o as any)?.[stationId!]?.width
+                    );
+                    const markerKey = 'com.counterpunch.fuzz.reinterpMarker';
+                    const markerValue = `kept-${seed}`;
+                    record(
+                        'station lifecycle (FG-1): concurrent O2 reinterpolateDrawings (wght 550) vs I idieresis/Mid component format_specific edit'
+                    );
+                    let targetCompId: string | null = null;
+                    await inviteeContext.setOffline(true);
+                    try {
+                        const [, inviteeResult] = await Promise.all([
+                            ownerSecondPage.evaluate(async (id) => {
+                                const w = window as any;
+                                const station = (
+                                    w.currentFontModel.stations ?? []
+                                ).find((s: any) => s.id === id);
+                                if (!station) {
+                                    throw new Error(
+                                        `Station ${id} not found on O2`
+                                    );
+                                }
+                                await station.reinterpolateDrawings();
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            }, stationId),
+                            inviteePage.evaluate(
+                                ({ id, key, val }) => {
+                                    const w = window as any;
+                                    const glyph =
+                                        w.currentFontModel.findGlyphByName(
+                                            'idieresis'
+                                        );
+                                    const drawing =
+                                        glyph?.findDrawingById?.(id);
+                                    const firstShape = (
+                                        drawing?.shapes ?? []
+                                    ).find((s: any) => s?.isComponent?.());
+                                    const comp = firstShape?.asComponent?.();
+                                    if (!drawing || !comp) {
+                                        throw new Error(
+                                            `idieresis/${id} component not found on I`
+                                        );
+                                    }
+                                    const compId =
+                                        (comp.id as string | undefined) ??
+                                        (comp.toJSON?.()?.id as
+                                            string | undefined) ??
+                                        null;
+                                    w.patchSyncEngine.beginTransaction(
+                                        'FG-1 concurrent component format_specific edit',
+                                        null,
+                                        {
+                                            compileChangeSource: 'outline-edit',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        comp.format_specific = {
+                                            ...(comp.format_specific ?? {}),
+                                            [key]: val
+                                        };
+                                    } finally {
+                                        w.patchSyncEngine.endTransaction();
+                                    }
+                                    return { compId };
+                                },
+                                {
+                                    id: stationId!,
+                                    key: markerKey,
+                                    val: markerValue
+                                }
+                            )
+                        ]);
+                        targetCompId = inviteeResult.compId;
+                    } finally {
+                        await inviteeContext.setOffline(false);
+                    }
+                    expect(
+                        targetCompId,
+                        'station lifecycle (FG-1): resolved idieresis/Mid component id on I'
+                    ).toBeTruthy();
+                    await waitForCloudLiveIdle(inviteePage, 120000);
+                    snapshot = await checkAll(
+                        'station lifecycle (FG-1): concurrent reinterpolateDrawings + remote edit',
+                        { convergeTimeout: 180000 }
+                    );
+                    const oMidWidthAfter = Number(
+                        (snapshot.glyphs.o as any)?.[stationId!]?.width
+                    );
+                    expect(
+                        Math.abs(oMidWidthAfter - expectedOMidWidth),
+                        `station lifecycle (FG-1): o/Mid width (${oMidWidthAfter}) matches wght 550 interpolated value (${expectedOMidWidth})`
+                    ).toBeLessThanOrEqual(1);
+                    if (Math.abs(oMidWidthBefore - expectedOMidWidth) >= 2) {
+                        expect(
+                            oMidWidthAfter,
+                            'station lifecycle (FG-1): o/Mid width changed from stale pre-move wght 500 value'
+                        ).not.toBe(oMidWidthBefore);
+                    }
+                    const reinterpChecks = await Promise.all(
+                        windows.map(async (w) => ({
+                            window: w.name,
+                            ...(await w.page.evaluate(
+                                ({ id, compId, key }) => {
+                                    const json = (
+                                        window as any
+                                    ).patchSyncEngine?.getFontJsonSnapshot?.();
+                                    const glyphs: any[] = json?.glyphs ?? [];
+                                    const idieresis = glyphs.find(
+                                        (g) => g?.name === 'idieresis'
+                                    );
+                                    const idieresisLayer = (
+                                        idieresis?.layers ?? []
+                                    ).find((l: any) => l?.id === id);
+                                    const comp = (
+                                        idieresisLayer?.shapes ?? []
+                                    ).find(
+                                        (s: any) =>
+                                            s?.reference && s?.id === compId
+                                    );
+                                    const badTuples: string[] = [];
+                                    let checkedComponents = 0;
+                                    for (const g of glyphs) {
+                                        const layer = (g?.layers ?? []).find(
+                                            (l: any) => l?.id === id
+                                        );
+                                        if (!layer) continue;
+                                        for (const shape of layer.shapes ??
+                                            []) {
+                                            if (!shape?.reference) continue;
+                                            checkedComponents += 1;
+                                            const tr = shape.transform;
+                                            if (!tr) continue;
+                                            for (const tupleKey of [
+                                                'translation',
+                                                'scale',
+                                                'skew'
+                                            ] as const) {
+                                                const v = tr[tupleKey];
+                                                if (
+                                                    v !== undefined &&
+                                                    (!Array.isArray(v) ||
+                                                        v.length !== 2)
+                                                ) {
+                                                    badTuples.push(
+                                                        `${g.name}/${id}/${shape.id}.${tupleKey}=${JSON.stringify(v)}`
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return {
+                                        marker:
+                                            comp?.format_specific?.[key] ??
+                                            null,
+                                        checkedComponents,
+                                        badTuples
+                                    };
+                                },
+                                {
+                                    id: stationId!,
+                                    compId: targetCompId!,
+                                    key: markerKey
+                                }
+                            ))
+                        }))
+                    );
+                    for (const check of reinterpChecks) {
+                        expect(
+                            check.marker,
+                            `station lifecycle (FG-1): ${check.window} preserved concurrent I format_specific marker on idieresis/Mid component`
+                        ).toBe(markerValue);
+                        expect(
+                            check.checkedComponents,
+                            `station lifecycle (FG-1): ${check.window} inspected component shapes on Mid`
+                        ).toBeGreaterThan(0);
+                        expect(
+                            check.badTuples,
+                            `station lifecycle (FG-1): ${check.window} has exact arity-2 component transform tuples on Mid`
+                        ).toEqual([]);
+                    }
+                }
                 record('station lifecycle: O2 removes it');
                 await ownerSecondPage.evaluate(async (id) => {
                     const w = window as any;

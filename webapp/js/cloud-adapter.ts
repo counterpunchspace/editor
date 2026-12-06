@@ -1114,6 +1114,7 @@ export class CloudAdapter {
         }
         this._lastWalHealth = this._wal.health;
         this._walUnsubscribe = this._wal.onChange(() => {
+            this._retireWalAcknowledgedTransactions();
             this._flushDurableWaiters();
             // A packet held for its dependencies goes out once they are acked.
             this.noteOutboundWalReady();
@@ -2511,6 +2512,40 @@ export class CloudAdapter {
             !this._isReadOnly()
         ) {
             this.noteOutboundWalReady();
+        }
+    }
+
+    private _retireWalAcknowledgedTransactions(): void {
+        if (
+            this._isDestroyed() ||
+            typeof this._wal.isAcknowledged !== 'function'
+        ) {
+            return;
+        }
+        const acked = new Set<string>();
+        const collect = (
+            packets: readonly CloudOutboundUpdatePacket[]
+        ): void => {
+            for (const packet of packets) {
+                const id = packet.clientTransactionId;
+                if (
+                    id &&
+                    !acked.has(id) &&
+                    this._wal.isAcknowledged({
+                        assetId: this._assetId,
+                        documentId: this._documentId,
+                        clientTransactionId: id
+                    })
+                ) {
+                    acked.add(id);
+                }
+            }
+        };
+        collect(this._pendingOutboundPackets);
+        collect(this._currentInFlightPackets());
+        collect(this._unsentRowsAwaitingRoomState);
+        if (acked.size > 0) {
+            this.retireExternallyAcknowledgedTransactions([...acked]);
         }
     }
 
@@ -4865,6 +4900,11 @@ export class CloudAdapter {
             // from it when the backoff ends.
             return;
         }
+
+        // Retire any transactions already acknowledged externally on the WAL
+        // (e.g. peer-tab BroadcastChannel drop or direct WAL ack) so they
+        // never wedge `sendableOutboxPrefix` on `inWal === false` (CT-267).
+        this._retireWalAcknowledgedTransactions();
 
         // Only a prefix of the queue goes out: the first packet whose WAL row
         // is not written yet (or that a burst still holds) stops the send.
