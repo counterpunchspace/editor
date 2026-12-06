@@ -6973,6 +6973,140 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe(n2YBefore - 9);
                     step++;
                 }
+
+                // FG-1 (Cycle 74 / PM-325): author-only undo + redo of an
+                // origin horizontal outline edit after a collaborator adds a
+                // drawing-level right metrics key (`==o`) on that same origin
+                // drawing must recompute the origin drawing's active metrics
+                // key on both undo and redo across all 5 windows and compiled
+                // binaries. Target unkeyed `beh-ar` (FH-79 / FH-137).
+                const behGlyph = 'beh-ar';
+                const behContours = contoursOf(behGlyph);
+                let behTargetContour = -1;
+                let behTargetNode = -1;
+                let behMaxX = -Infinity;
+                for (const ci of behContours) {
+                    const nodes: any[] =
+                        (snapshot.glyphs[behGlyph] as any)?.M1?.shapes?.[ci]
+                            ?.nodes ?? [];
+                    for (let ni = 0; ni < nodes.length; ni++) {
+                        if (
+                            typeof nodes[ni]?.[0] === 'number' &&
+                            nodes[ni][0] > behMaxX
+                        ) {
+                            behMaxX = nodes[ni][0];
+                            behTargetContour = ci;
+                            behTargetNode = ni;
+                        }
+                    }
+                }
+                if (behTargetContour >= 0 && behTargetNode >= 0) {
+                    const behXBefore = (snapshot.glyphs[behGlyph] as any).M1
+                        .shapes[behTargetContour].nodes[behTargetNode][0];
+                    let metricsKeySet = false;
+                    try {
+                        record(
+                            `concurrent undo (FG-1 / PM-325): M moves ${behGlyph}/M1 contour ${behTargetContour} node ${behTargetNode} by (19, 0)`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'outline',
+                            glyph: behGlyph,
+                            master: 'M1',
+                            shape: behTargetContour,
+                            node: behTargetNode,
+                            dx: 19,
+                            dy: 0
+                        });
+                        await converge(
+                            'before FG-1 collaborator metrics-key set',
+                            90000
+                        );
+                        record(
+                            `concurrent undo (FG-1 / PM-325): I sets drawing right metrics key ==o on ${behGlyph}/M1`
+                        );
+                        await applyFuzzEdit(inviteePage, {
+                            kind: 'metrics-key',
+                            glyph: behGlyph,
+                            master: 'M1',
+                            side: 'right',
+                            scope: 'drawing',
+                            value: '==o'
+                        });
+                        metricsKeySet = true;
+                        snapshot = await converge(
+                            'after FG-1 collaborator metrics-key set',
+                            90000
+                        );
+                        expect(
+                            metricsKeyMismatches(snapshot),
+                            'FG-1 (PM-325): metrics keys settled after collaborator set ==o'
+                        ).toEqual([]);
+                        const widthAfterKey = (snapshot.glyphs[behGlyph] as any)
+                            .M1.width;
+
+                        record(
+                            `concurrent undo (FG-1 / PM-325): M author-only undo on ${behGlyph}/M1 while ==o is active`
+                        );
+                        await paintTiles();
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'undo',
+                            glyph: behGlyph,
+                            master: 'M1'
+                        });
+                        snapshot = await checkAll(
+                            'Phase 2e-undo (FG-1): metrics-key origin undo'
+                        );
+                        expect(
+                            (snapshot.glyphs[behGlyph] as any).M1.shapes[
+                                behTargetContour
+                            ].nodes[behTargetNode][0],
+                            'FG-1 (PM-325): M node X reverted on author-only undo'
+                        ).toBe(behXBefore);
+                        expect(
+                            (snapshot.glyphs[behGlyph] as any).M1.width,
+                            'FG-1 (PM-325): origin width recomputed for active ==o on undo'
+                        ).not.toBe(widthAfterKey);
+
+                        record(
+                            `concurrent undo (FG-1 / PM-325): M redo on ${behGlyph}/M1 while ==o is active`
+                        );
+                        await paintTiles();
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'redo',
+                            glyph: behGlyph,
+                            master: 'M1'
+                        });
+                        snapshot = await checkAll(
+                            'Phase 2e-undo (FG-1): metrics-key origin redo'
+                        );
+                        expect(
+                            (snapshot.glyphs[behGlyph] as any).M1.shapes[
+                                behTargetContour
+                            ].nodes[behTargetNode][0],
+                            'FG-1 (PM-325): M node X restored on redo'
+                        ).toBe(behXBefore + 19);
+                        expect(
+                            (snapshot.glyphs[behGlyph] as any).M1.width,
+                            'FG-1 (PM-325): origin width recomputed for active ==o on redo'
+                        ).toBe(widthAfterKey);
+                    } finally {
+                        if (metricsKeySet) {
+                            await applyFuzzEdit(inviteePage, {
+                                kind: 'metrics-key',
+                                glyph: behGlyph,
+                                master: 'M1',
+                                side: 'right',
+                                scope: 'drawing',
+                                value: null
+                            });
+                            snapshot = await converge(
+                                'after FG-1 metrics-key cleanup',
+                                90000
+                            );
+                        }
+                    }
+                    step++;
+                }
             }
 
             // ── Phase 2f: asymmetric travel delays & jitter concurrent burst ─
@@ -12585,6 +12719,114 @@ test.describe('cloud collaboration fuzz', () => {
                             fg1Rehydrate.residentAfterCompileHydrate,
                             'sparse eviction (FG-1): ensureSparseHydrationForCompile re-hydrated evicted reh-ar at unchanged changeVersion'
                         ).toBe(true);
+                    }
+                    // FG-2 (Cycle 74 / CT-271): forward-only `purpose: 'compile'`
+                    // hydration for a disjoint glyph (`reh-ar`) must preserve
+                    // an active `outlineEditor` glyph (`alef-ar`) in
+                    // `sparseWorkingGlyphIds` so subsequent edits on `alef-ar`
+                    // succeed instead of failing as read-only / sparse-hidden.
+                    await o2Page.evaluate(async () => {
+                        await (
+                            window as any
+                        ).cloudPlugin?.ensureSparseHydration?.({
+                            glyphNames: ['alef-ar'],
+                            purpose: 'ui'
+                        });
+                    });
+                    await openFuzzGlyph(o2Page, 'alef-ar', FUZZ_STATIONS[0].id);
+                    const fg2ActiveEditor = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const plugin = w.cloudPlugin;
+                        const targetName = 'alef-ar';
+                        const targetDocId =
+                            bridge?.glyphDocumentIdForName?.(targetName) ??
+                            null;
+                        if (
+                            !bridge ||
+                            !plugin ||
+                            !targetDocId ||
+                            typeof plugin.ensureSparseHydration !== 'function'
+                        ) {
+                            return { skipped: true as const };
+                        }
+                        const targetGlyphId = targetDocId.slice(
+                            'glyph:'.length
+                        );
+                        const outlineActiveBefore =
+                            w.glyphCanvas?.outlineEditor?.active === true;
+                        const outlineGlyphBefore =
+                            w.glyphCanvas?.outlineEditor?.currentGlyphName ??
+                            null;
+                        const workingBefore = (
+                            bridge.listSparseWorkingGlyphIds?.() ?? []
+                        ).includes(targetGlyphId);
+                        await plugin.ensureSparseHydration({
+                            text: '',
+                            glyphNames: ['reh-ar'],
+                            purpose: 'compile'
+                        });
+                        const workingAfter = (
+                            bridge.listSparseWorkingGlyphIds?.() ?? []
+                        ).includes(targetGlyphId);
+                        const residentAfter =
+                            bridge.hasResidentGlyphDocument?.(targetDocId) ===
+                            true;
+                        const canMutateAfter =
+                            plugin.canMutateCurrentAsset?.() === true;
+                        return {
+                            skipped: false as const,
+                            outlineActiveBefore,
+                            outlineGlyphBefore,
+                            workingBefore,
+                            workingAfter,
+                            residentAfter,
+                            canMutateAfter
+                        };
+                    });
+                    expect(
+                        fg2ActiveEditor.skipped,
+                        'sparse eviction (FG-2 / CT-271): O2 ran active outlineEditor preservation check'
+                    ).toBe(false);
+                    if (!fg2ActiveEditor.skipped) {
+                        expect(
+                            fg2ActiveEditor.outlineActiveBefore &&
+                                fg2ActiveEditor.outlineGlyphBefore ===
+                                    'alef-ar' &&
+                                fg2ActiveEditor.workingBefore,
+                            'sparse eviction (FG-2 / CT-271): alef-ar was active in outlineEditor and in sparseWorkingGlyphIds before compile hydration'
+                        ).toBe(true);
+                        expect(
+                            fg2ActiveEditor.workingAfter,
+                            'sparse eviction (FG-2 / CT-271): disjoint purpose=compile hydration preserved alef-ar in listSparseWorkingGlyphIds()'
+                        ).toBe(true);
+                        expect(
+                            fg2ActiveEditor.residentAfter,
+                            'sparse eviction (FG-2 / CT-271): disjoint purpose=compile hydration kept alef-ar resident'
+                        ).toBe(true);
+                        expect(
+                            fg2ActiveEditor.canMutateAfter,
+                            'sparse eviction (FG-2 / CT-271): canMutateCurrentAsset() stayed true after disjoint purpose=compile hydration'
+                        ).toBe(true);
+                        await applyFuzzEdit(
+                            o2Page,
+                            {
+                                kind: 'width',
+                                glyph: 'alef-ar',
+                                master: FUZZ_STATIONS[0].id,
+                                dw: 1
+                            },
+                            { skipOpen: true }
+                        );
+                        await applyFuzzEdit(
+                            o2Page,
+                            {
+                                kind: 'undo',
+                                glyph: 'alef-ar',
+                                master: FUZZ_STATIONS[0].id
+                            },
+                            { skipOpen: true }
+                        );
                     }
                 } finally {
                     record('sparse eviction: O2 restores full residency');

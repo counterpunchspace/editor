@@ -567,6 +567,7 @@ export class CloudLiveSession {
     private _syncLiveChain: Promise<void> = Promise.resolve();
     private readonly _wal = new CloudDurableWal();
     private _lastWalHealth: CloudWalHealth = this._wal.health;
+    private _lastWalPendingCount = this._wal.pendingCount;
     _glyphSocketDrainMs = OUTBOUND_ACK_TIMEOUT_MS;
     private _walLoadState: WalLoadState = { kind: 'idle' };
     /**
@@ -609,9 +610,15 @@ export class CloudLiveSession {
             if (this._isDisconnected()) {
                 return;
             }
+            const retiredAny = this._retireWalAcknowledgedHttpOutboxes();
             const nextHealth = this._wal.health;
-            if (nextHealth !== this._lastWalHealth) {
-                this._lastWalHealth = nextHealth;
+            const nextPendingCount = this._wal.pendingCount;
+            const healthChanged = nextHealth !== this._lastWalHealth;
+            const pendingChanged =
+                nextPendingCount !== this._lastWalPendingCount;
+            this._lastWalHealth = nextHealth;
+            this._lastWalPendingCount = nextPendingCount;
+            if (retiredAny || healthChanged || pendingChanged) {
                 this._emitPendingSyncCount();
             }
         });
@@ -3435,6 +3442,84 @@ export class CloudLiveSession {
         return this._wal.health === 'ready';
     }
 
+    private _retireWalAcknowledgedHttpOutboxes(options?: {
+        pump?: boolean;
+    }): boolean {
+        if (
+            this._isDisconnected() ||
+            typeof this._wal.isAcknowledged !== 'function'
+        ) {
+            return false;
+        }
+        let retiredAny = false;
+        let needsPump = false;
+        for (const [documentId, state] of [...this._transportStates]) {
+            const outbox = this._outboxOfState(state);
+            if (
+                !outbox ||
+                !outbox.packets.length ||
+                outbox.phase.kind === 'halted'
+            ) {
+                continue;
+            }
+            // Preserve index 0 while `_publishHttpHead` is in flight so its
+            // post-publish `outbox.packets.shift()` never drops the next row.
+            const startIndex = outbox.phase.kind === 'sending' ? 1 : 0;
+            const previousHead = outbox.packets[0];
+            let writeIndex = startIndex;
+            for (let i = startIndex; i < outbox.packets.length; i += 1) {
+                const packet = outbox.packets[i];
+                if (
+                    this._wal.isAcknowledged({
+                        assetId: this._options.assetId,
+                        documentId,
+                        clientTransactionId: packet.clientTransactionId
+                    })
+                ) {
+                    retiredAny = true;
+                    continue;
+                }
+                if (writeIndex !== i) {
+                    outbox.packets[writeIndex] = packet;
+                }
+                writeIndex += 1;
+            }
+            if (writeIndex === outbox.packets.length) {
+                continue;
+            }
+            outbox.packets.length = writeIndex;
+            if (outbox.packets.length === 0) {
+                this._transitionHttpOutboxPhase(outbox, {
+                    kind: 'idle',
+                    attempts: 0,
+                    refreshed: false,
+                    lastRefreshedToken: null
+                });
+                this._retireEmptyOutbox(documentId, outbox);
+            } else if (
+                startIndex === 0 &&
+                outbox.packets[0] !== previousHead &&
+                outbox.phase.kind === 'retry-waiting'
+            ) {
+                this._transitionHttpOutboxPhase(outbox, {
+                    kind: 'idle',
+                    attempts: 0,
+                    refreshed: false,
+                    lastRefreshedToken: null
+                });
+                needsPump = true;
+            }
+        }
+        if (retiredAny) {
+            this._notifyHttpFlushWaiters();
+            this._emitTransferActivity();
+            if (needsPump && options?.pump !== false) {
+                this._pumpHttpPublishQueue();
+            }
+        }
+        return retiredAny;
+    }
+
     /**
      * Each glyph sends one publish at a time: always the head of its outbox,
      * so the room gets its rows in order and never a later one first.
@@ -3449,6 +3534,7 @@ export class CloudLiveSession {
         ) {
             return;
         }
+        this._retireWalAcknowledgedHttpOutboxes({ pump: false });
         for (const [documentId, state] of this._transportStates) {
             if (this._httpPublishActive >= CLOUD_GLYPH_PUBLISH_CONCURRENCY) {
                 break;
