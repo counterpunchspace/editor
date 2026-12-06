@@ -441,12 +441,16 @@ export async function showSaveAsDialog(
     };
     let dest: SaveDestination =
         options.destination ?? defaultDestination(cloud, github);
+    let userChoseDestination = false;
+    let isSaving = false;
+    let isClosed = false;
     const fileAccess = supportsFileAccess;
 
     const dialog = openDialog({
         title: `Save ${font.name || 'font'} as`,
         className: 'font-window-save-as',
         onClose: () => {
+            isClosed = true;
             open = false;
         }
     });
@@ -622,6 +626,7 @@ export async function showSaveAsDialog(
                     ? 'Save to GitHub'
                     : 'Save';
         go.disabled =
+            isSaving ||
             (dest === 'cloud' && !cloud.available) ||
             (dest === 'github' && !github.available) ||
             (dest === 'disk' && !fileAccess);
@@ -629,6 +634,7 @@ export async function showSaveAsDialog(
 
     body.querySelectorAll<HTMLButtonElement>('[data-dest]').forEach((el) =>
         el.addEventListener('click', () => {
+            userChoseDestination = true;
             dest = el.dataset.dest as SaveDestination;
             update();
         })
@@ -656,9 +662,12 @@ export async function showSaveAsDialog(
 
     void Promise.all([cloudPromise, githubPromise]).then(
         ([cloudState, githubResult]) => {
+            if (isClosed) return;
             cloud = cloudState;
             github = githubResult;
-            if (!options.destination) dest = defaultDestination(cloud, github);
+            if (!options.destination && !userChoseDestination && !isSaving) {
+                dest = defaultDestination(cloud, github);
+            }
             fillGitHubFields();
             update();
         }
@@ -676,6 +685,7 @@ export async function showSaveAsDialog(
     };
 
     go.addEventListener('click', async () => {
+        if (isSaving) return;
         if (baseName().includes('/') || baseName().includes('\\')) {
             reportError(new Error('A name can’t contain / or \\.'));
             return;
@@ -691,9 +701,11 @@ export async function showSaveAsDialog(
                   : dest === 'github'
                     ? saveToGitHubFields(fileName, version)
                     : saveToBrowser(fileName, version);
+        isSaving = true;
         go.disabled = true;
         try {
-            await saving;
+            const result = await saving;
+            if (result === false) return;
             writeSetting(LAST_DESTINATION_KEY, dest);
             if (dest !== 'cloud') writeSetting(LAST_FORMAT_KEY, format());
             if (version) writeSetting(LAST_GLYPHS_VERSION_KEY, String(version));
@@ -702,7 +714,8 @@ export async function showSaveAsDialog(
             if (!isAbortError(error)) console.error('Save As failed', error);
             reportError(error);
         } finally {
-            go.disabled = false;
+            isSaving = false;
+            if (!isClosed) update();
         }
     });
 }

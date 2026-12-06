@@ -86,6 +86,7 @@ class AuthManager {
     /** False until the first session check has answered or failed. */
     authChecked = false;
     private campaignReturnReported = false;
+    private authCheckEpoch = 0;
 
     constructor() {
         this.websiteURL = this.getWebsiteURL();
@@ -143,7 +144,7 @@ class AuthManager {
                     sessionToken?: string;
                 };
                 if (typeof data.sessionToken === 'string') {
-                    this.storeEditorSessionToken(data.sessionToken);
+                    this.storeEditorSessionToken(data.sessionToken, false);
                 }
             } finally {
                 urlParams.delete('handoff');
@@ -163,7 +164,10 @@ class AuthManager {
         window.history.replaceState({}, '', newURL);
     }
 
-    private storeEditorSessionToken(sessionToken: string): void {
+    private storeEditorSessionToken(
+        sessionToken: string,
+        bumpEpoch = true
+    ): void {
         const isLocalHost =
             window.location.hostname === 'localhost' ||
             window.location.hostname === '127.0.0.1';
@@ -175,6 +179,9 @@ class AuthManager {
 
         document.cookie = cookieString;
         this.sessionToken = sessionToken;
+        if (bumpEpoch) {
+            this.authCheckEpoch += 1;
+        }
     }
 
     getWebsiteURL(): string {
@@ -206,9 +213,14 @@ class AuthManager {
     }
 
     async checkAuthStatus(): Promise<AuthUser | null> {
+        const waitEpoch = ++this.authCheckEpoch;
         if (this.initialAuthBootstrapPromise) {
             await this.initialAuthBootstrapPromise;
+            if (waitEpoch !== this.authCheckEpoch) {
+                return this.user;
+            }
         }
+        const epoch = ++this.authCheckEpoch;
 
         try {
             // Use already-set session token or read from cookie
@@ -230,6 +242,9 @@ class AuthManager {
             }
 
             const response = await this.fetchAuthMeWithLocalRetry(headers);
+            if (epoch !== this.authCheckEpoch) {
+                return this.user;
+            }
             this.lastAuthCheckUnreachable = false;
 
             console.log('[Auth] API response status:', response.status);
@@ -241,6 +256,9 @@ class AuthManager {
                     capabilities?: AuthCapabilities;
                     credits: AuthCredits;
                 };
+                if (epoch !== this.authCheckEpoch) {
+                    return this.user;
+                }
                 console.log('[Auth] API response data:', data);
                 // Set together with the user: a page drawn in between must
                 // not take a pending session for a signed-out one.
@@ -271,6 +289,9 @@ class AuthManager {
                 return this.user;
             } else {
                 const errorData = await response.json().catch(() => ({}));
+                if (epoch !== this.authCheckEpoch) {
+                    return this.user;
+                }
                 console.log('[Auth] Authentication failed:', errorData);
                 if (response.status === 401 && hasLocalSessionArtifacts) {
                     this.clearLocalSessionToken();
@@ -283,6 +304,9 @@ class AuthManager {
                 return null;
             }
         } catch (error) {
+            if (epoch !== this.authCheckEpoch) {
+                return this.user;
+            }
             console.error('[Auth] Failed to check auth status:', error);
             const offline =
                 (typeof navigator !== 'undefined' &&
@@ -751,6 +775,7 @@ class AuthManager {
         document.cookie = 'editor_session=; Max-Age=0; Path=/';
         document.cookie = 'session=; Max-Age=0; Path=/';
         this.sessionToken = null;
+        this.authCheckEpoch += 1;
     }
 
     /**
@@ -791,6 +816,7 @@ class AuthManager {
     }
 
     private resetSignedOutState() {
+        this.authCheckEpoch += 1;
         this.user = null;
         this.subscription = null;
         this.credits = null;

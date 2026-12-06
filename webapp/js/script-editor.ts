@@ -86,6 +86,7 @@ import {
 
     // File watcher state
     let fileWatcherInterval: number | null = null;
+    let fileSessionId = 0;
     let lastModifiedTime: number | null = null;
     let hasExternalChanges = false;
     let documentKind: ScriptDocumentKind = 'general-script';
@@ -1076,6 +1077,10 @@ import {
                 return false;
             }
 
+            const previousFilePath = currentFilePath;
+            const previousPluginId = currentPluginId;
+            const previousDocumentKind = documentKind;
+
             const destinationKind = getPathKind(path);
             if (destinationKind && destinationKind !== documentKind) {
                 const draftLabel =
@@ -1111,6 +1116,10 @@ import {
 
             if (success) {
                 await startFileWatcher(path, SETTINGS_FOLDER_SOURCE_ID);
+            } else {
+                currentFilePath = previousFilePath;
+                currentPluginId = previousPluginId;
+                setDocumentKind(previousDocumentKind);
             }
 
             return success;
@@ -1253,10 +1262,11 @@ import {
 
             // Update lastModifiedTime after save to prevent false external change detection
             const savedPath = currentFilePath;
+            const savedSession = fileSessionId;
             setTimeout(async () => {
-                if (!savedPath) return;
+                if (!savedPath || savedSession !== fileSessionId) return;
                 const fileInfo = await getFileInfo(adapter, savedPath);
-                if (fileInfo) {
+                if (fileInfo && savedSession === fileSessionId) {
                     lastModifiedTime = fileInfo.lastModified;
                     // Save timestamp to localStorage
                     localStorage.setItem(
@@ -1571,6 +1581,7 @@ import {
 
         // Stop any existing watcher
         stopFileWatcher();
+        const session = fileSessionId;
 
         // Only watch settings/disk files (memory files can't change externally)
         if (!isWatchableSource(pluginId)) {
@@ -1604,6 +1615,9 @@ import {
 
             // Get initial file modification time
             const fileInfo = await getFileInfo(adapter, path);
+            if (session !== fileSessionId) {
+                return;
+            }
             if (fileInfo) {
                 lastModifiedTime = fileInfo.lastModified;
                 console.log(
@@ -1640,6 +1654,7 @@ import {
      * Stop watching the current file
      */
     function stopFileWatcher(): void {
+        fileSessionId += 1;
         if (fileWatcherInterval !== null) {
             window.clearInterval(fileWatcherInterval);
             fileWatcherInterval = null;
@@ -1761,13 +1776,19 @@ import {
             return;
         }
 
+        const session = fileSessionId;
+        const targetPath = currentFilePath;
+
         try {
             const adapter = getAdapterForSource(currentPluginId);
             if (!adapter) {
                 return;
             }
 
-            const data = await adapter.readFile(currentFilePath);
+            const data = await adapter.readFile(targetPath);
+            if (session !== fileSessionId) {
+                return;
+            }
 
             // Convert Uint8Array to string
             let content: string;
@@ -1801,8 +1822,8 @@ import {
             localStorage.setItem(SCRIPT_CONTENT_STORAGE_KEY, content);
 
             // Save current file timestamp
-            const fileInfo = await getFileInfo(adapter, currentFilePath);
-            if (fileInfo) {
+            const fileInfo = await getFileInfo(adapter, targetPath);
+            if (fileInfo && session === fileSessionId) {
                 lastModifiedTime = fileInfo.lastModified;
                 localStorage.setItem(
                     SCRIPT_TIMESTAMP_STORAGE_KEY,

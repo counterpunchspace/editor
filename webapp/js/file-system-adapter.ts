@@ -31,18 +31,30 @@ export interface FileSystemAdapter {
 
 // OPFS Adapter for memory-based file system
 export class OPFSAdapter implements FileSystemAdapter {
-    private fs: OPFSFileSystem | null = null;
+    private fsPromise: Promise<OPFSFileSystem> | null = null;
     private readonly rootDir: string;
 
     constructor(rootDir: string = '') {
         this.rootDir = rootDir.replace(/\/+$/, '');
     }
 
-    private async getFS(): Promise<OPFSFileSystem> {
-        if (!this.fs) {
-            this.fs = await createWorker();
+    private getFS(): Promise<OPFSFileSystem> {
+        if (!this.fsPromise) {
+            const pending = new Promise<OPFSFileSystem>((resolve, reject) => {
+                try {
+                    resolve(createWorker());
+                } catch (error: unknown) {
+                    reject(error);
+                }
+            }).catch((error: unknown) => {
+                if (this.fsPromise === pending) {
+                    this.fsPromise = null;
+                }
+                throw error;
+            });
+            this.fsPromise = pending;
         }
-        return this.fs;
+        return this.fsPromise;
     }
 
     /**
@@ -248,6 +260,7 @@ export class NativeAdapter implements FileSystemAdapter {
             const handle = await pickerPromise;
             this.directoryHandle = handle;
             this.rootPath = '/';
+            this.pendingPermissionCheck = null;
             this.permissionQueryTimedOutAt = null;
 
             await set(this.storageKey, handle);
@@ -278,6 +291,7 @@ export class NativeAdapter implements FileSystemAdapter {
         await del(this.storageKey);
         this.directoryHandle = null;
         this.rootPath = '';
+        this.pendingPermissionCheck = null;
         this.permissionQueryTimedOutAt = null;
         console.log(
             '[NativeAdapter]',
@@ -376,18 +390,21 @@ export class NativeAdapter implements FileSystemAdapter {
                 }
             }
         })();
-        this.pendingPermissionCheck = check.finally(() => {
-            if (this.pendingPermissionCheck === check) {
+        let tracked: Promise<PermissionState>;
+        tracked = check.finally(() => {
+            if (this.pendingPermissionCheck === tracked) {
                 this.pendingPermissionCheck = null;
             }
         });
-        return this.pendingPermissionCheck;
+        this.pendingPermissionCheck = tracked;
+        return tracked;
     }
 
     async requestPermission(): Promise<PermissionState> {
         if (!this.directoryHandle) {
             return 'prompt';
         }
+        this.pendingPermissionCheck = null;
         this.permissionQueryTimedOutAt = null;
         try {
             const permission = await (
