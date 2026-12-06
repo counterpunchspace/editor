@@ -33,6 +33,7 @@ export class CanvasPluginManager {
     private plugins: any[] = [];
     private loaded: boolean = false;
     private enabledPlugins: Set<string> = new Set();
+    private discoveryGeneration: number = 0;
 
     constructor() {
         this.loadEnabledState();
@@ -115,6 +116,12 @@ export class CanvasPluginManager {
         }
     }
 
+    private destroyPluginInstances(plugins: any[]): void {
+        for (const plugin of plugins) {
+            plugin?.instance?.destroy?.();
+        }
+    }
+
     /**
      * Discover and load all canvas plugins from installed packages.
      * Uses Python's entry_points system to find plugins in the 'counterpunch_canvas_plugins' group.
@@ -125,13 +132,15 @@ export class CanvasPluginManager {
             return;
         }
 
+        const generation = ++this.discoveryGeneration;
+
         try {
             console.log('Discovering canvas plugins...');
 
-            // Release any previously retained Python plugin instance proxies
-            for (const oldPlugin of this.plugins) {
-                oldPlugin?.instance?.destroy?.();
-            }
+            // Detach before destroying so a concurrent repaint cannot call destroyed PyProxies.
+            const previousPlugins = this.plugins;
+            this.plugins = [];
+            this.destroyPluginInstances(previousPlugins);
 
             // Use importlib.metadata to discover plugins via entry points
             const pluginsResult = (await runHostPythonAsync(`
@@ -171,17 +180,22 @@ export class CanvasPluginManager {
             } | null;
 
             // Convert PyProxy to JavaScript array and destroy outer proxy
+            let discoveredPlugins: any[] = [];
             try {
                 if (pluginsResult && pluginsResult.toJs) {
-                    this.plugins = pluginsResult.toJs({
+                    discoveredPlugins = pluginsResult.toJs({
                         dict_converter: Object.fromEntries
                     });
-                } else {
-                    this.plugins = [];
                 }
             } finally {
                 pluginsResult?.destroy?.();
             }
+
+            if (generation !== this.discoveryGeneration) {
+                this.destroyPluginInstances(discoveredPlugins);
+                return;
+            }
+            this.plugins = discoveredPlugins;
 
             // Get UI elements for each plugin
             for (const plugin of this.plugins) {
@@ -225,7 +239,9 @@ export class CanvasPluginManager {
             }
         } catch (error) {
             console.error('Failed to discover plugins:', error);
-            this.plugins = [];
+            if (generation === this.discoveryGeneration) {
+                this.plugins = [];
+            }
         }
     }
 

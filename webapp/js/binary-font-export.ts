@@ -361,11 +361,25 @@ async function runBinaryFontExport(
     exportFeedbackReset = beginExportFeedback();
     try {
         const currentFont = getCurrentFont();
+        const storageKey = getExportDestinationStorageKey(currentFont);
+        const assertActiveFontUnchanged = (phase: string) => {
+            const activeFont = window.fontManager?.currentFont;
+            const sameFont =
+                !!activeFont &&
+                (storageKey !== null
+                    ? getExportDestinationStorageKey(activeFont) === storageKey
+                    : activeFont === currentFont);
+            if (!sameFont) {
+                throw new Error(`The active font changed while ${phase}.`);
+            }
+        };
+
         await window.fontManager?.hydrateAllLocalGlyphs?.();
+        assertActiveFontUnchanged('preparing export');
         if (!(await confirmExportableGlyphs())) {
             return;
         }
-        const storageKey = getExportDestinationStorageKey(currentFont);
+        assertActiveFontUnchanged('preparing export');
         const previousDestination = alwaysChooseDestination
             ? null
             : await getExportDestinationForFont(currentFont);
@@ -375,17 +389,10 @@ async function runBinaryFontExport(
         if (!handle) {
             return;
         }
-        const activeFontAfterPicker = window.fontManager?.currentFont;
-        if (
-            !activeFontAfterPicker ||
-            getExportDestinationStorageKey(activeFontAfterPicker) !== storageKey
-        ) {
-            throw new Error(
-                'The active font changed while choosing an export destination.'
-            );
-        }
+        assertActiveFontUnchanged('choosing an export destination');
 
         const compiled = await compileFullFont();
+        assertActiveFontUnchanged('exporting the binary font');
         try {
             const writable = await handle.createWritable();
             try {

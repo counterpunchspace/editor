@@ -148,6 +148,21 @@ function isAbortError(error: unknown): boolean {
     return error instanceof Error && error.name === 'AbortError';
 }
 
+function waitWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+        };
+        const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
 function parseToolArguments(raw: string | undefined): Record<string, unknown> {
     try {
         const parsed: unknown = JSON.parse(raw || '{}');
@@ -398,8 +413,10 @@ export class AssistantChatSession {
         const streamRound: AssistantRoundStreamer =
             this.host.streamRound ?? this.streamRound.bind(this);
         const generation = this.generation;
+        const isStale = () => generation !== this.generation;
+        const isStopped = () => controller.signal.aborted || isStale();
         const commit = (finalText?: string) => {
-            if (generation !== this.generation) return;
+            if (isStale()) return;
             this.conversationMessages = conversationMessages;
             if (finalText !== undefined) {
                 this.messages.push({ role: 'assistant', content: finalText });
@@ -410,11 +427,17 @@ export class AssistantChatSession {
         let round = -1;
         try {
             while (true) {
+                if (isStopped()) {
+                    commit();
+                    reason = 'stopped';
+                    break;
+                }
                 round++;
                 const currentRound = round;
                 const result = await streamRound(
                     conversationMessages,
                     (chunk) => {
+                        if (isStopped()) return;
                         this.setStatus(null);
                         const turn = ensureEntry();
                         roundTexts[currentRound] =
@@ -444,6 +467,23 @@ export class AssistantChatSession {
                         ? [...previousGenerationIds]
                         : undefined
                 );
+
+                if (isStopped()) {
+                    if (!isStale()) {
+                        const partialText = (
+                            roundTexts[currentRound] || ''
+                        ).trim();
+                        if (partialText) {
+                            conversationMessages.push({
+                                role: 'assistant',
+                                content: partialText
+                            });
+                        }
+                        commit();
+                    }
+                    reason = 'stopped';
+                    break;
+                }
 
                 if (!result.connectionDropped) this.reconnectAttempts = 0;
                 this.recordRoundUsage(result, previousGenerationIds);
@@ -482,9 +522,15 @@ export class AssistantChatSession {
                         this.setStatus(
                             `Reconnecting... (attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`
                         );
-                        await new Promise((resolve) =>
-                            setTimeout(resolve, 500 * this.reconnectAttempts)
+                        await waitWithAbort(
+                            500 * this.reconnectAttempts,
+                            controller.signal
                         );
+                        if (isStopped()) {
+                            commit();
+                            reason = 'stopped';
+                            break;
+                        }
                         this.setStatus(null);
                         round--;
                         continue;
@@ -519,7 +565,12 @@ export class AssistantChatSession {
                         content: result.text || null,
                         tool_calls: result.toolCalls
                     });
+                    let stoppedDuringTools = false;
                     for (const toolCall of result.toolCalls) {
+                        if (isStopped()) {
+                            stoppedDuringTools = true;
+                            break;
+                        }
                         const record: ChatToolCallRecord = {
                             id: toolCall.id ?? null,
                             name: toolCall.function.name,
@@ -552,6 +603,10 @@ export class AssistantChatSession {
                             toolResult = `Error: ${errorMessage(error, String(error))}`;
                             record.failed = true;
                         }
+                        if (isStale()) {
+                            stoppedDuringTools = true;
+                            break;
+                        }
                         record.result = toolResult;
                         record.timeLabel = new Date().toLocaleTimeString();
                         executedToolCalls.push(record);
@@ -562,6 +617,15 @@ export class AssistantChatSession {
                             name: toolCall.function.name,
                             content: toolResult
                         });
+                        if (isStopped()) {
+                            stoppedDuringTools = true;
+                            break;
+                        }
+                    }
+                    if (stoppedDuringTools) {
+                        commit();
+                        reason = 'stopped';
+                        break;
                     }
                     continue;
                 }
@@ -575,37 +639,48 @@ export class AssistantChatSession {
                 break;
             }
         } catch (error) {
-            this.setStatus(null);
-            // conversationMessages holds only completed rounds here. Keep
-            // them, so the model knows about the edits its tools already made.
-            if (isAbortError(error)) {
-                // Keep what this step streamed so "continue" can pick it up.
-                const partialText = (roundTexts[round] || '').trim();
-                if (partialText) {
-                    conversationMessages.push({
-                        role: 'assistant',
-                        content: partialText
-                    });
-                }
-                commit();
+            if (isStale()) {
                 reason = 'stopped';
             } else {
-                commit();
-                this.appendEntry({
-                    kind: 'error',
-                    text: errorMessage(error, 'Network error')
-                });
-                console.error('Request failed:', error);
-                reason = 'error';
+                this.setStatus(null);
+                // conversationMessages holds only completed rounds here. Keep
+                // them, so the model knows about the edits its tools already made.
+                if (isAbortError(error) || controller.signal.aborted) {
+                    // Keep what this step streamed so "continue" can pick it up.
+                    const partialText = (roundTexts[round] || '').trim();
+                    if (partialText) {
+                        conversationMessages.push({
+                            role: 'assistant',
+                            content: partialText
+                        });
+                    }
+                    commit();
+                    reason = 'stopped';
+                } else {
+                    commit();
+                    this.appendEntry({
+                        kind: 'error',
+                        text: errorMessage(error, 'Network error')
+                    });
+                    console.error('Request failed:', error);
+                    reason = 'error';
+                }
             }
         }
 
-        this.setStatus(null);
-        this.controller = null;
-        this.activePromptContext = null;
-        this.promptPermissions = null;
-        this.setStreaming(false);
-        this.emit('turn-finished', { reason, toolCalls: executedToolCalls });
+        if (!isStale()) {
+            this.setStatus(null);
+            if (this.controller === controller) {
+                this.controller = null;
+            }
+            this.activePromptContext = null;
+            this.promptPermissions = null;
+            this.setStreaming(false);
+            this.emit('turn-finished', {
+                reason,
+                toolCalls: executedToolCalls
+            });
+        }
         return reason;
     }
 
@@ -620,6 +695,11 @@ export class AssistantChatSession {
     reset(): void {
         this.stop();
         this.generation++;
+        this.activePromptContext = null;
+        this.promptPermissions = null;
+        if (this.streaming) {
+            this.setStreaming(false);
+        }
         this.messages = [];
         this.conversationMessages = [];
         this.transcript = [];

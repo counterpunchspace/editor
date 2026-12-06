@@ -33,7 +33,7 @@ export function parseSvg(payload: string): PasteFragment | null {
     }
     return {
         format: 'svg',
-        paths,
+        paths: flipSvgPathsToFontSpace(paths),
         components: [],
         anchors: [],
         guides: [],
@@ -182,12 +182,10 @@ function pathDataToPastePaths(pathData: string): PastePath[] {
 
     flush();
 
-    return flipSvgPathsToFontSpace(
-        paths.map((path) => ({
-            ...path,
-            nodes: finalizeContourNodes(path.nodes, path.closed)
-        }))
-    );
+    return paths.map((path) => ({
+        ...path,
+        nodes: finalizeContourNodes(path.nodes, path.closed)
+    }));
 }
 
 /**

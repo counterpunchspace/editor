@@ -266,7 +266,7 @@ export function promptGitHubSavePlan(
                 ${
                     context.canPush
                         ? `<label class="github-radio-row"><input type="radio" name="gh-save-mode" value="new-branch"${defaultMode === 'new-branch' ? ' checked' : ''}><span>Create a new branch</span></label>`
-                        : `<label class="github-radio-row"><input type="radio" name="gh-save-mode" value="fork-pr" checked><span>Fork to ${escapeHtml(context.login)}/${escapeHtml(context.spec.repo)} and open a pull request</span></label>`
+                        : `<label class="github-radio-row"><input type="radio" name="gh-save-mode" value="fork-pr"${defaultMode === 'fork-pr' ? ' checked' : ''}><span>Fork to ${escapeHtml(context.login)}/${escapeHtml(context.spec.repo)} and open a pull request</span></label>`
                 }
             </div>
             <div class="font-window-fields" data-branch-options>
