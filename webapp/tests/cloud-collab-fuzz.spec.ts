@@ -13187,13 +13187,26 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 () =>
                                     o2Page.evaluate(
-                                        (name) =>
-                                            (
-                                                window as any
-                                            ).patchSyncEngine?.glyphDocumentIdForName?.(
-                                                name
-                                            ) ?? null,
-                                        sparseDelCuName
+                                        ({ glyphId, name, docId }) => {
+                                            const fontJson = (window as any)
+                                                .patchSyncEngine?._fontJson;
+                                            const catalog =
+                                                fontJson?.format_specific?.[
+                                                    'com.counterpunch.cloud'
+                                                ]?.glyphCatalog ??
+                                                fontJson?.glyphCatalog;
+                                            const entry = catalog?.[glyphId];
+                                            return entry &&
+                                                entry.deleted !== true &&
+                                                entry.name === name
+                                                ? docId
+                                                : null;
+                                        },
+                                        {
+                                            glyphId: delCuGlyphId,
+                                            name: sparseDelCuName,
+                                            docId: delCuDocId
+                                        }
                                     ),
                                 {
                                     timeout: 30000,
