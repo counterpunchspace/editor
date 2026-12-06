@@ -1602,9 +1602,63 @@ export class FontCompilation {
         }
     }
 
+    private async runSeedWorkerMutation(
+        buildPayload: () => Record<string, unknown>
+    ): Promise<void> {
+        // CW-211: Enter 'seeding' and chain on `_docSyncTail` synchronously
+        // BEFORE any `await this.ensureInitialized()`. Otherwise a
+        // `mirrorYjsUpdate` arriving while the worker boots (or during the
+        // microtask yield) sees an unseeded/pre-seed state and is either
+        // dropped or overwritten by the stale snapshot, causing a terminal
+        // ClockGapError on the next update.
+        this.beginWorkerDocumentMutation('seedYdoc');
+        const seedEpoch = this._workerDocCacheState.epoch;
+        const seedReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        const seedWork = (async () => {
+            let sendStarted = false;
+            try {
+                if (!this.isInitialized) {
+                    await this.ensureInitialized();
+                }
+                if (
+                    this._workerDocCacheState.epoch !== seedEpoch ||
+                    this._workerDocCacheState.replaceEpoch !== seedReplaceEpoch
+                ) {
+                    return;
+                }
+                if (!this.worker) {
+                    throw new Error('Worker not initialized');
+                }
+                sendStarted = true;
+                const seedResult = await this.sendMessage(
+                    buildPayload(),
+                    undefined,
+                    { skipSyncTracking: true, mutationStarted: true }
+                );
+                if (seedResult?.error) {
+                    this.setWorkerCacheDocumentReady(false);
+                    throw new Error(
+                        `Failed to seed worker Yjs document: ${seedResult.error}`
+                    );
+                }
+            } catch (error) {
+                if (!sendStarted) {
+                    this.failWorkerDocumentMutation(
+                        seedEpoch,
+                        seedReplaceEpoch,
+                        error
+                    );
+                }
+                throw error;
+            }
+        })();
+        this.trackWorkerDocumentSync(seedWork);
+        await seedWork;
+    }
+
     async seedWorkerYDocFromState(
         state: Uint8Array | ArrayBufferLike | null | undefined,
-        options?: { skipInitAwait?: boolean }
+        _options?: { skipInitAwait?: boolean }
     ): Promise<void> {
         if (!state) {
             this.poisonWorkerDocCache(
@@ -1613,21 +1667,10 @@ export class FontCompilation {
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
-        if (!(options?.skipInitAwait && this.isInitialized)) {
-            await this.ensureInitialized();
-        }
-
-        const seedResult = await this.sendMessage({
+        await this.runSeedWorkerMutation(() => ({
             type: 'seedYdoc',
             state: state instanceof Uint8Array ? state : new Uint8Array(state)
-        });
-
-        if (seedResult?.error) {
-            this.setWorkerCacheDocumentReady(false);
-            throw new Error(
-                `Failed to seed worker Yjs document: ${seedResult.error}`
-            );
-        }
+        }));
     }
 
     async seedWorkerDocumentSet(
@@ -1641,40 +1684,21 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        if (!(options?.skipInitAwait && this.isInitialized)) {
-            await this.ensureInitialized();
-        }
-
-        const seedWork = (async () => {
+        await this.runSeedWorkerMutation(() => {
             const preserveLocalFont =
                 options?.preserveLocalFont ??
                 window.fontManager?.isLocalSparseFont?.() === true;
-            // sendMessage synchronously transitions to 'seeding', so bridge
-            // updates from now on queue behind this seed.
-            const seedResult = await this.sendMessage(
-                {
-                    type: 'seedYdoc',
-                    ...(preserveLocalFont
-                        ? { preserveLocalFont: true }
-                        : undefined),
-                    documents: documents.map((document) => ({
-                        documentId: document.documentId,
-                        state: document.bytes
-                    }))
-                },
-                undefined,
-                { skipSyncTracking: true }
-            );
-
-            if (seedResult?.error) {
-                this.setWorkerCacheDocumentReady(false);
-                throw new Error(
-                    `Failed to seed worker Yjs document: ${seedResult.error}`
-                );
-            }
-        })();
-        this.trackWorkerDocumentSync(seedWork);
-        await seedWork;
+            return {
+                type: 'seedYdoc',
+                ...(preserveLocalFont
+                    ? { preserveLocalFont: true }
+                    : undefined),
+                documents: documents.map((document) => ({
+                    documentId: document.documentId,
+                    state: document.bytes
+                }))
+            };
+        });
     }
 
     /**
@@ -2513,6 +2537,7 @@ export class FontCompilation {
         transfer?: Transferable[],
         options?: {
             skipSyncTracking?: boolean;
+            mutationStarted?: boolean;
             timeoutMs?: number;
             timeoutMessage?: string;
         }
@@ -2617,7 +2642,9 @@ export class FontCompilation {
             // may clear the primed layout closure. Close the ready gate before
             // posting so any compile requested in the same turn waits for the
             // tracked document sync instead of racing stale JS readiness.
-            this.beginWorkerDocumentMutation(documentMutationType);
+            if (!options?.mutationStarted) {
+                this.beginWorkerDocumentMutation(documentMutationType);
+            }
         } else if (messageType === 'clearCache') {
             // Reset worker document tracking synchronously before posting so
             // same-turn compiles wait for the cache wipe and any seedYdoc
