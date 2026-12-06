@@ -6095,14 +6095,33 @@ test.describe('cloud collaboration fuzz', () => {
                     'station lifecycle (FG-1): redone removal left only the fixture stations'
                 ).toEqual(FUZZ_STATIONS.map((station) => station.id));
                 {
-                    const lingeringAfterRedo = FUZZ_GLYPHS.filter(
-                        (name) =>
-                            snapshot.glyphs[name] &&
-                            Boolean((snapshot.glyphs[name] as any)[stationId!])
-                    );
+                    // FH-163: check master bindings in `snapshot.props[name].layers`
+                    // (`[masterType, masterId, ...]`) so any layer still bound to
+                    // `stationId` fails, while a promoted former free drawing
+                    // legitimately restored to `FreeFloating` (reusing `layer.id === stationId`
+                    // with `masterId === null`) is allowed.
+                    const lingeringAfterRedo = FUZZ_GLYPHS.filter((name) => {
+                        if (!snapshot.glyphs[name]) {
+                            return false;
+                        }
+                        const layerMeta = ((snapshot.props[name] as any)
+                            ?.layers ?? {}) as Record<string, unknown[]>;
+                        const boundToRemovedStation = Object.values(
+                            layerMeta
+                        ).some((meta) => meta?.[1] === stationId);
+                        if (boundToRemovedStation) {
+                            return true;
+                        }
+                        if ((snapshot.glyphs[name] as any)[stationId!]) {
+                            return (
+                                layerMeta[stationId!]?.[0] !== 'FreeFloating'
+                            );
+                        }
+                        return false;
+                    });
                     expect(
                         lingeringAfterRedo,
-                        'station lifecycle (FG-1): no glyph retained a drawing for the re-removed station'
+                        'station lifecycle (FG-1 / FH-163): no glyph retained a drawing bound to the re-removed station (only restored FreeFloating drawings may reuse its layer id)'
                     ).toEqual([]);
                 }
             }
