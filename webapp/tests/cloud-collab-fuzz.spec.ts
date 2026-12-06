@@ -9019,6 +9019,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     fn();
                                 } finally {
                                     bridge.endTransaction();
+                                    // Flush the outbound burst coalescer synchronously
+                                    // after each transaction so all 4 edits become
+                                    // distinct same-ms WAL rows on beh-ar (CT-264).
+                                    bridge._cloudHold?.flushAll?.();
                                 }
                             };
                             runTx(
@@ -9079,23 +9083,26 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             () =>
-                                windows[2].page.evaluate(() => {
+                                windows[2].page.evaluate((docId) => {
                                     const wal = (window as any).cloudPlugin
                                         ?._liveSession?._wal;
                                     if (!wal) {
                                         return false;
                                     }
+                                    const behArCount =
+                                        wal.recordsFor?.(docId)?.length ?? 0;
                                     return (
                                         (wal._unpersisted?.size ?? 0) === 0 &&
                                         (wal._activeDbOps ?? 0) === 0 &&
-                                        (wal.pendingCount ?? 0) > 0
+                                        (wal.pendingCount ?? 0) > 0 &&
+                                        behArCount >= 4
                                     );
-                                }),
+                                }, behArWalBurstDocId),
                             {
                                 timeout: 15000,
                                 intervals: [20, 40, 80, 150],
                                 message:
-                                    'tab close: WAL IDB persistence finished before O2 closes'
+                                    'tab close: WAL IDB persistence finished (including all 4 FG-1 beh-ar records) before O2 closes'
                             }
                         )
                         .toBe(true);
