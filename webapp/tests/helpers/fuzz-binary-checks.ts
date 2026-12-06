@@ -5590,30 +5590,65 @@ export function compareContours(
         Math.abs(contour.area) > 0.5 ||
         (contour.maxX - contour.minX > BOUNDS_TOLERANCE &&
             contour.maxY - contour.minY > BOUNDS_TOLERANCE);
-    const wanted = expected.filter(drawn);
-    const left = actual.filter(drawn);
-    if (wanted.length !== left.length) {
-        problems.push(`${left.length} contours, model has ${wanted.length}`);
+    const wanted: ContourSummary[] = [];
+    const droppedModel: ContourSummary[] = [];
+    for (const contour of expected) {
+        if (drawn(contour)) {
+            wanted.push(contour);
+        } else {
+            droppedModel.push(contour);
+        }
     }
+    const left = actual.filter(drawn);
+    const matches = (contour: ContourSummary, candidate: ContourSummary) =>
+        Math.abs(candidate.minX - contour.minX) <= BOUNDS_TOLERANCE &&
+        Math.abs(candidate.minY - contour.minY) <= BOUNDS_TOLERANCE &&
+        Math.abs(candidate.maxX - contour.maxX) <= BOUNDS_TOLERANCE &&
+        Math.abs(candidate.maxY - contour.maxY) <= BOUNDS_TOLERANCE &&
+        Math.abs(candidate.area - -contour.area) <= contourTolerance(contour);
     const unmatched = [...left];
+    const missingProblems: string[] = [];
     for (const contour of wanted) {
-        const target = -contour.area;
-        const index = unmatched.findIndex(
-            (candidate) =>
-                Math.abs(candidate.minX - contour.minX) <= BOUNDS_TOLERANCE &&
-                Math.abs(candidate.minY - contour.minY) <= BOUNDS_TOLERANCE &&
-                Math.abs(candidate.maxX - contour.maxX) <= BOUNDS_TOLERANCE &&
-                Math.abs(candidate.maxY - contour.maxY) <= BOUNDS_TOLERANCE &&
-                Math.abs(candidate.area - target) <= contourTolerance(contour)
+        const index = unmatched.findIndex((candidate) =>
+            matches(contour, candidate)
         );
         if (index < 0) {
-            problems.push(
+            missingProblems.push(
                 `no contour like model [${Math.round(contour.minX)} ${Math.round(contour.minY)} ${Math.round(contour.maxX)} ${Math.round(contour.maxY)}] area ${Math.round(contour.area)}`
             );
         } else {
             unmatched.splice(index, 1);
         }
     }
+    // A degenerate model contour (e.g. a collinear line with area 0) can jitter
+    // by sub-unit gvar/quadratic rounding into a thin sliver (area > 0.5, min
+    // extent <= BOUNDS_TOLERANCE). Match such unmatched binary slivers back to
+    // their corresponding dropped model contour so real extra contours still
+    // fail (FH-167b).
+    let matchedDropped = 0;
+    if (unmatched.length > 0 && droppedModel.length > 0) {
+        for (let i = unmatched.length - 1; i >= 0; i -= 1) {
+            const candidate = unmatched[i];
+            const dx = candidate.maxX - candidate.minX;
+            const dy = candidate.maxY - candidate.minY;
+            if (Math.min(dx, dy) > BOUNDS_TOLERANCE) continue;
+            const droppedIndex = droppedModel.findIndex((dropped) =>
+                matches(dropped, candidate)
+            );
+            if (droppedIndex >= 0) {
+                droppedModel.splice(droppedIndex, 1);
+                unmatched.splice(i, 1);
+                matchedDropped += 1;
+            }
+        }
+    }
+    const effectiveLeftCount = left.length - matchedDropped;
+    if (wanted.length !== effectiveLeftCount) {
+        problems.push(
+            `${effectiveLeftCount} contours, model has ${wanted.length}`
+        );
+    }
+    problems.push(...missingProblems);
     for (const contour of unmatched) {
         problems.push(
             `extra contour [${contour.minX} ${contour.minY} ${contour.maxX} ${contour.maxY}] area ${Math.round(contour.area)}`

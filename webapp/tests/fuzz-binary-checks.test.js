@@ -117,6 +117,45 @@ describe('contours', () => {
             ])
         );
     });
+
+    it('matches a gvar-jittered thin sliver back to its dropped degenerate model line (FH-167b)', () => {
+        const collinearLine = {
+            closed: false,
+            nodes: [
+                { x: 269, y: 582, nodetype: 'Move' },
+                { x: 277.667, y: 582, nodetype: 'OffCurve' },
+                { x: 286.333, y: 582, nodetype: 'OffCurve' },
+                { x: 295, y: 582, nodetype: 'Curve' },
+                { x: 308, y: 582, nodetype: 'Line' },
+                { x: 320, y: 582, nodetype: 'Line' }
+            ]
+        };
+        // Thin horizontal sliver matching seed 69004 wght=700 ([269.33..319.67, 581.5..582.17], area 1).
+        const sliverSvg =
+            'M269.3333435058594,581.5L272.3333435058594,581.5L272.3333435058594,582.1666870117188L319.66668701171875,582.1666870117188L272.3333435058594,582.1666870117188Z';
+        expect(Math.round(Math.abs(svgContours(sliverSvg)[0].area))).toBe(1);
+
+        const modelWithLine = modelContours([
+            collinearLine,
+            rect(80, 0, 140, 700)
+        ]);
+        const compiled = svgContours(
+            `${sliverSvg} M80,700L140,700L140,0L80,0Z`
+        );
+        expect(compareContours(modelWithLine, compiled)).toEqual([]);
+
+        // Without a matching degenerate model contour at those bounds, the
+        // exact same sliver MUST still fail as an extra contour.
+        const modelWithoutLine = modelContours([rect(80, 0, 140, 700)]);
+        expect(compareContours(modelWithoutLine, compiled)).toEqual(
+            expect.arrayContaining([
+                '2 contours, model has 1',
+                expect.stringMatching(
+                    /^extra contour \[269\.3333435058594 581\.5 319\.66668701171875 582\.1666870117188\]/
+                )
+            ])
+        );
+    });
 });
 
 function rawFacts(overrides = {}) {
