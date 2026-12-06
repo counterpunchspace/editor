@@ -13258,7 +13258,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 const url = req.url();
                                 if (
                                     req.method() === 'GET' &&
-                                    (url.includes(encodedDelCuDocId) ||
+                                    (url.includes(delCuGlyphId) ||
+                                        url.includes(encodedDelCuDocId) ||
                                         url.includes(delCuDocId))
                                 ) {
                                     delCuStateHits += 1;
