@@ -4,6 +4,7 @@
 
 import tippy, { Instance as TippyInstance } from 'tippy.js';
 import { showNotice } from './font-windows/dialogs';
+import { restoreActivePropertyPanelInput } from './ui/property-panel-input';
 import 'tippy.js/dist/tippy.css';
 import { attachGlyphDataPopup } from './glyph-data-popup';
 import {
@@ -2101,34 +2102,7 @@ class GlyphOverview extends GlyphOverviewView {
     private restoreActiveOverviewPropertyInput(
         activeInputState: OverviewPropertyInputState | null
     ): void {
-        if (!activeInputState || !this.propertyPanel) {
-            return;
-        }
-
-        const replacementInput = this.propertyPanel.querySelector(
-            `.glyph-property-input[data-property-field="${activeInputState.fieldKey}"]`
-        ) as HTMLInputElement | null;
-        if (!replacementInput || replacementInput.disabled) {
-            return;
-        }
-
-        replacementInput.focus();
-        const selectionStart = Math.max(
-            0,
-            Math.min(
-                activeInputState.selectionStart ??
-                    replacementInput.value.length,
-                replacementInput.value.length
-            )
-        );
-        const selectionEnd = Math.max(
-            selectionStart,
-            Math.min(
-                activeInputState.selectionEnd ?? replacementInput.value.length,
-                replacementInput.value.length
-            )
-        );
-        replacementInput.setSelectionRange(selectionStart, selectionEnd);
+        restoreActivePropertyPanelInput(this.propertyPanel, activeInputState);
     }
 
     private getSelectedGlyphModel(): {
@@ -2929,19 +2903,18 @@ class GlyphOverview extends GlyphOverviewView {
         }
 
         try {
-            window.patchSyncEngine?.beginTransaction(
+            runBridgeTransaction(
+                window.patchSyncEngine,
                 'Set glyph Unicode',
                 null,
                 {
                     compileChangeSource: 'font-info',
                     compileEditType: null
+                },
+                () => {
+                    glyph.codepoints = next.length > 0 ? next : undefined;
                 }
             );
-            try {
-                glyph.codepoints = next.length > 0 ? next : undefined;
-            } finally {
-                window.patchSyncEngine?.endTransaction();
-            }
         } catch (error) {
             reportRefusedEdit(error);
         }

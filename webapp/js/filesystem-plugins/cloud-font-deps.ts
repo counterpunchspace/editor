@@ -444,11 +444,15 @@ export function closeReverseComponentNamesFromDeps(options: {
         .filter((name) => !seedNameSet.has(name));
 }
 
-export function closeComponentNamesFromFontJson(options: {
-    fontJson: Record<string, unknown>;
-    seedNames: string[];
-}): string[] {
-    const catalog = catalogEntriesForDepsParse(options.fontJson);
+function resolveCatalogSeedIds(
+    fontJson: Record<string, unknown>,
+    seedNames: string[]
+): {
+    catalog: ReturnType<typeof catalogEntriesForDepsParse>;
+    idToName: Map<string, string>;
+    seedIds: string[];
+} | null {
+    const catalog = catalogEntriesForDepsParse(fontJson);
     const nameToId = new Map(
         catalog.map((entry) => [entry.name, entry.glyphId])
     );
@@ -457,21 +461,29 @@ export function closeComponentNamesFromFontJson(options: {
     );
     const seedIds = [
         ...new Set(
-            options.seedNames
+            seedNames
                 .map((name) => nameToId.get(name))
                 .filter((id): id is string => Boolean(id))
         )
     ];
-    if (!seedIds.length) {
+    return seedIds.length ? { catalog, idToName, seedIds } : null;
+}
+
+export function closeComponentNamesFromFontJson(options: {
+    fontJson: Record<string, unknown>;
+    seedNames: string[];
+}): string[] {
+    const resolved = resolveCatalogSeedIds(options.fontJson, options.seedNames);
+    if (!resolved) {
         return [];
     }
     const seedNameSet = new Set(options.seedNames);
     return closeForwardComponentIds({
         glyphs: listGlyphRecords(options.fontJson),
-        catalog,
-        seedIds
+        catalog: resolved.catalog,
+        seedIds: resolved.seedIds
     })
-        .map((id) => idToName.get(id))
+        .map((id) => resolved.idToName.get(id))
         .filter((name): name is string => typeof name === 'string')
         .filter((name) => !seedNameSet.has(name));
 }
@@ -1532,29 +1544,16 @@ export function layoutSubstitutionNamesFromSeeds(options: {
     fontJson: Record<string, unknown>;
     seedNames: string[];
 }): string[] {
-    const catalog = catalogEntriesForDepsParse(options.fontJson);
-    const nameToId = new Map(
-        catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const idToName = new Map(
-        catalog.map((entry) => [entry.glyphId, entry.name])
-    );
-    const seedIds = [
-        ...new Set(
-            options.seedNames
-                .map((name) => nameToId.get(name))
-                .filter((id): id is string => Boolean(id))
-        )
-    ];
-    if (!seedIds.length) {
+    const resolved = resolveCatalogSeedIds(options.fontJson, options.seedNames);
+    if (!resolved) {
         return [];
     }
     return layoutGlyphIdsFromFeatureCode({
         featureCode: afdkoFeatureCodeFromFontJson(options.fontJson),
-        seedIds,
-        catalog
+        seedIds: resolved.seedIds,
+        catalog: resolved.catalog
     })
-        .map((id) => idToName.get(id))
+        .map((id) => resolved.idToName.get(id))
         .filter((name): name is string => Boolean(name));
 }
 

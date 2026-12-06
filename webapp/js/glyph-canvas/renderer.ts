@@ -904,16 +904,12 @@ export class GlyphCanvasRenderer {
                 const x = pos.xPosition + (glyph.dx || 0);
                 const y = pos.yOffset;
 
-                const glyphData = this.textRunEditor.hbFont
-                    ? this.textRunEditor.hbFont.glyphToPath(glyphId)
-                    : null;
-                const explicitOutline = explicitGlyphName
-                    ? this.textRunEditor.getCachedExplicitGlyphOutline(
-                          explicitGlyphName
-                      )
-                    : null;
-                const useExplicitOutline =
-                    !!explicitOutline && !!explicitGlyphName && glyphId === 0;
+                const {
+                    glyphData,
+                    explicitOutline,
+                    useExplicitOutline,
+                    isNotdef
+                } = this.resolveShapedGlyphOutline(glyphId, explicitGlyphName);
 
                 // Get bounds for hit testing
                 const pathBounds = glyphData
@@ -960,66 +956,15 @@ export class GlyphCanvasRenderer {
                     this.textRunEditor.glyphNameBuffer[glyphIndex];
 
                 if (!skipHarfBuzz) {
-                    // Check if this is .notdef (GID 0) with no explicit fallback.
-                    const isNotdef = glyphId === 0 && !useExplicitOutline;
-                    let fillColor: string;
-                    let inEditingMode = false;
-                    let inTextMode = false;
-
-                    // Set color based on mode and state
-                    if (
-                        this.glyphCanvas.outlineEditor.active &&
-                        (this.glyphCanvas.outlineEditor.isPreviewMode ||
-                            previewFillAlpha > 0)
-                    ) {
-                        fillColor = isNotdef
-                            ? colors.GLYPH_NOTDEF
-                            : colors.GLYPH_NORMAL;
-                    } else if (this.glyphCanvas.outlineEditor.active) {
-                        inEditingMode = true;
-                        // Glyph edit mode (not preview): active glyph in solid color, others dimmed
-                        if (isSelected) {
-                            fillColor = colors.GLYPH_ACTIVE_IN_EDITOR;
-                        } else if (isHovered) {
-                            // Hovered inactive glyph - darker than normal inactive
-                            fillColor = colors.GLYPH_HOVERED_IN_EDITOR;
-                        } else {
-                            // Dim other glyphs
-                            fillColor = colors.GLYPH_INACTIVE_IN_EDITOR;
-                        }
-                    } else {
-                        inTextMode = true;
-                        // Text edit mode: normal coloring
-                        // Don't show hover effects in preview mode
-                        if (
-                            isHovered &&
-                            !this.glyphCanvas.outlineEditor.isPreviewMode
-                        ) {
-                            fillColor = colors.GLYPH_HOVERED;
-                        } else if (isSelected) {
-                            fillColor = colors.GLYPH_SELECTED;
-                        } else {
-                            // Use faded color for .notdef glyphs
-                            fillColor = isNotdef
-                                ? colors.GLYPH_NOTDEF
-                                : colors.GLYPH_NORMAL;
-                        }
-                    }
-
-                    // Resting means not hovered. Apply only to Unicode glyphs.
-                    if (isExplicitToken) {
-                        if (inTextMode) {
-                            fillColor = adjustGlyphRestingColor(
-                                fillColor,
-                                isDarkTheme ? -40 : 40
-                            );
-                        } else if (inEditingMode) {
-                            fillColor = adjustGlyphRestingColor(
-                                fillColor,
-                                isDarkTheme ? -40 : 40
-                            );
-                        }
-                    }
+                    const fillColor = this.resolveShapedGlyphFillColor({
+                        colors,
+                        isDarkTheme,
+                        isSelected,
+                        isHovered,
+                        isNotdef,
+                        isExplicitToken,
+                        previewFillAlpha
+                    });
 
                     const previewColor = isNotdef
                         ? colors.GLYPH_NOTDEF
@@ -1183,62 +1128,17 @@ export class GlyphCanvasRenderer {
 
             const glyphId = op.glyph.g;
             const explicitGlyphName = op.glyph.explicitGlyphName;
-            const glyphData = this.textRunEditor.hbFont
-                ? this.textRunEditor.hbFont.glyphToPath(glyphId)
-                : null;
-            const explicitOutline = explicitGlyphName
-                ? this.textRunEditor.getCachedExplicitGlyphOutline(
-                      explicitGlyphName
-                  )
-                : null;
-            const useExplicitOutline =
-                !!explicitOutline && !!explicitGlyphName && glyphId === 0;
-            const isNotdef = glyphId === 0 && !useExplicitOutline;
-            let fillColor: string;
-            let inEditingMode = false;
-            let inTextMode = false;
-
-            if (
-                this.glyphCanvas.outlineEditor.active &&
-                !this.glyphCanvas.outlineEditor.isPreviewMode
-            ) {
-                inEditingMode = true;
-                if (isSelected) {
-                    fillColor = colors.GLYPH_ACTIVE_IN_EDITOR;
-                } else if (isHovered) {
-                    fillColor = colors.GLYPH_HOVERED_IN_EDITOR;
-                } else {
-                    fillColor = colors.GLYPH_INACTIVE_IN_EDITOR;
-                }
-            } else if (
-                this.glyphCanvas.outlineEditor.active &&
-                this.glyphCanvas.outlineEditor.isPreviewMode
-            ) {
-                fillColor = isNotdef
-                    ? colors.GLYPH_NOTDEF
-                    : colors.GLYPH_NORMAL;
-            } else {
-                inTextMode = true;
-                if (
-                    isHovered &&
-                    !this.glyphCanvas.outlineEditor.isPreviewMode
-                ) {
-                    fillColor = colors.GLYPH_HOVERED;
-                } else if (isSelected) {
-                    fillColor = colors.GLYPH_SELECTED;
-                } else {
-                    fillColor = isNotdef
-                        ? colors.GLYPH_NOTDEF
-                        : colors.GLYPH_NORMAL;
-                }
-            }
-
-            if (!!explicitGlyphName && (inTextMode || inEditingMode)) {
-                fillColor = adjustGlyphRestingColor(
-                    fillColor,
-                    isDarkTheme ? -40 : 40
-                );
-            }
+            const { glyphData, explicitOutline, useExplicitOutline, isNotdef } =
+                this.resolveShapedGlyphOutline(glyphId, explicitGlyphName);
+            const fillColor = this.resolveShapedGlyphFillColor({
+                colors,
+                isDarkTheme,
+                isSelected,
+                isHovered,
+                isNotdef,
+                isExplicitToken: !!explicitGlyphName,
+                previewFillAlpha: 0
+            });
 
             const placeholderName =
                 explicitGlyphName ||
@@ -1274,6 +1174,86 @@ export class GlyphCanvasRenderer {
             }
             this.ctx.restore();
         }
+    }
+
+    private resolveShapedGlyphOutline(
+        glyphId: number,
+        explicitGlyphName?: string
+    ) {
+        const glyphData = this.textRunEditor.hbFont
+            ? this.textRunEditor.hbFont.glyphToPath(glyphId)
+            : null;
+        const explicitOutline = explicitGlyphName
+            ? this.textRunEditor.getCachedExplicitGlyphOutline(
+                  explicitGlyphName
+              )
+            : null;
+        const useExplicitOutline =
+            !!explicitOutline && !!explicitGlyphName && glyphId === 0;
+        return {
+            glyphData,
+            explicitOutline,
+            useExplicitOutline,
+            isNotdef: glyphId === 0 && !useExplicitOutline
+        };
+    }
+
+    private resolveShapedGlyphFillColor(options: {
+        colors: typeof APP_SETTINGS.OUTLINE_EDITOR.COLORS_LIGHT;
+        isDarkTheme: boolean;
+        isSelected: boolean;
+        isHovered: boolean;
+        isNotdef: boolean;
+        isExplicitToken: boolean;
+        previewFillAlpha: number;
+    }): string {
+        const {
+            colors,
+            isDarkTheme,
+            isSelected,
+            isHovered,
+            isNotdef,
+            isExplicitToken,
+            previewFillAlpha
+        } = options;
+        let fillColor: string;
+        let adjustExplicit = false;
+
+        if (
+            this.glyphCanvas.outlineEditor.active &&
+            (this.glyphCanvas.outlineEditor.isPreviewMode ||
+                previewFillAlpha > 0)
+        ) {
+            fillColor = isNotdef ? colors.GLYPH_NOTDEF : colors.GLYPH_NORMAL;
+        } else if (this.glyphCanvas.outlineEditor.active) {
+            adjustExplicit = true;
+            if (isSelected) {
+                fillColor = colors.GLYPH_ACTIVE_IN_EDITOR;
+            } else if (isHovered) {
+                fillColor = colors.GLYPH_HOVERED_IN_EDITOR;
+            } else {
+                fillColor = colors.GLYPH_INACTIVE_IN_EDITOR;
+            }
+        } else {
+            adjustExplicit = true;
+            if (isHovered && !this.glyphCanvas.outlineEditor.isPreviewMode) {
+                fillColor = colors.GLYPH_HOVERED;
+            } else if (isSelected) {
+                fillColor = colors.GLYPH_SELECTED;
+            } else {
+                fillColor = isNotdef
+                    ? colors.GLYPH_NOTDEF
+                    : colors.GLYPH_NORMAL;
+            }
+        }
+
+        if (isExplicitToken && adjustExplicit) {
+            fillColor = adjustGlyphRestingColor(
+                fillColor,
+                isDarkTheme ? -40 : 40
+            );
+        }
+        return fillColor;
     }
 
     private getLiveSelectedDrawingWidth(): number | null {
@@ -2525,20 +2505,12 @@ export class GlyphCanvasRenderer {
         return [dash * invScale, gap * invScale];
     }
 
-    private getComponentPunchFillStyle(
-        shapeIndex: number,
-        isAutomatic: boolean
+    private computeComponentFillColor(
+        isAutomatic: boolean,
+        isSelected: boolean,
+        isHovered: boolean,
+        isInterpolated: boolean
     ): string {
-        const isInterpolated =
-            this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
-        const isHovered =
-            !isInterpolated &&
-            this.glyphCanvas.outlineEditor.hoveredComponentIndex === shapeIndex;
-        const isSelected =
-            !isInterpolated &&
-            this.glyphCanvas.outlineEditor.selectedComponents.includes(
-                shapeIndex
-            );
         const fills = APP_SETTINGS.OUTLINE_EDITOR.COMPONENT_FILLS;
         let fillColor = isAutomatic
             ? isSelected
@@ -2556,6 +2528,28 @@ export class GlyphCanvasRenderer {
             fillColor = desaturateColor(fillColor);
         }
         return fillColor;
+    }
+
+    private getComponentPunchFillStyle(
+        shapeIndex: number,
+        isAutomatic: boolean
+    ): string {
+        const isInterpolated =
+            this.glyphCanvas.outlineEditor.isPaintingInterpolatedPreview();
+        const isHovered =
+            !isInterpolated &&
+            this.glyphCanvas.outlineEditor.hoveredComponentIndex === shapeIndex;
+        const isSelected =
+            !isInterpolated &&
+            this.glyphCanvas.outlineEditor.selectedComponents.includes(
+                shapeIndex
+            );
+        return this.computeComponentFillColor(
+            isAutomatic,
+            isSelected,
+            isHovered,
+            isInterpolated
+        );
     }
 
     private transformOutlineNodes(
@@ -3240,35 +3234,15 @@ export class GlyphCanvasRenderer {
         }
 
         // Get the position of the selected glyph
-        if (
-            this.textRunEditor.selectedGlyphIndex < 0 ||
-            this.textRunEditor.selectedGlyphIndex >=
-                this.textRunEditor.shapedGlyphs.length
-        ) {
+        const origin = this.selectedGlyphOrigin();
+        if (!origin) {
             console.log(
                 '[Renderer]',
                 'Skipping drawOutlineEditor: invalid selectedGlyphIndex'
             );
             return;
         }
-
-        const glyph =
-            this.textRunEditor.shapedGlyphs[
-                this.textRunEditor.selectedGlyphIndex
-            ];
-        const layout = this.textRunEditor._getGlyphPosition(
-            this.textRunEditor.selectedGlyphIndex
-        );
-        let xPosition = layout.xPosition;
-        let xOffset = glyph.dx || 0;
-        const animatedOriginX =
-            this.glyphCanvas.featureChangeAnimator?.getSelectedGlyphOriginX();
-        if (animatedOriginX !== null && animatedOriginX !== undefined) {
-            xPosition = animatedOriginX;
-            xOffset = 0;
-        }
-        const x = xPosition + xOffset;
-        const y = layout.yOffset;
+        const { x, y } = origin;
         const invScale = this.chromeInvScale();
         const isDarkTheme = this.isDarkTheme();
 
@@ -7284,26 +7258,12 @@ export class GlyphCanvasRenderer {
             return false;
         }
 
-        const fills = APP_SETTINGS.OUTLINE_EDITOR.COMPONENT_FILLS;
-
-        let fillColor = isAutomatic
-            ? isSelected
-                ? fills.AUTO_SELECTED
-                : isHovered
-                  ? fills.AUTO_HOVERED
-                  : fills.AUTO_NORMAL
-            : isSelected
-              ? fills.MANUAL_SELECTED
-              : isHovered
-                ? fills.MANUAL_HOVERED
-                : fills.MANUAL_NORMAL;
-
-        // Convert to rgba format for consistent alpha handling
-        fillColor = toRgba(fillColor);
-
-        if (isInterpolated) {
-            fillColor = desaturateColor(fillColor);
-        }
+        const fillColor = this.computeComponentFillColor(
+            isAutomatic,
+            isSelected,
+            isHovered,
+            isInterpolated
+        );
 
         const strokeColor = adjustGlyphRestingColor(
             fillColor,

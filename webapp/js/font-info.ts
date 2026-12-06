@@ -20,7 +20,10 @@ import {
 import { fontCompilation } from './font-compilation';
 import { attachTopRowSidebarInterpolation } from './top-row-sidebar-interpolation';
 import { getFontInfoSection, setFontInfoSection } from './window-ui-state';
-import { runBridgeTransaction } from './bridge-transaction';
+import {
+    runBridgeTransaction,
+    type BridgeTransactionHost
+} from './bridge-transaction';
 import type { TransactionHistoryTarget } from './patch-sync-engine';
 import type { Babelfont } from './babelfont';
 import {
@@ -2162,43 +2165,40 @@ class FontInfoManager {
         close.focus();
     }
 
-    private async linkCompileFilter(pluginId: string): Promise<void> {
+    private async mutateLinkedCompileFilters(
+        label: string,
+        updateLinks: (
+            links: ReturnType<typeof linkedCompileFilters>
+        ) => ReturnType<typeof linkedCompileFilters> | null,
+        beforeTx?: (font: BabelfontModelFont) => Promise<boolean | void>
+    ): Promise<void> {
         const font = window.currentFontModel;
         if (!font) {
             return;
         }
-        const bridge = window.patchSyncEngine;
         try {
-            // The id list is its own commit. Defaults and leftover guides
-            // commit separately so this item stays the compile-filters key.
-            await retireLegacyCompileFilterGuides();
-            if (window.currentFontModel !== font) {
-                return;
-            }
-            if (pluginId === 'de.yanone.harakat' || pluginId === 'harakat') {
-                ensureHarakatMinimums(font);
-            } else {
-                await setupCompileFilter(pluginId);
-                if (window.currentFontModel !== font) {
+            if (beforeTx) {
+                const proceed = await beforeTx(font);
+                if (proceed === false || window.currentFontModel !== font) {
                     return;
                 }
             }
-            bridge?.beginTransaction('Add compile filter', null, {
-                compileChangeSource: 'compile-filter',
-                compileEditType: null
-            });
-            try {
-                const links = linkedCompileFilters(font);
-                if (!links.some((link) => link.id === pluginId)) {
-                    setLinkedCompileFilters(font, [
-                        ...links,
-                        { id: pluginId, active: false }
-                    ]);
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                label,
+                null,
+                {
+                    compileChangeSource: 'compile-filter',
+                    compileEditType: null
+                },
+                () => {
+                    const nextLinks = updateLinks(linkedCompileFilters(font));
+                    if (nextLinks) {
+                        setLinkedCompileFilters(font, nextLinks);
+                    }
+                    invalidateCompileFilterCache();
                 }
-                invalidateCompileFilterCache();
-            } finally {
-                bridge?.endTransaction();
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
         }
@@ -2206,6 +2206,32 @@ class FontInfoManager {
         if (window.currentFontModel === font) {
             this.refreshActiveCanvasTransientAnchors();
         }
+    }
+
+    private async linkCompileFilter(pluginId: string): Promise<void> {
+        await this.mutateLinkedCompileFilters(
+            'Add compile filter',
+            (links) =>
+                links.some((link) => link.id === pluginId)
+                    ? null
+                    : [...links, { id: pluginId, active: false }],
+            async (font) => {
+                // The id list is its own commit. Defaults and leftover guides
+                // commit separately so this item stays the compile-filters key.
+                await retireLegacyCompileFilterGuides();
+                if (window.currentFontModel !== font) {
+                    return false;
+                }
+                if (
+                    pluginId === 'de.yanone.harakat' ||
+                    pluginId === 'harakat'
+                ) {
+                    ensureHarakatMinimums(font);
+                } else {
+                    await setupCompileFilter(pluginId);
+                }
+            }
+        );
     }
 
     private refreshActiveCanvasTransientAnchors(): void {
@@ -2216,75 +2242,23 @@ class FontInfoManager {
         pluginId: string,
         active: boolean
     ): Promise<void> {
-        const font = window.currentFontModel;
-        if (!font) {
-            return;
-        }
-        const bridge = window.patchSyncEngine;
-        try {
-            bridge?.beginTransaction(
-                active
-                    ? 'Activate compile filter'
-                    : 'Deactivate compile filter',
-                null,
-                {
-                    compileChangeSource: 'compile-filter',
-                    compileEditType: null
-                }
-            );
-            try {
-                setLinkedCompileFilters(
-                    font,
-                    linkedCompileFilters(font).map((link) =>
-                        link.id === pluginId ? { ...link, active } : link
-                    )
-                );
-                invalidateCompileFilterCache();
-            } finally {
-                bridge?.endTransaction();
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
-        }
-        await this.renderCompileFiltersContent();
-        if (window.currentFontModel === font) {
-            this.refreshActiveCanvasTransientAnchors();
-        }
+        await this.mutateLinkedCompileFilters(
+            active ? 'Activate compile filter' : 'Deactivate compile filter',
+            (links) =>
+                links.map((link) =>
+                    link.id === pluginId ? { ...link, active } : link
+                )
+        );
     }
 
     private async unlinkCompileFilter(pluginId: string): Promise<void> {
-        const font = window.currentFontModel;
-        if (!font) {
-            return;
-        }
-        const bridge = window.patchSyncEngine;
-        try {
-            await takedownCompileFilter(pluginId);
-            if (window.currentFontModel !== font) {
-                return;
+        await this.mutateLinkedCompileFilters(
+            'Remove compile filter',
+            (links) => links.filter((link) => link.id !== pluginId),
+            async () => {
+                await takedownCompileFilter(pluginId);
             }
-            bridge?.beginTransaction('Remove compile filter', null, {
-                compileChangeSource: 'compile-filter',
-                compileEditType: null
-            });
-            try {
-                setLinkedCompileFilters(
-                    font,
-                    linkedCompileFilters(font).filter(
-                        (link) => link.id !== pluginId
-                    )
-                );
-                invalidateCompileFilterCache();
-            } finally {
-                bridge?.endTransaction();
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
-        }
-        await this.renderCompileFiltersContent();
-        if (window.currentFontModel === font) {
-            this.refreshActiveCanvasTransientAnchors();
-        }
+        );
     }
 
     private getSavedTab(): FontInfoTab {
@@ -6754,16 +6728,7 @@ class FontInfoManager {
         omitCallOptions?: boolean;
     }) {
         const bridge = window.patchSyncEngine as
-            | {
-                  beginTransaction: (
-                      label: string,
-                      historyTarget?: unknown,
-                      historyMetadata?: {
-                          compileChangeSource?: string | null;
-                          compileEditType?: string | null;
-                      }
-                  ) => void;
-                  endTransaction: () => void;
+            | (BridgeTransactionHost & {
                   applySyntheticChangeSet: (
                       label: string,
                       operations: Array<{
@@ -6782,7 +6747,7 @@ class FontInfoManager {
                   ) => void;
                   runWithoutRecording?: <T>(fn: () => T) => T;
                   captureYDocFontJson?: () => Record<string, unknown>;
-              }
+              })
             | undefined;
 
         const isStation = options.label.includes('station');
@@ -6802,53 +6767,58 @@ class FontInfoManager {
         if (bridge) {
             let appliedLocal = false;
             try {
-                bridge.beginTransaction(options.label, null, {
-                    compileChangeSource: 'font-info',
-                    compileEditType: null
-                });
-                try {
-                    const operations = options.changes.map((c) =>
-                        options.stampOperations
-                            ? {
-                                  op: c.op ?? ('set' as const),
-                                  path: c.path,
-                                  compileChangeSource,
-                                  compileEditType,
-                                  oldValue: c.oldValue,
-                                  newValue: c.newValue
-                              }
-                            : {
-                                  op: c.op ?? ('set' as const),
-                                  path: c.path,
-                                  oldValue: c.oldValue,
-                                  newValue: c.newValue
-                              }
-                    );
-                    if (options.omitCallOptions) {
-                        bridge.applySyntheticChangeSet(
-                            options.label,
-                            operations
+                runBridgeTransaction(
+                    bridge,
+                    options.label,
+                    null,
+                    {
+                        compileChangeSource: 'font-info',
+                        compileEditType: null
+                    },
+                    () => {
+                        const operations = options.changes.map((c) =>
+                            options.stampOperations
+                                ? {
+                                      op: c.op ?? ('set' as const),
+                                      path: c.path,
+                                      compileChangeSource,
+                                      compileEditType,
+                                      oldValue: c.oldValue,
+                                      newValue: c.newValue
+                                  }
+                                : {
+                                      op: c.op ?? ('set' as const),
+                                      path: c.path,
+                                      oldValue: c.oldValue,
+                                      newValue: c.newValue
+                                  }
                         );
-                    } else {
-                        bridge.applySyntheticChangeSet(
-                            options.label,
-                            operations,
-                            {
-                                compileChangeSource,
-                                compileEditType
-                            }
-                        );
-                    }
+                        if (options.omitCallOptions) {
+                            bridge.applySyntheticChangeSet(
+                                options.label,
+                                operations
+                            );
+                        } else {
+                            bridge.applySyntheticChangeSet(
+                                options.label,
+                                operations,
+                                {
+                                    compileChangeSource,
+                                    compileEditType
+                                }
+                            );
+                        }
 
-                    if (bridge.runWithoutRecording) {
-                        bridge.runWithoutRecording(() => options.applyLocal());
-                    } else {
-                        options.applyLocal();
+                        if (bridge.runWithoutRecording) {
+                            bridge.runWithoutRecording(() =>
+                                options.applyLocal()
+                            );
+                        } else {
+                            options.applyLocal();
+                        }
+                        appliedLocal = true;
                     }
-                    appliedLocal = true;
-                } finally {
-                    bridge.endTransaction();
-                }
+                );
             } catch (error) {
                 if (appliedLocal) {
                     this.restoreCurrentFontFromYDoc(bridge);
@@ -9040,19 +9010,18 @@ class FontInfoManager {
         }
         if (!box.checked) {
             try {
-                window.patchSyncEngine?.beginTransaction(
+                runBridgeTransaction(
+                    window.patchSyncEngine,
                     'Stop managing automatic features',
                     null,
                     {
                         compileChangeSource: 'feature-code',
                         compileEditType: null
+                    },
+                    () => {
+                        font.setCounterpunchManagesFeatures(false);
                     }
                 );
-                try {
-                    font.setCounterpunchManagesFeatures(false);
-                } finally {
-                    window.patchSyncEngine?.endTransaction();
-                }
             } catch (error) {
                 reportRefusedEdit(error);
             }
@@ -10362,24 +10331,27 @@ class FontInfoManager {
 
         let appliedCode = false;
         try {
-            bridge.beginTransaction('Edit feature code', historyTarget, {
-                compileChangeSource: 'feature-code',
-                compileEditType: 'feature'
-            });
-            try {
-                bridge.applySyntheticChangeSet(
-                    'Edit feature code',
-                    operations,
-                    {
-                        compileChangeSource: 'feature-code',
-                        compileEditType: 'feature'
-                    }
-                );
-                applyCode();
-                appliedCode = true;
-            } finally {
-                bridge.endTransaction();
-            }
+            runBridgeTransaction(
+                bridge,
+                'Edit feature code',
+                historyTarget,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                },
+                () => {
+                    bridge.applySyntheticChangeSet(
+                        'Edit feature code',
+                        operations,
+                        {
+                            compileChangeSource: 'feature-code',
+                            compileEditType: 'feature'
+                        }
+                    );
+                    applyCode();
+                    appliedCode = true;
+                }
+            );
         } catch (error) {
             if (appliedCode) {
                 codeData.code = previousCode;
@@ -10496,29 +10468,32 @@ class FontInfoManager {
 
         const historyTarget = this.getSelectedCodeHistoryTarget();
         try {
-            bridge.beginTransaction(label, historyTarget, {
-                compileChangeSource: 'feature-code',
-                compileEditType: 'feature'
-            });
-            try {
-                bridge.applySyntheticChangeSet(
-                    label,
-                    [
+            runBridgeTransaction(
+                bridge,
+                label,
+                historyTarget,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                },
+                () => {
+                    bridge.applySyntheticChangeSet(
+                        label,
+                        [
+                            {
+                                op: 'set',
+                                path,
+                                oldValue: previousAutomatic,
+                                newValue: nextAutomatic
+                            }
+                        ],
                         {
-                            op: 'set',
-                            path,
-                            oldValue: previousAutomatic,
-                            newValue: nextAutomatic
+                            compileChangeSource: 'feature-code',
+                            compileEditType: 'feature'
                         }
-                    ],
-                    {
-                        compileChangeSource: 'feature-code',
-                        compileEditType: 'feature'
-                    }
-                );
-            } finally {
-                bridge.endTransaction();
-            }
+                    );
+                }
+            );
         } catch (error) {
             const revertedCodeData = {
                 ...codeData,
@@ -10576,18 +10551,21 @@ class FontInfoManager {
         let movedFeature;
 
         try {
-            bridge?.beginTransaction('Reorder features', historyTarget, {
-                compileChangeSource: 'feature-code',
-                compileEditType: 'feature'
-            });
-            try {
-                // Reorder features in the font model
-                [movedFeature] = features.splice(originalDraggedIndex, 1);
+            runBridgeTransaction(
+                bridge,
+                'Reorder features',
+                historyTarget,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                },
+                () => {
+                    // Reorder features in the font model
+                    [movedFeature] = features.splice(originalDraggedIndex, 1);
 
-                features.splice(adjustedTargetIndex, 0, movedFeature);
-            } finally {
-                bridge?.endTransaction();
-            }
+                    features.splice(adjustedTargetIndex, 0, movedFeature);
+                }
+            );
         } catch (error) {
             reportRefusedEdit(error);
             this.loadFeaturesList();

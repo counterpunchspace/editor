@@ -36,6 +36,7 @@ import {
     glyphsAttrFromFormatSpecific,
     pathHasSubtractionFlag
 } from './path-boolean-flag';
+import { runBridgeTransaction } from './bridge-transaction';
 
 export {
     FIP001_BOOLEAN_KEY,
@@ -4529,31 +4530,16 @@ function withBridgeTransaction<T>(
     compileEditType: string | null,
     fn: () => T
 ): T {
-    const bridge = getPatchSyncEngine();
-    if (!bridge) {
-        return fn();
-    }
-
-    bridge.beginTransaction(label, null, {
-        compileChangeSource,
-        compileEditType
-    });
-    let completed = false;
-    try {
-        const result = fn();
-        completed = true;
-        bridge.endTransaction();
-        return result;
-    } catch (error) {
-        if (!completed) {
-            if (typeof bridge.abortTransaction === 'function') {
-                bridge.abortTransaction();
-            } else {
-                bridge.endTransaction();
-            }
-        }
-        throw error;
-    }
+    return runBridgeTransaction(
+        getPatchSyncEngine(),
+        label,
+        null,
+        {
+            compileChangeSource,
+            compileEditType
+        },
+        fn
+    );
 }
 
 function getCurrentSourcePlugin(): FilesystemPlugin | null {

@@ -2,6 +2,8 @@
 // Handles canvas-based glyph editing with pan/zoom and text rendering
 
 import { showNotice } from './font-windows/dialogs';
+import { runBridgeTransaction } from './bridge-transaction';
+import { restoreActivePropertyPanelInput } from './ui/property-panel-input';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import {
     getHighestVisibleVerticalMetricValue,
@@ -1763,43 +1765,59 @@ class GlyphCanvas {
         };
         let result;
         try {
-            bridge?.beginTransaction('Paste glyphs', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-            try {
-                result = withSuppressedModelRecording(() =>
-                    applyPasteGlyphsDocument(document, {
-                        font: fontModel,
-                        glyphExists: (name) =>
-                            typeof fontModel._hasKnownGlyphName === 'function'
-                                ? fontModel._hasKnownGlyphName(name)
-                                : !!fontModel.findGlyph?.(name)
-                    })
-                );
-                if (result.error) {
-                    rollbackAddedGlyphs();
-                } else {
-                    let recordedGlyph = false;
-                    for (const name of result.createdGlyphNames) {
-                        const glyph = fontModel.findGlyph?.(name);
-                        if (glyph && typeof bridge?.recordAdd === 'function') {
-                            bridge.recordAdd(['glyphs', name], glyph.toJSON());
-                            recordedGlyph = true;
+            result = runBridgeTransaction(
+                bridge,
+                'Paste glyphs',
+                null,
+                {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
+                },
+                () => {
+                    const pasteResult = withSuppressedModelRecording(() =>
+                        applyPasteGlyphsDocument(document, {
+                            font: fontModel,
+                            glyphExists: (name) =>
+                                typeof fontModel._hasKnownGlyphName ===
+                                'function'
+                                    ? fontModel._hasKnownGlyphName(name)
+                                    : !!fontModel.findGlyph?.(name)
+                        })
+                    );
+                    if (pasteResult.error) {
+                        rollbackAddedGlyphs();
+                    } else {
+                        let recordedGlyph = false;
+                        for (const name of pasteResult.createdGlyphNames) {
+                            const glyph = fontModel.findGlyph?.(name);
+                            if (
+                                glyph &&
+                                typeof bridge?.recordAdd === 'function'
+                            ) {
+                                bridge.recordAdd(
+                                    ['glyphs', name],
+                                    glyph.toJSON()
+                                );
+                                recordedGlyph = true;
+                            }
+                        }
+
+                        // The bridge emits the authoritative identity refresh when the
+                        // transaction ends. Queue selection before that refresh rather
+                        // than racing it with a second local overview sync.
+                        if (
+                            recordedGlyph &&
+                            pasteResult.createdGlyphNames.length > 0
+                        ) {
+                            selectAndRevealCreatedGlyphs(
+                                pasteResult.createdGlyphNames
+                            );
+                            selectionQueuedForBridgeRefresh = true;
                         }
                     }
-
-                    // The bridge emits the authoritative identity refresh when the
-                    // transaction ends. Queue selection before that refresh rather
-                    // than racing it with a second local overview sync.
-                    if (recordedGlyph && result.createdGlyphNames.length > 0) {
-                        selectAndRevealCreatedGlyphs(result.createdGlyphNames);
-                        selectionQueuedForBridgeRefresh = true;
-                    }
+                    return pasteResult;
                 }
-            } finally {
-                bridge?.endTransaction();
-            }
+            );
         } catch (error) {
             rollbackAddedGlyphs();
             selectionQueuedForBridgeRefresh = false;
@@ -7001,38 +7019,30 @@ class GlyphCanvas {
                 glyphName,
                 layerId: targetDrawing.id!
             }));
-        const affectedGlyphNames = new Set<string>([glyphName]);
-        try {
-            window.patchSyncEngine?.beginTransaction(
-                'Replace component reference',
-                null,
-                {
-                    compileChangeSource: 'keyboard-outline',
-                    compileEditType: null
-                }
-            );
-            try {
+        const tx = this.runDrawingPropertyPanelTransaction(
+            'Replace component reference',
+            'keyboard-outline',
+            null,
+            () => {
                 for (const targetComponent of targetComponents) {
                     if (targetComponent?.isComponent()) {
                         targetComponent.asComponent().reference = reference;
                     }
                 }
-                for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                    new Set([glyphName])
-                ) || []) {
-                    affectedGlyphNames.add(affectedGlyphName);
+            },
+            {
+                recomputeGlyphName: glyphName,
+                afterRecompute: () => {
+                    this.outlineEditor.prepareComponentStructuralChange(
+                        structuralDrawingTargets
+                    );
                 }
-                this.outlineEditor.prepareComponentStructuralChange(
-                    structuralDrawingTargets
-                );
-            } finally {
-                window.patchSyncEngine?.endTransaction();
             }
-        } catch (error) {
-            reportRefusedEdit(error);
-            this.updatePropertyPanel();
+        );
+        if (!tx) {
             return;
         }
+        const { affectedGlyphNames } = tx;
 
         await this.finalizeDrawingPropertyPanelMutation(
             'component',
@@ -7124,24 +7134,24 @@ class GlyphCanvas {
             options?.recomputeGlyphName ? [options.recomputeGlyphName] : []
         );
         try {
-            window.patchSyncEngine?.beginTransaction(label, null, {
-                compileChangeSource,
-                compileEditType
-            });
-            try {
-                const result = mutate();
-                if (options?.recomputeGlyphName) {
-                    for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                        new Set([options.recomputeGlyphName])
-                    ) || []) {
-                        affectedGlyphNames.add(affectedGlyphName);
+            return runBridgeTransaction(
+                window.patchSyncEngine,
+                label,
+                null,
+                { compileChangeSource, compileEditType },
+                () => {
+                    const result = mutate();
+                    if (options?.recomputeGlyphName) {
+                        for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                            new Set([options.recomputeGlyphName])
+                        ) || []) {
+                            affectedGlyphNames.add(affectedGlyphName);
+                        }
                     }
+                    options?.afterRecompute?.();
+                    return { result, affectedGlyphNames };
                 }
-                options?.afterRecompute?.();
-                return { result, affectedGlyphNames };
-            } finally {
-                window.patchSyncEngine?.endTransaction();
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
             this.updatePropertyPanel();
@@ -7754,29 +7764,29 @@ class GlyphCanvas {
         const affectedGlyphNames = new Set<string>();
         let applied: boolean | null = null;
         try {
-            window.patchSyncEngine?.beginTransaction(label, null, {
-                compileChangeSource,
-                compileEditType: null
-            });
-            try {
-                applied = applyToDrawing(drawing, numericValue);
-                if (applied) {
-                    changed = true;
-                }
-                if (applied !== null) {
-                    const glyphName = drawing.parent()?.name;
-                    if (glyphName) {
-                        affectedGlyphNames.add(glyphName);
-                        for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
-                            new Set([glyphName])
-                        ) || []) {
-                            affectedGlyphNames.add(affectedGlyphName);
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                label,
+                null,
+                { compileChangeSource, compileEditType: null },
+                () => {
+                    applied = applyToDrawing(drawing, numericValue);
+                    if (applied) {
+                        changed = true;
+                    }
+                    if (applied !== null) {
+                        const glyphName = drawing.parent()?.name;
+                        if (glyphName) {
+                            affectedGlyphNames.add(glyphName);
+                            for (const affectedGlyphName of fontManager.currentFont?.fontModel?.recomputeMetricsKeys(
+                                new Set([glyphName])
+                            ) || []) {
+                                affectedGlyphNames.add(affectedGlyphName);
+                            }
                         }
                     }
                 }
-            } finally {
-                window.patchSyncEngine?.endTransaction();
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
             this.updatePropertyPanel();
@@ -8264,35 +8274,7 @@ class GlyphCanvas {
     private restoreActivePropertyInput(
         activeInputState: ActivePropertyInputState | null
     ): void {
-        if (!activeInputState || !this.propertyPanel) {
-            return;
-        }
-
-        const replacementInput = this.propertyPanel.querySelector(
-            `.glyph-property-input[data-property-field="${activeInputState.fieldKey}"]`
-        ) as HTMLInputElement | null;
-        if (!replacementInput) {
-            return;
-        }
-
-        replacementInput.focus();
-
-        const selectionStart = Math.max(
-            0,
-            Math.min(
-                activeInputState.selectionStart ??
-                    replacementInput.value.length,
-                replacementInput.value.length
-            )
-        );
-        const selectionEnd = Math.max(
-            selectionStart,
-            Math.min(
-                activeInputState.selectionEnd ?? replacementInput.value.length,
-                replacementInput.value.length
-            )
-        );
-        replacementInput.setSelectionRange(selectionStart, selectionEnd);
+        restoreActivePropertyPanelInput(this.propertyPanel, activeInputState);
     }
 
     private handlePropertyInputUndoRedo(event: KeyboardEvent): boolean {
@@ -9169,7 +9151,8 @@ class GlyphCanvas {
         }
 
         try {
-            window.patchSyncEngine?.beginTransaction(
+            const changed = runBridgeTransaction(
+                window.patchSyncEngine,
                 include
                     ? 'Add kern group membership'
                     : 'Remove kern group membership',
@@ -9177,22 +9160,18 @@ class GlyphCanvas {
                 {
                     compileChangeSource: 'keyboard-kerning-groups',
                     compileEditType: 'kerning-groups'
-                }
-            );
-            try {
-                if (
-                    !applyKerningGroupMembership(
+                },
+                () =>
+                    applyKerningGroupMembership(
                         fontModel,
                         side,
                         [glyphName],
                         normalizedGroupName,
                         include
                     )
-                ) {
-                    return;
-                }
-            } finally {
-                window.patchSyncEngine?.endTransaction();
+            );
+            if (!changed) {
+                return;
             }
         } catch (error) {
             reportRefusedEdit(error);
@@ -9872,30 +9851,29 @@ class GlyphCanvas {
             ? null
             : ('kerning-value' as const);
         const write = (): void => {
-            window.patchSyncEngine?.beginTransaction(
+            runBridgeTransaction(
+                window.patchSyncEngine,
                 'Edit kerning pair',
                 null,
                 {
                     compileChangeSource: 'keyboard-kerning-value',
                     compileEditType
+                },
+                () => {
+                    setKerningPairValueOnStation(
+                        station,
+                        firstKey,
+                        secondKey,
+                        value,
+                        isRTL
+                    );
+                    this.patchTextModeKerningOverlayCachePair(
+                        station,
+                        firstKey,
+                        secondKey
+                    );
                 }
             );
-            try {
-                setKerningPairValueOnStation(
-                    station,
-                    firstKey,
-                    secondKey,
-                    value,
-                    isRTL
-                );
-                this.patchTextModeKerningOverlayCachePair(
-                    station,
-                    firstKey,
-                    secondKey
-                );
-            } finally {
-                window.patchSyncEngine?.endTransaction();
-            }
         };
         const burstKey = [
             'kerning',

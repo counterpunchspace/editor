@@ -1114,106 +1114,46 @@ function realignOppositeSmoothHandle(
         return false;
     }
 
-    const nextIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-    if (nextIndex !== null) {
-        const nextNode = contour.nodes[nextIndex];
-        if (isOnCurveNode(nextNode) && nextNode.smooth) {
-            const otherHandleIndex = getNeighborNodeIndex(
-                nextIndex,
-                1,
-                contour.nodes.length,
-                contour.closed
-            );
-            if (
-                otherHandleIndex !== null &&
-                otherHandleIndex !== offcurveIndex &&
-                isOffCurveNode(contour.nodes[otherHandleIndex])
-            ) {
-                alignHandleAlongDirection(
-                    nextNode,
-                    contour.nodes[otherHandleIndex],
-                    nextNode.x - offcurve.x,
-                    nextNode.y - offcurve.y
-                );
-                return true;
-            }
-
-            const oppositeLineIndex = getNeighborNodeIndex(
-                nextIndex,
-                1,
-                contour.nodes.length,
-                contour.closed
-            );
-            if (
-                oppositeLineIndex !== null &&
-                oppositeLineIndex !== offcurveIndex &&
-                !isOffCurveNode(contour.nodes[oppositeLineIndex])
-            ) {
-                alignHandleAlongDirection(
-                    nextNode,
-                    offcurve,
-                    nextNode.x - contour.nodes[oppositeLineIndex].x,
-                    nextNode.y - contour.nodes[oppositeLineIndex].y
-                );
-                return true;
-            }
+    for (const step of [1, -1] as const) {
+        const neighborIndex = getNeighborNodeIndex(
+            offcurveIndex,
+            step,
+            contour.nodes.length,
+            contour.closed
+        );
+        if (neighborIndex === null) {
+            continue;
         }
-    }
-
-    const prevIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    if (prevIndex !== null) {
-        const prevNode = contour.nodes[prevIndex];
-        if (isOnCurveNode(prevNode) && prevNode.smooth) {
-            const otherHandleIndex = getNeighborNodeIndex(
-                prevIndex,
-                -1,
-                contour.nodes.length,
-                contour.closed
-            );
-            if (
-                otherHandleIndex !== null &&
-                otherHandleIndex !== offcurveIndex &&
-                isOffCurveNode(contour.nodes[otherHandleIndex])
-            ) {
-                alignHandleAlongDirection(
-                    prevNode,
-                    contour.nodes[otherHandleIndex],
-                    prevNode.x - offcurve.x,
-                    prevNode.y - offcurve.y
-                );
-                return true;
-            }
-
-            const oppositeLineIndex = getNeighborNodeIndex(
-                prevIndex,
-                -1,
-                contour.nodes.length,
-                contour.closed
-            );
-            if (
-                oppositeLineIndex !== null &&
-                oppositeLineIndex !== offcurveIndex &&
-                !isOffCurveNode(contour.nodes[oppositeLineIndex])
-            ) {
-                alignHandleAlongDirection(
-                    prevNode,
-                    offcurve,
-                    prevNode.x - contour.nodes[oppositeLineIndex].x,
-                    prevNode.y - contour.nodes[oppositeLineIndex].y
-                );
-                return true;
-            }
+        const neighborNode = contour.nodes[neighborIndex];
+        if (!isOnCurveNode(neighborNode) || !neighborNode.smooth) {
+            continue;
         }
+        const oppositeIndex = getNeighborNodeIndex(
+            neighborIndex,
+            step,
+            contour.nodes.length,
+            contour.closed
+        );
+        if (oppositeIndex === null || oppositeIndex === offcurveIndex) {
+            continue;
+        }
+        const oppositeNode = contour.nodes[oppositeIndex];
+        if (isOffCurveNode(oppositeNode)) {
+            alignHandleAlongDirection(
+                neighborNode,
+                oppositeNode,
+                neighborNode.x - offcurve.x,
+                neighborNode.y - offcurve.y
+            );
+            return true;
+        }
+        alignHandleAlongDirection(
+            neighborNode,
+            offcurve,
+            neighborNode.x - oppositeNode.x,
+            neighborNode.y - oppositeNode.y
+        );
+        return true;
     }
 
     return false;
@@ -1230,65 +1170,38 @@ function snapSmoothHandleTripletToAxis(
         return false;
     }
 
-    const nextIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        1,
-        contour.nodes.length,
-        contour.closed
-    );
-    if (nextIndex !== null) {
-        const nextNode = contour.nodes[nextIndex];
-        if (isCurveNode(nextNode) && nextNode.smooth) {
-            const otherHandleIndex = getNeighborNodeIndex(
-                nextIndex,
-                1,
-                contour.nodes.length,
-                contour.closed
-            );
-            if (
-                otherHandleIndex !== null &&
-                otherHandleIndex !== offcurveIndex &&
-                isOffCurveNode(contour.nodes[otherHandleIndex])
-            ) {
-                return snapSmoothHandlePairToAxis(
-                    nextNode,
-                    offcurve,
-                    contour.nodes[otherHandleIndex],
-                    pointerX,
-                    pointerY
-                );
-            }
+    for (const step of [1, -1] as const) {
+        const neighborIndex = getNeighborNodeIndex(
+            offcurveIndex,
+            step,
+            contour.nodes.length,
+            contour.closed
+        );
+        if (neighborIndex === null) {
+            continue;
         }
-    }
-
-    const prevIndex = getNeighborNodeIndex(
-        offcurveIndex,
-        -1,
-        contour.nodes.length,
-        contour.closed
-    );
-    if (prevIndex !== null) {
-        const prevNode = contour.nodes[prevIndex];
-        if (isCurveNode(prevNode) && prevNode.smooth) {
-            const otherHandleIndex = getNeighborNodeIndex(
-                prevIndex,
-                -1,
-                contour.nodes.length,
-                contour.closed
+        const neighborNode = contour.nodes[neighborIndex];
+        if (!isCurveNode(neighborNode) || !neighborNode.smooth) {
+            continue;
+        }
+        const otherHandleIndex = getNeighborNodeIndex(
+            neighborIndex,
+            step,
+            contour.nodes.length,
+            contour.closed
+        );
+        if (
+            otherHandleIndex !== null &&
+            otherHandleIndex !== offcurveIndex &&
+            isOffCurveNode(contour.nodes[otherHandleIndex])
+        ) {
+            return snapSmoothHandlePairToAxis(
+                neighborNode,
+                offcurve,
+                contour.nodes[otherHandleIndex],
+                pointerX,
+                pointerY
             );
-            if (
-                otherHandleIndex !== null &&
-                otherHandleIndex !== offcurveIndex &&
-                isOffCurveNode(contour.nodes[otherHandleIndex])
-            ) {
-                return snapSmoothHandlePairToAxis(
-                    prevNode,
-                    offcurve,
-                    contour.nodes[otherHandleIndex],
-                    pointerX,
-                    pointerY
-                );
-            }
         }
     }
 
@@ -11414,24 +11327,7 @@ export class OutlineEditor {
             // If we landed on an exact drawing, update the saved state to this new drawing
             // so Escape will return here, not to the original drawing
             if (this.selectedDrawingId) {
-                this.escapeState.sync(
-                    this.selectedDrawingId,
-                    this.glyphCanvas.axesManager!.variationSettings
-                );
-                console.log('Updated previous state to new drawing:', {
-                    layerId: this.selectedDrawingId,
-                    settings: this.glyphCanvas.axesManager!.variationSettings
-                });
-
-                // Fetch drawing data but skip render - we'll render after clearing flags
-                await this.fetchDrawingData(true);
-                this.clearQueuedInterpolationRequest();
-                fontInterpolation.resetRequestTracking();
-
-                // Clear interpolating flag immediately since we're now on an exact drawing
-                // This ensures that if the user switches glyphs, the new glyph will properly
-                // fetch its drawing data in autoSelectMatchingDrawing
-                this.isInterpolating = false;
+                await this.settleExactDrawingAfterSliderRelease();
             } else if (this.drawingData && this.drawingData.isInterpolated) {
                 // No exact drawing match - keep interpolated data
                 // Only restore if shapes are empty/missing
@@ -11466,22 +11362,7 @@ export class OutlineEditor {
             // If we landed on an exact drawing, update the saved state to this new drawing
             // so Escape will return here, not to the original drawing
             if (this.selectedDrawingId) {
-                this.escapeState.sync(
-                    this.selectedDrawingId,
-                    this.glyphCanvas.axesManager!.variationSettings
-                );
-                console.log('Updated previous state to new drawing:', {
-                    layerId: this.selectedDrawingId,
-                    settings: this.glyphCanvas.axesManager!.variationSettings
-                });
-
-                // Fetch drawing data but skip render - we'll render after clearing flags
-                await this.fetchDrawingData(true);
-                this.clearQueuedInterpolationRequest();
-                fontInterpolation.resetRequestTracking();
-
-                // Clear interpolating flag immediately since we're on an exact drawing
-                this.isInterpolating = false;
+                await this.settleExactDrawingAfterSliderRelease();
             }
 
             // If no exact drawing match, keep showing interpolated data
@@ -11774,19 +11655,13 @@ export class OutlineEditor {
             this.selectedComponents = [];
             this.selectedSidebearingHandle = null;
             this.isDraggingGuide = true;
-            this._hasMoved = false;
-            this._dragType = 'guide';
-            this._preDragDesc = this._buildGuideDesc();
-            window.patchSyncEngine?.beginTransaction('Drag guide', null, {
+            this.beginPointerDragTransaction(e, {
+                dragType: 'guide',
+                label: 'Drag guide',
                 compileChangeSource: 'mouse-drag-guide',
-                compileEditType: 'guide'
+                compileEditType: 'guide',
+                preDragDesc: this._buildGuideDesc()
             });
-            this.glyphCanvas.lastMouseX = e.clientX;
-            this.glyphCanvas.lastMouseY = e.clientY;
-            this.lastGlyphX = null;
-            this.lastGlyphY = null;
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
             return;
         }
 
@@ -11806,36 +11681,25 @@ export class OutlineEditor {
             this.selectedComponents = [];
             this.clearPendingSidebearingBboxCenterAnchor();
             this.isDraggingSidebearing = true;
-            this._hasMoved = false;
             this._metricsKeyInteractionSide = null;
-            this._dragType = 'sidebearing';
+            this._sidebearingPointerBaselineReady = false;
             const startingSidebearing = this.getCurrentDirectSidebearing(
                 this.hoveredSidebearingHandle.side
             );
-            this._preDragDesc =
-                startingSidebearing === null
-                    ? null
-                    : formatSidebearingHistoryValue(
-                          this.hoveredSidebearingHandle.side,
-                          startingSidebearing
-                      );
-            window.patchSyncEngine?.beginTransaction(
-                getSidebearingTransactionLabel(
+            this.beginPointerDragTransaction(e, {
+                dragType: 'sidebearing',
+                label: getSidebearingTransactionLabel(
                     this.hoveredSidebearingHandle.side
                 ),
-                null,
-                {
-                    compileChangeSource: 'mouse-drag-sidebearing',
-                    compileEditType: null
-                }
-            );
-            this.glyphCanvas.lastMouseX = e.clientX;
-            this.glyphCanvas.lastMouseY = e.clientY;
-            this.lastGlyphX = null;
-            this.lastGlyphY = null;
-            this._sidebearingPointerBaselineReady = false;
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+                compileChangeSource: 'mouse-drag-sidebearing',
+                preDragDesc:
+                    startingSidebearing === null
+                        ? null
+                        : formatSidebearingHistoryValue(
+                              this.hoveredSidebearingHandle.side,
+                              startingSidebearing
+                          )
+            });
             return;
         }
 
@@ -11873,20 +11737,13 @@ export class OutlineEditor {
 
                 // Start dragging (all selected anchors and points)
                 this.isDraggingAnchor = true;
-                this._hasMoved = false;
-                this._dragType = 'anchor';
                 this.resetLiveAnchorRefreshState();
-                this._preDragDesc = this._buildAnchorDesc();
-                window.patchSyncEngine?.beginTransaction('Drag anchor', null, {
+                this.beginPointerDragTransaction(e, {
+                    dragType: 'anchor',
+                    label: 'Drag anchor',
                     compileChangeSource: 'mouse-drag-anchor',
-                    compileEditType: null
+                    preDragDesc: this._buildAnchorDesc()
                 });
-                this.glyphCanvas.lastMouseX = e.clientX;
-                this.glyphCanvas.lastMouseY = e.clientY;
-                this.lastGlyphX = null; // Reset for delta calculation
-                this.lastGlyphY = null;
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
             }
             return; // Don't start canvas panning
         }
@@ -11909,26 +11766,15 @@ export class OutlineEditor {
                 this.selectedComponents = [];
                 this.isDraggingPoint = true;
                 this.isSlidingSmoothPointAlongCurve = true;
-                this._hasMoved = false;
                 this._metricsKeyInteractionSide = null;
-                this._dragType = 'slide-point';
-                this._preDragDesc = this._buildNodeDesc();
-                window.patchSyncEngine?.beginTransaction(
-                    'Move point along curve',
-                    null,
-                    {
-                        compileChangeSource: 'mouse-drag-outline',
-                        compileEditType: null
-                    }
-                );
-                this.glyphCanvas.lastMouseX = e.clientX;
-                this.glyphCanvas.lastMouseY = e.clientY;
-                this.lastGlyphX = null;
-                this.lastGlyphY = null;
                 this.lastPointDragShiftKey = e.shiftKey;
                 this._pointDragPreserveHandlePositions = false;
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
+                this.beginPointerDragTransaction(e, {
+                    dragType: 'slide-point',
+                    label: 'Move point along curve',
+                    compileChangeSource: 'mouse-drag-outline',
+                    preDragDesc: this._buildNodeDesc()
+                });
                 return;
             }
 
@@ -11981,9 +11827,7 @@ export class OutlineEditor {
 
                 // Start dragging (all selected points and anchors)
                 this.isDraggingPoint = true;
-                this._hasMoved = false;
                 this._metricsKeyInteractionSide = null;
-                this._dragType = 'point';
                 this._dragConnectionSourcePoint = this.getOpenPathEndpointRef(
                     hoveredPoint.contourIndex,
                     hoveredPoint.nodeIndex
@@ -12006,23 +11850,18 @@ export class OutlineEditor {
                 this._dragStartPointPosition = dragStartNode
                     ? { x: dragStartNode.x, y: dragStartNode.y }
                     : null;
-                this._preDragDesc = this._buildNodeDesc();
                 this._pointDragDeltaX = 0;
-                window.patchSyncEngine?.beginTransaction('Drag point', null, {
-                    compileChangeSource: 'mouse-drag-outline',
-                    compileEditType: null
-                });
-                this.glyphCanvas.lastMouseX = e.clientX;
-                this.glyphCanvas.lastMouseY = e.clientY;
-                this.lastGlyphX = null; // Reset for delta calculation
-                this.lastGlyphY = null;
                 this.lastPointDragShiftKey = e.shiftKey;
                 this.altKeyPressed = e.altKey;
                 this._pointDragPreserveHandlePositions = false;
                 this._captureSmoothOnCurveAltDragConstraint();
                 this._captureOffCurveAltDragConstraint();
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
+                this.beginPointerDragTransaction(e, {
+                    dragType: 'point',
+                    label: 'Drag point',
+                    compileChangeSource: 'mouse-drag-outline',
+                    preDragDesc: this._buildNodeDesc()
+                });
             }
             return; // Don't start canvas panning
         }
@@ -12067,30 +11906,62 @@ export class OutlineEditor {
                 }
 
                 this.isDraggingComponent = true;
-                this._hasMoved = false;
                 this._metricsKeyInteractionSide = null;
-                this._dragType = 'component';
-                this._preDragDesc = this._buildComponentDesc();
                 this._componentDragDeltaX = 0;
-                window.patchSyncEngine?.beginTransaction(
-                    'Drag component',
-                    null,
-                    {
-                        compileChangeSource: 'mouse-drag-outline',
-                        compileEditType: null
-                    }
-                );
-                this.glyphCanvas.lastMouseX = e.clientX;
-                this.glyphCanvas.lastMouseY = e.clientY;
-                this.lastGlyphX = null;
-                this.lastGlyphY = null;
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
+                this.beginPointerDragTransaction(e, {
+                    dragType: 'component',
+                    label: 'Drag component',
+                    compileChangeSource: 'mouse-drag-outline',
+                    preDragDesc: this._buildComponentDesc()
+                });
             }
             return;
         }
 
         this.beginMarqueeSelection(e);
+    }
+
+    private async settleExactDrawingAfterSliderRelease(): Promise<void> {
+        if (!this.selectedDrawingId) {
+            return;
+        }
+        this.escapeState.sync(
+            this.selectedDrawingId,
+            this.glyphCanvas.axesManager!.variationSettings
+        );
+        console.log('Updated previous state to new drawing:', {
+            layerId: this.selectedDrawingId,
+            settings: this.glyphCanvas.axesManager!.variationSettings
+        });
+        await this.fetchDrawingData(true);
+        this.clearQueuedInterpolationRequest();
+        fontInterpolation.resetRequestTracking();
+        this.isInterpolating = false;
+    }
+
+    private beginPointerDragTransaction(
+        e: MouseEvent,
+        options: {
+            dragType: NonNullable<OutlineEditor['_dragType']>;
+            label: string;
+            compileChangeSource: string;
+            compileEditType?: 'guide' | null;
+            preDragDesc: string | null;
+        }
+    ): void {
+        this._hasMoved = false;
+        this._dragType = options.dragType;
+        this._preDragDesc = options.preDragDesc;
+        window.patchSyncEngine?.beginTransaction(options.label, null, {
+            compileChangeSource: options.compileChangeSource,
+            compileEditType: options.compileEditType ?? null
+        });
+        this.glyphCanvas.lastMouseX = e.clientX;
+        this.glyphCanvas.lastMouseY = e.clientY;
+        this.lastGlyphX = null;
+        this.lastGlyphY = null;
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
     }
 
     private async ensureDrawingSelectedForEditing(): Promise<boolean> {
@@ -14003,21 +13874,14 @@ export class OutlineEditor {
             includesAnchors: anchors.length > 0
         };
         this.isResizingSelection = true;
-        this._hasMoved = false;
-        this._dragType = 'transform';
-        this._preDragDesc = this.buildSelectionResizeDescription(bounds);
         this.selectedSidebearingHandle = null;
         this.selectedGuideHandle = null;
-        window.patchSyncEngine?.beginTransaction('Scale selection', null, {
+        this.beginPointerDragTransaction(e, {
+            dragType: 'transform',
+            label: 'Scale selection',
             compileChangeSource: 'keyboard-outline',
-            compileEditType: null
+            preDragDesc: this.buildSelectionResizeDescription(bounds)
         });
-        this.glyphCanvas.lastMouseX = e.clientX;
-        this.glyphCanvas.lastMouseY = e.clientY;
-        this.lastGlyphX = null;
-        this.lastGlyphY = null;
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
     }
 
     private handleSelectionResizeDrag(e: MouseEvent): void {

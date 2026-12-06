@@ -12,6 +12,7 @@ import {
     type GlyphFilterChange
 } from '../glyph-filter-events';
 import type { TransactionBufferedOperation } from '../patch-sync-engine';
+import { runBridgeTransaction } from '../bridge-transaction';
 import { withSuppressedModelRecording } from '../babelfont-model';
 import {
     applyGeneratorBlocks,
@@ -292,24 +293,27 @@ class FeatureGeneratorEngine {
         try {
             bridge.assertLocalWriteAllowed?.('edit “Regenerate feature”');
             let changed = false;
-            bridge.beginTransaction('Regenerate feature', null, {
-                compileChangeSource: 'feature-code',
-                compileEditType: null
-            });
-            try {
-                const operations = this.runGenerators(
-                    MANUAL_BATCH(),
-                    generatorId,
-                    { mutateModel: false }
-                );
-                if (operations[0]) {
-                    font.features = operations[0]
-                        .newValue as typeof font.features;
-                    changed = true;
+            runBridgeTransaction(
+                bridge,
+                'Regenerate feature',
+                null,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: null
+                },
+                () => {
+                    const operations = this.runGenerators(
+                        MANUAL_BATCH(),
+                        generatorId,
+                        { mutateModel: false }
+                    );
+                    if (operations[0]) {
+                        font.features = operations[0]
+                            .newValue as typeof font.features;
+                        changed = true;
+                    }
                 }
-            } finally {
-                bridge.endTransaction();
-            }
+            );
             if (changed) {
                 window.dispatchEvent(
                     new CustomEvent('generatedFeaturesChanged')
@@ -347,24 +351,31 @@ class FeatureGeneratorEngine {
                 'edit “Update generated features”'
             );
             let changed = false;
-            bridge.beginTransaction('Update generated features', null, {
-                compileChangeSource: 'feature-code',
-                compileEditType: null
-            });
-            try {
-                for (const batch of batches) {
-                    const operations = this.runGenerators(batch, undefined, {
-                        mutateModel: false
-                    });
-                    if (operations[0]) {
-                        font.features = operations[0]
-                            .newValue as typeof font.features;
-                        changed = true;
+            runBridgeTransaction(
+                bridge,
+                'Update generated features',
+                null,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: null
+                },
+                () => {
+                    for (const batch of batches) {
+                        const operations = this.runGenerators(
+                            batch,
+                            undefined,
+                            {
+                                mutateModel: false
+                            }
+                        );
+                        if (operations[0]) {
+                            font.features = operations[0]
+                                .newValue as typeof font.features;
+                            changed = true;
+                        }
                     }
                 }
-            } finally {
-                bridge.endTransaction();
-            }
+            );
             if (changed) {
                 window.dispatchEvent(
                     new CustomEvent('generatedFeaturesChanged')
