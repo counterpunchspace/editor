@@ -720,13 +720,18 @@ function assertBinaryFontMainWindow(toolName: string): void {
 
 function requireBinaryFontAnalysisCompiler(
     toolName: string,
-    options?: { requireSeparate?: boolean; requireInspect?: boolean }
+    options?: {
+        requireSeparate?: boolean;
+        requireInspect?: boolean;
+        requireSendMessage?: boolean;
+    }
 ): BinaryFontAnalysisWorkerState {
     const runtime = getBinaryFontRuntime();
     const analysisCompiler = runtime.fullFontCompilation;
     if (
         !analysisCompiler ||
-        !analysisCompiler.sendMessage ||
+        ((options?.requireSendMessage ?? true) &&
+            !analysisCompiler.sendMessage) ||
         (options?.requireInspect &&
             typeof analysisCompiler.inspectDebugCachedFont !== 'function')
     ) {
@@ -739,6 +744,26 @@ function requireBinaryFontAnalysisCompiler(
         throw new Error(`${toolName} requires a separate analysis compiler.`);
     }
     return analysisCompiler;
+}
+
+function assertOptionalPlainObject(value: unknown, name: string): void {
+    if (
+        value !== undefined &&
+        (typeof value !== 'object' || value === null || Array.isArray(value))
+    ) {
+        throw new Error(`${name} must be an object when provided.`);
+    }
+}
+
+function filterFiniteNumberRecord(value: unknown): Record<string, number> {
+    if (!value || typeof value !== 'object') {
+        return {};
+    }
+    return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).filter(
+            ([, entry]) => typeof entry === 'number' && Number.isFinite(entry)
+        )
+    ) as Record<string, number>;
 }
 
 function requireBinaryFontHash(args: Record<string, unknown>): string {
@@ -2875,17 +2900,9 @@ if '_assistant_output_buffer' in dir():
                     features.map((feature) => [feature.tag, feature.active])
                 );
 
-                const userspaceLocationRaw =
-                    s.editor_variation_location &&
-                    typeof s.editor_variation_location === 'object'
-                        ? s.editor_variation_location
-                        : {};
-                const userspaceLocation = Object.fromEntries(
-                    Object.entries(userspaceLocationRaw).filter(
-                        ([, value]) =>
-                            typeof value === 'number' && Number.isFinite(value)
-                    )
-                ) as Record<string, number>;
+                const userspaceLocation = filterFiniteNumberRecord(
+                    s.editor_variation_location
+                );
 
                 const axes = fm?.currentFontModel?.axes || [];
                 const designspaceLocation = userspaceToDesignspace(
@@ -3174,26 +3191,15 @@ if '_assistant_output_buffer' in dir():
                     assertBinaryFontMainWindow('search_binary_font');
                     const analysisCompiler =
                         requireBinaryFontAnalysisCompiler('search_binary_font');
-                    const listed = await fetchBinaryFontChildren(
+                    const childResult = await searchBinaryFontChildren(
                         analysisCompiler,
                         fontHash,
                         withinPath,
+                        query,
                         typeof args.fontIndex === 'number' ? args.fontIndex : 0,
                         typeof args.limit === 'number' ? args.limit : 64
                     );
-                    const childMatches = listed.children
-                        .filter((child) => {
-                            const haystack =
-                                JSON.stringify(child).toLowerCase();
-                            return haystack.includes(query.toLowerCase());
-                        })
-                        .map((child) => ({
-                            kind: child.kind,
-                            path: child.path,
-                            label: child.label,
-                            value: child.value
-                        }));
-                    matches.push(...childMatches);
+                    matches.push(...childResult.matches);
                 }
 
                 return JSON.stringify({
@@ -3270,6 +3276,7 @@ if '_assistant_output_buffer' in dir():
                     () => JSON.stringify(getFontRevision())
                 );
 
+                let result: { fontHash?: string };
                 if (subsetTarget) {
                     if (
                         typeof fontManager.deriveSubsetGlyphsFromText !==
@@ -3295,31 +3302,25 @@ if '_assistant_output_buffer' in dir():
                             'target "subset" requires text that resolves to at least one glyph.'
                         );
                     }
-                    const result =
-                        await analysisCompiler.compileCommittedDebugFont(
-                            subsetGlyphs,
-                            'assistant-binary-font.ttf',
-                            'editing'
-                        );
-                    const fontHash = String(result.fontHash || '').trim();
-                    if (!fontHash) {
+                    result = await analysisCompiler.compileCommittedDebugFont(
+                        subsetGlyphs,
+                        'assistant-binary-font.ttf',
+                        'editing'
+                    );
+                } else {
+                    if (
+                        typeof analysisCompiler.compileBinaryFont !== 'function'
+                    ) {
                         throw new Error(
-                            'compile_binary_font returned an empty font hash.'
+                            'compile_binary_font is not available in the analysis compiler.'
                         );
                     }
-                    return fontHash;
-                }
-
-                if (typeof analysisCompiler.compileBinaryFont !== 'function') {
-                    throw new Error(
-                        'compile_binary_font is not available in the analysis compiler.'
+                    result = await analysisCompiler.compileBinaryFont(
+                        'full',
+                        'assistant-binary-font.ttf',
+                        getBinaryFontAnalysisWorkerState(analysisCompiler)
                     );
                 }
-                const result = await analysisCompiler.compileBinaryFont(
-                    'full',
-                    'assistant-binary-font.ttf',
-                    getBinaryFontAnalysisWorkerState(analysisCompiler)
-                );
                 const fontHash = String(result.fontHash || '').trim();
                 if (!fontHash) {
                     throw new Error(
@@ -3329,37 +3330,17 @@ if '_assistant_output_buffer' in dir():
                 return fontHash;
             }
             case 'shape_binary_font': {
-                const fontHash = String(args.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'Missing required parameter: fontHash. Call compile_binary_font first.'
-                    );
-                }
+                const fontHash = requireBinaryFontHash(args);
                 if (typeof args.text !== 'string') {
                     throw new Error(
                         'Missing required parameter: text (string).'
                     );
                 }
-                if (
-                    args.features !== undefined &&
-                    (typeof args.features !== 'object' ||
-                        args.features === null ||
-                        Array.isArray(args.features))
-                ) {
-                    throw new Error(
-                        'features must be an object when provided.'
-                    );
-                }
-                if (
-                    args.variationLocation !== undefined &&
-                    (typeof args.variationLocation !== 'object' ||
-                        args.variationLocation === null ||
-                        Array.isArray(args.variationLocation))
-                ) {
-                    throw new Error(
-                        'variationLocation must be an object when provided.'
-                    );
-                }
+                assertOptionalPlainObject(args.features, 'features');
+                assertOptionalPlainObject(
+                    args.variationLocation,
+                    'variationLocation'
+                );
 
                 const runtime = getBinaryFontRuntime();
                 const analysisCompiler = runtime.fullFontCompilation;
@@ -3381,17 +3362,9 @@ if '_assistant_output_buffer' in dir():
                 }
                 assertBinaryFontMainWindow('shape_binary_font');
 
-                const variationLocation = Object.fromEntries(
-                    Object.entries(
-                        (args.variationLocation || {}) as Record<
-                            string,
-                            unknown
-                        >
-                    ).filter(
-                        ([, value]) =>
-                            typeof value === 'number' && Number.isFinite(value)
-                    )
-                ) as Record<string, number>;
+                const variationLocation = filterFiniteNumberRecord(
+                    args.variationLocation
+                );
                 const fontBytes =
                     await analysisCompiler.getDebugCachedFontBytes(fontHash);
                 const shaped = await shapeWithFontDetailed(
@@ -3415,49 +3388,29 @@ if '_assistant_output_buffer' in dir():
                         'Call binary_font_api_docs before inspect_binary_font.'
                     );
                 }
-                const fontHash = String(args.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'Missing required parameter: fontHash. Call compile_binary_font first.'
-                    );
-                }
+                const fontHash = requireBinaryFontHash(args);
                 if (!Array.isArray(args.paths)) {
                     throw new Error(
                         'Missing required parameter: paths (array of strings).'
                     );
                 }
-                if (
-                    args.fontIndex !== undefined &&
-                    (!Number.isInteger(args.fontIndex) || args.fontIndex < 0)
-                ) {
-                    throw new Error(
-                        'fontIndex must be a non-negative integer when provided.'
-                    );
-                }
+                assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
                 if (
                     args.paths.some((path: unknown) => typeof path !== 'string')
                 ) {
                     throw new Error('Every inspection path must be a string.');
                 }
 
-                const runtime = getBinaryFontRuntime();
-                const analysisCompiler = runtime.fullFontCompilation;
-                if (
-                    !analysisCompiler ||
-                    typeof analysisCompiler.inspectDebugCachedFont !==
-                        'function'
-                ) {
-                    throw new Error(
-                        'inspect_binary_font analysis compiler is not available yet.'
-                    );
-                }
-                if (runtime.fontCompilation === analysisCompiler) {
-                    throw new Error(
-                        'inspect_binary_font requires a separate analysis compiler.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'inspect_binary_font',
+                    {
+                        requireSeparate: true,
+                        requireInspect: true,
+                        requireSendMessage: false
+                    }
+                );
 
-                const result = await analysisCompiler.inspectDebugCachedFont(
+                const result = await analysisCompiler.inspectDebugCachedFont!(
                     fontHash,
                     {
                         fontIndex: args.fontIndex,
@@ -3514,14 +3467,6 @@ if '_assistant_output_buffer' in dir():
 
     private interruptPrompt() {
         this.session.stop();
-    }
-
-    showInitialStatus() {
-        this.session.setStatus(ASSISTANT_INITIAL_STATUS);
-    }
-
-    clearInitialStatus() {
-        this.session.setStatus(null);
     }
 
     showStreamIndicator() {

@@ -607,15 +607,19 @@ export class AxesManager {
                 this.loopAnimationStates.set(axis.tag, state);
             }
 
-            // Set button icon from persistent state
-            if (state.active) {
-                playButton.innerHTML =
-                    '<span class="material-symbols-outlined">pause</span>';
-                playButton.classList.add('playing');
-            } else {
-                playButton.innerHTML =
-                    '<span class="material-symbols-outlined">play_arrow</span>';
-            }
+            // Helper to update a specific button's icon from persistent state
+            const updateButtonIcon = () => {
+                if (state!.active) {
+                    playButton.innerHTML =
+                        '<span class="material-symbols-outlined">pause</span>';
+                    playButton.classList.add('playing');
+                } else {
+                    playButton.innerHTML =
+                        '<span class="material-symbols-outlined">play_arrow</span>';
+                    playButton.classList.remove('playing');
+                }
+            };
+            updateButtonIcon();
 
             const slider = document.createElement('input');
             slider.type = 'range';
@@ -711,19 +715,6 @@ export class AxesManager {
                 state!.frameId = requestAnimationFrame(animateAxis);
             };
 
-            // Helper to update a specific button's icon from persistent state
-            const updateButtonIcon = () => {
-                if (state!.active) {
-                    playButton.innerHTML =
-                        '<span class="material-symbols-outlined">pause</span>';
-                    playButton.classList.add('playing');
-                } else {
-                    playButton.innerHTML =
-                        '<span class="material-symbols-outlined">play_arrow</span>';
-                    playButton.classList.remove('playing');
-                }
-            };
-
             playButton.addEventListener('click', async () => {
                 if (!state!.active) {
                     // --- START ---
@@ -763,12 +754,7 @@ export class AxesManager {
                         this.isLoopAnimating = false;
                     }
 
-                    this.isSliderActive = false;
-                    if (this.isAnimating) {
-                        this.pendingSliderMouseUp = true;
-                    } else {
-                        await this.call('sliderMouseUp');
-                    }
+                    await this.finishSliderInteraction();
                 }
             });
 
@@ -786,96 +772,58 @@ export class AxesManager {
             axisContainer.appendChild(sliderWrap);
             tempContainer.appendChild(axisContainer);
 
-            // Handle value input changes
-            valueLabel.addEventListener('input', (e) => {
-                const target = e.target as HTMLInputElement;
-                target.value = this.sanitizeIntegerInput(target.value);
-            });
-
-            designspaceValueLabel.addEventListener('input', (e) => {
-                const target = e.target as HTMLInputElement;
-                target.value = this.sanitizeIntegerInput(target.value);
-            });
-
-            valueLabel.addEventListener('change', async (e) => {
-                const target = e.target as HTMLInputElement;
-                let value = parseInt(target.value, 10);
-
-                // Clamp value to axis bounds
-                if (isNaN(value)) {
-                    value =
+            const bindAxisCoordinateInput = (
+                input: HTMLInputElement,
+                resolveUserspaceValue: (
+                    rawValue: number,
+                    fallbackUserspaceValue: number
+                ) => number
+            ) => {
+                input.addEventListener('input', (e) => {
+                    const target = e.target as HTMLInputElement;
+                    target.value = this.sanitizeIntegerInput(target.value);
+                });
+                input.addEventListener('change', async (e) => {
+                    const target = e.target as HTMLInputElement;
+                    const rawValue = parseInt(target.value, 10);
+                    const currentUserspaceValue =
                         this.variationSettings[axis.tag] !== undefined
                             ? Number(this.variationSettings[axis.tag])
                             : initialValue;
-                } else {
-                    value = Math.max(
-                        Number(axis.min),
-                        Math.min(Number(axis.max), value)
+                    const value = resolveUserspaceValue(
+                        rawValue,
+                        currentUserspaceValue
                     );
-                }
+                    syncAxisValueFields(value);
+                    slider.value = value.toString();
+                    updateSliderFill();
+                    this.isTextFieldChange = true;
+                    await this.call('sliderMouseDown');
+                    this.setVariation(axis.tag, value);
+                    this.call('onSliderChange', axis.tag, value);
+                });
+                input.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        (e.target as HTMLInputElement).blur();
+                    }
+                });
+            };
 
-                syncAxisValueFields(value);
+            const clampToAxis = (val: number) =>
+                Math.max(Number(axis.min), Math.min(Number(axis.max), val));
 
-                // Update the slider position to match
-                slider.value = value.toString();
-
-                // Update slider fill
-                updateSliderFill();
-
-                // Mark this as a text field change
-                this.isTextFieldChange = true;
-
-                // Execute the same sequence as slider interaction:
-                // 1. Mouse down to start interpolation
-                await this.call('sliderMouseDown');
-
-                // 2. Change the value and trigger animation
-                this.setVariation(axis.tag, value);
-                this.call('onSliderChange', axis.tag, value);
-
-                // Note: Drawing selection will be handled when animation completes
-            });
-
-            designspaceValueLabel.addEventListener('change', async (e) => {
-                const target = e.target as HTMLInputElement;
-                const rawValue = parseInt(target.value, 10);
-                const currentUserspaceValue =
-                    this.variationSettings[axis.tag] !== undefined
-                        ? Number(this.variationSettings[axis.tag])
-                        : initialValue;
-                let userspaceValue = Number.isNaN(rawValue)
-                    ? currentUserspaceValue
-                    : this.getUserspaceValueForAxis(axis.tag, rawValue);
-                userspaceValue = Math.round(userspaceValue);
-
-                userspaceValue = Math.max(
-                    Number(axis.min),
-                    Math.min(Number(axis.max), userspaceValue)
-                );
-
-                syncAxisValueFields(userspaceValue);
-                slider.value = userspaceValue.toString();
-                updateSliderFill();
-
-                this.isTextFieldChange = true;
-                await this.call('sliderMouseDown');
-                this.setVariation(axis.tag, userspaceValue);
-                this.call('onSliderChange', axis.tag, userspaceValue);
-            });
-
-            valueLabel.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    // @ts-ignore
-                    e.target.blur();
-                }
-            });
-
-            designspaceValueLabel.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    // @ts-ignore
-                    e.target.blur();
-                }
-            });
+            bindAxisCoordinateInput(valueLabel, (raw, fallback) =>
+                Number.isNaN(raw) ? fallback : clampToAxis(raw)
+            );
+            bindAxisCoordinateInput(designspaceValueLabel, (raw, fallback) =>
+                clampToAxis(
+                    Math.round(
+                        Number.isNaN(raw)
+                            ? fallback
+                            : this.getUserspaceValueForAxis(axis.tag, raw)
+                    )
+                )
+            );
 
             // Enter preview mode on mousedown
             slider.addEventListener('mousedown', () => {
@@ -901,20 +849,7 @@ export class AxesManager {
                     isAnimating: this.isAnimating
                 });
 
-                this.isSliderActive = false;
-
-                // If animation is still running, defer sliderMouseUp until it completes
-                if (this.isAnimating) {
-                    console.log(
-                        '[Variations] Animation still running, deferring sliderMouseUp'
-                    );
-                    this.pendingSliderMouseUp = true;
-                } else {
-                    console.log(
-                        '[Variations] Calling sliderMouseUp immediately'
-                    );
-                    this.call('sliderMouseUp');
-                }
+                void this.finishSliderInteraction();
             };
 
             // mouseup fires for clicks, change fires after drag ends
@@ -977,19 +912,7 @@ export class AxesManager {
                     this.isSliderActive
                 );
                 if (this.isSliderActive) {
-                    this.isSliderActive = false;
-                    // If animation is still running, defer sliderMouseUp until it completes
-                    if (this.isAnimating) {
-                        console.log(
-                            '[Variations] Global mouseup: Animation still running, deferring'
-                        );
-                        this.pendingSliderMouseUp = true;
-                    } else {
-                        console.log(
-                            '[Variations] Global mouseup: Calling sliderMouseUp'
-                        );
-                        this.call('sliderMouseUp');
-                    }
+                    void this.finishSliderInteraction();
                 }
             });
         }
@@ -1215,20 +1138,17 @@ export class AxesManager {
             });
     }
 
-    setVariation(axisTag: string, value: number) {
-        this._setupAnimation({ [axisTag]: value });
+    private finishSliderInteraction() {
+        this.isSliderActive = false;
+        if (this.isAnimating) {
+            this.pendingSliderMouseUp = true;
+            return;
+        }
+        return this.call('sliderMouseUp');
     }
 
-    /**
-     * Set variation immediately without eased animation.
-     * Used by play-loop animation which needs to update every RAF frame
-     * without starting a nested 10-frame eased animation per tick.
-     */
-    setVariationImmediate(axisTag: string, value: number) {
-        this.variationSettings[axisTag] = value;
-        this.updateAxisSliders();
-        this.call('onSliderChange', axisTag, value);
-        this.call('animationInProgress');
+    setVariation(axisTag: string, value: number) {
+        this._setupAnimation({ [axisTag]: value });
     }
 
     _setupAnimation(newSettings: UserspaceLocation) {

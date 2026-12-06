@@ -24,6 +24,12 @@ export const DEFAULT_ON_FEATURES = new Set([
     'locl' // Localized Forms - "This feature should always be applied" (technically required, but discretionary in implementation)
 ]);
 
+const numberedTags = (prefix: string, count: number): string[] =>
+    Array.from(
+        { length: count },
+        (_, i) => `${prefix}${String(i + 1).padStart(2, '0')}`
+    );
+
 // Features that are discretionary (subject to user control) but OFF by default
 export const DEFAULT_OFF_FEATURES = new Set([
     // 'aalt', // Access All Alternates
@@ -31,105 +37,7 @@ export const DEFAULT_OFF_FEATURES = new Set([
     'case', // Case-sensitive Forms
     'cpct', // Centered CJK Punctuation
     'cswh', // Contextual Swash
-    'cv01',
-    'cv02',
-    'cv03',
-    'cv04',
-    'cv05',
-    'cv06',
-    'cv07',
-    'cv08',
-    'cv09',
-    'cv10',
-    'cv11',
-    'cv12',
-    'cv13',
-    'cv14',
-    'cv15',
-    'cv16',
-    'cv17',
-    'cv18',
-    'cv19',
-    'cv20',
-    'cv21',
-    'cv22',
-    'cv23',
-    'cv24',
-    'cv25',
-    'cv26',
-    'cv27',
-    'cv28',
-    'cv29',
-    'cv30',
-    'cv31',
-    'cv32',
-    'cv33',
-    'cv34',
-    'cv35',
-    'cv36',
-    'cv37',
-    'cv38',
-    'cv39',
-    'cv40',
-    'cv41',
-    'cv42',
-    'cv43',
-    'cv44',
-    'cv45',
-    'cv46',
-    'cv47',
-    'cv48',
-    'cv49',
-    'cv50',
-    'cv51',
-    'cv52',
-    'cv53',
-    'cv54',
-    'cv55',
-    'cv56',
-    'cv57',
-    'cv58',
-    'cv59',
-    'cv60',
-    'cv61',
-    'cv62',
-    'cv63',
-    'cv64',
-    'cv65',
-    'cv66',
-    'cv67',
-    'cv68',
-    'cv69',
-    'cv70',
-    'cv71',
-    'cv72',
-    'cv73',
-    'cv74',
-    'cv75',
-    'cv76',
-    'cv77',
-    'cv78',
-    'cv79',
-    'cv80',
-    'cv81',
-    'cv82',
-    'cv83',
-    'cv84',
-    'cv85',
-    'cv86',
-    'cv87',
-    'cv88',
-    'cv89',
-    'cv90',
-    'cv91',
-    'cv92',
-    'cv93',
-    'cv94',
-    'cv95',
-    'cv96',
-    'cv97',
-    'cv98',
-    'cv99',
+    ...numberedTags('cv', 99), // Character Variants 1–99
     'c2pc', // Petite Capitals From Capitals
     'c2sc', // Small Capitals From Capitals
     'dlig', // Discretionary Ligatures
@@ -162,26 +70,7 @@ export const DEFAULT_OFF_FEATURES = new Set([
     'salt', // Stylistic Alternates
     'sinf', // Scientific Inferiors
     'smcp', // Small Capitals
-    'ss01', // Stylistic Set 1
-    'ss02', // Stylistic Set 2
-    'ss03', // Stylistic Set 3
-    'ss04', // Stylistic Set 4
-    'ss05', // Stylistic Set 5
-    'ss06', // Stylistic Set 6
-    'ss07', // Stylistic Set 7
-    'ss08', // Stylistic Set 8
-    'ss09', // Stylistic Set 9
-    'ss10', // Stylistic Set 10
-    'ss11', // Stylistic Set 11
-    'ss12', // Stylistic Set 12
-    'ss13', // Stylistic Set 13
-    'ss14', // Stylistic Set 14
-    'ss15', // Stylistic Set 15
-    'ss16', // Stylistic Set 16
-    'ss17', // Stylistic Set 17
-    'ss18', // Stylistic Set 18
-    'ss19', // Stylistic Set 19
-    'ss20', // Stylistic Set 20
+    ...numberedTags('ss', 20), // Stylistic Sets 1–20
     'subs', // Subscript
     'sups', // Superscript
     'swsh', // Swash
@@ -842,17 +731,6 @@ export function isDiscretionary(featureTag: string): boolean {
 }
 
 /**
- * Check if a discretionary feature is recommended to be on by default.
- *
- * @param featureTag - Four-character OpenType feature tag
- * @returns True if the feature should be on by default, False otherwise.
- *          For required features, returns False as they are always on.
- */
-export function isDefaultOn(featureTag: string): boolean {
-    return DEFAULT_ON_FEATURES.has(featureTag);
-}
-
-/**
  * Get the description of an OpenType feature.
  *
  * @param featureTag - Four-character OpenType feature tag
@@ -889,12 +767,6 @@ export function getOpentypeFeatureInfo(): OpentypeFeatureInfo {
         descriptions: FEATURE_DESCRIPTIONS
     };
 }
-
-const numberedTags = (prefix: string, count: number): string[] =>
-    Array.from(
-        { length: count },
-        (_, i) => `${prefix}${String(i + 1).padStart(2, '0')}`
-    );
 
 /** Every tag in the OpenType feature tag registry, including `ss01`–`ss20` and `cv01`–`cv99`. */
 export const REGISTERED_FEATURE_TAGS: ReadonlySet<string> = new Set([
