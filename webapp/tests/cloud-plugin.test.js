@@ -5756,4 +5756,123 @@ describe('CloudPlugin Phase B hardening', () => {
             jest.useRealTimers();
         }
     });
+
+    test('_hydrateOverviewGlyphs (compile planner) keeps the active outline-editor working glyph in sparseWorkingGlyphIds and canMutateCurrentAsset true (CT-271)', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+        plugin._activeAssetId = 'asset-compile-editor';
+        plugin._liveSession = {
+            walHealth: 'ready',
+            accessRevoked: false,
+            reconnectForbidden: false,
+            getRetainedGlyphIds: () => []
+        };
+        jest.spyOn(plugin, 'getCurrentAssetRole').mockReturnValue('owner');
+        const fontJson = {
+            glyphOrder: ['beh-ar', 'idotless', 'idieresis'],
+            glyphs: [
+                { id: 'id-beh-ar', name: 'beh-ar', layers: [] },
+                { id: 'id-idotless', name: 'idotless', layers: [] }
+            ],
+            format_specific: {
+                'com.counterpunch.cloud': {
+                    glyphCatalog: {
+                        'id-beh-ar': {
+                            glyphId: 'id-beh-ar',
+                            name: 'beh-ar',
+                            deleted: false
+                        },
+                        'id-idotless': {
+                            glyphId: 'id-idotless',
+                            name: 'idotless',
+                            deleted: false
+                        },
+                        'id-idieresis': {
+                            glyphId: 'id-idieresis',
+                            name: 'idieresis',
+                            deleted: false,
+                            componentIds: ['id-idotless']
+                        }
+                    },
+                    codepointIndex: {}
+                }
+            }
+        };
+        let workingIds = ['id-beh-ar'];
+        const nameToId = new Map([
+            ['beh-ar', 'id-beh-ar'],
+            ['idotless', 'id-idotless'],
+            ['idieresis', 'id-idieresis']
+        ]);
+        const unloadedKeepCalls = [];
+        const prevBridge = window.patchSyncEngine;
+        const prevCanvas = window.glyphCanvas;
+        const prevFontManager = window.fontManager;
+        window.fontManager = {
+            currentFont: { isCloudBacked: () => true }
+        };
+        window.glyphCanvas = {
+            outlineEditor: { active: true, currentGlyphName: 'beh-ar' },
+            getCurrentGlyphName: () => 'beh-ar'
+        };
+        window.patchSyncEngine = {
+            refreshOwnedCatalogFromYDoc: jest.fn(),
+            getFontJsonSnapshot: () => fontJson,
+            listSparseWorkingGlyphIds: () => [...workingIds],
+            isSparseWorkingGlyphName: (name) =>
+                workingIds.includes(nameToId.get(name)),
+            listLiveGlyphDocumentIds: () => [
+                'glyph:id-beh-ar',
+                'glyph:id-idotless'
+            ],
+            hasSparseWorkingSet: () => true,
+            listSparseWriteBlockers: () => [],
+            isDeletedGlyphDocument: () => false,
+            isTombstonedGlyphDocument: () => false,
+            isEmptyGlyphDocument: () => false,
+            depsDoc: { getMap: () => new Map() },
+            replaceSparseWorkingGlyphIds: jest.fn((nextIds) => {
+                workingIds = [...nextIds];
+            }),
+            unloadCleanGlyphDocuments: jest.fn((keepIds) => {
+                unloadedKeepCalls.push([...keepIds]);
+                return [];
+            }),
+            beginDeferredAfterSync: jest.fn(),
+            endDeferredAfterSync: jest.fn()
+        };
+        plugin._currentFontJson = () => fontJson;
+        try {
+            await plugin._hydrateOverviewGlyphs({
+                glyphNames: ['idotless'],
+                purpose: 'compile'
+            });
+            expect(workingIds).toEqual(
+                expect.arrayContaining(['id-idotless', 'id-beh-ar'])
+            );
+            expect(workingIds).not.toContain('id-idieresis');
+            expect(unloadedKeepCalls).toHaveLength(1);
+            expect(unloadedKeepCalls[0]).toEqual(
+                expect.arrayContaining(['id-idotless', 'id-beh-ar'])
+            );
+            expect(unloadedKeepCalls[0]).not.toContain('id-idieresis');
+            expect(plugin.canMutateCurrentAsset()).toBe(true);
+
+            // A genuinely hidden active outline glyph (not in previousWorkingIds)
+            // must not be promoted into the working set by purpose: 'compile'.
+            workingIds = ['id-idotless'];
+            await plugin._hydrateOverviewGlyphs({
+                glyphNames: ['idotless'],
+                purpose: 'compile'
+            });
+            expect(workingIds).toEqual(['id-idotless']);
+            expect(plugin.canMutateCurrentAsset()).toBe(false);
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            window.glyphCanvas = prevCanvas;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

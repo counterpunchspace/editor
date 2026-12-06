@@ -3109,6 +3109,47 @@ export class CloudPlugin extends FilesystemPlugin {
             bridge.listSparseWorkingGlyphIds?.() ?? []
         ).filter((glyphId) => !isDeletedOrEmptied(glyphDocumentId(glyphId)));
         const plannedIds = new Set(catalogIds);
+        // Forward-only `purpose: 'compile'` passes intentionally omit
+        // `activeEditorGlyphNames()` from the compile plan so unrelated editor
+        // glyphs are not reverse-closed, but they must never demote a glyph
+        // that is already open in the outline editor and already in the
+        // working set — doing so makes `canMutateCurrentAsset()` treat the
+        // active outline editor as a sparse-hidden glyph ("Cloud asset is
+        // read-only").
+        const preservedCompileEditorIds = (
+            workingSource: string[]
+        ): string[] => {
+            if (
+                input.purpose !== 'compile' ||
+                !window.glyphCanvas?.outlineEditor?.active
+            ) {
+                return [];
+            }
+            const candidates = [
+                (
+                    window.glyphCanvas.outlineEditor as {
+                        currentGlyphName?: string | null;
+                    }
+                ).currentGlyphName,
+                window.glyphCanvas.getCurrentGlyphName?.()
+            ];
+            const preserved: string[] = [];
+            for (const name of candidates) {
+                if (typeof name !== 'string' || !name || name === 'undefined') {
+                    continue;
+                }
+                const id = nameToId.get(name);
+                if (
+                    id &&
+                    workingSource.includes(id) &&
+                    !isDeletedOrEmptied(glyphDocumentId(id)) &&
+                    !preserved.includes(id)
+                ) {
+                    preserved.push(id);
+                }
+            }
+            return preserved;
+        };
         const rememberWorkingIds = (workingIds: string[]): boolean => {
             if (!isCurrent() || !isSparseSession) {
                 return false;
@@ -3125,7 +3166,11 @@ export class CloudPlugin extends FilesystemPlugin {
                     !isDeletedOrEmptied(glyphDocumentId(id))
             );
             const mergedWorkingIds = [
-                ...new Set([...workingIds, ...unplannedWorkingIds])
+                ...new Set([
+                    ...workingIds,
+                    ...unplannedWorkingIds,
+                    ...preservedCompileEditorIds(previousList)
+                ])
             ];
             const previous = new Set(previousList);
             if (
@@ -3478,7 +3523,8 @@ export class CloudPlugin extends FilesystemPlugin {
                     ...result.hiddenIds,
                     ...arrivedIds,
                     ...catchUpInFlightIds,
-                    ...sessionRetainedIds
+                    ...sessionRetainedIds,
+                    ...preservedCompileEditorIds(previousWorkingIds)
                 ]);
                 // Also shield any resident glyph whose revision-feed stamp has
                 // arrived ahead of its body catch-up (e.g. a resurrection whose
