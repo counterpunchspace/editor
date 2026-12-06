@@ -8514,7 +8514,11 @@ export class PatchSyncEngine {
                             ? error
                             : new Error(String(error));
                     this._reportCloudPersistFailure(documentId, failure);
-                    if (!(failure instanceof CloudWalPersistError)) {
+                    if (failure instanceof CloudWalPersistError) {
+                        // CloudLiveSession kept the merged row in WAL memory;
+                        // drop any superseded staged burst row now.
+                        onWritten?.();
+                    } else {
                         this.markDocumentBroken(documentId, failure);
                     }
                 }

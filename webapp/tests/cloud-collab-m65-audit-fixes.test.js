@@ -1,6 +1,12 @@
 /**
- * Cycle 65 cloud/collab audit regression tests (CO-1).
+ * Cycle 65 cloud/collab audit regression tests (CO-1, CT-263).
  */
+const {
+    CloudDurableWal,
+    CloudWalPersistError
+} = require('../js/cloud-durable-wal');
+const { CloudLiveSession } = require('../js/cloud-live-session');
+const { collaborationMessageKey } = require('../js/collaboration-message');
 const {
     CloudPlugin
 } = require('../js/filesystem-plugins/plugins/cloud-plugin');
@@ -195,5 +201,133 @@ describe('Cycle 65 cloud/collab audit fixes', () => {
             'g-live',
             'rev-live'
         );
+    });
+
+    test('CT-263: CloudDurableWal.holdStaged ignores keys already in _ackedKeys', async () => {
+        const wal = new CloudDurableWal();
+        try {
+            wal._putRows = jest.fn(async () => {});
+            wal._deleteKeys = jest.fn(async () => {});
+            const key = {
+                assetId: 'asset-m65',
+                documentId: 'glyph:g1',
+                clientTransactionId: 'tx-acked-1'
+            };
+            await wal.acknowledgeMany(key.assetId, key.documentId, [
+                key.clientTransactionId
+            ]);
+            expect(wal.isAcknowledged(key)).toBe(true);
+
+            wal.holdStaged(key);
+            expect(wal.isHeldStaged(key)).toBe(false);
+            expect(wal._heldStaged.size).toBe(0);
+        } finally {
+            wal.close();
+        }
+    });
+
+    test('CT-263: CloudLiveSession.stageHeldUpdate racing after HTTP/WS ack does not leak _heldStaged and still drops replaceId', async () => {
+        const bridge = {
+            onLocalUpdate: () => () => {},
+            offLocalUpdate: () => {},
+            onDocumentLoaded: () => () => {},
+            markDocumentBroken: jest.fn()
+        };
+        const session = new CloudLiveSession({
+            assetId: 'asset-m65',
+            websiteBaseUrl: 'https://site.test',
+            token: 'token-1',
+            roomUrl: 'wss://rooms.test/asset-m65',
+            bridge
+        });
+        try {
+            const wal = session._wal;
+            wal._putRows = jest.fn(async () => {});
+            wal._deleteKeys = jest.fn(async () => {});
+            wal._lifecycle = { kind: 'ready', loaded: true };
+            session._walLoadState = { kind: 'loaded' };
+            const docId = 'glyph:g1';
+            const makeEnvelope = (transactionId) => ({
+                version: 1,
+                transactionId,
+                source: 'local',
+                changes: [
+                    {
+                        path: 'glyphs.G:layers.M1.width',
+                        op: 'replace',
+                        oldValue: 500,
+                        newValue: 520
+                    }
+                ],
+                metadata: { windowId: 'win-m65', label: 'Edit width' }
+            });
+
+            // Stage an earlier row (`tx-old`) so we verify `replaceId` is still dropped.
+            const oldEnvelope = makeEnvelope('tx-old');
+            const oldKey = collaborationMessageKey(oldEnvelope);
+            await session.stageHeldUpdate(
+                new Uint8Array([1, 2, 3]),
+                oldEnvelope,
+                docId
+            );
+            expect(
+                wal.isHeldStaged({
+                    assetId: 'asset-m65',
+                    documentId: docId,
+                    clientTransactionId: oldKey
+                })
+            ).toBe(true);
+
+            // Simulate HTTP outbox acknowledging `tx-acked` before deferred
+            // `stageHeldUpdate` runs for `tx-acked`.
+            const ackedEnvelope = makeEnvelope('tx-acked');
+            const ackedKey = collaborationMessageKey(ackedEnvelope);
+            session._rememberAckedClientTx(docId, [ackedKey]);
+            await wal.acknowledgeMany('asset-m65', docId, [ackedKey]);
+
+            const ok = await session.stageHeldUpdate(
+                new Uint8Array([4, 5, 6]),
+                ackedEnvelope,
+                docId,
+                oldKey
+            );
+            expect(ok).toBe(true);
+            expect(wal._heldStaged.size).toBe(0);
+            expect(wal.pendingCount).toBe(0);
+        } finally {
+            session.disconnect();
+        }
+    });
+
+    test('CT-263: PatchSyncEngine._persistOutgoingInOrder calls onWritten (staged.release) on CloudWalPersistError so superseded stagedId is dropped', async () => {
+        const engine = makeEngine(['G']);
+        try {
+            const onWritten = jest.fn();
+            const quotaError = new CloudWalPersistError(
+                Object.assign(new Error('Quota exceeded'), {
+                    name: 'QuotaExceededError'
+                })
+            );
+            const brokenSpy = jest.spyOn(engine, 'markDocumentBroken');
+            const reportSpy = jest
+                .spyOn(engine, '_reportCloudPersistFailure')
+                .mockImplementation(() => {});
+
+            engine._persistOutgoingInOrder(
+                () => Promise.reject(quotaError),
+                new Uint8Array([1, 2, 3]),
+                'glyph:g1',
+                true,
+                undefined,
+                onWritten
+            );
+            await engine.waitForPendingCloudCommits();
+
+            expect(reportSpy).toHaveBeenCalledWith('glyph:g1', quotaError);
+            expect(brokenSpy).not.toHaveBeenCalled();
+            expect(onWritten).toHaveBeenCalledTimes(1);
+        } finally {
+            engine.destroy();
+        }
     });
 });

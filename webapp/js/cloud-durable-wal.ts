@@ -568,7 +568,11 @@ export class CloudDurableWal {
             'assetId' | 'documentId' | 'clientTransactionId'
         >
     ): void {
-        this._heldStaged.add(recordKey(record));
+        const key = recordKey(record);
+        if (this._ackedKeys.has(key)) {
+            return;
+        }
+        this._heldStaged.add(key);
     }
 
     releaseStaged(

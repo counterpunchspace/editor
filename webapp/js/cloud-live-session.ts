@@ -2436,17 +2436,18 @@ export class CloudLiveSession {
         );
         try {
             const resolvedDocumentId = documentId || FONT_CORE_DOCUMENT_ID;
+            const ackKey = {
+                assetId: this._options.assetId,
+                documentId: resolvedDocumentId,
+                clientTransactionId: messageKey
+            };
             if (
-                !options.staged &&
-                (this._ackedClientTxKeys.has(
+                this._ackedClientTxKeys.has(
                     `${resolvedDocumentId}\0${messageKey}`
                 ) ||
-                    this._wal.isAcknowledged?.({
-                        assetId: this._options.assetId,
-                        documentId: resolvedDocumentId,
-                        clientTransactionId: messageKey
-                    }))
+                this._wal.isAcknowledged?.(ackKey)
             ) {
+                this._wal.releaseStaged(ackKey);
                 return true;
             }
             const existing = this._findWalRecord(
