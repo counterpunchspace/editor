@@ -1731,15 +1731,27 @@ export async function catchUpCloudDocument(options: {
         return ok ? 'applied' : 'stale';
     };
 
+    const isDeletedAndUnneeded = (): boolean =>
+        options.bridge.isDeletedGlyphDocument?.(options.documentId) === true &&
+        (options.bridge.hasResidentGlyphDocument?.(options.documentId) !==
+            true ||
+            options.bridge.isEmptyGlyphDocument?.(options.documentId) === true);
+
     let stateNotFound = false;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         if (options.signal?.aborted) {
             throw options.signal.reason ?? new Error('aborted');
         }
+        if (isDeletedAndUnneeded()) {
+            return false;
+        }
         if (attempt > 0) {
             await wait(attempt - 1);
             if (options.signal?.aborted) {
                 throw options.signal.reason ?? new Error('aborted');
+            }
+            if (isDeletedAndUnneeded()) {
+                return false;
             }
         }
         const expectedRevision = resolvedCatchUpRevision(options);
@@ -2020,6 +2032,9 @@ export async function catchUpCloudDocument(options: {
         }
     }
 
+    if (isDeletedAndUnneeded()) {
+        return false;
+    }
     if (lastError) {
         throw lastError;
     }

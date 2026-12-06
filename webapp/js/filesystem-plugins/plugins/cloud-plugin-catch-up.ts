@@ -1114,14 +1114,19 @@ export const cloudPluginCatchUpMethods = {
                 materializeError: materializeError?.message ?? null
             }
         );
+        const isDeletedGlyph =
+            bridge.isDeletedGlyphDocument?.(target.documentId) === true;
+        const isEmptyGlyph =
+            bridge.isEmptyGlyphDocument?.(target.documentId) === true;
         const settledDeletion =
-            current &&
-            (bridge.isDeletedGlyphDocument?.(target.documentId) === true ||
-                (resident &&
-                    !modeled &&
-                    reachedTail.has(target.documentId) &&
-                    bridge.isEmptyGlyphDocument?.(target.documentId) === true &&
-                    !!target.expectedRevision));
+            (isDeletedGlyph && (!resident || isEmptyGlyph)) ||
+            (current &&
+                (isDeletedGlyph ||
+                    (resident &&
+                        !modeled &&
+                        reachedTail.has(target.documentId) &&
+                        isEmptyGlyph &&
+                        !!target.expectedRevision)));
         if (
             resident &&
             !settledDeletion &&

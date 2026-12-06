@@ -1,6 +1,7 @@
 const {
     cloudPluginCatchUpMethods
 } = require('../js/filesystem-plugins/plugins/cloud-plugin-catch-up');
+const { catchUpCloudDocument } = require('../js/cloud-adapter-support');
 
 function settleHost() {
     return {
@@ -275,5 +276,112 @@ describe('glyph catch-up settle', () => {
             'a',
             'rev-2'
         );
+    });
+
+    test('non-resident glyph tombstoned while catch-up is in flight settles immediately without pending-retry (CT-274)', () => {
+        const host = settleHost();
+        host._glyphCatchUpStates.set('glyph:g1', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        const bridge = {
+            glyphNameForId: () => 'fuzz.sparse_tomb',
+            hasResidentGlyphDocument: () => false,
+            isDeletedGlyphDocument: () => true,
+            isEmptyGlyphDocument: () => true,
+            catalogGlyphIsInModel: () => false,
+            glyphHasCatchUpRevision: () => false,
+            hasSparseWorkingSet: () => false,
+            noteGlyphRevisionFetched: jest.fn(),
+            noteGlyphCatchUpInFlight: jest.fn(),
+            noteGlyphCatchUpPending: jest.fn()
+        };
+        cloudPluginCatchUpMethods._settleGlyphCatchUp.call(
+            host,
+            bridge,
+            [{ documentId: 'glyph:g1', expectedRevision: 'w:161/161-162' }],
+            new Set()
+        );
+        expect(host._scheduleGlyphCatchUpRetry).not.toHaveBeenCalled();
+        expect(host._glyphCatchUpStates.has('glyph:g1')).toBe(false);
+        expect(bridge.noteGlyphRevisionFetched).toHaveBeenCalledWith(
+            'g1',
+            'w:161/161-162',
+            { applied: false }
+        );
+    });
+
+    test('resident non-empty tombstoned glyph still retries when catch-up did not reach tail', () => {
+        const host = settleHost();
+        host._glyphCatchUpStates.set('glyph:g1', {
+            kind: 'in-flight',
+            rerunAfter: false,
+            attempts: 0,
+            forceBody: false
+        });
+        const bridge = {
+            glyphNameForId: () => 'fuzz.resident_tomb',
+            hasResidentGlyphDocument: () => true,
+            isDeletedGlyphDocument: () => true,
+            isEmptyGlyphDocument: () => false,
+            catalogGlyphIsInModel: () => true,
+            glyphHasCatchUpRevision: () => false,
+            hasSparseWorkingSet: () => false,
+            noteGlyphRevisionFetched: jest.fn(),
+            noteGlyphCatchUpInFlight: jest.fn(),
+            noteGlyphCatchUpPending: jest.fn()
+        };
+        cloudPluginCatchUpMethods._settleGlyphCatchUp.call(
+            host,
+            bridge,
+            [{ documentId: 'glyph:g1', expectedRevision: 'w:161' }],
+            new Set()
+        );
+        expect(host._scheduleGlyphCatchUpRetry).toHaveBeenCalledWith(['g1']);
+        expect(bridge.noteGlyphRevisionFetched).not.toHaveBeenCalled();
+    });
+
+    test('catchUpCloudDocument bails out cleanly when an unloaded glyph is tombstoned mid-flight (CT-274)', async () => {
+        let deleted = false;
+        const fetchMock = jest.fn(async () => {
+            // Catalog tombstone arrives while the first /state GET is in flight.
+            deleted = true;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'X-Checkpoint-Log-Id': '1' }),
+                arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer
+            };
+        });
+        const origFetch = global.fetch;
+        global.fetch = fetchMock;
+        const waitMock = jest.fn(async () => {});
+        try {
+            const bridge = {
+                hasResidentGlyphDocument: () => false,
+                isDeletedGlyphDocument: () => deleted,
+                isEmptyGlyphDocument: () => true,
+                glyphHasCatchUpRevision: () => false,
+                applyDocumentCatchUp: jest.fn(() => false)
+            };
+            const result = await catchUpCloudDocument({
+                bridge,
+                token: 'tok',
+                roomUrl: 'https://rooms.example/room',
+                websiteBaseUrl: 'https://example.com',
+                assetId: 'asset-1',
+                documentId: 'glyph:g1',
+                expectedRevision: 'w:161/161-162',
+                maxAttempts: 8,
+                wait: waitMock
+            });
+            expect(result).toBe(false);
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            expect(waitMock).not.toHaveBeenCalled();
+        } finally {
+            global.fetch = origFetch;
+        }
     });
 });
