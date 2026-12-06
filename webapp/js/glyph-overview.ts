@@ -53,6 +53,7 @@ import {
     type SidebearingSide
 } from './sidebearing-utils';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
+import { runBridgeTransaction } from './bridge-transaction';
 
 const console = new Logger('GlyphOverview');
 
@@ -2797,38 +2798,32 @@ class GlyphOverview extends GlyphOverviewView {
             null
         );
 
-        const bridge = window.patchSyncEngine;
         const label = getSidebearingTransactionLabel(side);
         try {
-            bridge?.beginTransaction(label, null, {
-                compileChangeSource: 'keyboard-sidebearing',
-                compileEditType: null
-            });
-            let failed = false;
-            try {
-                for (const drawing of drawings) {
-                    const resolution = drawing.applySidebearingInput(
-                        side,
-                        rawValue
-                    );
-                    if (resolution?.rejected) {
-                        // The same key is refused for every drawing.
-                        if (resolution.error) {
-                            showNotice(resolution.error);
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                label,
+                null,
+                {
+                    compileChangeSource: 'keyboard-sidebearing',
+                    compileEditType: null
+                },
+                () => {
+                    for (const drawing of drawings) {
+                        const resolution = drawing.applySidebearingInput(
+                            side,
+                            rawValue
+                        );
+                        if (resolution?.rejected) {
+                            // The same key is refused for every drawing.
+                            if (resolution.error) {
+                                showNotice(resolution.error);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
-            } catch (error) {
-                failed = true;
-                throw error;
-            } finally {
-                if (failed && typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction();
-                } else {
-                    bridge?.endTransaction();
-                }
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
         }
@@ -2967,7 +2962,8 @@ class GlyphOverview extends GlyphOverviewView {
 
         try {
             const bridge = window.patchSyncEngine;
-            bridge?.beginTransaction(
+            const changed = runBridgeTransaction(
+                bridge,
                 include
                     ? 'Add kern group membership'
                     : 'Remove kern group membership',
@@ -2975,30 +2971,18 @@ class GlyphOverview extends GlyphOverviewView {
                 {
                     compileChangeSource: 'keyboard-kerning-groups',
                     compileEditType: 'kerning-groups'
-                }
-            );
-            let failed = false;
-            try {
-                if (
-                    !applyKerningGroupMembership(
+                },
+                () =>
+                    applyKerningGroupMembership(
                         fontModel,
                         pairSide,
                         glyphNames,
                         groupName,
                         include
                     )
-                ) {
-                    return;
-                }
-            } catch (error) {
-                failed = true;
-                throw error;
-            } finally {
-                if (failed && typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction();
-                } else {
-                    bridge?.endTransaction();
-                }
+            );
+            if (!changed) {
+                return;
             }
         } catch (error) {
             reportRefusedEdit(error);

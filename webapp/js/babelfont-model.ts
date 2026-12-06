@@ -4929,7 +4929,7 @@ function cloneForHistory<T>(value: T): T {
     return cloneSerializableHistoryValue(value) as T;
 }
 
-function cloneSerializableHistoryValue(
+export function cloneSerializableHistoryValue(
     value: unknown,
     seen = new WeakMap<object, unknown>()
 ): unknown {

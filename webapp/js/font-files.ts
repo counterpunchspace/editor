@@ -89,7 +89,9 @@ import { notifyLoadingOverlayHiding } from './welcome-screen';
 import {
     cancelManagedFileInternalWrite,
     consumeManagedFileInternalWritePaths,
-    markManagedFileInternalWrite
+    extractManagedChangedPaths,
+    markManagedFileInternalWrite,
+    normalizeManagedPath
 } from './managed-file-events';
 
 const console = new Logger('FontFiles');
@@ -102,23 +104,6 @@ function armDefaultStartupRegularLocation(): void {
         window.stateManager.editor_variation_location = { wght: 400 };
     }
 }
-
-type ChangedPathRecord = {
-    path?: unknown;
-    relativePath?: unknown;
-    changedPath?: unknown;
-    oldPath?: unknown;
-    newPath?: unknown;
-    relativePathComponents?: unknown;
-    movedFrom?: {
-        path?: unknown;
-        relativePathComponents?: unknown;
-    };
-    movedTo?: {
-        path?: unknown;
-        relativePathComponents?: unknown;
-    };
-};
 
 function getErrorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -182,25 +167,20 @@ function describeBinaryPrefix(
     return `contents=uint8 len=${contents.length} bytes=${prefixBytes}`;
 }
 
-async function convertSourceToBabelfontViaWorker(
+async function runOpenFontWorkerWithRetry<T>(
     path: string,
     extension: string,
     contents: string | Uint8Array | undefined,
-    packageEntries: Record<string, Uint8Array> | undefined,
-    projectEntries: Record<string, Uint8Array> | undefined,
-    sourcePlugin: FilesystemPlugin
-): Promise<string> {
-    const shouldRetryGlyphsParse = extension === 'glyphs';
-    const maxAttempts = shouldRetryGlyphsParse ? 2 : 1;
+    sourcePlugin: FilesystemPlugin,
+    retryLabel: string,
+    failureMessage: string,
+    run: () => Promise<T>
+): Promise<T> {
+    const maxAttempts = extension === 'glyphs' ? 2 : 1;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            return await requestOpenFontConversion({
-                filename: path.split('/').pop() || path,
-                contents,
-                packageEntries,
-                projectEntries
-            });
+            return await run();
         } catch (error: unknown) {
             const errorMessage = getErrorMessage(error);
 
@@ -209,7 +189,7 @@ async function convertSourceToBabelfontViaWorker(
                 isTransientGlyphsParseError(errorMessage)
             ) {
                 console.warn(
-                    'Transient glyphs parse failure; retrying conversion',
+                    `Transient glyphs parse failure; retrying ${retryLabel}`,
                     {
                         attempt,
                         maxAttempts,
@@ -227,7 +207,32 @@ async function convertSourceToBabelfontViaWorker(
         }
     }
 
-    throw new Error('Font conversion failed after retries');
+    throw new Error(failureMessage);
+}
+
+async function convertSourceToBabelfontViaWorker(
+    path: string,
+    extension: string,
+    contents: string | Uint8Array | undefined,
+    packageEntries: Record<string, Uint8Array> | undefined,
+    projectEntries: Record<string, Uint8Array> | undefined,
+    sourcePlugin: FilesystemPlugin
+): Promise<string> {
+    return runOpenFontWorkerWithRetry(
+        path,
+        extension,
+        contents,
+        sourcePlugin,
+        'conversion',
+        'Font conversion failed after retries',
+        () =>
+            requestOpenFontConversion({
+                filename: path.split('/').pop() || path,
+                contents,
+                packageEntries,
+                projectEntries
+            })
+    );
 }
 
 async function openSourceSparseViaWorker(
@@ -238,44 +243,21 @@ async function openSourceSparseViaWorker(
     projectEntries: Record<string, Uint8Array> | undefined,
     sourcePlugin: FilesystemPlugin
 ): Promise<OpenFontSparseResult> {
-    const shouldRetryGlyphsParse = extension === 'glyphs';
-    const maxAttempts = shouldRetryGlyphsParse ? 2 : 1;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-            return await requestOpenFontSparse({
+    return runOpenFontWorkerWithRetry(
+        path,
+        extension,
+        contents,
+        sourcePlugin,
+        'sparse open',
+        'Sparse font open failed after retries',
+        () =>
+            requestOpenFontSparse({
                 filename: path.split('/').pop() || path,
                 contents,
                 packageEntries,
                 projectEntries
-            });
-        } catch (error: unknown) {
-            const errorMessage = getErrorMessage(error);
-
-            if (
-                attempt < maxAttempts &&
-                isTransientGlyphsParseError(errorMessage)
-            ) {
-                console.warn(
-                    'Transient glyphs parse failure; retrying sparse open',
-                    {
-                        attempt,
-                        maxAttempts,
-                        pluginId: sourcePlugin.getId(),
-                        path,
-                        extension,
-                        debugPrefix: describeBinaryPrefix(contents)
-                    }
-                );
-                await new Promise((resolve) => setTimeout(resolve, 150));
-                continue;
-            }
-
-            throw error;
-        }
-    }
-
-    throw new Error('Sparse font open failed after retries');
+            })
+    );
 }
 
 async function fetchLocalSparseInitialGlyphs(
@@ -316,59 +298,6 @@ async function waitForPythonEnvironmentReady(): Promise<void> {
     await waitForFontEditorReady();
 }
 
-function normalizeObservedPath(path: string): string {
-    const cleaned = path.replace(/\\/g, '/').replace(/^\/+/, '');
-    return `/${cleaned}`.replace(/\/+/g, '/');
-}
-
-function extractChangedPathsFromRecords(records: unknown[]): string[] {
-    const paths = new Set<string>();
-
-    const addPath = (value: unknown) => {
-        if (typeof value === 'string' && value.trim()) {
-            paths.add(normalizeObservedPath(value));
-        }
-    };
-
-    for (const record of records || []) {
-        if (!record || typeof record !== 'object') {
-            continue;
-        }
-
-        const changedRecord = record as ChangedPathRecord;
-        addPath(changedRecord.path);
-        addPath(changedRecord.relativePath);
-        addPath(changedRecord.changedPath);
-        addPath(changedRecord.oldPath);
-        addPath(changedRecord.newPath);
-
-        const relComps = changedRecord.relativePathComponents;
-        if (Array.isArray(relComps) && relComps.length > 0) {
-            addPath(relComps.join('/'));
-        }
-
-        const movedFrom = changedRecord.movedFrom;
-        if (movedFrom && typeof movedFrom === 'object') {
-            addPath(movedFrom.path);
-            const comps = movedFrom.relativePathComponents;
-            if (Array.isArray(comps) && comps.length > 0) {
-                addPath(comps.join('/'));
-            }
-        }
-
-        const movedTo = changedRecord.movedTo;
-        if (movedTo && typeof movedTo === 'object') {
-            addPath(movedTo.path);
-            const comps = movedTo.relativePathComponents;
-            if (Array.isArray(comps) && comps.length > 0) {
-                addPath(comps.join('/'));
-            }
-        }
-    }
-
-    return Array.from(paths);
-}
-
 function getFontWatchRoots(fontPath: string): string[] {
     const extension = fontPath.split('.').pop()?.toLowerCase() || '';
 
@@ -389,8 +318,8 @@ function getFontWatchRoots(fontPath: string): string[] {
 }
 
 export function isPathWithinRoot(path: string, root: string): boolean {
-    const normalizedPath = normalizeObservedPath(path);
-    const normalizedRoot = normalizeObservedPath(root);
+    const normalizedPath = normalizeManagedPath(path);
+    const normalizedRoot = normalizeManagedPath(root);
 
     if (normalizedRoot === '/') {
         return normalizedPath.startsWith('/');
@@ -430,7 +359,7 @@ async function handleCurrentFontDiskChanges(
         return;
     }
     await window.fontManager.handleExternalSourceChanges(
-        changedPaths.map(normalizeObservedPath)
+        changedPaths.map(normalizeManagedPath)
     );
 }
 
@@ -1525,7 +1454,11 @@ document.addEventListener('DOMContentLoaded', () => {
 // A font opened from this computer follows outside changes to its files.
 window.addEventListener('diskFilesChanged', (event: Event) => {
     const detail = (event as CustomEvent).detail || {};
-    const changedPaths = extractChangedPathsFromRecords(detail.records || []);
+    const changedPaths = extractManagedChangedPaths({
+        pluginId: 'disk',
+        source: 'file-system-observer',
+        records: detail.records || []
+    });
 
     const internallyWrittenPaths = new Set(
         consumeManagedFileInternalWritePaths('disk', changedPaths)

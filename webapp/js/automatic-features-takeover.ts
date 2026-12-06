@@ -4,6 +4,7 @@
  */
 
 import { attachOutcomePreviewTippy } from './tippy-utils';
+import { runBridgeTransaction } from './bridge-transaction';
 import { highlightFeaSource } from './delete-glyphs-dialog';
 import { mountModalOverlay } from './ui/confirm-dialog';
 import { escapeHtml } from './ui/escape-html';
@@ -157,26 +158,20 @@ export async function confirmAutomaticFeaturesTakeover(): Promise<boolean> {
 /** Switch on in one undo step: set the flag and replace automatic blocks. */
 export function enableAutomaticFeatures(label: string): boolean {
     const font = window.currentFontModel;
-    const bridge = window.patchSyncEngine;
     if (!font) {
         return false;
     }
-    bridge?.beginTransaction(label, null, {
-        compileChangeSource: 'feature-code',
-        compileEditType: null
-    });
-    let failed = false;
-    try {
-        font.setCounterpunchManagesFeatures(true);
-        return featureGeneratorEngine.applyTakeover();
-    } catch (error) {
-        failed = true;
-        throw error;
-    } finally {
-        if (failed && typeof bridge?.abortTransaction === 'function') {
-            bridge.abortTransaction();
-        } else {
-            bridge?.endTransaction();
+    return runBridgeTransaction(
+        window.patchSyncEngine,
+        label,
+        null,
+        {
+            compileChangeSource: 'feature-code',
+            compileEditType: null
+        },
+        () => {
+            font.setCounterpunchManagesFeatures(true);
+            return featureGeneratorEngine.applyTakeover();
         }
-    }
+    );
 }

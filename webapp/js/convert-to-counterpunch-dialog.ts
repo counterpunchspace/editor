@@ -6,6 +6,7 @@
 
 import type { Instance as TippyInstance } from 'tippy.js';
 import { Logger } from './logger';
+import { runBridgeTransaction } from './bridge-transaction';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { attachOutcomePreviewTippy } from './tippy-utils';
 import { mountModalOverlay } from './ui/confirm-dialog';
@@ -180,44 +181,38 @@ async function runConvertToCounterpunch(
     }
 
     try {
-        const bridge = window.patchSyncEngine;
-        bridge?.beginTransaction('Convert to Counterpunch', null, {
-            compileChangeSource: 'model-edit',
-            compileEditType: null
-        });
-        let failed = false;
-        try {
-            // Rename first so components and generators see the final names.
-            if (renames) {
-                if (renames.size) {
-                    fontModel.renameGlyphs(renames);
+        runBridgeTransaction(
+            window.patchSyncEngine,
+            'Convert to Counterpunch',
+            null,
+            {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            },
+            () => {
+                // Rename first so components and generators see the final names.
+                if (renames) {
+                    if (renames.size) {
+                        fontModel.renameGlyphs(renames);
+                    }
+                    summary.renamedCount = renames.size;
                 }
-                summary.renamedCount = renames.size;
-            }
-            if (selected.has('components')) {
-                const result =
-                    fontModel.convertMatchingManualComponentsToAutomatic();
-                summary.convertedCount = result.convertedGlyphNames.size;
-                summary.compositeCount = result.compositeGlyphCount;
-            }
-            if (selected.has('features')) {
-                const preview = featureGeneratorEngine.previewTakeover();
-                fontModel.setCounterpunchManagesFeatures(true);
-                if (preview && featureGeneratorEngine.applyTakeover()) {
-                    summary.replacedFeatureCount = preview.removed.length;
+                if (selected.has('components')) {
+                    const result =
+                        fontModel.convertMatchingManualComponentsToAutomatic();
+                    summary.convertedCount = result.convertedGlyphNames.size;
+                    summary.compositeCount = result.compositeGlyphCount;
                 }
+                if (selected.has('features')) {
+                    const preview = featureGeneratorEngine.previewTakeover();
+                    fontModel.setCounterpunchManagesFeatures(true);
+                    if (preview && featureGeneratorEngine.applyTakeover()) {
+                        summary.replacedFeatureCount = preview.removed.length;
+                    }
+                }
+                console.log(formatConvertToCounterpunchSummary(summary));
             }
-            console.log(formatConvertToCounterpunchSummary(summary));
-        } catch (error) {
-            failed = true;
-            throw error;
-        } finally {
-            if (failed && typeof bridge?.abortTransaction === 'function') {
-                bridge.abortTransaction();
-            } else {
-                bridge?.endTransaction();
-            }
-        }
+        );
     } catch (error) {
         reportRefusedEdit(error);
         return;

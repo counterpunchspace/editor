@@ -20,6 +20,7 @@ import {
 import { fontCompilation } from './font-compilation';
 import { attachTopRowSidebarInterpolation } from './top-row-sidebar-interpolation';
 import { getFontInfoSection, setFontInfoSection } from './window-ui-state';
+import { runBridgeTransaction } from './bridge-transaction';
 import type { TransactionHistoryTarget } from './patch-sync-engine';
 import type { Babelfont } from './babelfont';
 import {
@@ -10823,26 +10824,25 @@ class FontInfoManager {
         const bridge = window.patchSyncEngine;
         window.fontManager?.setEditingCompileContext?.('feature-code', null);
         try {
-            bridge?.beginTransaction(options.label, options.historyTarget, {
-                compileChangeSource: 'feature-code',
-                compileEditType: 'feature'
-            });
-            let failed = false;
-            try {
-                if (!font.features) {
-                    font.features = { prefixes: {}, classes: {}, features: [] };
+            runBridgeTransaction(
+                bridge,
+                options.label,
+                options.historyTarget,
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                },
+                () => {
+                    if (!font.features) {
+                        font.features = {
+                            prefixes: {},
+                            classes: {},
+                            features: []
+                        };
+                    }
+                    options.mutate(font.features);
                 }
-                options.mutate(font.features);
-            } catch (error) {
-                failed = true;
-                throw error;
-            } finally {
-                if (failed && typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction();
-                } else {
-                    bridge?.endTransaction();
-                }
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
             this.loadAllLists();

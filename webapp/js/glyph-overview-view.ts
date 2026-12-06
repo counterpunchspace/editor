@@ -982,6 +982,51 @@ export class GlyphOverviewView {
 
             const totalRows = Math.ceil(total / columns);
             const baseTop = OVERVIEW_TILE_PADDING_PX + topSpacerGap;
+            const paintTileRange = (
+                startRow: number,
+                endRow: number,
+                options?: { clearDirty?: boolean; cullVertical?: boolean }
+            ): void => {
+                const startIndex = startRow * columns;
+                const endIndex = Math.min(total, (endRow + 1) * columns);
+                for (let index = startIndex; index < endIndex; index++) {
+                    const glyphId = this.visibleGlyphIds[index];
+                    const tile = this.tiles.get(glyphId);
+                    if (
+                        !tile ||
+                        !tile.cachedData ||
+                        tile.element.classList.contains(
+                            'glyph-tile-unhydrated'
+                        ) ||
+                        tile.element.classList.contains('glyph-tile-ccmp-shell')
+                    ) {
+                        continue;
+                    }
+                    const row = Math.floor(index / columns);
+                    const col = index - row * columns;
+                    const x = OVERVIEW_TILE_PADDING_PX + col * colStep;
+                    const y = baseTop + row * rowHeight - alignedScrollTop;
+                    if (
+                        options?.cullVertical &&
+                        (y + tileHeight < 0 || y > viewHeight)
+                    ) {
+                        continue;
+                    }
+                    this.paintViewportTileAt(
+                        ctx,
+                        tile,
+                        x,
+                        y,
+                        filledWidth,
+                        tileHeight,
+                        dpr,
+                        frameMetrics
+                    );
+                    if (options?.clearDirty) {
+                        this.dirtyViewportTileIds.delete(glyphId);
+                    }
+                }
+            };
 
             if (canScrollBlit && prev) {
                 let exposedTopPx = 0;
@@ -1036,39 +1081,7 @@ export class GlyphOverviewView {
                     );
                     ctx.clip();
 
-                    const startIndex = startRow * columns;
-                    const endIndex = Math.min(total, (endRow + 1) * columns);
-                    for (let index = startIndex; index < endIndex; index++) {
-                        const glyphId = this.visibleGlyphIds[index];
-                        const tile = this.tiles.get(glyphId);
-                        if (
-                            !tile ||
-                            !tile.cachedData ||
-                            tile.element.classList.contains(
-                                'glyph-tile-unhydrated'
-                            ) ||
-                            tile.element.classList.contains(
-                                'glyph-tile-ccmp-shell'
-                            )
-                        ) {
-                            continue;
-                        }
-                        const row = Math.floor(index / columns);
-                        const col = index - row * columns;
-                        const x = OVERVIEW_TILE_PADDING_PX + col * colStep;
-                        const y = baseTop + row * rowHeight - alignedScrollTop;
-                        this.paintViewportTileAt(
-                            ctx,
-                            tile,
-                            x,
-                            y,
-                            filledWidth,
-                            tileHeight,
-                            dpr,
-                            frameMetrics
-                        );
-                        this.dirtyViewportTileIds.delete(glyphId);
-                    }
+                    paintTileRange(startRow, endRow, { clearDirty: true });
 
                     ctx.restore();
                     if (frameMetrics) {
@@ -1151,38 +1164,7 @@ export class GlyphOverviewView {
                     (alignedScrollTop + viewHeight - baseTop) / rowHeight
                 )
             );
-            const startIndex = startRow * columns;
-            const endIndex = Math.min(total, (endRow + 1) * columns);
-
-            for (let index = startIndex; index < endIndex; index++) {
-                const glyphId = this.visibleGlyphIds[index];
-                const tile = this.tiles.get(glyphId);
-                if (
-                    !tile ||
-                    !tile.cachedData ||
-                    tile.element.classList.contains('glyph-tile-unhydrated') ||
-                    tile.element.classList.contains('glyph-tile-ccmp-shell')
-                ) {
-                    continue;
-                }
-                const row = Math.floor(index / columns);
-                const col = index - row * columns;
-                const x = OVERVIEW_TILE_PADDING_PX + col * colStep;
-                const y = baseTop + row * rowHeight - alignedScrollTop;
-                if (y + tileHeight < 0 || y > viewHeight) {
-                    continue;
-                }
-                this.paintViewportTileAt(
-                    ctx,
-                    tile,
-                    x,
-                    y,
-                    filledWidth,
-                    tileHeight,
-                    dpr,
-                    frameMetrics
-                );
-            }
+            paintTileRange(startRow, endRow, { cullVertical: true });
 
             this.viewportPaintState = {
                 pixelWidth,
@@ -3708,55 +3690,12 @@ export class GlyphOverviewView {
                 (glyphName) => !returnedNames.has(glyphName)
             );
             if (omitted.length && fontComp) {
-                for (const glyphName of omitted) {
-                    const tile = glyphNameToTile.get(glyphName);
-                    if (!tile || tile.cachedData) {
-                        continue;
-                    }
-                    try {
-                        const single = await fontComp.sendMessage({
-                            type: 'getGlyphOutlines',
-                            glyphNames: [glyphName],
-                            location: batchLocation,
-                            flattenComponents: false
-                        });
-                        if (single?.error) {
-                            console.warn(
-                                `[GlyphOverview] Failed to render tile ${glyphName}: ${single.error}`
-                            );
-                            continue;
-                        }
-                        const singleOutlines = JSON.parse(
-                            single.outlinesJson || '[]'
-                        );
-                        const glyphData = Array.isArray(singleOutlines)
-                            ? singleOutlines[0]
-                            : null;
-                        if (!glyphData) {
-                            continue;
-                        }
-                        const dims = this.getTileDimensions();
-                        if (
-                            this.renderTileCanvas(
-                                tile,
-                                glyphData,
-                                dims.width,
-                                dims.height
-                            ) &&
-                            !tile.cachedData
-                        ) {
-                            tile.cachedData = compileTileOutlineData(glyphData);
-                        }
-                    } catch (inner) {
-                        const innerMsg =
-                            inner instanceof Error
-                                ? inner.message
-                                : String(inner);
-                        console.warn(
-                            `[GlyphOverview] Failed to render tile ${glyphName}: ${innerMsg}`
-                        );
-                    }
-                }
+                await this.renderFallbackSingleGlyphTiles(
+                    fontComp,
+                    omitted,
+                    glyphNameToTile,
+                    batchLocation
+                );
             }
 
             if (renderDurationMs > 18) {
@@ -3774,55 +3713,12 @@ export class GlyphOverviewView {
             const msg = error instanceof Error ? error.message : String(error);
             console.error('[GlyphOverview]', `Batch render failed: ${msg}`);
             if (glyphNames.length > 1 && fontComp) {
-                for (const glyphName of glyphNames) {
-                    const tile = glyphNameToTile.get(glyphName);
-                    if (!tile || tile.cachedData) {
-                        continue;
-                    }
-                    try {
-                        const single = await fontComp.sendMessage({
-                            type: 'getGlyphOutlines',
-                            glyphNames: [glyphName],
-                            location: batchLocation,
-                            flattenComponents: false
-                        });
-                        if (single?.error) {
-                            console.warn(
-                                `[GlyphOverview] Failed to render tile ${glyphName}: ${single.error}`
-                            );
-                            continue;
-                        }
-                        const outlines = JSON.parse(
-                            single.outlinesJson || '[]'
-                        );
-                        const glyphData = Array.isArray(outlines)
-                            ? outlines[0]
-                            : null;
-                        if (!glyphData) {
-                            continue;
-                        }
-                        const dims = this.getTileDimensions();
-                        if (
-                            this.renderTileCanvas(
-                                tile,
-                                glyphData,
-                                dims.width,
-                                dims.height
-                            ) &&
-                            !tile.cachedData
-                        ) {
-                            tile.cachedData = compileTileOutlineData(glyphData);
-                        }
-                    } catch (inner) {
-                        const innerMsg =
-                            inner instanceof Error
-                                ? inner.message
-                                : String(inner);
-                        console.warn(
-                            `[GlyphOverview] Failed to render tile ${glyphName}: ${innerMsg}`
-                        );
-                    }
-                }
+                await this.renderFallbackSingleGlyphTiles(
+                    fontComp,
+                    glyphNames,
+                    glyphNameToTile,
+                    batchLocation
+                );
             }
         } finally {
             this.isBatchRendering = false;
@@ -3837,6 +3733,57 @@ export class GlyphOverviewView {
         }
 
         timelineSpanEnd(batchSpanId);
+    }
+
+    private async renderFallbackSingleGlyphTiles(
+        fontComp: NonNullable<typeof window.fontCompilation>,
+        glyphNames: string[],
+        glyphNameToTile: Map<string, GlyphTile>,
+        batchLocation: Record<string, number>
+    ): Promise<void> {
+        for (const glyphName of glyphNames) {
+            const tile = glyphNameToTile.get(glyphName);
+            if (!tile || tile.cachedData) {
+                continue;
+            }
+            try {
+                const single = await fontComp.sendMessage({
+                    type: 'getGlyphOutlines',
+                    glyphNames: [glyphName],
+                    location: batchLocation,
+                    flattenComponents: false
+                });
+                if (single?.error) {
+                    console.warn(
+                        `[GlyphOverview] Failed to render tile ${glyphName}: ${single.error}`
+                    );
+                    continue;
+                }
+                const outlines = JSON.parse(single.outlinesJson || '[]');
+                const glyphData = Array.isArray(outlines) ? outlines[0] : null;
+                if (!glyphData) {
+                    continue;
+                }
+                const dims = this.getTileDimensions();
+                if (
+                    this.renderTileCanvas(
+                        tile,
+                        glyphData,
+                        dims.width,
+                        dims.height
+                    ) &&
+                    !tile.cachedData
+                ) {
+                    tile.cachedData = compileTileOutlineData(glyphData);
+                }
+            } catch (inner) {
+                const innerMsg =
+                    inner instanceof Error ? inner.message : String(inner);
+                console.warn(
+                    `[GlyphOverview] Failed to render tile ${glyphName}: ${innerMsg}`
+                );
+            }
+        }
     }
 
     protected createGlyphTile(glyphId: string, glyphName: string): GlyphTile {

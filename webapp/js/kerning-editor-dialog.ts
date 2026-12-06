@@ -9,6 +9,7 @@ import {
     type KerningContainer
 } from './kerning-utils';
 import { Logger } from './logger';
+import { runBridgeTransaction } from './bridge-transaction';
 import { reportRefusedEdit } from './glyph-canvas/edit-refusal-notice';
 import { escapeHtml } from './ui/escape-html';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
@@ -737,30 +738,23 @@ export class KerningEditorDialog {
         }
 
         try {
-            const bridge = window.patchSyncEngine;
-            bridge?.beginTransaction('Edit kerning pair', null, {
-                compileChangeSource: 'keyboard-kerning-value',
-                compileEditType: 'kerning-value'
-            });
-            let failed = false;
-            try {
-                setKerningPairValueOnStation(
-                    station,
-                    first,
-                    second,
-                    nextValue,
-                    isRTL
-                );
-            } catch (error) {
-                failed = true;
-                throw error;
-            } finally {
-                if (failed && typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction();
-                } else {
-                    bridge?.endTransaction();
-                }
-            }
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                'Edit kerning pair',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-value',
+                    compileEditType: 'kerning-value'
+                },
+                () =>
+                    setKerningPairValueOnStation(
+                        station,
+                        first,
+                        second,
+                        nextValue,
+                        isRTL
+                    )
+            );
             this.selectedFirst = first;
             this.selectedSecond = second;
         } catch (error) {
@@ -788,32 +782,26 @@ export class KerningEditorDialog {
 
         const isRTL = this.direction === 'rtl';
         try {
-            const bridge = window.patchSyncEngine;
-            bridge?.beginTransaction('Delete kerning pair', null, {
-                compileChangeSource: 'keyboard-kerning-value',
-                compileEditType: 'kerning-value'
-            });
-            let failed = false;
-            try {
-                for (const station of stations) {
-                    setKerningPairValueOnStation(
-                        station,
-                        first,
-                        second,
-                        null,
-                        isRTL
-                    );
+            runBridgeTransaction(
+                window.patchSyncEngine,
+                'Delete kerning pair',
+                null,
+                {
+                    compileChangeSource: 'keyboard-kerning-value',
+                    compileEditType: 'kerning-value'
+                },
+                () => {
+                    for (const station of stations) {
+                        setKerningPairValueOnStation(
+                            station,
+                            first,
+                            second,
+                            null,
+                            isRTL
+                        );
+                    }
                 }
-            } catch (error) {
-                failed = true;
-                throw error;
-            } finally {
-                if (failed && typeof bridge?.abortTransaction === 'function') {
-                    bridge.abortTransaction();
-                } else {
-                    bridge?.endTransaction();
-                }
-            }
+            );
         } catch (error) {
             reportRefusedEdit(error);
         }

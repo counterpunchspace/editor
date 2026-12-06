@@ -718,6 +718,53 @@ function assertBinaryFontMainWindow(toolName: string): void {
     }
 }
 
+function requireBinaryFontAnalysisCompiler(
+    toolName: string,
+    options?: { requireSeparate?: boolean; requireInspect?: boolean }
+): BinaryFontAnalysisWorkerState {
+    const runtime = getBinaryFontRuntime();
+    const analysisCompiler = runtime.fullFontCompilation;
+    if (
+        !analysisCompiler ||
+        !analysisCompiler.sendMessage ||
+        (options?.requireInspect &&
+            typeof analysisCompiler.inspectDebugCachedFont !== 'function')
+    ) {
+        throw new Error(`${toolName} analysis compiler is not available yet.`);
+    }
+    if (
+        options?.requireSeparate &&
+        runtime.fontCompilation === analysisCompiler
+    ) {
+        throw new Error(`${toolName} requires a separate analysis compiler.`);
+    }
+    return analysisCompiler;
+}
+
+function requireBinaryFontHash(args: Record<string, unknown>): string {
+    const fontHash = String(args.fontHash || '').trim();
+    if (!fontHash) {
+        throw new Error(
+            'Missing required parameter: fontHash. Call compile_binary_font first.'
+        );
+    }
+    return fontHash;
+}
+
+function assertOptionalNonNegativeInt(
+    value: unknown,
+    name: 'fontIndex' | 'limit'
+): void {
+    if (
+        value !== undefined &&
+        (!Number.isInteger(value) || (value as number) < 0)
+    ) {
+        throw new Error(
+            `${name} must be a non-negative integer when provided.`
+        );
+    }
+}
+
 async function prepareBinaryFontAnalysisWorker(
     fontManager: BinaryFontManagerState,
     editingCompiler: BinaryFontWorkerState,
@@ -3022,42 +3069,18 @@ if '_assistant_output_buffer' in dir():
             }
             case 'list_binary_font_children': {
                 assertBinaryFontMainWindow('list_binary_font_children');
-                const runtime = getBinaryFontRuntime();
-                const analysisCompiler = runtime.fullFontCompilation;
-                if (!analysisCompiler || !analysisCompiler.sendMessage) {
-                    throw new Error(
-                        'list_binary_font_children analysis compiler is not available yet.'
-                    );
-                }
-
-                const fontHash = String(args.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'Missing required parameter: fontHash. Call compile_binary_font first.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'list_binary_font_children'
+                );
+                const fontHash = requireBinaryFontHash(args);
                 const path = String(args.path || '').trim();
                 if (!path) {
                     throw new Error(
                         'Missing required parameter: path (string).'
                     );
                 }
-                if (
-                    args.fontIndex !== undefined &&
-                    (!Number.isInteger(args.fontIndex) || args.fontIndex < 0)
-                ) {
-                    throw new Error(
-                        'fontIndex must be a non-negative integer when provided.'
-                    );
-                }
-                if (
-                    args.limit !== undefined &&
-                    (!Number.isInteger(args.limit) || args.limit < 0)
-                ) {
-                    throw new Error(
-                        'limit must be a non-negative integer when provided.'
-                    );
-                }
+                assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
+                assertOptionalNonNegativeInt(args.limit, 'limit');
 
                 const result = await fetchBinaryFontChildren(
                     analysisCompiler,
@@ -3093,13 +3116,7 @@ if '_assistant_output_buffer' in dir():
                     throw new Error('Missing required parameter: query.');
                 }
 
-                const fontHash = String(args.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'Missing required parameter: fontHash. Call compile_binary_font first.'
-                    );
-                }
-
+                const fontHash = requireBinaryFontHash(args);
                 const path =
                     typeof args.path === 'string' && args.path.trim()
                         ? args.path.trim()
@@ -3112,35 +3129,13 @@ if '_assistant_output_buffer' in dir():
                         'Missing required parameter: path (string).'
                     );
                 }
-                if (
-                    args.fontIndex !== undefined &&
-                    (!Number.isInteger(args.fontIndex) || args.fontIndex < 0)
-                ) {
-                    throw new Error(
-                        'fontIndex must be a non-negative integer when provided.'
-                    );
-                }
-                if (
-                    args.limit !== undefined &&
-                    (!Number.isInteger(args.limit) || args.limit < 0)
-                ) {
-                    throw new Error(
-                        'limit must be a non-negative integer when provided.'
-                    );
-                }
+                assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
+                assertOptionalNonNegativeInt(args.limit, 'limit');
 
-                const runtime = getBinaryFontRuntime();
-                const analysisCompiler = runtime.fullFontCompilation;
-                if (!analysisCompiler || !analysisCompiler.sendMessage) {
-                    throw new Error(
-                        'search_binary_font_children analysis compiler is not available yet.'
-                    );
-                }
-                if (runtime.fontCompilation === analysisCompiler) {
-                    throw new Error(
-                        'search_binary_font_children requires a separate analysis compiler.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'search_binary_font_children',
+                    { requireSeparate: true }
+                );
 
                 const result = await searchBinaryFontChildren(
                     analysisCompiler,
@@ -3177,13 +3172,8 @@ if '_assistant_output_buffer' in dir():
                 const matches = [...surfaceMatches];
                 if (fontHash && withinPath) {
                     assertBinaryFontMainWindow('search_binary_font');
-                    const runtime = getBinaryFontRuntime();
-                    const analysisCompiler = runtime.fullFontCompilation;
-                    if (!analysisCompiler || !analysisCompiler.sendMessage) {
-                        throw new Error(
-                            'search_binary_font analysis compiler is not available yet.'
-                        );
-                    }
+                    const analysisCompiler =
+                        requireBinaryFontAnalysisCompiler('search_binary_font');
                     const listed = await fetchBinaryFontChildren(
                         analysisCompiler,
                         fontHash,
@@ -3215,33 +3205,13 @@ if '_assistant_output_buffer' in dir():
             }
             case 'snapshot_binary_font': {
                 assertBinaryFontMainWindow('snapshot_binary_font');
-                const runtime = getBinaryFontRuntime();
-                const analysisCompiler = runtime.fullFontCompilation;
-                if (
-                    !analysisCompiler ||
-                    !analysisCompiler.sendMessage ||
-                    typeof analysisCompiler.inspectDebugCachedFont !==
-                        'function'
-                ) {
-                    throw new Error(
-                        'snapshot_binary_font analysis compiler is not available yet.'
-                    );
-                }
-                const fontHash = String(args.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'Missing required parameter: fontHash. Call compile_binary_font first.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'snapshot_binary_font',
+                    { requireInspect: true }
+                );
+                const fontHash = requireBinaryFontHash(args);
                 const profile = String(args.profile || 'summary').trim();
-                if (
-                    args.fontIndex !== undefined &&
-                    (!Number.isInteger(args.fontIndex) || args.fontIndex < 0)
-                ) {
-                    throw new Error(
-                        'fontIndex must be a non-negative integer when provided.'
-                    );
-                }
+                assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
 
                 return await buildBinaryFontSnapshot(
                     analysisCompiler,

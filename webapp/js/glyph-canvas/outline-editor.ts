@@ -32,6 +32,7 @@ import {
     parseFeatureVariationGlyphName,
     applyWorkerGeneratedYjsUpdate,
     buildInterpolationRustBatchOperations,
+    cloneSerializableHistoryValue,
     withSuppressedModelRecording,
     withSuppressedMetricsKeyRecompute,
     workerBatchHasEdits,
@@ -8967,69 +8968,7 @@ export class OutlineEditor {
             }
         }
 
-        return this.cloneSerializableDrawingValue(value) as T;
-    }
-
-    private cloneSerializableDrawingValue(value: any): any {
-        if (value === null || value === undefined) {
-            return value;
-        }
-
-        const valueType = typeof value;
-        if (
-            valueType === 'string' ||
-            valueType === 'number' ||
-            valueType === 'boolean'
-        ) {
-            return value;
-        }
-
-        if (valueType === 'bigint') {
-            return Number(value);
-        }
-
-        if (valueType === 'function' || valueType === 'symbol') {
-            return undefined;
-        }
-
-        if (Array.isArray(value)) {
-            return value.map((item) =>
-                this.cloneSerializableDrawingValue(item)
-            );
-        }
-
-        if (value instanceof Date) {
-            return new Date(value.getTime());
-        }
-
-        if (value instanceof ArrayBuffer) {
-            return value.slice(0);
-        }
-
-        if (ArrayBuffer.isView(value)) {
-            return new Uint8Array(
-                value.buffer.slice(
-                    value.byteOffset,
-                    value.byteOffset + value.byteLength
-                )
-            );
-        }
-
-        const prototype = Object.getPrototypeOf(value);
-        if (prototype === Object.prototype || prototype === null) {
-            const clonedEntries = Object.entries(value).flatMap(
-                ([key, entryValue]) => {
-                    const clonedValue =
-                        this.cloneSerializableDrawingValue(entryValue);
-                    return clonedValue === undefined
-                        ? []
-                        : [[key, clonedValue] as const];
-                }
-            );
-            return Object.fromEntries(clonedEntries);
-        }
-
-        return undefined;
+        return cloneSerializableHistoryValue(value) as T;
     }
 
     private flattenNestedShapes(shapes: any[] | undefined): any[] {
