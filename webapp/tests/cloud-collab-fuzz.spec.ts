@@ -1721,6 +1721,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     `${window.name}: reading its compiled font`
                                 );
                                 binMs = performance.now() - tBin;
+                                tileDigest = undefined;
                             }
                             return {
                                 compiled,
@@ -1891,6 +1892,19 @@ test.describe('cloud collaboration fuzz', () => {
                                 `${entry.window.name}: reading its worker seed hash`
                             ));
                         entry.compiled = { ...entry.compiled, seedHash };
+                        if (entry.outlinesHash !== referenceTilesHash) {
+                            const refreshedTiles = await withinTime(
+                                overviewTileDigest(
+                                    entry.window.page,
+                                    FUZZ_GLYPHS,
+                                    FUZZ_COMPARE_LOCATION,
+                                    { onlyFixedOutlines: true }
+                                ),
+                                60000,
+                                `${entry.window.name}: refreshing its overview tile digest`
+                            );
+                            entry.outlinesHash = refreshedTiles.outlinesHash;
+                        }
                     })
                 ]);
                 for (let index = 1; index < results.length; index++) {
@@ -12808,25 +12822,72 @@ test.describe('cloud collaboration fuzz', () => {
                             fg2ActiveEditor.canMutateAfter,
                             'sparse eviction (FG-2 / CT-271): canMutateCurrentAsset() stayed true after disjoint purpose=compile hydration'
                         ).toBe(true);
+                        const alefMasterId = FUZZ_STATIONS[0].id;
+                        const readAlefWidth = (page: Page) =>
+                            page.evaluate((masterId) => {
+                                const font = (window as any).currentFontModel;
+                                const g = font?.findGlyph?.('alef-ar');
+                                return (
+                                    g?.findDrawingById?.(masterId)?.width ??
+                                    null
+                                );
+                            }, alefMasterId);
+                        const alefWidthBefore = await readAlefWidth(o2Page);
                         await applyFuzzEdit(
                             o2Page,
                             {
                                 kind: 'width',
                                 glyph: 'alef-ar',
-                                master: FUZZ_STATIONS[0].id,
+                                master: alefMasterId,
                                 dw: 1
                             },
                             { skipOpen: true }
                         );
+                        await o2Page.evaluate(async () => {
+                            await (
+                                window as any
+                            ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
+                        if (typeof alefWidthBefore === 'number') {
+                            await expect
+                                .poll(
+                                    async () =>
+                                        Promise.all(
+                                            [
+                                                mainPage,
+                                                linkedPage,
+                                                inviteePage,
+                                                inviteeLinkedPage
+                                            ].map((p) => readAlefWidth(p))
+                                        ),
+                                    {
+                                        timeout: 30000,
+                                        intervals: [50, 100, 200],
+                                        message:
+                                            'sparse eviction (FG-2 / CT-271): alef-ar +1 width synced to all peers before undo'
+                                    }
+                                )
+                                .toEqual([
+                                    alefWidthBefore + 1,
+                                    alefWidthBefore + 1,
+                                    alefWidthBefore + 1,
+                                    alefWidthBefore + 1
+                                ]);
+                        }
                         await applyFuzzEdit(
                             o2Page,
                             {
                                 kind: 'undo',
                                 glyph: 'alef-ar',
-                                master: FUZZ_STATIONS[0].id
+                                master: alefMasterId
                             },
                             { skipOpen: true }
                         );
+                        await o2Page.evaluate(async () => {
+                            await (
+                                window as any
+                            ).patchSyncEngine?.waitForPendingCloudCommits?.();
+                        });
                     }
                 } finally {
                     record('sparse eviction: O2 restores full residency');
