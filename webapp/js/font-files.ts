@@ -388,9 +388,13 @@ function getFontWatchRoots(fontPath: string): string[] {
     return [fontPath];
 }
 
-function isPathWithinRoot(path: string, root: string): boolean {
+export function isPathWithinRoot(path: string, root: string): boolean {
     const normalizedPath = normalizeObservedPath(path);
     const normalizedRoot = normalizeObservedPath(root);
+
+    if (normalizedRoot === '/') {
+        return normalizedPath.startsWith('/');
+    }
 
     if (normalizedPath === normalizedRoot) {
         return true;
@@ -399,7 +403,7 @@ function isPathWithinRoot(path: string, root: string): boolean {
     return normalizedPath.startsWith(`${normalizedRoot}/`);
 }
 
-function changedPathsAffectCurrentFont(
+export function changedPathsAffectCurrentFont(
     changedPaths: string[],
     currentFontPath: string
 ): boolean {

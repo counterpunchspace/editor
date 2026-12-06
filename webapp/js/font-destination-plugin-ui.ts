@@ -23,6 +23,7 @@ import { createFolderSetupCallout } from './folder-permissions-dialog';
 import { settingsFolder } from './settings-folder';
 import {
     discoverCompileFilters,
+    invalidateCompileFilterCache,
     rememberPluginIdAliases
 } from './compile-filter-host';
 
@@ -792,8 +793,11 @@ function renderCatalog(
                     return;
                 } else if (actionName === 'uninstall' && installed) {
                     await uninstallInstalled();
+                    invalidateCompileFilterCache();
+                    await discoverCompileFilters().catch(() => undefined);
                 } else {
                     await downloadPluginWheel(plugin);
+                    invalidateCompileFilterCache();
                     await discoverCompileFilters();
                 }
                 if (actionName === 'payment-method') {

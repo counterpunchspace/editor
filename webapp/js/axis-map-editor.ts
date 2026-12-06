@@ -465,6 +465,17 @@ export class AxisMapEditor {
     }
 
     private handleKeyDown(event: KeyboardEvent) {
+        const target = event.target;
+        if (
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            target instanceof HTMLInputElement ||
+            target instanceof HTMLTextAreaElement ||
+            (target instanceof HTMLElement && target.isContentEditable)
+        ) {
+            return;
+        }
         const selectedPoint = this.getSelectedPoint();
         if (!selectedPoint) {
             if (

@@ -232,8 +232,9 @@ export async function removeRevokedPlugins(
         removed.push((packageName && names.get(packageName)) || name);
     }
     if (removed.length) {
-        const { discoverCompileFilters } =
+        const { discoverCompileFilters, invalidateCompileFilterCache } =
             await import('./compile-filter-host');
+        invalidateCompileFilterCache();
         await discoverCompileFilters().catch(() => undefined);
         showPluginRemovedToast(removed);
     }

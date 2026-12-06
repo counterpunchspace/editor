@@ -830,6 +830,7 @@ importlib.invalidate_caches()
             return;
         }
         await runHostPythonAsync(`
+import builtins
 import importlib
 import re
 import sys
@@ -841,13 +842,39 @@ target_distribution = ${JSON.stringify(distribution)}
 def normalize_distribution_name(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
-for entry in entry_points(group=${JSON.stringify(ENTRY_POINT_GROUP)}):
-    if normalize_distribution_name(entry.dist.metadata["Name"]) != target_distribution:
-        continue
-    module_name = entry.value.partition(":")[0]
-    for loaded_name in tuple(sys.modules):
-        if loaded_name == module_name or loaded_name.startswith(f"{module_name}."):
-            sys.modules.pop(loaded_name, None)
+plugin_groups = (
+    ${JSON.stringify(ENTRY_POINT_GROUP)},
+    "counterpunch_compile_filters",
+    "counterpunch_canvas_plugins",
+    "counterpunch_composition_plugins",
+    "counterpunch_character_set_plugins",
+)
+removed_groups = set()
+for group_name in plugin_groups:
+    for entry in entry_points(group=group_name):
+        dist = getattr(entry, "dist", None)
+        dist_name = dist.metadata["Name"] if dist else ""
+        if normalize_distribution_name(dist_name) != target_distribution:
+            continue
+        removed_groups.add(group_name)
+        module_name = entry.value.partition(":")[0]
+        for loaded_name in tuple(sys.modules):
+            if loaded_name == module_name or loaded_name.startswith(f"{module_name}."):
+                sys.modules.pop(loaded_name, None)
+
+if "counterpunch_composition_plugins" in removed_groups:
+    for attr in (
+        "_cp_skills",
+        "_cp_skills_by_script",
+        "_cp_inactive_skill_distributions",
+        "_cp_skill_for",
+    ):
+        if hasattr(builtins, attr):
+            delattr(builtins, attr)
+
+if "counterpunch_character_set_plugins" in removed_groups:
+    if hasattr(builtins, "_cp_charset_providers"):
+        delattr(builtins, "_cp_charset_providers")
 
 installed_name = next(
     (

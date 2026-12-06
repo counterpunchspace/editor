@@ -2804,6 +2804,7 @@ class GlyphOverview extends GlyphOverviewView {
                 compileChangeSource: 'keyboard-sidebearing',
                 compileEditType: null
             });
+            let failed = false;
             try {
                 for (const drawing of drawings) {
                     const resolution = drawing.applySidebearingInput(
@@ -2818,8 +2819,15 @@ class GlyphOverview extends GlyphOverviewView {
                         break;
                     }
                 }
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                bridge?.endTransaction();
+                if (failed && typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge?.endTransaction();
+                }
             }
         } catch (error) {
             reportRefusedEdit(error);
@@ -2958,7 +2966,8 @@ class GlyphOverview extends GlyphOverviewView {
         }
 
         try {
-            window.patchSyncEngine?.beginTransaction(
+            const bridge = window.patchSyncEngine;
+            bridge?.beginTransaction(
                 include
                     ? 'Add kern group membership'
                     : 'Remove kern group membership',
@@ -2968,6 +2977,7 @@ class GlyphOverview extends GlyphOverviewView {
                     compileEditType: 'kerning-groups'
                 }
             );
+            let failed = false;
             try {
                 if (
                     !applyKerningGroupMembership(
@@ -2980,8 +2990,15 @@ class GlyphOverview extends GlyphOverviewView {
                 ) {
                     return;
                 }
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                window.patchSyncEngine?.endTransaction();
+                if (failed && typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge?.endTransaction();
+                }
             }
         } catch (error) {
             reportRefusedEdit(error);

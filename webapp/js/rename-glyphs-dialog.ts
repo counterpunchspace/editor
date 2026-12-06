@@ -132,16 +132,24 @@ export class RenameGlyphsDialog {
     private confirmButton: HTMLButtonElement | null = null;
     private selectedNames: string[] = [];
     private escapeBinding: ModalEscapeBinding | null = null;
+    private openSession = 0;
+    private isSubmitting = false;
 
     constructor() {
         this.buildContent();
         this.registerEvents();
     }
 
+    isOpen(): boolean {
+        return this.modal?.style.display === 'flex';
+    }
+
     open(): void {
         const glyphOverview = window.glyphOverviewInstance;
         this.selectedNames = glyphOverview?.getSelectedGlyphNames?.() || [];
         if (!this.modal || this.selectedNames.length === 0) return;
+        this.openSession += 1;
+        this.isSubmitting = false;
         this.searchInput!.value = commonSuffix(this.selectedNames);
         this.replaceInput!.value = '';
         if (this.rewireInput) {
@@ -151,12 +159,14 @@ export class RenameGlyphsDialog {
         this.modal.style.display = 'flex';
         this.escapeBinding?.release();
         this.escapeBinding = bindModalEscape(() => this.close(), {
-            isOpen: () => this.modal?.style.display === 'flex'
+            isOpen: () => this.isOpen()
         });
         requestAnimationFrame(() => this.searchInput?.focus());
     }
 
     private close(): void {
+        this.openSession += 1;
+        this.isSubmitting = false;
         this.escapeBinding?.release();
         this.escapeBinding = null;
         if (this.modal) this.modal.style.display = 'none';
@@ -422,47 +432,74 @@ export class RenameGlyphsDialog {
             })
         );
         if (this.confirmButton) {
-            this.confirmButton.disabled = !this.canConfirm(renames, errors);
+            this.confirmButton.disabled =
+                this.isSubmitting || !this.canConfirm(renames, errors);
             this.confirmButton.textContent = `Rename ${renames.size} Glyph${renames.size === 1 ? '' : 's'}`;
         }
     }
 
     private async rename(): Promise<void> {
+        if (this.isSubmitting || !this.isOpen()) return;
         const fontBefore = window.currentFontModel;
         const renames = this.getRenames();
         const errors = this.getPreflightErrors(renames);
         if (!this.canConfirm(renames, errors) || !fontBefore) return;
-        // A partially loaded font loads the renamed glyphs and every glyph
-        // that uses them first, so all their references are rewritten.
-        const { missingTargets, blockers } =
-            await loadSparseGlyphsAndDependents([...renames.keys()]);
-        if (window.currentFontModel !== fontBefore) return;
-        if (missingTargets.length || blockers.length) {
-            if (blockers.length) {
-                showNotice(sparseRenameBlockedMessage(blockers));
-            } else {
-                const shown = missingTargets.slice(0, 5).join(', ');
-                const more = missingTargets.length > 5 ? ', …' : '';
-                showNotice(
-                    `Renaming has to wait until the selected glyphs are loaded (${shown}${more}).`
-                );
-            }
-            return;
+        const session = this.openSession;
+        this.isSubmitting = true;
+        if (this.confirmButton) {
+            this.confirmButton.disabled = true;
         }
-        const rewires = this.getReferenceRewires(renames);
-        const applyRewires =
-            this.rewireRow?.hidden === false &&
-            this.rewireInput?.checked === true &&
-            this.showReferenceColumn(rewires, errors);
         try {
-            fontBefore.renameGlyphs(
-                renames,
-                applyRewires ? { referenceRewires: rewires } : undefined
-            );
-            this.close();
-        } catch (error) {
-            console.error('Could not rename glyphs', error);
-            reportRefusedEdit(error);
+            // A partially loaded font loads the renamed glyphs and every glyph
+            // that uses them first, so all their references are rewritten.
+            const { missingTargets, blockers } =
+                await loadSparseGlyphsAndDependents([...renames.keys()]);
+            if (
+                window.currentFontModel !== fontBefore ||
+                !this.isOpen() ||
+                session !== this.openSession
+            ) {
+                return;
+            }
+            if (missingTargets.length || blockers.length) {
+                if (blockers.length) {
+                    showNotice(sparseRenameBlockedMessage(blockers));
+                } else {
+                    const shown = missingTargets.slice(0, 5).join(', ');
+                    const more = missingTargets.length > 5 ? ', …' : '';
+                    showNotice(
+                        `Renaming has to wait until the selected glyphs are loaded (${shown}${more}).`
+                    );
+                }
+                return;
+            }
+            const rewires = this.getReferenceRewires(renames);
+            const applyRewires =
+                this.rewireRow?.hidden === false &&
+                this.rewireInput?.checked === true &&
+                this.showReferenceColumn(rewires, errors);
+            try {
+                fontBefore.renameGlyphs(
+                    renames,
+                    applyRewires ? { referenceRewires: rewires } : undefined
+                );
+                this.close();
+            } catch (error) {
+                console.error('Could not rename glyphs', error);
+                reportRefusedEdit(error);
+            }
+        } finally {
+            if (session === this.openSession) {
+                this.isSubmitting = false;
+                if (this.confirmButton) {
+                    const liveRenames = this.getRenames();
+                    const liveErrors = this.getPreflightErrors(liveRenames);
+                    this.confirmButton.disabled = !this.canConfirm(
+                        liveRenames,
+                        liveErrors
+                    );
+                }
+            }
         }
     }
 }

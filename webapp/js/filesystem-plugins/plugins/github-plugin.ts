@@ -133,15 +133,20 @@ export class GitHubPlugin extends FilesystemPlugin {
         this.state.repositories = repositories;
     }
 
+    private startRefresh(): Promise<void> {
+        const pending = this.refresh().catch((error: unknown) => {
+            if (this.loading === pending) {
+                this.loading = null;
+            }
+            throw error;
+        });
+        this.loading = pending;
+        return pending;
+    }
+
     private load(): Promise<void> {
         if (!this.loading) {
-            const pending = this.refresh().catch((error: unknown) => {
-                if (this.loading === pending) {
-                    this.loading = null;
-                }
-                throw error;
-            });
-            this.loading = pending;
+            return this.startRefresh();
         }
         return this.loading;
     }
@@ -169,8 +174,7 @@ export class GitHubPlugin extends FilesystemPlugin {
 
     /** The repositories Save As can offer, read fresh. */
     async repositoriesForSave(): Promise<GitHubRepository[]> {
-        this.loading = this.refresh();
-        await this.loading;
+        await this.startRefresh();
         return [...this.state.repositories];
     }
 
@@ -246,34 +250,37 @@ export class GitHubPlugin extends FilesystemPlugin {
         } catch (error: unknown) {
             if (error instanceof GitHubApiError && error.status === 401) {
                 if (this.prompts) {
-                    const refreshed = await this.prompts.signIn({
-                        reason: 'Your GitHub sign-in expired or was revoked. Sign in again to finish saving.'
-                    });
-                    if (!refreshed) {
+                    try {
+                        const refreshed = await this.prompts.signIn({
+                            reason: 'Your GitHub sign-in expired or was revoked. Sign in again to finish saving.'
+                        });
+                        if (!refreshed) {
+                            throw new DOMException(
+                                'GitHub sign-in cancelled',
+                                'AbortError'
+                            );
+                        }
+                        await this.refresh();
+                        for (const target of targets) {
+                            await this.publish(
+                                refreshed.login,
+                                target.spec,
+                                target.ref,
+                                summary
+                            );
+                        }
+                        return;
+                    } catch (retryError: unknown) {
                         this.githubAdapter.discardPending();
-                        throw new DOMException(
-                            'GitHub sign-in cancelled',
-                            'AbortError'
-                        );
+                        throw retryError;
                     }
-                    await this.refresh();
-                    for (const target of targets) {
-                        await this.publish(
-                            refreshed.login,
-                            target.spec,
-                            target.ref,
-                            summary
-                        );
-                    }
-                    return;
                 }
+                this.githubAdapter.discardPending();
                 throw new Error(
                     'Your GitHub sign-in has expired or was revoked. Sign in again in the launcher’s GitHub group, then save again; your edits stay in this window until then.'
                 );
             }
-            if (error instanceof DOMException && error.name === 'AbortError') {
-                this.githubAdapter.discardPending();
-            }
+            this.githubAdapter.discardPending();
             throw error;
         }
     }

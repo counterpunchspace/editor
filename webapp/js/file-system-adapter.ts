@@ -413,12 +413,11 @@ export class NativeAdapter implements FileSystemAdapter {
         }
 
         // Normalize path
-        const normalizedPath = path.replace(/^\/+/, '');
-        if (!normalizedPath) {
+        const parts = path.split('/').filter(Boolean);
+        if (parts.length === 0) {
             return this.directoryHandle;
         }
 
-        const parts = normalizedPath.split('/');
         let currentHandle: FileSystemDirectoryHandle = this.directoryHandle;
 
         for (let i = 0; i < parts.length - 1; i++) {
@@ -546,23 +545,30 @@ export class NativeAdapter implements FileSystemAdapter {
         });
 
         const writable = await fileHandle.createWritable();
-        if (typeof content === 'string') {
-            await writable.write(content);
-        } else {
-            await writable.write(new Uint8Array(content as any));
+        try {
+            if (typeof content === 'string') {
+                await writable.write(content);
+            } else {
+                await writable.write(new Uint8Array(content as any));
+            }
+            await writable.close();
+        } catch (error) {
+            await writable.abort?.().catch(() => undefined);
+            throw error;
         }
-        await writable.close();
     }
 
     async createFolder(path: string): Promise<void> {
-        const normalizedPath = path.replace(/^\/+/, '');
-        await this._resolveDirectoryParts(normalizedPath.split('/'), true);
+        const parts = path.split('/').filter(Boolean);
+        await this._resolveDirectoryParts(parts, true);
     }
 
     async deleteItem(path: string, isDir: boolean): Promise<void> {
-        const normalizedPath = path.replace(/^\/+/, '');
-        const parts = normalizedPath.split('/');
-        const fileName = parts.pop()!;
+        const parts = path.split('/').filter(Boolean);
+        const fileName = parts.pop();
+        if (!fileName) {
+            throw new Error('Invalid file path');
+        }
         const currentHandle = await this._resolveDirectoryParts(parts, false);
 
         await currentHandle.removeEntry(fileName, { recursive: isDir });
@@ -573,9 +579,11 @@ export class NativeAdapter implements FileSystemAdapter {
         newName: string,
         isDir: boolean
     ): Promise<void> {
-        const normalizedPath = oldPath.replace(/^\/+/, '');
-        const parts = normalizedPath.split('/');
-        const oldName = parts.pop()!;
+        const parts = oldPath.split('/').filter(Boolean);
+        const oldName = parts.pop();
+        if (!oldName) {
+            throw new Error('Invalid file path');
+        }
 
         // Get parent directory handle
         const parentHandle = await this._resolveDirectoryParts(parts, false);

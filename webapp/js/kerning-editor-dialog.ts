@@ -737,14 +737,12 @@ export class KerningEditorDialog {
         }
 
         try {
-            window.patchSyncEngine?.beginTransaction(
-                'Edit kerning pair',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-value',
-                    compileEditType: 'kerning-value'
-                }
-            );
+            const bridge = window.patchSyncEngine;
+            bridge?.beginTransaction('Edit kerning pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            let failed = false;
             try {
                 setKerningPairValueOnStation(
                     station,
@@ -753,8 +751,15 @@ export class KerningEditorDialog {
                     nextValue,
                     isRTL
                 );
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                window.patchSyncEngine?.endTransaction();
+                if (failed && typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge?.endTransaction();
+                }
             }
             this.selectedFirst = first;
             this.selectedSecond = second;
@@ -783,14 +788,12 @@ export class KerningEditorDialog {
 
         const isRTL = this.direction === 'rtl';
         try {
-            window.patchSyncEngine?.beginTransaction(
-                'Delete kerning pair',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-value',
-                    compileEditType: 'kerning-value'
-                }
-            );
+            const bridge = window.patchSyncEngine;
+            bridge?.beginTransaction('Delete kerning pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            let failed = false;
             try {
                 for (const station of stations) {
                     setKerningPairValueOnStation(
@@ -801,8 +804,15 @@ export class KerningEditorDialog {
                         isRTL
                     );
                 }
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                window.patchSyncEngine?.endTransaction();
+                if (failed && typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge?.endTransaction();
+                }
             }
         } catch (error) {
             reportRefusedEdit(error);

@@ -329,6 +329,8 @@ export class AddGlyphsDialog {
     /** Chosen facet values per provider, for as long as the editor is open. */
     private facetChoices = new Map<string, Record<string, string>>();
     private loadingCount = 0;
+    private openSession = 0;
+    private isSubmitting = false;
 
     constructor() {
         this.buildContent();
@@ -339,6 +341,8 @@ export class AddGlyphsDialog {
         if (!this.modal || !this.searchInput) {
             return;
         }
+        const session = ++this.openSession;
+        this.isSubmitting = false;
         this.modal.style.display = 'flex';
         this.escapeBinding?.release();
         this.escapeBinding = bindModalEscape(() => this.close(), {
@@ -351,7 +355,11 @@ export class AddGlyphsDialog {
             // The skill names only label the source list, so they never hold
             // the dialog back; the list is redrawn when they arrive.
             void this.loadSkills().then(() => {
-                if (this.isOpen() && this.providerSelect?.options.length) {
+                if (
+                    this.isOpen() &&
+                    session === this.openSession &&
+                    this.providerSelect?.options.length
+                ) {
                     this.renderProviderOptions();
                 }
             });
@@ -360,17 +368,33 @@ export class AddGlyphsDialog {
                 'character sets': characterSetPluginManager.ensureReady(),
                 'composition settings': this.refreshCompositionSettings()
             });
+            if (!this.isOpen() || session !== this.openSession) {
+                return;
+            }
             this.restoreSavedProvider();
             this.renderProviderOptions();
             this.updateProviderLayout();
             await this.ensureSetMembers();
+            if (!this.isOpen() || session !== this.openSession) {
+                return;
+            }
             this.renderSetTree();
             this.searchInput.disabled = false;
             this.searchInput.placeholder =
                 'Search glyph names, Unicode names, characters, or U+ codepoints.';
             await this.updateResults();
-            requestAnimationFrame(() => this.searchInput?.focus());
+            if (!this.isOpen() || session !== this.openSession) {
+                return;
+            }
+            requestAnimationFrame(() => {
+                if (this.isOpen() && session === this.openSession) {
+                    this.searchInput?.focus();
+                }
+            });
         } catch (error) {
+            if (!this.isOpen() || session !== this.openSession) {
+                return;
+            }
             console.error('Could not load Character Set providers', error);
             this.searchInput.placeholder =
                 'Character Sets could not be loaded.';
@@ -392,6 +416,8 @@ export class AddGlyphsDialog {
     }
 
     private close(): void {
+        this.openSession += 1;
+        this.isSubmitting = false;
         if (this.searchTimer !== null) {
             window.clearTimeout(this.searchTimer);
             this.searchTimer = null;
@@ -402,6 +428,7 @@ export class AddGlyphsDialog {
         if (this.modal) {
             this.modal.style.display = 'none';
         }
+        this.syncConfirmButton();
     }
 
     private async refreshCompositionSettings(): Promise<void> {
@@ -1699,16 +1726,24 @@ export class AddGlyphsDialog {
             return;
         }
         const count = this.selectedKeys.size;
-        this.confirmButton.disabled = count === 0;
+        this.confirmButton.disabled = this.isSubmitting || count === 0;
         this.confirmButton.textContent =
             count === 1 ? 'Add Glyph' : `Add ${count} Glyphs`;
     }
 
     private async addSelected(): Promise<void> {
+        if (this.isSubmitting || !this.isOpen()) {
+            return;
+        }
         const font = window.currentFontModel as Font | null;
         if (!font || this.selectedKeys.size === 0) {
             return;
         }
+        const session = this.openSession;
+        const isStillCurrent = (): boolean =>
+            window.currentFontModel === font &&
+            this.isOpen() &&
+            session === this.openSession;
         this.clearQuotaError();
         const selected = this.results.filter((record) =>
             this.selectedKeys.has(resultKey(record))
@@ -1727,27 +1762,29 @@ export class AddGlyphsDialog {
             this.close();
             return;
         }
-        const plugin = this.getSourcePlugin();
-        if (plugin) {
-            const gate = await plugin.canAddGlyphs(additions.length);
-            if (window.currentFontModel !== font) {
-                return;
-            }
-            if (!gate.allowed) {
-                this.showQuotaError(
-                    gate.reason || 'Glyph limit reached for this font.'
-                );
-                return;
-            }
-        }
+        this.isSubmitting = true;
+        this.syncConfirmButton();
         try {
+            const plugin = this.getSourcePlugin();
+            if (plugin) {
+                const gate = await plugin.canAddGlyphs(additions.length);
+                if (!isStillCurrent()) {
+                    return;
+                }
+                if (!gate.allowed) {
+                    this.showQuotaError(
+                        gate.reason || 'Glyph limit reached for this font.'
+                    );
+                    return;
+                }
+            }
             const { skillManager } = await import('./skills/skill-manager');
             const { compositionOutputSetting, planGlyphAdditions } =
                 await import('./skills/composition-planner');
             const { applyCompositionPlan } =
                 await import('./skills/composition-applicator');
             const { managedInputs } = await import('./skills/managed-features');
-            if (window.currentFontModel !== font) {
+            if (!isStillCurrent()) {
                 return;
             }
             const output = compositionOutputSetting(
@@ -1803,7 +1840,7 @@ export class AddGlyphsDialog {
                     'decomposition'
                 )
             );
-            if (window.currentFontModel !== font) {
+            if (!isStillCurrent()) {
                 return;
             }
             if (plan.supportingCount && this.confirmButton) {
@@ -1812,7 +1849,7 @@ export class AddGlyphsDialog {
             const gateCount = plan.create.length || additions.length;
             if (plugin) {
                 const supportGate = await plugin.canAddGlyphs(gateCount);
-                if (window.currentFontModel !== font) {
+                if (!isStillCurrent()) {
                     return;
                 }
                 if (!supportGate.allowed) {
@@ -1839,7 +1876,7 @@ export class AddGlyphsDialog {
             if (existingTargets.length > 0) {
                 const { missingTargets, blockers } =
                     await loadSparseGlyphsAndDependents(existingTargets);
-                if (window.currentFontModel !== font) {
+                if (!isStillCurrent()) {
                     return;
                 }
                 const unresolved = [
@@ -1857,11 +1894,19 @@ export class AddGlyphsDialog {
             applyCompositionPlan(font, plan, 'Add glyphs');
             this.close();
         } catch (error) {
+            if (!isStillCurrent()) {
+                return;
+            }
             this.showQuotaError(
                 error instanceof Error
                     ? error.message
                     : 'Glyph limit reached for this font.'
             );
+        } finally {
+            if (session === this.openSession) {
+                this.isSubmitting = false;
+                this.syncConfirmButton();
+            }
         }
     }
 }

@@ -7690,8 +7690,9 @@ class FontInfoManager {
             indices: remainingCount > 0 ? new Set([primary]) : new Set<number>()
         };
 
+        const fontBefore = window.currentFontModel;
         this.showDeleteConfirmDialog(message, (confirmed) => {
-            if (!confirmed) {
+            if (!confirmed || window.currentFontModel !== fontBefore) {
                 return;
             }
             void options.onConfirm(indicesToRemove, nextSelection);
@@ -7710,6 +7711,12 @@ class FontInfoManager {
             fallbackPrefix: 'Station',
             suffix: 'This will also remove its drawings from all glyphs.',
             onConfirm: async (indicesToRemove, nextSelection) => {
+                if (
+                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
+                    font
+                ) {
+                    return;
+                }
                 const stationIds = [...indicesToRemove]
                     .map((i) => (stations[i] as any)?.id as string | undefined)
                     .filter((id): id is string => typeof id === 'string');
@@ -7719,10 +7726,22 @@ class FontInfoManager {
                 try {
                     await font.removeStationsByIds(stationIds);
                 } catch (error) {
+                    if (
+                        (window.currentFontModel as unknown as BabelfontModelFont | null) !==
+                        font
+                    ) {
+                        return;
+                    }
                     // A refused removal changed nothing, so the selection stays
                     // where it was; show why.
                     reportRefusedEdit(error);
                     this.forceRefreshVisibleStationsContent();
+                    return;
+                }
+                if (
+                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
+                    font
+                ) {
                     return;
                 }
                 this.selectedStationIndex = nextSelection.primary;
@@ -8279,8 +8298,12 @@ class FontInfoManager {
     }
 
     private async removeSelectedAxisRecord() {
+        const fontBefore = window.currentFontModel;
         if (window.fontManager?.isLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs?.();
+            if (window.currentFontModel !== fontBefore) {
+                return;
+            }
         }
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
@@ -8393,8 +8416,12 @@ class FontInfoManager {
     }
 
     private async reorderAxesList(fromIndex: number, insertionIndex: number) {
+        const fontBefore = window.currentFontModel;
         if (window.fontManager?.isLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs?.();
+            if (window.currentFontModel !== fontBefore) {
+                return;
+            }
         }
         if (!this.assertAxisTopologyAllowed()) {
             return;
@@ -8474,8 +8501,12 @@ class FontInfoManager {
         axisIndex: number,
         nextValue: string
     ) {
+        const fontBefore = window.currentFontModel;
         if (window.fontManager?.isLocalSparseFont?.()) {
             await window.fontManager.hydrateAllLocalGlyphs?.();
+            if (window.currentFontModel !== fontBefore) {
+                return;
+            }
         }
         const font = window.currentFontModel ?? undefined;
         const axis = font?.axes?.[axisIndex];
@@ -10796,13 +10827,21 @@ class FontInfoManager {
                 compileChangeSource: 'feature-code',
                 compileEditType: 'feature'
             });
+            let failed = false;
             try {
                 if (!font.features) {
                     font.features = { prefixes: {}, classes: {}, features: [] };
                 }
                 options.mutate(font.features);
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                bridge?.endTransaction();
+                if (failed && typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge?.endTransaction();
+                }
             }
         } catch (error) {
             reportRefusedEdit(error);
@@ -10861,11 +10900,13 @@ class FontInfoManager {
     }
 
     private async addFeature(): Promise<void> {
+        const fontBefore = window.currentFontModel;
+        if (!fontBefore) return;
         const tag = await showFeatureTagDialog({
             title: 'Add Feature',
             confirmLabel: 'Add'
         });
-        if (tag === null) return;
+        if (tag === null || window.currentFontModel !== fontBefore) return;
 
         const features = window.currentFontModel?.features?.features || [];
         const selected =
