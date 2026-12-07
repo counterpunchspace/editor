@@ -11495,6 +11495,230 @@ test.describe('cloud collaboration fuzz', () => {
                             ).toBe(behArWidthBeforeFg3 + 20);
                         }
                     }
+                    // FG-1 (Cycle 85 / CL-1 `f2156bba`): `GlyphTransportState`
+                    // `connecting`-phase outbound capture + switch-away HTTP
+                    // handoff. `O2` is currently on `p` with `beh-ar` idle;
+                    // hold `beh-ar`'s WS handshake server->client frames so
+                    // `_openGlyphSocket` stays in `kind === 'connecting'`,
+                    // commit a `+5` width edit on `beh-ar/M1` while connecting
+                    // (verifying `_registerOutboundHook()` captures it), switch
+                    // away back to `p` while still connecting, then release the
+                    // handshake so `_openGlyphSocket` enters its `!desired`
+                    // branch and hands `closingUnacked` off to HTTP `POST /live`.
+                    {
+                        record(
+                            'connecting-phase outbound capture + switch-away HTTP handoff (FG-1 / CL-1): O2 on beh-ar'
+                        );
+                        let holdConnectingWs = true;
+                        let connectingWsHeld = true;
+                        let connectingWsOpened = false;
+                        let releaseConnectingWs: (() => void) | null = null;
+                        let fg1ConnectingPostLiveCount = 0;
+                        const fg1ConnectingLiveRouteHandler = async (
+                            route: any
+                        ) => {
+                            try {
+                                const req = route.request();
+                                const url = req.url();
+                                if (
+                                    req.method() === 'POST' &&
+                                    (url.includes(behArGlyphIdFg3) ||
+                                        url.includes(
+                                            encodeURIComponent(
+                                                behArDocIdFg3 as string
+                                            )
+                                        ))
+                                ) {
+                                    fg1ConnectingPostLiveCount += 1;
+                                }
+                                await route.fallback();
+                            } catch (err) {
+                                if (!isBenignRouteError(err)) {
+                                    throw err;
+                                }
+                            }
+                        };
+                        await o2Page.routeWebSocket(
+                            (url) =>
+                                holdConnectingWs &&
+                                (url.href.includes(behArGlyphIdFg3) ||
+                                    url.href.includes(
+                                        encodeURIComponent(
+                                            behArDocIdFg3 as string
+                                        )
+                                    )),
+                            (ws) => {
+                                connectingWsOpened = true;
+                                const server = ws.connectToServer();
+                                const bufferedServerFrames: Array<
+                                    string | Buffer
+                                > = [];
+                                const flushBufferedServerFrames = () => {
+                                    if (!connectingWsHeld) {
+                                        return;
+                                    }
+                                    connectingWsHeld = false;
+                                    while (bufferedServerFrames.length > 0) {
+                                        const frame =
+                                            bufferedServerFrames.shift()!;
+                                        try {
+                                            ws.send(frame);
+                                        } catch {
+                                            // Socket may already be closing.
+                                        }
+                                    }
+                                };
+                                releaseConnectingWs = flushBufferedServerFrames;
+                                server.onMessage((msg) => {
+                                    if (connectingWsHeld) {
+                                        bufferedServerFrames.push(msg);
+                                        return;
+                                    }
+                                    try {
+                                        ws.send(msg);
+                                    } catch {
+                                        // Socket may already be closing.
+                                    }
+                                });
+                            }
+                        );
+                        try {
+                            await o2Page.route(
+                                '**/live*',
+                                fg1ConnectingLiveRouteHandler
+                            );
+                            await openFuzzGlyph(
+                                o2Page,
+                                'beh-ar',
+                                FUZZ_STATIONS[0].id
+                            );
+                            await o2Page.evaluate(() => {
+                                (
+                                    window as any
+                                ).cloudPlugin?.notifyActiveEditorGlyphRoom?.();
+                            });
+                            await expect
+                                .poll(
+                                    async () => {
+                                        const kind = await o2Page.evaluate(
+                                            (docId) =>
+                                                (
+                                                    window as any
+                                                ).cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                                    docId
+                                                )?.kind ?? null,
+                                            behArDocIdFg3 as string
+                                        );
+                                        return (
+                                            connectingWsOpened &&
+                                            kind === 'connecting'
+                                        );
+                                    },
+                                    {
+                                        timeout: 15000,
+                                        intervals: [25, 50, 100],
+                                        message:
+                                            'FG-1 (Cycle 85 / CL-1): O2 beh-ar entered GlyphTransportState connecting with held WS handshake'
+                                    }
+                                )
+                                .toBe(true);
+                            await commitNonActiveHttpEdit(o2Page, 5);
+                            await expect
+                                .poll(
+                                    () =>
+                                        o2Page.evaluate((docId) => {
+                                            const s = (window as any)
+                                                .cloudPlugin?._liveSession;
+                                            const st =
+                                                s?.getGlyphTransportState?.(
+                                                    docId
+                                                );
+                                            const unacked =
+                                                st?.kind === 'connecting'
+                                                    ? (st.adapter?.unacknowledgedOutboundPackets?.()
+                                                          ?.length ?? 0)
+                                                    : 0;
+                                            return (
+                                                st?.kind === 'connecting' &&
+                                                unacked > 0
+                                            );
+                                        }, behArDocIdFg3 as string),
+                                    {
+                                        timeout: 10000,
+                                        intervals: [25, 50, 100],
+                                        message:
+                                            'FG-1 (Cycle 85 / CL-1): connecting adapter captured >= 1 unacked beh-ar outbound packet while still in connecting state'
+                                    }
+                                )
+                                .toBe(true);
+                            await openFuzzGlyph(
+                                o2Page,
+                                'p',
+                                FUZZ_STATIONS[0].id
+                            );
+                            await o2Page.evaluate(() => {
+                                (
+                                    window as any
+                                ).cloudPlugin?.notifyActiveEditorGlyphRoom?.();
+                            });
+                            releaseConnectingWs?.();
+                            holdConnectingWs = false;
+                            await waitForCloudLiveIdle(o2Page, 60000);
+                        } finally {
+                            holdConnectingWs = false;
+                            releaseConnectingWs?.();
+                            await o2Page
+                                .unroute(
+                                    '**/live*',
+                                    fg1ConnectingLiveRouteHandler
+                                )
+                                .catch(() => {});
+                        }
+                        snapshot = await checkAll(
+                            'after FG-1 connecting->HTTP switch-away handoff',
+                            { convergeTimeout: 120000 }
+                        );
+                        const o2ConnectingState = await o2Page.evaluate(() => {
+                            const s = (window as any).cloudPlugin?._liveSession;
+                            let httpOutboxCount = 0;
+                            const states: Map<string, any> | undefined =
+                                s?._transportStates;
+                            if (states) {
+                                for (const st of states.values()) {
+                                    const ob =
+                                        st?.kind === 'http'
+                                            ? st.outbox
+                                            : st?.pendingOutbox;
+                                    if (ob) {
+                                        httpOutboxCount += 1;
+                                    }
+                                }
+                            }
+                            return {
+                                pendingSyncCount: s?.pendingSyncCount ?? 0,
+                                httpOutboxCount,
+                                heldStagedSize: s?._wal?._heldStaged?.size ?? 0
+                            };
+                        });
+                        expect(
+                            fg1ConnectingPostLiveCount,
+                            'FG-1 (Cycle 85 / CL-1): switch-away during connecting handed off unacked beh-ar edit to HTTP POST /live'
+                        ).toBeGreaterThan(0);
+                        expect(
+                            o2ConnectingState,
+                            'FG-1 (Cycle 85 / CL-1): WAL, HTTP outboxes, and _heldStaged drained cleanly after connecting->HTTP handoff'
+                        ).toEqual({
+                            pendingSyncCount: 0,
+                            httpOutboxCount: 0,
+                            heldStagedSize: 0
+                        });
+                        if (typeof behArWidthBeforeFg3 === 'number') {
+                            expect(
+                                (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                                'FG-1 (Cycle 85 / CL-1): connecting-phase +5 beh-ar edit converged across all 5 windows'
+                            ).toBe(behArWidthBeforeFg3 + 25);
+                        }
+                    }
                 }
                 // FG-3: staggered 401s across 3 concurrent glyph GET /live
                 // catch-up calls must coalesce to at most 1 `/api/room-token`
