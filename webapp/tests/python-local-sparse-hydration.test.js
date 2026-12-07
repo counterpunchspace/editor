@@ -95,6 +95,70 @@ describe('Local sparse Python pre-hydration and scoped snapshots', () => {
         expect(hydrateAllLocalGlyphs).toHaveBeenCalledTimes(1);
     });
 
+    test('hydrates local sparse fonts in linked peer windows for OtherFonts() scripts', async () => {
+        const currentHydrateAll = jest.fn(async () => undefined);
+        const sparsePeerHydrateAll = jest.fn(async () => undefined);
+        const residentPeerHydrateAll = jest.fn(async () => undefined);
+        const closedPeerHydrateAll = jest.fn(async () => undefined);
+
+        window.fontManager = {
+            isLocalSparseFont: () => false,
+            hydrateAllLocalGlyphs: currentHydrateAll
+        };
+
+        const peers = window.counterpunchWindows.peers;
+        const sparsePeerKey = 'cp-font:disk://peer-sparse';
+        const residentPeerKey = 'cp-font:disk://peer-resident';
+        const closedPeerKey = 'cp-font:disk://peer-closed';
+
+        peers.set(sparsePeerKey, {
+            name: sparsePeerKey,
+            closed: false,
+            fontManager: {
+                isLocalSparseFont: () => true,
+                hydrateAllLocalGlyphs: sparsePeerHydrateAll
+            }
+        });
+        peers.set(residentPeerKey, {
+            name: residentPeerKey,
+            closed: false,
+            fontManager: {
+                isLocalSparseFont: () => false,
+                hydrateAllLocalGlyphs: residentPeerHydrateAll
+            }
+        });
+        peers.set(closedPeerKey, {
+            name: closedPeerKey,
+            closed: true,
+            fontManager: {
+                isLocalSparseFont: () => true,
+                hydrateAllLocalGlyphs: closedPeerHydrateAll
+            }
+        });
+
+        try {
+            const plan = planLocalSparseHydrationForPython(
+                'for f in OtherFonts():\n    len(f.glyphs)'
+            );
+            expect(plan.hydratesOtherFonts).toBe(true);
+
+            const hookResult = window.beforePythonExecution(
+                'for f in OtherFonts():\n    len(f.glyphs)'
+            );
+            expect(hookResult && typeof hookResult.then).toBe('function');
+            await hookResult;
+
+            expect(currentHydrateAll).not.toHaveBeenCalled();
+            expect(sparsePeerHydrateAll).toHaveBeenCalledTimes(1);
+            expect(residentPeerHydrateAll).not.toHaveBeenCalled();
+            expect(closedPeerHydrateAll).not.toHaveBeenCalled();
+        } finally {
+            peers.delete(sparsePeerKey);
+            peers.delete(residentPeerKey);
+            peers.delete(closedPeerKey);
+        }
+    });
+
     test('scoped snapshot skips JSON.parse for unchanged glyphs and diffs only mutated ones', () => {
         const glyphs = Array.from({ length: 200 }, (_, i) => ({
             name: i === 0 ? 'A' : `g${i}`,

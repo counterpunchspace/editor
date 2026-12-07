@@ -209,16 +209,27 @@ function parseProvider(value: unknown): CharacterSetProvider | null {
 export class CharacterSetPluginManager {
     private providers = new Map<string, CharacterSetProvider>();
     private readyPromise: Promise<void> | null = null;
+    private loadGeneration = 0;
+
+    invalidate(): void {
+        this.loadGeneration += 1;
+        this.readyPromise = null;
+        this.providers.clear();
+    }
 
     async ensureReady(): Promise<void> {
         if (this.readyPromise) {
             return this.readyPromise;
         }
-        this.readyPromise = this.load().catch((error) => {
-            this.readyPromise = null;
+        const generation = this.loadGeneration;
+        const loadPromise = this.load(generation).catch((error) => {
+            if (this.readyPromise === loadPromise) {
+                this.readyPromise = null;
+            }
             throw error;
         });
-        return this.readyPromise;
+        this.readyPromise = loadPromise;
+        return loadPromise;
     }
 
     getProviders(): CharacterSetProvider[] {
@@ -290,7 +301,7 @@ json.dumps(provider.${method}(set_ids, levels))
         );
     }
 
-    private async load(): Promise<void> {
+    private async load(generation: number): Promise<void> {
         await waitForPyodide(
             30_000,
             'Timed out waiting for Python to initialize.'
@@ -314,12 +325,17 @@ for entry in entry_points(group='counterpunch_character_set_plugins'):
     metadata_list.append(provider.metadata())
 json.dumps(metadata_list)
 `);
+        if (generation !== this.loadGeneration) {
+            return;
+        }
+        const nextProviders = new Map<string, CharacterSetProvider>();
         for (const value of JSON.parse(String(result)) as unknown[]) {
             const provider = parseProvider(value);
             if (provider) {
-                this.providers.set(provider.id, provider);
+                nextProviders.set(provider.id, provider);
             }
         }
+        this.providers = nextProviders;
     }
 }
 

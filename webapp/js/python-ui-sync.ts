@@ -2,6 +2,7 @@
 // These functions control when UI updates are paused/resumed during Python execution
 
 import { getActiveAssistantPythonExecution } from './assistant-execution-context';
+import { fontWindows } from './font-windows/window-registry';
 
 // Flag to skip dirty checks during font loading operations
 let isLoadingFont = false;
@@ -18,11 +19,29 @@ type LocalSparseFontManager = {
 export type LocalSparseHydrationPlan = {
     mode: 'none' | 'named' | 'all';
     names: string[];
+    hydratesOtherFonts?: boolean;
 };
 
 function getLocalSparseFontManager(): LocalSparseFontManager | null {
     const manager = window.fontManager as LocalSparseFontManager | undefined;
     return manager ?? null;
+}
+
+function getLinkedSparseLocalFontManagers(): LocalSparseFontManager[] {
+    const managers: LocalSparseFontManager[] = [];
+    for (const win of fontWindows()) {
+        try {
+            const peerManager = (
+                win as Window & { fontManager?: LocalSparseFontManager }
+            ).fontManager;
+            if (peerManager?.isLocalSparseFont?.()) {
+                managers.push(peerManager);
+            }
+        } catch {
+            // Peer window went away or is unreachable.
+        }
+    }
+    return managers;
 }
 
 /**
@@ -45,8 +64,11 @@ export function planLocalSparseHydrationForPython(
         })
         .join('\n');
 
+    if (/\bOtherFonts\s*\(/.test(stripped)) {
+        return { mode: 'all', names: [], hydratesOtherFonts: true };
+    }
+
     if (
-        /\bOtherFonts\s*\(/.test(stripped) ||
         /\.(?:renameGlyphs|deleteGlyphs|duplicateGlyph|removeGlyph|addGlyph)\s*\(/.test(
             stripped
         )
@@ -102,15 +124,20 @@ export async function ensureLocalGlyphsHydratedForPython(
     code?: string
 ): Promise<void> {
     const manager = getLocalSparseFontManager();
-    if (!manager?.isLocalSparseFont?.()) {
-        return;
+    const plan = planLocalSparseHydrationForPython(code);
+
+    if (manager?.isLocalSparseFont?.()) {
+        if (plan.mode === 'named' && plan.names.length > 0) {
+            await manager.ensureLocalGlyphsHydrated?.(plan.names);
+        } else if (plan.mode === 'all') {
+            await manager.hydrateAllLocalGlyphs?.();
+        }
     }
 
-    const plan = planLocalSparseHydrationForPython(code);
-    if (plan.mode === 'named' && plan.names.length > 0) {
-        await manager.ensureLocalGlyphsHydrated?.(plan.names);
-    } else if (plan.mode === 'all') {
-        await manager.hydrateAllLocalGlyphs?.();
+    if (plan.hydratesOtherFonts) {
+        for (const peerManager of getLinkedSparseLocalFontManagers()) {
+            await peerManager.hydrateAllLocalGlyphs?.();
+        }
     }
 }
 
@@ -205,7 +232,14 @@ function beforePythonExecution(code?: string, options?: { sync?: boolean }) {
         '🔒 UI updates paused (Python execution starting)'
     );
     const manager = getLocalSparseFontManager();
-    if (!options?.sync && manager?.isLocalSparseFont?.()) {
+    const needsPeerHydration =
+        !options?.sync &&
+        Boolean(planLocalSparseHydrationForPython(code).hydratesOtherFonts) &&
+        getLinkedSparseLocalFontManagers().length > 0;
+    if (
+        !options?.sync &&
+        (manager?.isLocalSparseFont?.() || needsPeerHydration)
+    ) {
         return ensureLocalGlyphsHydratedForPython(code).then(() => {
             const historyContext = openPythonEditContext(code);
             window.pythonExecutionHistoryContext = historyContext;

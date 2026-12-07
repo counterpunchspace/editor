@@ -4,6 +4,7 @@ import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { Logger } from './logger';
 import { resolveWebsiteURL } from './website-url';
 import { runHostPythonAsync } from './skills/host-python';
+import { characterSetPluginManager } from './character-set-plugin-manager';
 
 const console = new Logger('FontDestinationPlugins');
 
@@ -865,6 +866,7 @@ importlib.invalidate_caches()
 await micropip.install(${JSON.stringify(`emfs:${path}`)}, reinstall=True)
 importlib.invalidate_caches()
 `);
+            characterSetPluginManager.invalidate();
         } finally {
             try {
                 pyodide.FS.unlink?.(path);
@@ -897,6 +899,7 @@ if installed_name:
     micropip.uninstall(installed_name)
 importlib.invalidate_caches()
 `);
+        characterSetPluginManager.invalidate();
     }
 }
 
