@@ -1411,6 +1411,10 @@ export class CloudAdapter {
         this._clearInitialSyncTimeout();
         this._bridge = bridge;
         this._directConnection = directConnection;
+        // Register the outbound hook before awaiting WAL restore so local
+        // edits committed while `_wal.load()` is in flight are captured by
+        // this adapter instead of being skipped by `CloudLiveSession`.
+        this._registerOutboundHook();
         await this._restorePersistentOutboxIntoBridge();
         if (
             generation !== undefined &&
@@ -1418,7 +1422,6 @@ export class CloudAdapter {
         ) {
             return false;
         }
-        this._registerOutboundHook();
         this._subscribeFontModelReady();
         this._subscribeBrowserNetworkEvents();
         if (this._isBrowserOffline()) {
@@ -4765,7 +4768,13 @@ export class CloudAdapter {
      * `_localUpdateUnsubscribe` prevents duplicate registrations.
      */
     private _registerOutboundHook(): void {
-        if (!this._bridge || this._localUpdateUnsubscribe) return;
+        if (
+            !this._bridge ||
+            typeof this._bridge.onLocalUpdate !== 'function' ||
+            this._localUpdateUnsubscribe
+        ) {
+            return;
+        }
 
         const sendUpdate = (
             update: Uint8Array,

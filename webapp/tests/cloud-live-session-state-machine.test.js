@@ -694,4 +694,108 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             session.disconnect();
         }
     });
+
+    test('CL-1: non-promoted or failed connecting glyph hands unacknowledged adapter packets to HTTP before disconnect', async () => {
+        const { session } = makeSession();
+        try {
+            await session.syncLiveDocumentIds([]);
+            await session._wal.load('asset-sm');
+
+            // (a) Deselected before connectWithCredentials resolves (else branch).
+            let releaseDeselectedConnect;
+            let deselectedAdapter;
+            CloudAdapter.__control.connectImpl = (adapter) => {
+                deselectedAdapter = adapter;
+                const origDisconnect = adapter.disconnect;
+                adapter.disconnect = jest.fn(() => {
+                    adapter._unackedPackets = [];
+                    origDisconnect();
+                });
+                return new Promise((resolve) => {
+                    releaseDeselectedConnect = resolve;
+                });
+            };
+
+            const connectA = session.syncLiveDocumentIds(['glyph:g-deselect']);
+            await new Promise((r) => setTimeout(r, 0));
+            expect(
+                session.getGlyphTransportState('glyph:g-deselect')?.kind
+            ).toBe('connecting');
+
+            // Local edit captured by connecting adapter before WAL row is written.
+            const envA = {
+                ...makeEnvelope('tx-conn-deselect'),
+                transactionId: 'tx-conn-deselect'
+            };
+            deselectedAdapter._unackedPackets = [
+                {
+                    update: new Uint8Array([7, 8, 9]),
+                    collaborationMessage: envA,
+                    clientTransactionId: 'tx-conn-deselect'
+                }
+            ];
+
+            // Deselect the glyph while connecting (so `_desiredDocumentIds` no
+            // longer contains it when `connectWithCredentials` resolves).
+            session._desiredDocumentIds.delete('glyph:g-deselect');
+            releaseDeselectedConnect();
+            await connectA;
+            await session.flushPendingHttpPublishes();
+
+            expect(publishCloudDocumentUpdate).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    documentId: 'glyph:g-deselect',
+                    clientTransactionId:
+                        expect.stringContaining('tx-conn-deselect')
+                })
+            );
+
+            // (b) connectWithCredentials fails without retry (catch branch).
+            publishCloudDocumentUpdate.mockClear();
+            let rejectFailedConnect;
+            let failedAdapter;
+            CloudAdapter.__control.connectImpl = (adapter) => {
+                failedAdapter = adapter;
+                const origDisconnect = adapter.disconnect;
+                adapter.disconnect = jest.fn(() => {
+                    adapter._unackedPackets = [];
+                    origDisconnect();
+                });
+                return new Promise((_, reject) => {
+                    rejectFailedConnect = reject;
+                });
+            };
+
+            const connectB = session.syncLiveDocumentIds(['glyph:g-fail']);
+            await new Promise((r) => setTimeout(r, 0));
+            expect(session.getGlyphTransportState('glyph:g-fail')?.kind).toBe(
+                'connecting'
+            );
+
+            const envB = {
+                ...makeEnvelope('tx-conn-fail'),
+                transactionId: 'tx-conn-fail'
+            };
+            failedAdapter._unackedPackets = [
+                {
+                    update: new Uint8Array([4, 5, 6]),
+                    collaborationMessage: envB,
+                    clientTransactionId: 'tx-conn-fail'
+                }
+            ];
+
+            rejectFailedConnect(new Error('transient connect failure'));
+            await connectB;
+            await session.flushPendingHttpPublishes();
+
+            expect(publishCloudDocumentUpdate).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    documentId: 'glyph:g-fail',
+                    clientTransactionId: expect.stringContaining('tx-conn-fail')
+                })
+            );
+        } finally {
+            session.disconnect();
+        }
+    });
 });

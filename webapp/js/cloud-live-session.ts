@@ -4167,6 +4167,7 @@ export class CloudLiveSession {
         const connectPromise = (async () => {
             let connectTimer: ReturnType<typeof setTimeout> | null = null;
             let handOffToHttp = false;
+            let closingUnacked: CloudOutboundUpdatePacket[] = [];
             try {
                 await adapter.connectWithCredentials(
                     bridge,
@@ -4237,6 +4238,18 @@ export class CloudLiveSession {
                     this._emitPendingSyncCount();
                     this._emitTransferActivity();
                 } else {
+                    if (
+                        !this._isDisconnected() &&
+                        !this._isAccessRevoked() &&
+                        isCurrentAttempt &&
+                        documentId.startsWith('glyph:')
+                    ) {
+                        if (!this._isReadOnly()) {
+                            closingUnacked =
+                                adapter.unacknowledgedOutboundPackets?.() ?? [];
+                        }
+                        handOffToHttp = true;
+                    }
                     adapter.disconnect();
                     if (isCurrentAttempt) {
                         this._dropSocketToHttpOrIdle(
@@ -4244,16 +4257,14 @@ export class CloudLiveSession {
                             connectingState.pendingOutbox
                         );
                     }
-                    if (
-                        !this._isDisconnected() &&
-                        !this._isAccessRevoked() &&
-                        isCurrentAttempt &&
-                        documentId.startsWith('glyph:')
-                    ) {
-                        handOffToHttp = true;
-                    }
                 }
             } catch (error) {
+                const caughtUnacked =
+                    !this._isDisconnected() &&
+                    !this._isReadOnly() &&
+                    documentId.startsWith('glyph:')
+                        ? (adapter.unacknowledgedOutboundPackets?.() ?? [])
+                        : [];
                 adapter.disconnect();
                 if (this._transportStates.get(documentId) === connectingState) {
                     connectingState.adapter = null;
@@ -4301,6 +4312,14 @@ export class CloudLiveSession {
                     this._desiredDocumentIds.has(documentId)
                 ) {
                     this._scheduleConnectRetry(documentId);
+                    if (
+                        !this._isDisconnected() &&
+                        documentId.startsWith('glyph:') &&
+                        caughtUnacked.length
+                    ) {
+                        closingUnacked = caughtUnacked;
+                        handOffToHttp = true;
+                    }
                 } else {
                     if (
                         this._transportStates.get(documentId) ===
@@ -4315,6 +4334,7 @@ export class CloudLiveSession {
                         !this._isDisconnected() &&
                         documentId.startsWith('glyph:')
                     ) {
+                        closingUnacked = caughtUnacked;
                         handOffToHttp = true;
                     }
                 }
@@ -4340,6 +4360,10 @@ export class CloudLiveSession {
                     !this._liveOrConnectingAdapter(documentId)
                 ) {
                     this._queueWalRowsForHttp(new Set([documentId]));
+                    this._handOffClosingGlyphPackets(
+                        documentId,
+                        closingUnacked
+                    );
                 }
             }
         })();

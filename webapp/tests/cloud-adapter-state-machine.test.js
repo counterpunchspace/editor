@@ -747,5 +747,76 @@ describe('CloudAdapter explicit state machines', () => {
             expect(adapter.status).not.toBe('connected');
             adapter.disconnect();
         });
+
+        test('CL-1: _prepareBridgeForConnect registers outbound hook before awaiting WAL restore', async () => {
+            let resolveWalLoad;
+            const wal = {
+                health: 'initializing',
+                isLoaded: false,
+                pendingCountFor: () => 0,
+                recordsFor: () => [],
+                replayableRecords: () => [],
+                onChange: () => () => {},
+                load: jest.fn(
+                    () =>
+                        new Promise((resolve) => {
+                            resolveWalLoad = () => {
+                                wal.health = 'ready';
+                                wal.isLoaded = true;
+                                resolve([]);
+                            };
+                        })
+                )
+            };
+            const localListeners = new Set();
+            const bridge = {
+                onLocalUpdate: jest.fn((fn) => localListeners.add(fn)),
+                offLocalUpdate: jest.fn((fn) => localListeners.delete(fn))
+            };
+            const adapter = new CloudAdapter({
+                assetId: 'asset-cl1',
+                documentId: 'glyph:g1',
+                wal
+            });
+            jest.spyOn(adapter, '_openWebSocket').mockResolvedValue(undefined);
+            try {
+                const connectPromise = adapter.connectWithCredentials(
+                    bridge,
+                    'tok',
+                    'wss://rooms.example.test/room/asset-cl1/shards/glyph/g1',
+                    { bootstrapMode: 'skip' }
+                );
+                // While `_restorePersistentOutboxIntoBridge()` is still awaiting
+                // `_wal.load()`, a local edit arrives on `bridge`.
+                const envelope = {
+                    transactionId: 'tx-mid-connect',
+                    clientId: 'c1',
+                    timestamp: Date.now(),
+                    localSequence: 1,
+                    source: 'local',
+                    label: 'Edit',
+                    changes: [],
+                    metadata: { historyAction: 'commit', historyItemId: 'h1' }
+                };
+                for (const fn of localListeners) {
+                    fn(new Uint8Array([1, 2, 3]), envelope, [], 'glyph:g1');
+                }
+                expect(
+                    adapter
+                        .unacknowledgedOutboundPackets()
+                        .map((p) => p.collaborationMessage?.transactionId)
+                ).toEqual(['tx-mid-connect']);
+
+                resolveWalLoad();
+                await connectPromise;
+                expect(
+                    adapter
+                        .unacknowledgedOutboundPackets()
+                        .map((p) => p.collaborationMessage?.transactionId)
+                ).toEqual(['tx-mid-connect']);
+            } finally {
+                adapter.disconnect();
+            }
+        });
     });
 });
