@@ -17906,9 +17906,72 @@ test.describe('cloud collaboration fuzz', () => {
             }
 
             // ── Phase 5: the cloud kept it all ───────────────────────────
+            // FG-1 (Cycle 82): abort the first POST /room-token on freshContext
+            // so initial cloudPlugin.openAsset() exercises _scheduleOpenRetry()
+            // (opening → retry-scheduled → retrying → idle) end-to-end against
+            // the compacted room before verifying full Phase 5 parity.
             const freshContext = await newContext(ownerSession);
-            const { page: freshPage, errors: freshErrors } =
-                await openCloudWindow(freshContext, editorHref);
+            let abortedRoomTokenCount = 0;
+            const roomTokenAbortRoute = async (route: any) => {
+                try {
+                    if (
+                        route.request().method() === 'POST' &&
+                        abortedRoomTokenCount === 0
+                    ) {
+                        abortedRoomTokenCount += 1;
+                        await route.abort('failed');
+                        return;
+                    }
+                    await route.fallback();
+                } catch (err) {
+                    const msg =
+                        err instanceof Error ? err.message : String(err);
+                    if (
+                        !/Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                            msg
+                        )
+                    ) {
+                        throw err;
+                    }
+                }
+            };
+            await freshContext.route(
+                '**/api/cloud/assets/*/room-token',
+                roomTokenAbortRoute
+            );
+            let freshPage: Page;
+            let freshErrors: string[];
+            try {
+                ({ page: freshPage, errors: freshErrors } =
+                    await openCloudWindow(freshContext, editorHref));
+            } finally {
+                await freshContext
+                    .unroute(
+                        '**/api/cloud/assets/*/room-token',
+                        roomTokenAbortRoute
+                    )
+                    .catch(() => {});
+            }
+            expect(
+                abortedRoomTokenCount,
+                'Phase 5 (FG-1): first /room-token request was aborted to trigger _scheduleOpenRetry'
+            ).toBe(1);
+            await expect
+                .poll(
+                    () =>
+                        freshPage.evaluate(
+                            () =>
+                                (window as any).cloudPlugin?._openAssetState
+                                    ?.kind ?? null
+                        ),
+                    {
+                        timeout: 15000,
+                        intervals: [25, 50, 75, 100, 150],
+                        message:
+                            'Phase 5 (FG-1): freshPage openAsset state settled to idle after _scheduleOpenRetry recovery'
+                    }
+                )
+                .toBe('idle');
             trafficNames.set(freshPage, 'fresh');
             await openEditor(freshPage);
             await loadCatalogGlyphs(freshPage);
@@ -17921,6 +17984,23 @@ test.describe('cloud collaboration fuzz', () => {
             const freshCompiled = await readCompiledOutlines(freshPage);
             expect(freshCompiled.error).toBeUndefined();
             expect(freshCompiled.editing).toEqual(freshCompiled.fresh);
+            await expect
+                .poll(
+                    async () => {
+                        const res = await collectBinaryFacts(freshPage, {
+                            skipBinary: true,
+                            onlyStateMachines: { expectLinked: false }
+                        });
+                        return res.stateMachineIssues ?? [];
+                    },
+                    {
+                        timeout: 15000,
+                        intervals: [25, 50, 75, 100, 150],
+                        message:
+                            'Phase 5 (FG-1): freshPage explicit state machines settled cleanly after _scheduleOpenRetry recovery'
+                    }
+                )
+                .toEqual([]);
             const mainCompiled = await readCompiledOutlines(mainPage);
             expect(
                 JSON.stringify(freshCompiled.editing),
