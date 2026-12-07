@@ -380,6 +380,15 @@ export const cloudPluginOpenMethods = {
         try {
             await openPromise;
         } catch (error) {
+            if (
+                this._openAssetState?.kind === 'opening' &&
+                this._openAssetState.promise === openPromise
+            ) {
+                this._openAssetState = {
+                    kind: 'idle',
+                    generation: this._openAssetState.generation
+                };
+            }
             (
                 window as Window & { __cloudOpenError?: string }
             ).__cloudOpenError =
