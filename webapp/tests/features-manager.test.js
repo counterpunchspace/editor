@@ -282,4 +282,94 @@ describe('FeaturesManager setEnabledFeatures', () => {
         expect(dligButton.classList.contains('enabled')).toBe(true);
         expect(changeSpy).toHaveBeenCalledTimes(1);
     });
+
+    test('reset() clears previous font feature toggles and default states on font switch', async () => {
+        const manager = new FeaturesManager();
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        // Toggle Font A's features away from defaults: liga off, dlig on.
+        await manager.setEnabledFeatures(['dlig']);
+        expect(manager.featureSettings).toEqual({ dlig: true, liga: false });
+        expect(manager.featureResetButton.disabled).toBe(false);
+
+        // Simulate replacing the open font with Font B (only liga).
+        manager.reset();
+        expect(manager.featureSettings).toEqual({});
+        expect(manager.defaultFeatureSettings).toEqual({});
+        expect(manager.featureAvailabilityInEditingSubset).toEqual({});
+        expect(manager.editingFontBytes).toBeNull();
+        expect(manager.featureResetButton).toBeNull();
+        expect(manager.featuresSection.children.length).toBe(0);
+
+        window.currentFontModel = {
+            features: {
+                features: [['liga', 'feature liga { sub f i by fi; } liga;']]
+            },
+            analyzeFeatureTables: jest.fn(() => ({
+                hasGSUB: true,
+                hasGPOS: false
+            }))
+        };
+
+        await manager.updateFeaturesUI();
+        await flushUi();
+
+        expect(manager.featureSettings).toEqual({ liga: true });
+        expect(manager.getHarfBuzzFeatures()).toBe('liga=1');
+        expect(manager.featureResetButton.disabled).toBe(true);
+    });
+
+    test('reset() invalidates in-flight updateFeaturesUI requestAnimationFrame callbacks', async () => {
+        const queuedFrames = [];
+        window.requestAnimationFrame = (callback) => {
+            queuedFrames.push(callback);
+            return queuedFrames.length;
+        };
+
+        const manager = new FeaturesManager();
+        document.body.appendChild(manager.createFeaturesSection());
+
+        await manager.updateFeaturesUI();
+        expect(queuedFrames.length).toBe(1);
+
+        // Font switch occurs before the queued animation frame paints Font A's buttons.
+        manager.reset();
+
+        while (queuedFrames.length) {
+            queuedFrames.shift()(0);
+        }
+
+        expect(manager.featuresSection.children.length).toBe(0);
+    });
+
+    test('resetForOpenedFontReplacement delegates to featuresManager.reset() even without featuresSection', () => {
+        const { GlyphCanvas } = require('../js/glyph-canvas');
+        const resetSpy = jest.fn();
+        const fakeCanvas = {
+            isUpdatingPropertiesUI: false,
+            outlineEditor: {
+                active: false,
+                selectedDrawingId: null,
+                glyphStack: '',
+                clearState: jest.fn()
+            },
+            textRunEditor: null,
+            propertiesSection: null,
+            axesSection: null,
+            axesManager: { variationSettings: { wght: 700 } },
+            featuresManager: {
+                featuresSection: null,
+                reset: resetSpy
+            },
+            dispatchModeActivationEvent: jest.fn(),
+            render: jest.fn()
+        };
+
+        GlyphCanvas.prototype.resetForOpenedFontReplacement.call(fakeCanvas);
+
+        expect(resetSpy).toHaveBeenCalledTimes(1);
+    });
 });

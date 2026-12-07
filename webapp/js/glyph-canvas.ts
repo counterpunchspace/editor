@@ -4925,11 +4925,7 @@ class GlyphCanvas {
         if (this.axesManager) {
             this.axesManager.variationSettings = {};
         }
-        if (this.featuresManager?.featuresSection) {
-            this.featuresManager.featuresSection.replaceChildren();
-            this.featuresManager.featureAvailabilityInEditingSubset = {};
-            this.featuresManager.editingFontBytes = null;
-        }
+        this.featuresManager?.reset();
 
         window.dispatchEvent(
             new CustomEvent('editorModeChanged', {

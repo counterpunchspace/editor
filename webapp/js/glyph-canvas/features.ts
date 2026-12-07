@@ -255,6 +255,7 @@ export class FeaturesManager {
     featuresSection: HTMLElement | null;
     featureResetButton: HTMLButtonElement | null;
     callbacks: Record<string, Function[]>;
+    private renderGeneration = 0;
 
     constructor() {
         this.featureSettings = {}; // Store OpenType feature on/off states
@@ -286,6 +287,16 @@ export class FeaturesManager {
         featuresSection.id = 'glyph-features-section';
         this.featuresSection = featuresSection;
         return featuresSection;
+    }
+
+    reset(): void {
+        this.renderGeneration += 1;
+        this.featureSettings = {};
+        this.defaultFeatureSettings = {};
+        this.featureAvailabilityInEditingSubset = {};
+        this.editingFontBytes = null;
+        this.featureResetButton = null;
+        this.featuresSection?.replaceChildren();
     }
 
     /**
@@ -470,7 +481,11 @@ export class FeaturesManager {
             return;
         }
 
+        const generation = ++this.renderGeneration;
         const features = await this.getDiscretionaryFeatures();
+        if (generation !== this.renderGeneration) {
+            return;
+        }
         console.log('[Features]', 'Updating features');
 
         if (features.length === 0) {
@@ -480,6 +495,9 @@ export class FeaturesManager {
             );
             this.featureAvailabilityInEditingSubset = {};
             requestAnimationFrame(() => {
+                if (generation !== this.renderGeneration) {
+                    return;
+                }
                 this.featuresSection!.innerHTML = '';
             });
             this.call('updated');
@@ -628,6 +646,9 @@ export class FeaturesManager {
 
         // Swap content in one frame to prevent flicker
         requestAnimationFrame(() => {
+            if (generation !== this.renderGeneration) {
+                return;
+            }
             this.featuresSection!.innerHTML = '';
             while (tempContainer.firstChild) {
                 this.featuresSection!.appendChild(tempContainer.firstChild);

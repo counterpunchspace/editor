@@ -57,7 +57,8 @@ function tokenName(
 export function planCounterpunchGlyphRenames(
     glyphs: readonly RenameGlyphInput[],
     nameForCodepoint: (codepoint: number) => string | undefined,
-    extra: ReadonlyMap<string, string> = new Map()
+    extra: ReadonlyMap<string, string> = new Map(),
+    existingNames?: Iterable<string>
 ): GlyphRenamePlan {
     const candidates = new Map<string, string>();
     for (const glyph of glyphs) {
@@ -103,16 +104,22 @@ export function planCounterpunchGlyphRenames(
         }
     }
 
-    const existing = glyphs.map((glyph) => glyph.name);
-    const errors = getGlyphRenamePreflightErrors(candidates, existing);
-    const renames = new Map<string, string>();
+    const existing = existingNames
+        ? [...existingNames]
+        : glyphs.map((glyph) => glyph.name);
+    const renames = new Map(candidates);
     const skipped: GlyphRenamePlan['skipped'] = [];
-    for (const [from, to] of candidates) {
-        const reason = errors.get(from);
-        if (reason) {
-            skipped.push({ name: from, target: to, reason });
-        } else {
-            renames.set(from, to);
+    while (renames.size > 0) {
+        const errors = getGlyphRenamePreflightErrors(renames, existing);
+        if (errors.size === 0) {
+            break;
+        }
+        for (const [from, reason] of errors) {
+            const to = renames.get(from);
+            if (to !== undefined) {
+                skipped.push({ name: from, target: to, reason });
+                renames.delete(from);
+            }
         }
     }
     return { renames, skipped };
@@ -135,9 +142,15 @@ export async function planGlyphRenamesForFont(
             )
         };
     });
+    const existingNames = font._allKnownGlyphNames?.();
     const nameForCodepoint = (codepoint: number) =>
         glyphDataIndex.getGlyphDataForUnicode([codepoint])?.glyph_name;
-    const base = planCounterpunchGlyphRenames(glyphs, nameForCodepoint);
+    const base = planCounterpunchGlyphRenames(
+        glyphs,
+        nameForCodepoint,
+        new Map(),
+        existingNames
+    );
     let skillRenames: Record<string, string> = {};
     try {
         skillRenames = await skillManager.renameSuggestions(
@@ -150,6 +163,7 @@ export async function planGlyphRenamesForFont(
     return planCounterpunchGlyphRenames(
         glyphs,
         nameForCodepoint,
-        new Map(Object.entries(skillRenames))
+        new Map(Object.entries(skillRenames)),
+        existingNames
     );
 }
