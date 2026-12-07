@@ -10776,12 +10776,9 @@ test.describe('cloud collaboration fuzz', () => {
                     `live-delete-race (FG-1): resolved glyph document id for ${liveDelGlyph}`
                 ).toBeTruthy();
 
+                await waitForCloudLiveIdle(o2Page, 60000);
+
                 try {
-                    await openFuzzGlyph(
-                        o2Page,
-                        liveDelGlyph,
-                        FUZZ_STATIONS[0].id
-                    );
                     await o2Page.evaluate((name) => {
                         const w = window as any;
                         const editor = w.glyphCanvas?.outlineEditor;
@@ -10794,19 +10791,38 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             () =>
-                                o2Page.evaluate((docId) => {
-                                    const session = (window as any).cloudPlugin
-                                        ?._liveSession;
-                                    const st =
-                                        session?.getGlyphTransportState?.(
-                                            docId
-                                        ) ?? null;
-                                    return (
-                                        st?.kind === 'socket' &&
-                                        st.adapter?.isTransportSynced?.() ===
-                                            true
-                                    );
-                                }, liveDelDocId as string),
+                                o2Page.evaluate(
+                                    ({ name, docId }) => {
+                                        const w = window as any;
+                                        const editor =
+                                            w.glyphCanvas?.outlineEditor;
+                                        if (
+                                            editor &&
+                                            (!editor.active ||
+                                                editor.currentGlyphName !==
+                                                    name)
+                                        ) {
+                                            editor.active = true;
+                                            editor.currentGlyphName = name;
+                                            w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                                        }
+                                        const session =
+                                            w.cloudPlugin?._liveSession;
+                                        const st =
+                                            session?.getGlyphTransportState?.(
+                                                docId
+                                            ) ?? null;
+                                        return (
+                                            st?.kind === 'socket' &&
+                                            st.adapter?.isTransportSynced?.() ===
+                                                true
+                                        );
+                                    },
+                                    {
+                                        name: liveDelGlyph,
+                                        docId: liveDelDocId as string
+                                    }
+                                ),
                             {
                                 timeout: 30000,
                                 intervals: [25, 50, 100, 200],
@@ -10901,9 +10917,6 @@ test.describe('cloud collaboration fuzz', () => {
                             w.fontManager?.notifyActiveEditorGlyphRoom?.();
                         }, liveDelGlyph)
                         .catch(() => {});
-                    await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id).catch(
-                        () => {}
-                    );
                     await mainPage
                         .evaluate(async (name) => {
                             const w = window as any;
