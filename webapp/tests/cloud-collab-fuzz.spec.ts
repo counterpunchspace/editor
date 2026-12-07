@@ -10547,6 +10547,169 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3c-live-delete-race (FG-1): online live-WS glyph room edit vs concurrent remote glyph deletion ─
+            // M adds scratch glyph `fuzz.livedel` and converges; O2 opens
+            // `fuzz.livedel` in its outline editor so O2 holds a live synced
+            // WebSocket CloudAdapter on that glyph room. While both are online,
+            // O2 commits a live-WS width edit concurrently with M deleting
+            // `fuzz.livedel`. Verifies clean WS teardown (no zombie
+            // liveDocumentIds / transport state), no resurrection, zero broken
+            // docs, and full 5-window binary parity.
+            {
+                const o2Page = windows[2].page;
+                const liveDelGlyph = `${FUZZ_NEW_GLYPH_PREFIX}livedel`;
+                record(`live-delete-race (FG-1): M adds ${liveDelGlyph}`);
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-add',
+                    master: 'M1',
+                    name: liveDelGlyph
+                });
+                await converge('after adding fuzz.livedel', 90000);
+                const liveDelDocId = await o2Page.evaluate((name) => {
+                    return (
+                        (
+                            window as any
+                        ).patchSyncEngine?.glyphDocumentIdForName?.(name) ??
+                        null
+                    );
+                }, liveDelGlyph);
+                expect(
+                    liveDelDocId,
+                    `live-delete-race (FG-1): resolved glyph document id for ${liveDelGlyph}`
+                ).toBeTruthy();
+
+                try {
+                    await o2Page.evaluate((name) => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas?.outlineEditor;
+                        if (editor) {
+                            editor.active = true;
+                            editor.currentGlyphName = name;
+                        }
+                        w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                    }, liveDelGlyph);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate((docId) => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const st =
+                                        session?.getGlyphTransportState?.(
+                                            docId
+                                        ) ?? null;
+                                    return (
+                                        st?.kind === 'socket' &&
+                                        st.adapter?.isSynced?.() === true
+                                    );
+                                }, liveDelDocId as string),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100, 200],
+                                message: `live-delete-race (FG-1): O2 opened synced live WS room for ${liveDelGlyph}`
+                            }
+                        )
+                        .toBe(true);
+
+                    record(
+                        `live-delete-race (FG-1): O2 edits ${liveDelGlyph} over live WS concurrently with M deleting it`
+                    );
+                    await Promise.all([
+                        o2Page.evaluate((name) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !drawing) {
+                                return;
+                            }
+                            bridge.beginTransaction(
+                                'Online live-WS edit before remote delete',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                drawing.width = (drawing.width ?? 400) + 27;
+                            } finally {
+                                bridge.endTransaction();
+                                bridge._cloudHold?.flushAll?.();
+                            }
+                        }, liveDelGlyph),
+                        applyFuzzEdit(mainPage, {
+                            kind: 'glyph-delete',
+                            master: 'M1',
+                            name: liveDelGlyph
+                        })
+                    ]);
+
+                    await waitForCloudLiveIdle(o2Page, 120000);
+                    snapshot = await checkAll('after live-WS delete-race', {
+                        convergeTimeout: 180000
+                    });
+                    expect(
+                        snapshot.glyphs[liveDelGlyph] ?? null,
+                        'live-delete-race (FG-1): deleted glyph stays absent across all 5 windows'
+                    ).toBeNull();
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate((docId) => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const liveIds: string[] =
+                                        session?.liveDocumentIds?.() ?? [];
+                                    const transport =
+                                        session?.getGlyphTransportState?.(
+                                            docId
+                                        ) ?? null;
+                                    return {
+                                        hasLiveId: liveIds.includes(docId),
+                                        transportKind: transport?.kind ?? null,
+                                        pendingSyncCount:
+                                            session?.pendingSyncCount ?? 0
+                                    };
+                                }, liveDelDocId as string),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'live-delete-race (FG-1): O2 tore down deleted glyph live WS adapter cleanly'
+                            }
+                        )
+                        .toEqual({
+                            hasLiveId: false,
+                            transportKind: null,
+                            pendingSyncCount: 0
+                        });
+                } finally {
+                    await o2Page
+                        .evaluate((name) => {
+                            const w = window as any;
+                            const editor = w.glyphCanvas?.outlineEditor;
+                            if (editor && editor.currentGlyphName === name) {
+                                editor.active = false;
+                                editor.currentGlyphName = null;
+                            }
+                            w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                        }, liveDelGlyph)
+                        .catch(() => {});
+                    await mainPage
+                        .evaluate(async (name) => {
+                            const w = window as any;
+                            if (w.currentFontModel?.findGlyph?.(name)) {
+                                w.currentFontModel.deleteGlyphs([name]);
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            }
+                        }, liveDelGlyph)
+                        .catch(() => {});
+                }
+                step++;
+            }
+
             // ── Phase 3d: linked window edits + shared-history undo while main is offline ─
             // I moves p/M1 node 0 vertically online, converges, then I+L2 go
             // offline: L2 undoes I's edit (shared history across main+linked)
@@ -18352,10 +18515,15 @@ test.describe('cloud collaboration fuzz', () => {
             {
                 const o2Page = windows[2].page;
                 const compactGlyph = 'beh-ar';
+                const compactSparseGlyph = 'reh-ar';
                 const compactAnchorName = 'fuzz.compact';
+                const compactRehAnchorName = 'fuzz.compact_reh';
                 const compactKernPair = 'l:o';
                 const beforeBehWidth = Number(
                     (snapshot.glyphs[compactGlyph] as any)?.M1?.width ?? 0
+                );
+                const beforeRehWidth = Number(
+                    (snapshot.glyphs[compactSparseGlyph] as any)?.M1?.width ?? 0
                 );
                 const beforeKernVal =
                     snapshot.kerning.M1?.[compactKernPair] ?? 0;
@@ -18367,19 +18535,29 @@ test.describe('cloud collaboration fuzz', () => {
                     waitForCloudLiveIdle(mainPage),
                     waitForCloudLiveIdle(o2Page)
                 ]);
-                const behDocId = await mainPage.evaluate((glyphName) => {
-                    return (
-                        (
-                            window as any
-                        ).patchSyncEngine?.glyphDocumentIdForName?.(
-                            glyphName
-                        ) ?? null
-                    );
-                }, compactGlyph);
+                const { behDocId, rehDocId } = await mainPage.evaluate(
+                    ({ behName, rehName }) => {
+                        const bridge = (window as any).patchSyncEngine;
+                        return {
+                            behDocId:
+                                bridge?.glyphDocumentIdForName?.(behName) ??
+                                null,
+                            rehDocId:
+                                bridge?.glyphDocumentIdForName?.(rehName) ??
+                                null
+                        };
+                    },
+                    { behName: compactGlyph, rehName: compactSparseGlyph }
+                );
                 expect(
                     behDocId,
                     `server-side compaction (FG-1): resolved glyph document id for ${compactGlyph}`
                 ).toBeTruthy();
+                expect(
+                    rehDocId,
+                    `server-side compaction (FG-2): resolved glyph document id for ${compactSparseGlyph}`
+                ).toBeTruthy();
+                let targetRehLogId = 0;
 
                 await ownerSecondContext.setOffline(true);
                 try {
@@ -18452,19 +18630,50 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .toBe(true);
 
-                    // M commits a disjoint online edit on beh-ar (adding an
-                    // interpolation-compatible anchor across all non-background
-                    // drawings), ensuring both font-core and beh-ar have dirty
-                    // rows immediately prior to debug-compact.
+                    // M commits disjoint online edits on beh-ar and reh-ar
+                    // (adding interpolation-compatible anchors across all
+                    // non-background drawings), ensuring font-core, beh-ar,
+                    // and reh-ar all have dirty rows immediately prior to
+                    // debug-compact.
                     const mainCommitted = await mainPage.evaluate(
-                        ({ glyphName, anchorName }) => {
+                        ({
+                            glyphName,
+                            anchorName,
+                            sparseGlyphName,
+                            sparseAnchorName
+                        }) => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
-                            const glyph =
+                            const behGlyph =
                                 w.currentFontModel?.findGlyph?.(glyphName);
-                            if (!bridge || !glyph) {
+                            const rehGlyph =
+                                w.currentFontModel?.findGlyph?.(
+                                    sparseGlyphName
+                                );
+                            if (!bridge || !behGlyph || !rehGlyph) {
                                 return false;
                             }
+                            const upsertAnchor = (
+                                glyph: any,
+                                name: string,
+                                x: number,
+                                y: number
+                            ) => {
+                                for (const d of glyph.drawings ?? []) {
+                                    if (d.isBackground) {
+                                        continue;
+                                    }
+                                    const existing = (d.anchors ?? []).find(
+                                        (a: any) => a.name === name
+                                    );
+                                    if (existing) {
+                                        existing.x = x;
+                                        existing.y = y;
+                                    } else {
+                                        d.addAnchor(x, y, name);
+                                    }
+                                }
+                            };
                             bridge.beginTransaction(
                                 'Fuzz pre-compact anchor add',
                                 null,
@@ -18474,20 +18683,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             );
                             try {
-                                for (const d of glyph.drawings ?? []) {
-                                    if (d.isBackground) {
-                                        continue;
-                                    }
-                                    const existing = (d.anchors ?? []).find(
-                                        (a: any) => a.name === anchorName
-                                    );
-                                    if (existing) {
-                                        existing.x = 115;
-                                        existing.y = 225;
-                                    } else {
-                                        d.addAnchor(115, 225, anchorName);
-                                    }
-                                }
+                                upsertAnchor(behGlyph, anchorName, 115, 225);
+                                upsertAnchor(
+                                    rehGlyph,
+                                    sparseAnchorName,
+                                    125,
+                                    235
+                                );
                             } finally {
                                 bridge.endTransaction();
                             }
@@ -18495,24 +18697,28 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         {
                             glyphName: compactGlyph,
-                            anchorName: compactAnchorName
+                            anchorName: compactAnchorName,
+                            sparseGlyphName: compactSparseGlyph,
+                            sparseAnchorName: compactRehAnchorName
                         }
                     );
                     expect(
                         mainCommitted,
-                        `server-side compaction (FG-1): M committed pre-compact ${compactAnchorName} anchor on ${compactGlyph}`
+                        `server-side compaction (FG-1/FG-2): M committed pre-compact anchors on ${compactGlyph} and ${compactSparseGlyph}`
                     ).toBe(true);
                     await waitForCloudLiveIdle(mainPage, 120000);
 
                     const preCompactCounters = await readRoomCounters(
                         mainPage,
-                        ['font-core', behDocId as string],
+                        ['font-core', behDocId as string, rehDocId as string],
                         cachedMainRoomSession
                     );
                     const targetCoreLogId =
                         preCompactCounters['font-core']?.lastLogId ?? 0;
                     const targetBehLogId =
                         preCompactCounters[behDocId as string]?.lastLogId ?? 0;
+                    targetRehLogId =
+                        preCompactCounters[rehDocId as string]?.lastLogId ?? 0;
                     expect(
                         targetCoreLogId,
                         'server-side compaction (FG-1): font-core has committed pre-compact writes'
@@ -18520,6 +18726,10 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         targetBehLogId,
                         `server-side compaction (FG-1): ${compactGlyph} shard has committed pre-compact writes`
+                    ).toBeGreaterThan(0);
+                    expect(
+                        targetRehLogId,
+                        `server-side compaction (FG-2): ${compactSparseGlyph} shard has committed pre-compact writes`
                     ).toBeGreaterThan(0);
 
                     const compacted = await requestDebugRoomControl(
@@ -18541,10 +18751,10 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe(true);
 
                     // `debug-compact` runs `_requestExternalCompaction` via
-                    // `ctx.waitUntil`; poll both font-core and beh-ar shards
-                    // until their checkpoints advance past M's pre-compact log
-                    // IDs (re-triggering `debug-compact` once if an earlier
-                    // background alarm compaction was in flight).
+                    // `ctx.waitUntil`; poll font-core, beh-ar, and reh-ar
+                    // shards until their checkpoints advance past M's
+                    // pre-compact log IDs (re-triggering `debug-compact` once
+                    // if an earlier background alarm compaction was in flight).
                     let compactPollAttempts = 0;
                     let retriggeredCompact = false;
                     await expect
@@ -18553,7 +18763,11 @@ test.describe('cloud collaboration fuzz', () => {
                                 compactPollAttempts += 1;
                                 const counters = await readRoomCounters(
                                     mainPage,
-                                    ['font-core', behDocId as string],
+                                    [
+                                        'font-core',
+                                        behDocId as string,
+                                        rehDocId as string
+                                    ],
                                     cachedMainRoomSession
                                 );
                                 const coreCkpt =
@@ -18562,9 +18776,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 const behCkpt =
                                     counters[behDocId as string]
                                         ?.lastCheckpointLogId ?? 0;
+                                const rehCkpt =
+                                    counters[rehDocId as string]
+                                        ?.lastCheckpointLogId ?? 0;
                                 const done =
                                     coreCkpt >= targetCoreLogId &&
-                                    behCkpt >= targetBehLogId;
+                                    behCkpt >= targetBehLogId &&
+                                    rehCkpt >= targetRehLogId;
                                 if (
                                     !done &&
                                     !retriggeredCompact &&
@@ -18579,19 +18797,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                                 return {
                                     coreCompacted: coreCkpt >= targetCoreLogId,
-                                    behCompacted: behCkpt >= targetBehLogId
+                                    behCompacted: behCkpt >= targetBehLogId,
+                                    rehCompacted: rehCkpt >= targetRehLogId
                                 };
                             },
                             {
                                 timeout: 60000,
                                 intervals: [100, 200, 400, 800],
                                 message:
-                                    'server-side compaction (FG-1): font-core and beh-ar checkpoints advanced past pre-compact log IDs'
+                                    'server-side compaction (FG-1/FG-2): font-core, beh-ar, and reh-ar checkpoints advanced past pre-compact log IDs'
                             }
                         )
                         .toEqual({
                             coreCompacted: true,
-                            behCompacted: true
+                            behCompacted: true,
+                            rehCompacted: true
                         });
                 } finally {
                     await ownerSecondContext.setOffline(false);
@@ -18627,6 +18847,220 @@ test.describe('cloud collaboration fuzz', () => {
                     compactAnchor,
                     `server-side compaction (FG-1): M pre-compact ${compactAnchorName} anchor survived compaction`
                 ).toEqual([compactAnchorName, 115, 225]);
+
+                // FG-2 (Cycle 86): sparse eviction + post-compaction remote
+                // edit + on-demand /pack|/state hydration across the real R2
+                // checkpoint boundary on O2.
+                record(
+                    `server-side compaction (FG-2): O2 evicts compacted ${compactSparseGlyph}, M commits post-compact +4 width, O2 hydrates on demand`
+                );
+                let compactedHydrationHttp200 = 0;
+                const encodedRehDocId = encodeURIComponent(rehDocId as string);
+                const onO2HydrationResponse = (res: any) => {
+                    const url = String(res.url?.() ?? '');
+                    if (
+                        res.status?.() === 200 &&
+                        (url.includes('/pack') ||
+                            (url.includes('/state') &&
+                                (url.includes(rehDocId as string) ||
+                                    url.includes(encodedRehDocId))))
+                    ) {
+                        compactedHydrationHttp200 += 1;
+                    }
+                };
+                o2Page.on('response', onO2HydrationResponse);
+                try {
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const cp = (window as any).cloudPlugin;
+                                    return {
+                                        closure:
+                                            cp?._residentClosureState?.kind ??
+                                            'idle',
+                                        overview:
+                                            cp?._overviewHydrationState?.kind ??
+                                            'idle'
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'server-side compaction (FG-2): O2 background hydration idle before sparse eviction'
+                            }
+                        )
+                        .toEqual({ closure: 'idle', overview: 'idle' });
+
+                    const evictedCompact = await o2Page.evaluate(
+                        async ({ targetDocId }) => {
+                            const w = window as any;
+                            const editor = w.glyphCanvas?.textRunEditor;
+                            if (editor) {
+                                editor.setTextBuffer?.('lnm');
+                                await editor.shapeText?.(true);
+                                await editor.selectGlyphByIndex?.(0, true);
+                            }
+                            w.fontManager?.notifyActiveEditorGlyphRoom?.();
+                            const bridge = w.patchSyncEngine;
+                            const keepIds = ['.notdef', 'l', 'n', 'm']
+                                .map((name) =>
+                                    bridge
+                                        ?.glyphDocumentIdForName?.(name)
+                                        ?.replace(/^glyph:/, '')
+                                )
+                                .filter(Boolean);
+                            bridge?.beginSparseWorkingSet?.(keepIds);
+                            bridge?.unloadCleanGlyphDocuments?.(keepIds);
+                            return {
+                                sparse:
+                                    bridge?.hasSparseWorkingSet?.() === true,
+                                rehResident:
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        targetDocId
+                                    ) === true
+                            };
+                        },
+                        { targetDocId: rehDocId as string }
+                    );
+                    expect(
+                        evictedCompact,
+                        `server-side compaction (FG-2): O2 entered sparse mode and evicted compacted ${compactSparseGlyph}`
+                    ).toEqual({ sparse: true, rehResident: false });
+
+                    const mainPostCompactEdit = await mainPage.evaluate(
+                        ({ glyphName, nextWidth }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !drawing) {
+                                return false;
+                            }
+                            bridge.beginTransaction(
+                                'Fuzz post-compact sparse edit',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                drawing.width = nextWidth;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            return true;
+                        },
+                        {
+                            glyphName: compactSparseGlyph,
+                            nextWidth: beforeRehWidth + 4
+                        }
+                    );
+                    expect(
+                        mainPostCompactEdit,
+                        `server-side compaction (FG-2): M committed post-compact +4 width on ${compactSparseGlyph}/M1`
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(mainPage, 60000);
+
+                    const postCompactCounters = await readRoomCounters(
+                        mainPage,
+                        [rehDocId as string],
+                        cachedMainRoomSession
+                    );
+                    const rehCounter = postCompactCounters[rehDocId as string];
+                    expect(
+                        rehCounter?.lastCheckpointLogId ?? 0,
+                        `server-side compaction (FG-2): ${compactSparseGlyph} retains compacted R2 checkpoint`
+                    ).toBeGreaterThanOrEqual(targetRehLogId);
+                    expect(
+                        rehCounter?.lastLogId ?? 0,
+                        `server-side compaction (FG-2): ${compactSparseGlyph} has post-compaction live tail past checkpoint`
+                    ).toBeGreaterThan(rehCounter?.lastCheckpointLogId ?? 0);
+
+                    compactedHydrationHttp200 = 0;
+                    const rehydratedCompact = await o2Page.evaluate(
+                        async ({ glyphName, targetDocId, anchorName }) => {
+                            const w = window as any;
+                            await w.fontManager.ensureSparseHydrationForCompile(
+                                '',
+                                [glyphName]
+                            );
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1');
+                            const anchor = (drawing?.anchors ?? []).find(
+                                (a: any) => a.name === anchorName
+                            );
+                            return {
+                                resident:
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        targetDocId
+                                    ) === true,
+                                width: Number(drawing?.width ?? NaN),
+                                anchor: anchor
+                                    ? [
+                                          String(anchor.name),
+                                          Number(anchor.x),
+                                          Number(anchor.y)
+                                      ]
+                                    : null
+                            };
+                        },
+                        {
+                            glyphName: compactSparseGlyph,
+                            targetDocId: rehDocId as string,
+                            anchorName: compactRehAnchorName
+                        }
+                    );
+                    expect(
+                        compactedHydrationHttp200,
+                        `server-side compaction (FG-2): O2 on-demand hydration issued HTTP 200 /pack or /state for compacted ${compactSparseGlyph}`
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        rehydratedCompact,
+                        `server-side compaction (FG-2): O2 hydrated ${compactSparseGlyph} across R2 checkpoint + post-compact tail`
+                    ).toEqual({
+                        resident: true,
+                        width: beforeRehWidth + 4,
+                        anchor: [compactRehAnchorName, 125, 235]
+                    });
+                } finally {
+                    o2Page.off('response', onO2HydrationResponse);
+                    await o2Page
+                        .evaluate(() => {
+                            (
+                                window as any
+                            ).patchSyncEngine?.setSparseResidency?.(false);
+                        })
+                        .catch(() => {});
+                    await loadCatalogGlyphs(o2Page).catch(() => {});
+                    await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id).catch(
+                        () => {}
+                    );
+                }
+                snapshot = await checkAll(
+                    'after compacted sparse on-demand hydration',
+                    { convergeTimeout: 180000 }
+                );
+                expect(
+                    Number(
+                        (snapshot.glyphs[compactSparseGlyph] as any)?.M1
+                            ?.width ?? NaN
+                    ),
+                    `server-side compaction (FG-2): post-compact ${compactSparseGlyph}/M1 width converged across all 5 windows`
+                ).toBe(beforeRehWidth + 4);
+                const compactRehAnchor = (
+                    ((snapshot.glyphs[compactSparseGlyph] as any)?.M1
+                        ?.anchors ?? []) as Array<[string, number, number]>
+                ).find((a) => a[0] === compactRehAnchorName);
+                expect(
+                    compactRehAnchor,
+                    `server-side compaction (FG-2): pre-compact ${compactRehAnchorName} anchor converged across all 5 windows`
+                ).toEqual([compactRehAnchorName, 125, 235]);
                 step++;
             }
 
