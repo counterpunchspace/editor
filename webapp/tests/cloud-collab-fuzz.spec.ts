@@ -6226,6 +6226,235 @@ test.describe('cloud collaboration fuzz', () => {
                 expect(snapshot.groups.second?.BEH ?? []).not.toContain(
                     renamed
                 );
+
+                // FG-1 (Cycle 84): multi-glyph cyclic rename swap
+                // (`fuzz.swapA` <-> `fuzz.swapB`) with cross-shard component,
+                // metrics-key, and kerning reference rewrites + Undo/Redo
+                // across all 5 cloud windows. Exercises async shard arrival
+                // where the second shard's stale `prev_name` equals the name
+                // just claimed by the first shard (`patch_seeded_glyph_shards`
+                // `GLYPH_ID_BY_NAME` guard from Cycle 83/84 `CC-1`).
+                {
+                    const swapA = 'fuzz.swapA';
+                    const swapB = 'fuzz.swapB';
+                    const swapRef = 'fuzz.swapRef';
+                    record(
+                        `glyph lifecycle (FG-1): M adds ${swapA}, ${swapB}, and ${swapRef} for cyclic rename swap`
+                    );
+                    await mainPage.evaluate(
+                        async ({ a, b, ref }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.addGlyph(a, 'Base');
+                            font.addGlyph(b, 'Base');
+                            font.addGlyph(ref, 'Base');
+                            bridge.beginTransaction(
+                                'Fuzz cyclic swap setup',
+                                null,
+                                {
+                                    compileChangeSource: 'component-property',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const glyphA = font.findGlyph(a);
+                                for (const drawing of glyphA?.drawings ?? []) {
+                                    if (drawing.isBackground) continue;
+                                    drawing.width = 410;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(40, 0, 'Line', false);
+                                    path.appendNode(370, 0, 'Line', false);
+                                    path.appendNode(370, 500, 'Line', false);
+                                    path.appendNode(40, 500, 'Line', false);
+                                }
+                                const glyphB = font.findGlyph(b);
+                                for (const drawing of glyphB?.drawings ?? []) {
+                                    if (drawing.isBackground) continue;
+                                    drawing.width = 620;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(50, 0, 'Line', false);
+                                    path.appendNode(570, 0, 'Line', false);
+                                    path.appendNode(570, 640, 'Line', false);
+                                    path.appendNode(50, 640, 'Line', false);
+                                }
+                                const refGlyph = font.findGlyph(ref);
+                                for (const drawing of refGlyph?.drawings ??
+                                    []) {
+                                    if (drawing.isBackground) continue;
+                                    drawing.addComponent(a, {
+                                        translation: [0, 0],
+                                        scale: [1, 1],
+                                        rotation: 0,
+                                        skew: [0, 0]
+                                    });
+                                }
+                                const refM1 = refGlyph?.findDrawingById?.('M1');
+                                if (refM1) {
+                                    refM1.leftMetricsKey = `=${a}`;
+                                }
+                                if (refGlyph) {
+                                    refGlyph.rightMetricsKey = `=${a}`;
+                                }
+                                const m1Station = font.stations.find(
+                                    (s: any) => s.id === 'M1'
+                                );
+                                if (m1Station) {
+                                    m1Station.kerning = {
+                                        ...m1Station.kerning,
+                                        [`${a}:o`]: -19,
+                                        [`${b}:o`]: -37
+                                    };
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        { a: swapA, b: swapB, ref: swapRef }
+                    );
+                    await expectPresence(
+                        'cyclic swap setup',
+                        [true, true, true],
+                        [swapA, swapB, swapRef]
+                    );
+                    await converge(
+                        'glyph lifecycle (FG-1): cyclic swap setup',
+                        90000
+                    );
+
+                    const assertSwapState = (
+                        snap: FuzzSnapshot,
+                        swapped: boolean,
+                        phaseLabel: string
+                    ) => {
+                        const refTarget = swapped ? swapB : swapA;
+                        const otherTarget = swapped ? swapA : swapB;
+                        expect(
+                            (snap.glyphs[swapA] as any)?.M1?.width,
+                            `${phaseLabel}: ${swapA} M1 width`
+                        ).toBe(swapped ? 620 : 410);
+                        expect(
+                            (snap.glyphs[swapB] as any)?.M1?.width,
+                            `${phaseLabel}: ${swapB} M1 width`
+                        ).toBe(swapped ? 410 : 620);
+                        expect(
+                            (snap.glyphs[swapRef] as any)?.M1?.shapes?.[0]
+                                ?.reference,
+                            `${phaseLabel}: ${swapRef} component reference`
+                        ).toBe(refTarget);
+                        expect(
+                            (snap.props[swapRef] as any)?.rightMetricsKey,
+                            `${phaseLabel}: ${swapRef} rightMetricsKey`
+                        ).toBe(`=${refTarget}`);
+                        expect(
+                            (snap.props[swapRef] as any)?.layers?.M1?.[4],
+                            `${phaseLabel}: ${swapRef} M1 leftMetricsKey`
+                        ).toBe(`==${refTarget}`);
+                        expect(
+                            snap.kerning.M1?.[`${refTarget}:o`],
+                            `${phaseLabel}: kerning ${refTarget}:o`
+                        ).toBe(-19);
+                        expect(
+                            snap.kerning.M1?.[`${otherTarget}:o`],
+                            `${phaseLabel}: kerning ${otherTarget}:o`
+                        ).toBe(-37);
+                        expect(
+                            snap.deps[swapRef]?.[refTarget],
+                            `${phaseLabel}: font-deps ${swapRef} -> ${refTarget}`
+                        ).toBe('both');
+                        expect(
+                            snap.deps[swapRef]?.[otherTarget],
+                            `${phaseLabel}: font-deps ${swapRef} does not keep stale ${otherTarget}`
+                        ).toBeUndefined();
+                    };
+
+                    record(
+                        `glyph lifecycle (FG-1): O2 runs cyclic renameGlyphs(${swapA} <-> ${swapB})`
+                    );
+                    await ownerSecondPage.evaluate(
+                        async ({ a, b }) => {
+                            const w = window as any;
+                            w.currentFontModel.renameGlyphs(
+                                new Map([
+                                    [a, b],
+                                    [b, a]
+                                ])
+                            );
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        },
+                        { a: swapA, b: swapB }
+                    );
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): cyclic rename swap'
+                    );
+                    assertSwapState(snapshot, true, 'cyclic swap');
+
+                    record(
+                        `glyph lifecycle (FG-1): O2 undoes cyclic renameGlyphs(${swapA} <-> ${swapB})`
+                    );
+                    const swapUndone = await ownerSecondPage.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const ok = Boolean(w.patchSyncEngine.undo());
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return ok;
+                        }
+                    );
+                    expect(
+                        swapUndone,
+                        'glyph lifecycle (FG-1): O2 undid cyclic rename swap'
+                    ).toBe(true);
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): cyclic rename swap undone'
+                    );
+                    assertSwapState(snapshot, false, 'cyclic swap undone');
+
+                    record(
+                        `glyph lifecycle (FG-1): O2 redoes cyclic renameGlyphs(${swapA} <-> ${swapB})`
+                    );
+                    const swapRedone = await ownerSecondPage.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const ok = Boolean(w.patchSyncEngine.redo());
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            return ok;
+                        }
+                    );
+                    expect(
+                        swapRedone,
+                        'glyph lifecycle (FG-1): O2 redid cyclic rename swap'
+                    ).toBe(true);
+                    snapshot = await checkAll(
+                        'glyph lifecycle (FG-1): cyclic rename swap redone'
+                    );
+                    assertSwapState(snapshot, true, 'cyclic swap redone');
+
+                    record(
+                        `glyph lifecycle (FG-1): M cleans up ${swapRef}, ${swapA}, ${swapB}`
+                    );
+                    await mainPage.evaluate(
+                        async ({ a, b, ref }) => {
+                            const w = window as any;
+                            w.currentFontModel.deleteGlyphs([ref, a, b]);
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        },
+                        { a: swapA, b: swapB, ref: swapRef }
+                    );
+                    await expectPresence(
+                        'cyclic swap cleaned up',
+                        [false, false, false],
+                        [swapA, swapB, swapRef]
+                    );
+                    snapshot = await converge(
+                        'glyph lifecycle (FG-1): cyclic swap cleaned up',
+                        90000
+                    );
+                    expect(snapshot.deps[swapRef]).toBeUndefined();
+                    expect(snapshot.kerning.M1?.[`${swapA}:o`]).toBeUndefined();
+                    expect(snapshot.kerning.M1?.[`${swapB}:o`]).toBeUndefined();
+                }
+
                 step++;
             }
 
