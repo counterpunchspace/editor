@@ -12375,6 +12375,45 @@ test.describe('cloud collaboration fuzz', () => {
                         credentialsFetchedAtBefore: number;
                         credentialsFetchedAtAfter: number;
                     };
+                    await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        const plugin = w.cloudPlugin;
+                        const bridge = w.patchSyncEngine;
+                        // Drain any background overview/text-mode hydration
+                        // started after the preceding `reh-ar` check before
+                        // installing the `/pack` fault route, and ensure
+                        // `dieresiscomb` & `idieresis` are non-resident so the
+                        // FG-4/FG-5 hydration below is guaranteed to issue
+                        // `POST /room/*/pack`.
+                        const deadline = Date.now() + 5000;
+                        while (
+                            plugin?._overviewHydrationState?.kind ===
+                                'hydrating' &&
+                            Date.now() < deadline
+                        ) {
+                            await plugin._overviewHydrationState.promise?.catch?.(
+                                () => {}
+                            );
+                        }
+                        const compDocId =
+                            bridge?.glyphDocumentIdForName?.('idieresis');
+                        const markDocId =
+                            bridge?.glyphDocumentIdForName?.('dieresiscomb');
+                        if (
+                            (compDocId &&
+                                bridge?.hasResidentGlyphDocument?.(
+                                    compDocId
+                                )) ||
+                            (markDocId &&
+                                bridge?.hasResidentGlyphDocument?.(markDocId))
+                        ) {
+                            await plugin?.ensureSparseHydration?.({
+                                text: '',
+                                glyphNames: ['reh-ar'],
+                                purpose: 'compile'
+                            });
+                        }
+                    });
                     await o2Page.route('**/room/*/pack*', o2PackFaultHandler);
                     try {
                         onDemand = await o2Page.evaluate(async () => {
