@@ -81,6 +81,7 @@ export type OpenAssetState =
           attempt: number;
           deadline: number;
           promise: Promise<void> | null;
+          probing?: boolean;
           cancel: () => void;
       };
 
@@ -241,12 +242,30 @@ export const cloudPluginOpenMethods = {
                 await this.openAsset(assetId);
                 cleanup();
             } catch (error) {
-                if (
-                    isOwnedRetryState() &&
-                    (isCloudNetworkFailure(error) ||
-                        (await this._authFailureIsUnreachableBackend(error))) &&
-                    isOwnedRetryState()
-                ) {
+                const ownsIdleRetrying = (): boolean => {
+                    const current = this._openAssetState;
+                    return (
+                        current?.kind === 'retrying' &&
+                        current.cancel === cleanup &&
+                        current.promise === null
+                    );
+                };
+                if (!ownsIdleRetrying()) {
+                    return;
+                }
+                if (isCloudNetworkFailure(error)) {
+                    schedule(attempt);
+                    return;
+                }
+                if (this._openAssetState.kind === 'retrying') {
+                    this._openAssetState.probing = true;
+                }
+                const unreachable =
+                    await this._authFailureIsUnreachableBackend(error);
+                if (!ownsIdleRetrying()) {
+                    return;
+                }
+                if (unreachable) {
                     schedule(attempt);
                 } else {
                     cleanup();
@@ -308,7 +327,8 @@ export const cloudPluginOpenMethods = {
         }
         const retryingState =
             existingState?.kind === 'retrying' &&
-            existingState.assetId === assetId
+            existingState.assetId === assetId &&
+            existingState.probing !== true
                 ? existingState
                 : null;
         if (!retryingState) {
