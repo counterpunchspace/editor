@@ -15113,28 +15113,41 @@ test.describe('cloud collaboration fuzz', () => {
                         name: heldDeltaGlyph
                     });
                     await waitForCloudLiveIdle(mainPage, 60000);
-                    let heldDeltaDocId: string | null = null;
+                    const heldDeltaDocId: string | null =
+                        await mainPage.evaluate(
+                            (name) =>
+                                (
+                                    window as any
+                                ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                    name
+                                ) ?? null,
+                            heldDeltaGlyph
+                        );
+                    expect(
+                        heldDeltaDocId,
+                        `linked held-until-loaded (FG-1): M resolved glyph docId for ${heldDeltaGlyph}`
+                    ).toBeTruthy();
+                    const heldDeltaRawId = (heldDeltaDocId as string).replace(
+                        /^glyph:/,
+                        ''
+                    );
                     await expect
                         .poll(
-                            async () => {
-                                heldDeltaDocId = await iPage.evaluate(
-                                    (name) =>
-                                        (
-                                            window as any
-                                        ).patchSyncEngine?.glyphDocumentIdForName?.(
-                                            name
-                                        ) ?? null,
-                                    heldDeltaGlyph
-                                );
-                                return heldDeltaDocId;
-                            },
+                            () =>
+                                iPage.evaluate(
+                                    (rawId) =>
+                                        (window as any).patchSyncEngine
+                                            ?.listLiveCatalogGlyphIds?.()
+                                            ?.includes(rawId) === true,
+                                    heldDeltaRawId
+                                ),
                             {
                                 timeout: 30000,
                                 intervals: [50, 100, 200],
                                 message: `linked held-until-loaded (FG-1): I catalog observed ${heldDeltaGlyph}`
                             }
                         )
-                        .toBeTruthy();
+                        .toBe(true);
                     await iPage.evaluate(async (name) => {
                         const w = window as any;
                         if (
