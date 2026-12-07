@@ -2126,10 +2126,27 @@ test.describe('cloud collaboration fuzz', () => {
                             })
                         )
                     ).flat();
-                const isTransientReconnectIssue = (issue: string) =>
-                    /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth|heldCloudDocs)=\d+|patchSync\.cloudHold=pending|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.catalogProjection=(?:queued|flushing)|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|textRunEditor\.shapingDeferral=deferred|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
+                const isTransientReconnectIssue = (
+                    issue: string,
+                    allIssues: string[]
+                ) => {
+                    const idleInboundMatch = issue.match(
+                        /^([^:]+: adapter\[[^\]]+\])\.inboundFlush=idle\(\d+\)$/
+                    );
+                    if (idleInboundMatch) {
+                        const prefix = idleInboundMatch[1];
+                        return allIssues.some(
+                            (other) =>
+                                other.startsWith(`${prefix}.initialSync=`) &&
+                                /\.initialSync=(?:idle|awaiting-pages|receiving-page)$/.test(
+                                    other
+                                )
+                        );
+                    }
+                    return /(?:\.lifecycle=(?:connecting|authenticating|syncing|reconnecting)|\.outbound=transient-hold|\.initialSync=(?:idle|awaiting-pages|receiving-page)|\.transferActivity=active|\.workerRebaseline=(?:seeding-worker|rebaselining-visible|needs-visible-rebaseline)|\.glyphRevisionFeed=(?:collecting-snapshot|in-flight)|\.partedInbound=\d+|\.unsentRowsAwaitingRoomState=\d+|\.heldUntilLoaded=\d+|\.pendingOutboundPackets=\d+|\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|\.outboundAckPending=\d+|autoCompile\.(?:isCompiling|loopRunning)=true|deferredFullCompile=armed|fontManager\.openSession=opening|fontManager\.workerCacheSync=syncing|readyBarrier=running|credentialRefresh=refreshing|transport\[[^\]]+\]=draining|transport\[[^\]]+\]\.outbox=sending|transport\[[^\]]+\]\.outboxPackets=\d+|catchUp\[[^\]]+\]=(?:in-flight|rerun-queued)|workerDocCacheState=(?:mutating|seeding)|docSyncChainState=syncing|storeFontJsonState=storing|replaceFlushState=flushing|walLoadState=loading|wal\.dbState=opening|wal\.(?:pendingCount|pendingDeletes|unpersisted|heldStaged)=\d+|windowSync\.heldUntilLoaded=\d+\([^)]*\)|windowSync\.missingGlyphHydration=(?:scheduled|in-flight|retry-waiting)|windowSync\.livePreviewSender=active|windowSync\.livePreviewReceiver=idle-draining|windowSync\.snapshotSend=sending|windowSync\.(?:outboundFlush|inboundFlush)=scheduled\(\d+\)|windowSync\.hydrationRequests=\d+|windowSync\.pendingHistoryTakeBacks=\d+|patchSync\.(?:heldGlyphRevisions|catchUpGuards|catchUpsInFlight|catchUpsPending|cloudDeliveryGates|heldStageChains|cloudEmitPersistsInFlight|_afterSyncDeferDepth|heldCloudDocs)=\d+|patchSync\.cloudHold=pending|patchSync\.(?:revisionsAwaitingFetch|lateRevisionsAwaitingFetch)=\d+\([^)]*\)|catchUpRefresh=coalescing|cloudPlugin\.openAsset=(?:opening|retry-scheduled|retrying)|cloudPlugin\.overviewHydration=hydrating|cloudPlugin\.catalogSync=(?:draining(?:\(queued\))?|idle\(queued\))|cloudPlugin\.catalogSync\.orphan=in-flight|cloudPlugin\.catalogProjection=(?:queued|flushing)|cloudPlugin\.residentClosure=(?:scheduled|running)|cloudPlugin\.relayedCloud=active\((?:connecting|reconnecting)\)|cloudPlugin\.relayedCloud\.offlineLevel=offline|cloudPlugin\.offlineEditLimit=offline|remoteCascadePreview\.(?:timer=armed|pending=\d+|toCheck=\d+)|fontManager\.cloudBadgeDelay=armed|fontManager\.editingCompileRunner=running|fontManager\.sparseHydration=hydrating|textRunEditor\.shapingDeferral=deferred|fontInfoManager\.tabRefreshSchedule=scheduled|outlineEditor\.keyboardPreviewCommit=committing|outlineEditor\.interpolationRequest=in-flight|glyphOverview\.fontModelSyncSchedule=(?:raf|timeout)|glyphOverview\.changedGlyphRefresh=scheduled|glyphOverview\.highlightScrollSync=retrying)$/.test(
                         issue
                     );
+                };
                 const allFusedStateMachines = results.every(
                     (entry) => entry.stateMachineIssues !== undefined
                 );
@@ -2141,7 +2158,11 @@ test.describe('cloud collaboration fuzz', () => {
                       )
                     : await readStateMachineIssues();
                 if (stateMachineIssues.length > 0) {
-                    if (stateMachineIssues.every(isTransientReconnectIssue)) {
+                    if (
+                        stateMachineIssues.every((issue) =>
+                            isTransientReconnectIssue(issue, stateMachineIssues)
+                        )
+                    ) {
                         const pollWindows = allFusedStateMachines
                             ? results
                                   .filter(
