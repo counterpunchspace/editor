@@ -1026,9 +1026,16 @@ class GlyphOverview extends GlyphOverviewView {
         this.highlightScrollRafId = requestAnimationFrame(syncStep);
     }
 
+    private isGlyphResidentForEdit(glyphName: string): boolean {
+        return !!(
+            window.fontManager?.currentFont?.fontModel ??
+            window.currentFontModel
+        )?.findGlyph?.(glyphName);
+    }
+
     private needsSparseDownload(glyphName: string): boolean {
         return (
-            !this.isGlyphHydrated(glyphName) ||
+            !this.isGlyphResidentForEdit(glyphName) ||
             this.isSparseHiddenSupportGlyph(glyphName) ||
             (window.patchSyncEngine?.listSparseWriteBlockers?.([glyphName])
                 ?.length ?? 0) > 0
@@ -1046,7 +1053,7 @@ class GlyphOverview extends GlyphOverviewView {
         }
         for (const name of glyphNames) {
             if (
-                !this.isGlyphHydrated(name) ||
+                !this.isGlyphResidentForEdit(name) ||
                 this.isSparseHiddenSupportGlyph(name)
             ) {
                 return false;
@@ -1067,7 +1074,7 @@ class GlyphOverview extends GlyphOverviewView {
         const hydrated: string[] = [];
         for (const name of selectedNames) {
             if (
-                !this.isGlyphHydrated(name) ||
+                !this.isGlyphResidentForEdit(name) ||
                 this.isSparseHiddenSupportGlyph(name)
             ) {
                 unhydratedOrHidden.push(name);
@@ -1198,12 +1205,17 @@ class GlyphOverview extends GlyphOverviewView {
             const canAct =
                 !!window.fontManager?.currentFont && selectedNames.length > 0;
             const hasUnhydrated =
-                selectedNames.some((name) => !this.isGlyphHydrated(name)) ||
-                !this.canEditSparseGlyphs(selectedNames);
+                selectedNames.some(
+                    (name) => !this.isGlyphResidentForEdit(name)
+                ) || !this.canEditSparseGlyphs(selectedNames);
+            const isCloud =
+                window.fontManager?.currentFont?.sourcePlugin?.getId?.() ===
+                'cloud';
+            const isLocalSparse =
+                window.fontManager?.isLocalSparseFont?.() === true;
             const canHydrate =
                 selectedNames.some((name) => this.needsSparseDownload(name)) &&
-                window.fontManager?.currentFont?.sourcePlugin?.getId?.() ===
-                    'cloud';
+                (isCloud || isLocalSparse);
             const point = { x: event.clientX, y: event.clientY };
             void this.presentTileContextMenu(
                 canAct,
@@ -1336,11 +1348,13 @@ class GlyphOverview extends GlyphOverviewView {
                     )}
                 </div>`
             : '';
+        const isLocalSparse =
+            window.fontManager?.isLocalSparseFont?.() === true;
         const hydrateItem = canHydrate
             ? `
                 <div class="plugin-menu-item" data-action="hydrate-glyphs">
-                    <span class="material-symbols-outlined">cloud_download</span>
-                    <span>Download Glyph(s)</span>
+                    <span class="material-symbols-outlined">${isLocalSparse ? 'download' : 'cloud_download'}</span>
+                    <span>${isLocalSparse ? 'Load Glyph(s)' : 'Download Glyph(s)'}</span>
                 </div>`
             : '';
         return `

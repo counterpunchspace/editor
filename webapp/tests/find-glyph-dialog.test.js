@@ -588,4 +588,72 @@ describe('FindGlyphDialog', () => {
             document.querySelectorAll('.find-glyph-row').length
         ).toBeLessThan(40);
     });
+
+    test('lists and searches non-resident glyphs from sparse glyphCatalog', () => {
+        const previousFontManager = window.fontManager;
+        window.currentFontModel = {
+            glyphs: [{ name: 'a', codepoints: [0x61] }]
+        };
+        window.fontManager = {
+            currentFont: {
+                babelfontData: {
+                    glyphOrder: ['a', 'uni4E00', 'gone'],
+                    glyphCatalog: {
+                        g1: {
+                            glyphId: 'g1',
+                            name: 'a',
+                            codepoints: [0x61]
+                        },
+                        g2: {
+                            glyphId: 'g2',
+                            name: 'uni4E00',
+                            codepoints: [0x4e00]
+                        },
+                        g3: {
+                            glyphId: 'g3',
+                            name: 'gone',
+                            codepoints: [0x4e01],
+                            deleted: true
+                        }
+                    }
+                }
+            }
+        };
+
+        try {
+            const onConfirm = jest.fn();
+            window.findGlyphDialog.open({
+                selectionMode: 'single',
+                onConfirm
+            });
+
+            const search = document.querySelector('.find-glyph-search-input');
+            search.value = '4E00';
+            search.dispatchEvent(new Event('input', { bubbles: true }));
+
+            const rows = Array.from(
+                document.querySelectorAll('.find-glyph-row')
+            ).map((row) => row.dataset.glyphName);
+            expect(rows).toEqual(['uni4E00']);
+
+            document.querySelector('[data-glyph-name="uni4E00"]').click();
+            document
+                .querySelector('.find-glyph-actions .dialog-button-primary')
+                .click();
+            expect(onConfirm).toHaveBeenCalledWith(['uni4E00']);
+
+            window.findGlyphDialog.open({ selectionMode: 'single' });
+            const allRows = Array.from(
+                document.querySelectorAll('.find-glyph-row')
+            ).map((row) => row.dataset.glyphName);
+            expect(allRows).toContain('uni4E00');
+            expect(allRows).not.toContain('gone');
+        } finally {
+            if (previousFontManager === undefined) {
+                delete window.fontManager;
+            } else {
+                window.fontManager = previousFontManager;
+            }
+        }
+    });
 });

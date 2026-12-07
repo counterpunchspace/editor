@@ -654,23 +654,31 @@ async function showPurchased(
     content: HTMLElement,
     close: () => void
 ): Promise<void> {
+    let installError: string | null = null;
     try {
         await downloadPluginWheel(plugin);
+        invalidateCompileFilterCache();
         await discoverCompileFilters();
     } catch (error: unknown) {
+        installError = error instanceof Error ? error.message : String(error);
         console.warn('Plugin installed after purchase failed:', error);
     }
     card.replaceChildren();
     const success = document.createElement('div');
     success.className = 'plugin-purchase-success';
-    const check = createMaterialIcon(
-        'check_circle',
+    const statusIcon = createMaterialIcon(
+        installError ? 'warning' : 'check_circle',
         'plugin-purchase-success-icon'
     );
     success.append(
-        check,
+        statusIcon,
         createTextElement('h4', 'Purchased'),
-        createTextElement('p', `${plugin.name} is installed and ready to use.`)
+        createTextElement(
+            'p',
+            installError
+                ? `${plugin.name} was purchased, but installation failed (${installError}). You can install it from the Plugin Manager.`
+                : `${plugin.name} is installed and ready to use.`
+        )
     );
     card.appendChild(success);
     const actions = document.createElement('div');

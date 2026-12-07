@@ -1,4 +1,5 @@
 import { fastGlyphTileRenderer } from './glyph-tile-renderer-fast';
+import { listOverviewGlyphRecords } from './filesystem-plugins/cloud-glyph-catalog';
 import { PATH_FILL_OPACITY_CHANGED_EVENT } from './path-fill-opacity-pref';
 import {
     compareGlyphsBySearchRelevance,
@@ -81,12 +82,29 @@ function isGlyphOutlineData(value: unknown): value is GlyphOutlineData {
  * Return the current font's glyphs in their stored font order.
  */
 function getCurrentFontGlyphs(): FindableGlyph[] {
-    const fontModel = (
-        window as Window & {
-            currentFontModel?: FontGlyphSource;
-        }
-    ).currentFontModel;
-    return fontModel?.glyphs ? Array.from(fontModel.glyphs) : [];
+    const fontModel = window.currentFontModel as
+        | (FontGlyphSource & { _data?: Record<string, unknown> })
+        | null
+        | undefined;
+    const hydratedGlyphs = fontModel?.glyphs
+        ? Array.from(fontModel.glyphs, (glyph) => ({
+              name: glyph.name,
+              codepoints: glyph.codepoints
+                  ? Array.from(glyph.codepoints)
+                  : undefined
+          }))
+        : [];
+    const fontJson =
+        (window.fontManager?.currentFont?.babelfontData as
+            Record<string, unknown> | null | undefined) ??
+        fontModel?._data ??
+        null;
+    if (!fontJson && hydratedGlyphs.length === 0) {
+        return [];
+    }
+    return listOverviewGlyphRecords({ fontJson, hydratedGlyphs }).map(
+        ({ name, codepoints }) => ({ name, codepoints })
+    );
 }
 
 /**

@@ -1046,6 +1046,54 @@ describe('GlyphOverview syncGlyphs incremental updates', () => {
         delete window.cloudPlugin;
     });
 
+    test('offers Load Glyph(s) in tile context menu for unhydrated local sparse glyphs', async () => {
+        const ensureSparseHydration = jest.fn(async () => undefined);
+        window.fontManager = {
+            currentFontId: 'font-local-sparse',
+            isLocalSparseFont: () => true,
+            ensureSparseHydration,
+            currentFont: {
+                path: 'disk:///123/HugeCJK.glyphs',
+                sourcePlugin: { getId: () => 'disk' },
+                fontModel: {
+                    findGlyph: (name) => (name === 'a' ? { name: 'a' } : null)
+                }
+            }
+        };
+        await overview.updateGlyphs([
+            { id: 'a', name: 'a' },
+            { id: 'uni4E00', name: 'uni4E00' }
+        ]);
+
+        const tileEl = overview.tiles.get('uni4E00').element;
+        tileEl.dispatchEvent(
+            new MouseEvent('contextmenu', {
+                bubbles: true,
+                cancelable: true,
+                clientX: 40,
+                clientY: 40
+            })
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const hydrateItem = overview.tileContextMenu.popper.querySelector(
+            '[data-action="hydrate-glyphs"]'
+        );
+        expect(hydrateItem).not.toBeNull();
+        expect(hydrateItem.textContent).toContain('Load Glyph(s)');
+
+        hydrateItem.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(ensureSparseHydration).toHaveBeenCalledWith({
+            glyphNames: ['uni4E00'],
+            purpose: 'ui'
+        });
+
+        delete window.fontManager;
+    });
+
     test('hides leftover cloud icons when a local new font replaces a cloud font', async () => {
         window.fontManager = {
             currentFontId: 'font-cloud',
