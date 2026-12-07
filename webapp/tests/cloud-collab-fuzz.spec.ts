@@ -349,6 +349,67 @@ function withinTime<T>(
     ]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * Inspects Room Layout 2 kerning shard invariants on a window:
+ * - `font-core`'s `masters` array must never carry raw `kerning` or
+ *   `kerning_rtl` keys.
+ * - `kerning:<bucket>` Y.Doc shards hold all kerning entries for the requested
+ *   station IDs (and zero orphaned keys after station removal/undo).
+ */
+async function inspectLayout2KerningShards(
+    page: Page,
+    targetIds: string[]
+): Promise<{
+    hasLayout2: boolean;
+    leakedCoreMasters: string[];
+    shardKeysByStation: Record<string, string[]>;
+}> {
+    return page.evaluate((ids) => {
+        const w = window as any;
+        const engine = w.patchSyncEngine;
+        const layout = engine?.roomLayout ?? null;
+        const rawMasters: any[] =
+            engine?.fontMap?.get?.('masters')?.toJSON?.() ?? [];
+        const leakedCoreMasters = rawMasters
+            .filter(
+                (m: any) =>
+                    m &&
+                    typeof m === 'object' &&
+                    ('kerning' in m || 'kerning_rtl' in m)
+            )
+            .map((m: any) => String(m.id ?? ''));
+        const shardKeysByStation: Record<string, string[]> = {};
+        for (const id of ids) {
+            shardKeysByStation[id] = [];
+        }
+        if (layout && typeof layout.kerningBuckets === 'number') {
+            const base =
+                typeof layout.kerningBase === 'number' ? layout.kerningBase : 0;
+            for (let i = 0; i < layout.kerningBuckets; i++) {
+                const doc = engine.getDocumentInstance?.(`kerning:${base + i}`);
+                const map = doc?.getMap?.('kerning');
+                if (!map) continue;
+                map.forEach((_val: unknown, key: string) => {
+                    const pipe = key.indexOf('|');
+                    if (pipe <= 0) return;
+                    const stationId = key.slice(0, pipe);
+                    if (stationId in shardKeysByStation) {
+                        shardKeysByStation[stationId].push(key);
+                    }
+                });
+            }
+        }
+        for (const id of ids) {
+            shardKeysByStation[id].sort();
+        }
+        return {
+            hasLayout2: Boolean(layout),
+            leakedCoreMasters,
+            shardKeysByStation
+        };
+    }, targetIds);
+}
+
 test.describe.configure({ mode: 'serial' });
 
 test.describe('cloud collaboration fuzz', () => {
@@ -6903,6 +6964,71 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toEqual([]);
                     }
                 }
+                // FG-1 (Cycle 87 / CC-1): seed LTR + RTL kerning on the
+                // temporary station before removeStationsByIds so removal,
+                // Undo, and Redo exercise Room Layout 2 kerning:* shard
+                // cleanup and history-entry kerning hydration across all 5
+                // cloud windows.
+                const midLtrPair = 'o:a';
+                const midLtrVal = -37;
+                const midRtlPair = 'beh-ar:alef-ar';
+                const midRtlVal = -29;
+                record(
+                    'station lifecycle (FG-1): O2 seeds LTR + RTL kerning on Mid before removal'
+                );
+                await ownerSecondPage.evaluate(
+                    async ({ id, ltrPair, ltrVal, rtlPair, rtlVal }) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'Seed Mid station kerning',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-kerning-value',
+                                compileEditType: 'kerning-value'
+                            }
+                        );
+                        try {
+                            const station = (font.stations ?? []).find(
+                                (s: any) => s.id === id
+                            );
+                            if (!station) {
+                                throw new Error(`Station ${id} not found`);
+                            }
+                            station.kerning = {
+                                ...(station.kerning ?? {}),
+                                [ltrPair]: ltrVal
+                            };
+                            station.kerning_rtl = {
+                                ...(station.kerning_rtl ?? {}),
+                                [rtlPair]: rtlVal
+                            };
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge.waitForPendingCloudCommits?.();
+                    },
+                    {
+                        id: stationId,
+                        ltrPair: midLtrPair,
+                        ltrVal: midLtrVal,
+                        rtlPair: midRtlPair,
+                        rtlVal: midRtlVal
+                    }
+                );
+                snapshot = await checkAll(
+                    'station lifecycle (FG-1): kerning seeded on Mid'
+                );
+                expect(
+                    snapshot.kerning[stationId!]?.[midLtrPair],
+                    'station lifecycle (FG-1): Mid LTR kerning converged across all 5 windows'
+                ).toBe(midLtrVal);
+                expect(
+                    snapshot.kerningRtl[stationId!]?.[midRtlPair],
+                    'station lifecycle (FG-1): Mid RTL kerning converged across all 5 windows'
+                ).toBe(midRtlVal);
+
                 record('station lifecycle: O2 removes it');
                 await ownerSecondPage.evaluate(async (id) => {
                     const w = window as any;
@@ -6916,6 +7042,34 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'only the fixture stations are left'
                 ).toEqual(FUZZ_STATIONS.map((station) => station.id));
+                expect(
+                    snapshot.kerning[stationId!],
+                    'station lifecycle (FG-1): removeStationsByIds cleared Mid LTR kerning'
+                ).toBeUndefined();
+                expect(
+                    snapshot.kerningRtl[stationId!],
+                    'station lifecycle (FG-1): removeStationsByIds cleared Mid RTL kerning'
+                ).toBeUndefined();
+                for (const [page, winName] of [
+                    [mainPage, 'M'],
+                    [inviteePage, 'I']
+                ] as const) {
+                    const shardCheck = await inspectLayout2KerningShards(page, [
+                        stationId!
+                    ]);
+                    expect(
+                        shardCheck.hasLayout2,
+                        `station lifecycle (FG-1, ${winName}): Room Layout 2 active`
+                    ).toBe(true);
+                    expect(
+                        shardCheck.leakedCoreMasters,
+                        `station lifecycle (FG-1, ${winName}): font-core masters stripped kerning keys after removeStationsByIds`
+                    ).toEqual([]);
+                    expect(
+                        shardCheck.shardKeysByStation[stationId!],
+                        `station lifecycle (FG-1, ${winName}): zero orphaned Mid keys in kerning:* shards after removeStationsByIds`
+                    ).toEqual([]);
+                }
                 // FG-1 (Cycle 60): multi-document removeStationsByIds undo + redo
                 // across all 5 cloud windows (font-core + all glyph shards).
                 record('station lifecycle: O2 undoes station removal');
@@ -6965,6 +7119,14 @@ test.describe('cloud collaboration fuzz', () => {
                         restored?.metrics?.['CapHeight overshoot'],
                         'station lifecycle (FG-1): undone removal kept CapHeight overshoot deleted'
                     ).toBeUndefined();
+                    expect(
+                        snapshot.kerning[stationId!]?.[midLtrPair],
+                        'station lifecycle (FG-1): undone removeStationsByIds restored Mid LTR kerning from Layout 2 shards'
+                    ).toBe(midLtrVal);
+                    expect(
+                        snapshot.kerningRtl[stationId!]?.[midRtlPair],
+                        'station lifecycle (FG-1): undone removeStationsByIds restored Mid RTL kerning from Layout 2 shards'
+                    ).toBe(midRtlVal);
                     const missingAfterUndo = FUZZ_GLYPHS.filter(
                         (name) =>
                             snapshot.glyphs[name] &&
@@ -7105,6 +7267,31 @@ test.describe('cloud collaboration fuzz', () => {
                         lingeringAfterRedo,
                         'station lifecycle (FG-1 / FH-163): no glyph retained a drawing bound to the re-removed station (only restored FreeFloating drawings may reuse its layer id)'
                     ).toEqual([]);
+                    expect(
+                        snapshot.kerning[stationId!],
+                        'station lifecycle (FG-1): redone removeStationsByIds cleared Mid LTR kerning'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerningRtl[stationId!],
+                        'station lifecycle (FG-1): redone removeStationsByIds cleared Mid RTL kerning'
+                    ).toBeUndefined();
+                    for (const [page, winName] of [
+                        [mainPage, 'M'],
+                        [inviteePage, 'I']
+                    ] as const) {
+                        const shardCheck = await inspectLayout2KerningShards(
+                            page,
+                            [stationId!]
+                        );
+                        expect(
+                            shardCheck.leakedCoreMasters,
+                            `station lifecycle (FG-1, ${winName}): font-core masters stripped kerning keys after redo`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation[stationId!],
+                            `station lifecycle (FG-1, ${winName}): zero orphaned Mid keys in kerning:* shards after redo`
+                        ).toEqual([]);
+                    }
                 }
             }
 
@@ -17226,6 +17413,39 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'FG-2: addAxisWithStationCopies added slnt axis'
                     ).toEqual([...beforeCopyState.axisTags, 'slnt']);
+                    // FG-2 (Cycle 87 / CC-1): verify copied stations' LTR + RTL
+                    // kerning propagated through Room Layout 2 kerning:* shards
+                    // across all 5 windows without leaking into font-core.
+                    const expectedCopyM1PairCount =
+                        Object.keys(snapshot.kerning.M1 ?? {}).length +
+                        Object.keys(snapshot.kerningRtl.M1 ?? {}).length;
+                    const expectedCopyM2PairCount =
+                        Object.keys(snapshot.kerning.M2 ?? {}).length +
+                        Object.keys(snapshot.kerningRtl.M2 ?? {}).length;
+                    expect(
+                        expectedCopyM1PairCount,
+                        'FG-2 (CC-1): M1 has non-empty kerning for non-vacuous copy check'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        expectedCopyM2PairCount,
+                        'FG-2 (CC-1): M2 has non-empty kerning for non-vacuous copy check'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        snapshot.kerning[copyM1Id],
+                        'FG-2 (CC-1): M1_slnt_copy LTR kerning matches M1 across all 5 windows'
+                    ).toEqual(snapshot.kerning.M1);
+                    expect(
+                        snapshot.kerning[copyM2Id],
+                        'FG-2 (CC-1): M2_slnt_copy LTR kerning matches M2 across all 5 windows'
+                    ).toEqual(snapshot.kerning.M2);
+                    expect(
+                        snapshot.kerningRtl[copyM1Id],
+                        'FG-2 (CC-1): M1_slnt_copy RTL kerning matches M1 across all 5 windows'
+                    ).toEqual(snapshot.kerningRtl.M1);
+                    expect(
+                        snapshot.kerningRtl[copyM2Id],
+                        'FG-2 (CC-1): M2_slnt_copy RTL kerning matches M2 across all 5 windows'
+                    ).toEqual(snapshot.kerningRtl.M2);
 
                     const verifyCopiedOn = async (
                         page: Page,
@@ -17303,6 +17523,26 @@ test.describe('cloud collaboration fuzz', () => {
                             info.copyM1BgFgRef,
                             `FG-2 (${winName}): copied background reciprocally references copied foreground`
                         ).toBe(info.copyM1FgId);
+                        const shardCheck = await inspectLayout2KerningShards(
+                            page,
+                            [copyM1Id, copyM2Id]
+                        );
+                        expect(
+                            shardCheck.hasLayout2,
+                            `FG-2 (CC-1, ${winName}): Room Layout 2 active`
+                        ).toBe(true);
+                        expect(
+                            shardCheck.leakedCoreMasters,
+                            `FG-2 (CC-1, ${winName}): font-core masters stripped kerning keys after addAxisWithStationCopies`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation[copyM1Id].length,
+                            `FG-2 (CC-1, ${winName}): kerning:* shards store all copied M1_slnt_copy pairs`
+                        ).toBe(expectedCopyM1PairCount);
+                        expect(
+                            shardCheck.shardKeysByStation[copyM2Id].length,
+                            `FG-2 (CC-1, ${winName}): kerning:* shards store all copied M2_slnt_copy pairs`
+                        ).toBe(expectedCopyM2PairCount);
                     };
                     await verifyCopiedOn(mainPage, 'M');
                     await verifyCopiedOn(inviteePage, 'I');
@@ -17447,6 +17687,22 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'FG-2: undo removed slnt axis across all 5 windows'
                     ).toEqual(beforeCopyState.axisTags);
+                    expect(
+                        snapshot.kerning[copyM1Id],
+                        'FG-2 (CC-1): undo/cleanup cleared M1_slnt_copy LTR kerning'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerning[copyM2Id],
+                        'FG-2 (CC-1): undo/cleanup cleared M2_slnt_copy LTR kerning'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerningRtl[copyM1Id],
+                        'FG-2 (CC-1): undo/cleanup cleared M1_slnt_copy RTL kerning'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerningRtl[copyM2Id],
+                        'FG-2 (CC-1): undo/cleanup cleared M2_slnt_copy RTL kerning'
+                    ).toBeUndefined();
                     for (const [page, winName] of [
                         [mainPage, 'M'],
                         [inviteePage, 'I']
@@ -17481,6 +17737,22 @@ test.describe('cloud collaboration fuzz', () => {
                             afterUndo.orphanCount,
                             `FG-2 (${winName}): zero orphaned copied layers on glyph p after single-step undo`
                         ).toBe(0);
+                        const shardCheck = await inspectLayout2KerningShards(
+                            page,
+                            [copyM1Id, copyM2Id]
+                        );
+                        expect(
+                            shardCheck.leakedCoreMasters,
+                            `FG-2 (CC-1, ${winName}): font-core masters stripped kerning keys after undo/cleanup`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation[copyM1Id],
+                            `FG-2 (CC-1, ${winName}): zero orphaned M1_slnt_copy keys in kerning:* shards after undo/cleanup`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation[copyM2Id],
+                            `FG-2 (CC-1, ${winName}): zero orphaned M2_slnt_copy keys in kerning:* shards after undo/cleanup`
+                        ).toEqual([]);
                     }
                 } finally {
                     // FH-49: always remove copied stations and slnt axis before Phase 4c.
