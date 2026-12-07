@@ -223,8 +223,14 @@ class AuthManager {
         const epoch = ++this.authCheckEpoch;
 
         try {
-            // Use already-set session token or read from cookie
-            const sessionToken = this.sessionToken || this.getSessionToken();
+            // Prefer the shared editor_session cookie over a cached in-memory
+            // token so a sign-in in another tab isn't overwritten by a stale
+            // token (which would 401 and wipe the new cookie).
+            const cookieToken = this.getSessionToken();
+            const sessionToken = cookieToken || this.sessionToken;
+            if (cookieToken) {
+                this.sessionToken = cookieToken;
+            }
             const hasLocalSessionArtifacts = document.cookie
                 .split(';')
                 .map((cookie) => cookie.trim())
@@ -682,6 +688,7 @@ class AuthManager {
             if (event.data?.type === 'signed-out') {
                 this.resetSignedOutState();
             } else if (event.data?.type === 'signed-in') {
+                this.sessionToken = null;
                 void this.checkAuthStatus();
             }
         };
@@ -833,6 +840,7 @@ class AuthManager {
 
     private resetSignedOutState() {
         this.authCheckEpoch += 1;
+        this.sessionToken = null;
         this.user = null;
         this.subscription = null;
         this.credits = null;

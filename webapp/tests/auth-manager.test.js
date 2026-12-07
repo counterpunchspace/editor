@@ -318,3 +318,145 @@ describe('AuthManager local cloud session', () => {
         expect(authManager.getSessionToken()).toBe('e2e-owner-token');
     });
 });
+
+describe('AuthManager cross-tab session sync', () => {
+    let originalAuthManager;
+    let originalFetch;
+    let originalBroadcastChannel;
+    let channelInstance;
+
+    beforeEach(() => {
+        jest.resetModules();
+        document.cookie = 'editor_session=; Max-Age=0; Path=/';
+        document.cookie = 'session=; Max-Age=0; Path=/';
+        originalAuthManager = window.authManager;
+        originalFetch = global.fetch;
+        originalBroadcastChannel = global.BroadcastChannel;
+        channelInstance = null;
+        global.BroadcastChannel = jest.fn().mockImplementation((name) => {
+            channelInstance = {
+                name,
+                onmessage: null,
+                postMessage: jest.fn(),
+                close: jest.fn()
+            };
+            return channelInstance;
+        });
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                user: { email: 'account1@counterpunch.test' },
+                subscription: null,
+                credits: null
+            })
+        });
+    });
+
+    afterEach(() => {
+        document.cookie = 'editor_session=; Max-Age=0; Path=/';
+        document.cookie = 'session=; Max-Age=0; Path=/';
+        window.authManager = originalAuthManager;
+        global.fetch = originalFetch;
+        global.BroadcastChannel = originalBroadcastChannel;
+        jest.restoreAllMocks();
+    });
+
+    it('clears cached sessionToken on cross-tab signed-out and adopts new cookie on signed-in without wiping it', async () => {
+        require('../js/auth-manager');
+        const authManager = window.authManager;
+        await authManager.checkAuthStatus();
+
+        // Tab B had cached TOKEN_1 in memory.
+        authManager.sessionToken = 'revoked-token-1';
+        document.cookie = 'editor_session=revoked-token-1; Path=/';
+
+        // Tab A logs out, clearing the shared cookie and broadcasting signed-out.
+        document.cookie = 'editor_session=; Max-Age=0; Path=/';
+        channelInstance.onmessage({ data: { type: 'signed-out' } });
+
+        expect(authManager.sessionToken).toBeNull();
+        expect(authManager.isAuthenticated()).toBe(false);
+
+        // Tab A signs in as a new account and broadcasts signed-in.
+        document.cookie = 'editor_session=fresh-token-2; Path=/';
+        global.fetch = jest.fn().mockImplementation(async (_url, init) => {
+            const authHeader = init?.headers?.Authorization;
+            if (authHeader === 'Bearer fresh-token-2') {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        user: { email: 'account2@counterpunch.test' },
+                        subscription: null,
+                        credits: null
+                    })
+                };
+            }
+            return {
+                ok: false,
+                status: 401,
+                json: async () => ({ error: 'invalid session' })
+            };
+        });
+
+        channelInstance.onmessage({ data: { type: 'signed-in' } });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(global.fetch).toHaveBeenCalledWith(
+            'https://counterpunch.space/api/auth/me',
+            expect.objectContaining({
+                headers: expect.objectContaining({
+                    Authorization: 'Bearer fresh-token-2'
+                })
+            })
+        );
+        expect(authManager.isAuthenticated()).toBe(true);
+        expect(authManager.getUser()?.email).toBe('account2@counterpunch.test');
+        expect(document.cookie).toContain('editor_session=fresh-token-2');
+    });
+
+    it('prefers a newer shared editor_session cookie over stale in-memory sessionToken on checkAuthStatus', async () => {
+        require('../js/auth-manager');
+        const authManager = window.authManager;
+        await authManager.checkAuthStatus();
+
+        // Simulate Tab B missing signed-out while Tab A switched accounts and wrote a fresh cookie.
+        authManager.sessionToken = 'stale-token-1';
+        document.cookie = 'editor_session=fresh-token-2; Path=/';
+
+        global.fetch = jest.fn().mockImplementation(async (_url, init) => {
+            const authHeader = init?.headers?.Authorization;
+            if (authHeader === 'Bearer fresh-token-2') {
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        user: { email: 'account2@counterpunch.test' },
+                        subscription: null,
+                        credits: null
+                    })
+                };
+            }
+            return {
+                ok: false,
+                status: 401,
+                json: async () => ({ error: 'invalid session' })
+            };
+        });
+
+        const user = await authManager.checkAuthStatus();
+
+        expect(global.fetch).toHaveBeenCalledWith(
+            'https://counterpunch.space/api/auth/me',
+            expect.objectContaining({
+                headers: expect.objectContaining({
+                    Authorization: 'Bearer fresh-token-2'
+                })
+            })
+        );
+        expect(user?.email).toBe('account2@counterpunch.test');
+        expect(authManager.sessionToken).toBe('fresh-token-2');
+        expect(document.cookie).toContain('editor_session=fresh-token-2');
+    });
+});
