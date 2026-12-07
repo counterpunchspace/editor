@@ -18516,16 +18516,29 @@ test.describe('cloud collaboration fuzz', () => {
             {
                 const o2Page = windows[2].page;
                 const compactGlyph = 'beh-ar';
-                const compactSparseGlyph = 'reh-ar';
+                const compactSparseGlyph = `${FUZZ_NEW_GLYPH_PREFIX}compact_sparse`;
                 const compactAnchorName = 'fuzz.compact';
                 const compactRehAnchorName = 'fuzz.compact_reh';
                 const compactKernPair = 'l:o';
                 const beforeBehWidth = Number(
                     (snapshot.glyphs[compactGlyph] as any)?.M1?.width ?? 0
                 );
-                const beforeRehWidth = Number(
-                    (snapshot.glyphs[compactSparseGlyph] as any)?.M1?.width ?? 0
-                );
+                // Add a fresh scratch glyph on M right before compaction so O2
+                // has zero local undo/redo history on it (Phase 4b-copies
+                // touched every existing glyph on O2), guaranteeing clean
+                // sparse eviction in FG-2.
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-add',
+                    master: 'M1',
+                    name: compactSparseGlyph
+                });
+                await converge('after adding fuzz.compact_sparse', 90000);
+                const beforeRehWidth = await mainPage.evaluate((name) => {
+                    const d = (window as any).currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    return Number(d?.width ?? 0);
+                }, compactSparseGlyph);
                 const beforeKernVal =
                     snapshot.kerning.M1?.[compactKernPair] ?? 0;
                 const nextKernVal = beforeKernVal === -43 ? -53 : -43;
@@ -18894,6 +18907,7 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .toEqual({ closure: 'idle', overview: 'idle' });
 
+                    await openFuzzGlyph(o2Page, 'l', FUZZ_STATIONS[0].id);
                     const evictedCompact = await o2Page.evaluate(
                         async ({ targetDocId }) => {
                             const w = window as any;
@@ -19062,6 +19076,14 @@ test.describe('cloud collaboration fuzz', () => {
                     compactRehAnchor,
                     `server-side compaction (FG-2): pre-compact ${compactRehAnchorName} anchor converged across all 5 windows`
                 ).toEqual([compactRehAnchorName, 125, 235]);
+                await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    if (w.currentFontModel?.findGlyph?.(name)) {
+                        w.currentFontModel.deleteGlyphs([name]);
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    }
+                }, compactSparseGlyph);
+                await converge('after deleting fuzz.compact_sparse', 90000);
                 step++;
             }
 
