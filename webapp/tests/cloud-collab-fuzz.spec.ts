@@ -15857,6 +15857,144 @@ test.describe('cloud collaboration fuzz', () => {
             });
             snapshot = await checkAll('multi-axis variation added');
 
+            // FG-1 (CC-1): concurrent Axis.map (font-core) and
+            // featureVariation.axisRules (glyph:p) writes from online M and
+            // offline O2 must resolve via atomic LWW (never interleaving into
+            // 5+ Axis.map pairs / DuplicateMapInput or 3+ positional axisRules
+            // / split variation families) and compile with avar + GSUB
+            // FeatureVariations parity across all 5 windows.
+            {
+                const mapO2 = [
+                    [75, 75],
+                    [100, 100],
+                    [125, 115],
+                    [150, 150]
+                ];
+                const mapM = [
+                    [75, 75],
+                    [100, 100],
+                    [125, 130],
+                    [150, 150]
+                ];
+                const rulesO2 = [
+                    { min: 85, max: 135 },
+                    { min: 600, max: 800 }
+                ];
+                const rulesM = [
+                    { min: 90, max: 145 },
+                    { min: 700, max: 880 }
+                ];
+                record(
+                    'axis (FG-1): concurrent Axis.map + featureVariation.axisRules writes from M and offline O2'
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(reopenedSecond)
+                ]);
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await reopenedSecond.evaluate(
+                        ({ map, rules }) => {
+                            const w = window as any;
+                            w.fontInfoManager.commitAxisMapValue(0, map);
+                            const pGlyph = w.currentFontModel?.findGlyph?.('p');
+                            const fv = pGlyph?.featureVariations?.[0];
+                            if (!fv) {
+                                throw new Error(
+                                    'Phase 4b (FG-1): expected 2-axis featureVariation on p on O2'
+                                );
+                            }
+                            fv.setAxisRules(rules);
+                            w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        },
+                        { map: mapO2, rules: rulesO2 }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                reopenedSecond.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) >= 2
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'axis (FG-1): O2 offline Axis.map + axisRules edits persisted to IndexedDB WAL'
+                            }
+                        )
+                        .toBe(true);
+                    await mainPage.evaluate(
+                        async ({ map, rules }) => {
+                            const w = window as any;
+                            w.fontInfoManager.commitAxisMapValue(0, map);
+                            const pGlyph = w.currentFontModel?.findGlyph?.('p');
+                            const fv = pGlyph?.featureVariations?.[0];
+                            if (!fv) {
+                                throw new Error(
+                                    'Phase 4b (FG-1): expected 2-axis featureVariation on p on M'
+                                );
+                            }
+                            fv.setAxisRules(rules);
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        },
+                        { map: mapM, rules: rulesM }
+                    );
+                    await waitForCloudLiveIdle(mainPage, 120000);
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                await reopenedSecond.waitForFunction(
+                    () =>
+                        (window as any).cloudPlugin?.connectionStatus ===
+                        'connected',
+                    null,
+                    { timeout: 90000 }
+                );
+                await waitForCloudLiveIdle(reopenedSecond, 120000);
+                snapshot = await checkAll('concurrent Axis.map + axisRules');
+                const convergedMap = ((snapshot.font as any).axes ?? []).find(
+                    (axis: any) => axis[0] === 'wdth'
+                )?.[5];
+                expect(
+                    Array.isArray(convergedMap) && convergedMap.length === 4,
+                    `axis (FG-1): wdth Axis.map stayed exact length 4 (got ${JSON.stringify(convergedMap)})`
+                ).toBe(true);
+                expect(
+                    [mapM, mapO2],
+                    `axis (FG-1): wdth Axis.map converged to one of the two writers (got ${JSON.stringify(convergedMap)})`
+                ).toContainEqual(convergedMap);
+                const convergedVariationRules = await mainPage.evaluate(() => {
+                    const pGlyph = (
+                        window as any
+                    ).currentFontModel?.findGlyph?.('p');
+                    return (pGlyph?.featureVariations ?? []).map(
+                        (fv: any) => fv.axisRules
+                    );
+                });
+                expect(
+                    convergedVariationRules.length,
+                    `axis (FG-1): p kept a single unified variation family (got ${JSON.stringify(convergedVariationRules)})`
+                ).toBe(1);
+                expect(
+                    Array.isArray(convergedVariationRules[0]) &&
+                        convergedVariationRules[0].length === 2,
+                    `axis (FG-1): p variation axisRules stayed exact length 2 (got ${JSON.stringify(convergedVariationRules[0])})`
+                ).toBe(true);
+                expect(
+                    [rulesM, rulesO2],
+                    `axis (FG-1): p variation axisRules converged to one of the two writers (got ${JSON.stringify(convergedVariationRules[0])})`
+                ).toContainEqual(convergedVariationRules[0]);
+            }
+
             record('axis: I renames wdth tag to opsz');
             await inviteePage.evaluate(async () => {
                 const w = window as any;
