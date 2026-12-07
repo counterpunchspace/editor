@@ -594,20 +594,11 @@ export class AxesManager {
             playButton.setAttribute('data-axis-tag', axis.tag);
             playButton.title = 'Animate axis';
 
-            let state = this.loopAnimationStates.get(axis.tag);
-            if (!state) {
-                state = {
-                    active: false,
-                    startTime: 0,
-                    frameId: null,
-                    startValue: 0
-                };
-                this.loopAnimationStates.set(axis.tag, state);
-            }
+            const state = this.getOrCreateLoopAnimationState(axis.tag);
 
             const updateButtonIcon = () => {
-                playButton.innerHTML = `<span class="material-symbols-outlined">${state!.active ? 'pause' : 'play_arrow'}</span>`;
-                playButton.classList.toggle('playing', state!.active);
+                playButton.innerHTML = `<span class="material-symbols-outlined">${state.active ? 'pause' : 'play_arrow'}</span>`;
+                playButton.classList.toggle('playing', state.active);
             };
             updateButtonIcon();
 
@@ -664,10 +655,10 @@ export class AxesManager {
             this.renderDrawingLocationMarks(sliderWrap, axis);
 
             const animateAxis = () => {
-                if (!state!.active) return;
+                if (!state.active) return;
 
                 const now = performance.now();
-                const elapsed = now - state!.startTime;
+                const elapsed = now - state.startTime;
                 const wavelength =
                     (window as any).APP_SETTINGS?.AXIS_ANIMATION_WAVELENGTH ||
                     5000;
@@ -677,7 +668,7 @@ export class AxesManager {
                 let value = midpoint;
                 if (amplitude !== 0) {
                     const normalizedStart =
-                        (state!.startValue - midpoint) / amplitude;
+                        (state.startValue - midpoint) / amplitude;
                     const startPhase = Math.asin(
                         Math.max(-1, Math.min(1, normalizedStart))
                     );
@@ -698,42 +689,37 @@ export class AxesManager {
                 this.call('onSliderChange', axis.tag, value);
                 this.call('animationInProgress');
 
-                state!.frameId = requestAnimationFrame(animateAxis);
+                state.frameId = requestAnimationFrame(animateAxis);
             };
 
             playButton.addEventListener('click', async () => {
-                if (!state!.active) {
-                    // --- START ---
-                    state!.active = true;
-                    state!.frameId = null;
-                    state!.startTime = performance.now();
-                    state!.startValue = parseFloat(slider.value);
-                    updateButtonIcon();
-
-                    this.isLoopAnimating = true;
-
-                    this.isSliderActive = true;
-                    await this.call('sliderMouseDown');
-
-                    // Start animation only if still active (not stopped during await)
-                    if (state!.active) {
-                        animateAxis();
-                    }
-                } else {
-                    // --- STOP ---
-                    state!.active = false;
-                    if (state!.frameId !== null) {
-                        cancelAnimationFrame(state!.frameId);
-                        state!.frameId = null;
+                if (state.active) {
+                    state.active = false;
+                    if (state.frameId !== null) {
+                        cancelAnimationFrame(state.frameId);
+                        state.frameId = null;
                     }
                     updateButtonIcon();
-
-                    // Check if any other axis still has an active animation
                     this.isLoopAnimating = [
                         ...this.loopAnimationStates.values()
                     ].some((s) => s.active);
-
                     await this.finishSliderInteraction();
+                    return;
+                }
+
+                Object.assign(state, {
+                    active: true,
+                    frameId: null,
+                    startTime: performance.now(),
+                    startValue: parseFloat(slider.value)
+                });
+                updateButtonIcon();
+                this.isLoopAnimating = true;
+                this.isSliderActive = true;
+                await this.call('sliderMouseDown');
+                // Start animation only if still active (not stopped during await)
+                if (state.active) {
+                    animateAxis();
                 }
             });
 
@@ -808,14 +794,12 @@ export class AxesManager {
                 const now = Date.now();
                 // Prevent duplicate calls within 50ms
                 if (now - this.lastSliderReleaseTime < 50) {
-                    console.log(
-                        '[Variations] Ignoring duplicate slider release event'
-                    );
+                    console.log('Ignoring duplicate slider release event');
                     return;
                 }
                 this.lastSliderReleaseTime = now;
 
-                console.log('[Variations] slider release handler called', {
+                console.log('slider release handler called', {
                     isSliderActive: this.isSliderActive,
                     isAnimating: this.isAnimating
                 });
@@ -840,7 +824,7 @@ export class AxesManager {
                 updateSliderFill();
 
                 console.log(
-                    '[Variations] Slider input event, calling onSliderChange',
+                    'Slider input event, calling onSliderChange',
                     axis.tag,
                     value
                 );
@@ -848,7 +832,7 @@ export class AxesManager {
                 this.call('onSliderChange', axis.tag, value);
             });
             console.log(
-                '[Variations] Attached input listener to slider for axis:',
+                'Attached input listener to slider for axis:',
                 axis.tag
             );
         });
@@ -858,10 +842,7 @@ export class AxesManager {
             this.axesSection!.replaceChildren(...tempContainer.childNodes);
         });
 
-        console.log(
-            '[Variations]',
-            `Created ${axes.length} variable axis sliders`
-        );
+        console.log(`Created ${axes.length} variable axis sliders`);
 
         await this.call('updated');
 
@@ -871,7 +852,7 @@ export class AxesManager {
             this.globalMouseUpBound = true;
             document.addEventListener('mouseup', () => {
                 console.log(
-                    '[Variations] Global mouseup event, isSliderActive:',
+                    'Global mouseup event, isSliderActive:',
                     this.isSliderActive
                 );
                 if (this.isSliderActive) {
@@ -879,6 +860,20 @@ export class AxesManager {
                 }
             });
         }
+    }
+
+    private getOrCreateLoopAnimationState(axisTag: string): LoopAnimationState {
+        let state = this.loopAnimationStates.get(axisTag);
+        if (!state) {
+            state = {
+                active: false,
+                startTime: 0,
+                frameId: null,
+                startValue: 0
+            };
+            this.loopAnimationStates.set(axisTag, state);
+        }
+        return state;
     }
 
     getStoredDrawingUserspaceValuesForAxis(
@@ -926,7 +921,15 @@ export class AxesManager {
             }
         };
 
+        const stationLocationById = new Map<string, Record<string, number>>();
         for (const station of fontModel.stations || []) {
+            if (
+                station.id &&
+                station.location &&
+                !stationLocationById.has(station.id)
+            ) {
+                stationLocationById.set(station.id, station.location);
+            }
             addLocation(station.location);
         }
 
@@ -944,17 +947,13 @@ export class AxesManager {
             if (drawing?.is_background) {
                 continue;
             }
-            const hasDrawingLocation =
-                !!drawing?.location && Object.keys(drawing.location).length > 0;
-            if (hasDrawingLocation) {
-                addLocation(drawing.location);
-                continue;
-            }
-            const stationId = drawing?.station?.master || drawing?._station;
-            const station = (fontModel.stations || []).find(
-                (candidate) => candidate.id === stationId
-            );
-            addLocation(station?.location);
+            const drawingLocation =
+                drawing?.location && Object.keys(drawing.location).length > 0
+                    ? drawing.location
+                    : stationLocationById.get(
+                          drawing?.station?.master || drawing?._station
+                      );
+            addLocation(drawingLocation);
         }
 
         return uniqueSortedAxisValues(values);
@@ -973,18 +972,27 @@ export class AxesManager {
         return (AXIS_SLIDER_DRAWING_SNAP_PX * (max - min)) / usable;
     }
 
+    private getAxisSnapContext(
+        axis: VariationAxis,
+        slider: HTMLInputElement
+    ): { snapValues: number[]; snapDelta: number } {
+        const min = Number(axis.min);
+        const max = Number(axis.max);
+        return {
+            snapValues: this.getStoredDrawingUserspaceValuesForAxis(
+                axis.tag,
+                min,
+                max
+            ),
+            snapDelta: this.getSliderSnapDeltaUserspace(slider, min, max)
+        };
+    }
+
     private disarmSliderSnapAtCurrentValue(
         axis: VariationAxis,
         slider: HTMLInputElement
     ): void {
-        const min = Number(axis.min);
-        const max = Number(axis.max);
-        const snapValues = this.getStoredDrawingUserspaceValuesForAxis(
-            axis.tag,
-            min,
-            max
-        );
-        const snapDelta = this.getSliderSnapDeltaUserspace(slider, min, max);
+        const { snapValues, snapDelta } = this.getAxisSnapContext(axis, slider);
         const current = parseFloat(slider.value);
         this.sliderSnapDisarmedValues.set(
             axis.tag,
@@ -997,14 +1005,7 @@ export class AxesManager {
         slider: HTMLInputElement,
         rawValue: number
     ): number {
-        const min = Number(axis.min);
-        const max = Number(axis.max);
-        const snapValues = this.getStoredDrawingUserspaceValuesForAxis(
-            axis.tag,
-            min,
-            max
-        );
-        const snapDelta = this.getSliderSnapDeltaUserspace(slider, min, max);
+        const { snapValues, snapDelta } = this.getAxisSnapContext(axis, slider);
         const snapped = applyAxisSliderDrawingSnap(
             rawValue,
             snapValues,

@@ -1571,6 +1571,30 @@ export class GlyphOverviewFilterManager {
                 const fileName = pathParts.pop()!;
                 const folderPath = pathParts.join('/');
 
+                const registerUserFilter = (
+                    details: Pick<
+                        GlyphFilterPlugin,
+                        | 'eventTypes'
+                        | 'groupOrder'
+                        | 'validationDiagnostic'
+                        | 'pythonCode'
+                    >
+                ) => {
+                    const userFilter: GlyphFilterPlugin = {
+                        path: folderPath ? `user/${folderPath}` : 'user',
+                        keyword: `user.${relativePath.replace(/\//g, '.')}`,
+                        display_name: fileName,
+                        instance: null, // Will be created at runtime
+                        groups: {},
+                        isUserFilter: true,
+                        filePath: file.path,
+                        classifications: new Map(),
+                        ...details
+                    };
+                    this.userFilters.push(userFilter);
+                    this.addUserFilterToTree(userFilter, folderPath);
+                };
+
                 try {
                     // Read file content
                     const content = await adapter.readFile(file.path);
@@ -1583,27 +1607,12 @@ export class GlyphOverviewFilterManager {
                             : new TextDecoder().decode(content);
 
                     const inspection = this.inspectUserFilterSource(code);
-
-                    // Create user filter plugin
-                    const userFilter: GlyphFilterPlugin = {
-                        path: folderPath ? `user/${folderPath}` : 'user',
-                        keyword: `user.${relativePath.replace(/\//g, '.')}`,
-                        display_name: fileName,
-                        instance: null, // Will be created at runtime
-                        groups: {},
+                    registerUserFilter({
                         eventTypes: inspection.eventTypes,
                         groupOrder: inspection.groupOrder,
                         validationDiagnostic: inspection.diagnostic,
-                        isUserFilter: true,
-                        filePath: file.path,
-                        pythonCode: code,
-                        classifications: new Map()
-                    };
-
-                    this.userFilters.push(userFilter);
-
-                    // Add to user filters tree
-                    this.addUserFilterToTree(userFilter, folderPath);
+                        pythonCode: code
+                    });
                 } catch (error) {
                     console.error(
                         `Error loading user filter ${file.path}:`,
@@ -1611,24 +1620,14 @@ export class GlyphOverviewFilterManager {
                     );
                     // Still show the filter with an error diagnostic so the
                     // user can see and edit it even when inspection fails.
-                    const userFilter: GlyphFilterPlugin = {
-                        path: folderPath ? `user/${folderPath}` : 'user',
-                        keyword: `user.${relativePath.replace(/\//g, '.')}`,
-                        display_name: fileName,
-                        instance: null,
-                        groups: {},
+                    registerUserFilter({
                         eventTypes: [],
                         validationDiagnostic:
                             error instanceof Error
                                 ? error.message
                                 : String(error),
-                        isUserFilter: true,
-                        filePath: file.path,
-                        pythonCode: '',
-                        classifications: new Map()
-                    };
-                    this.userFilters.push(userFilter);
-                    this.addUserFilterToTree(userFilter, folderPath);
+                        pythonCode: ''
+                    });
                 }
             }
 
@@ -2343,41 +2342,48 @@ export class GlyphOverviewFilterManager {
         const buttonContainer = document.createElement('div');
         buttonContainer.className = 'glyph-filter-header-buttons';
 
+        const addHeaderButton = (
+            className: string,
+            title: string,
+            icon: string,
+            onClick: (button: HTMLButtonElement) => Promise<void>
+        ): void => {
+            const button = document.createElement('button');
+            button.className = className;
+            button.title = title;
+            button.innerHTML = `<span class="material-symbols-outlined">${icon}</span>`;
+            button.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                await onClick(button);
+            });
+            buttonContainer.appendChild(button);
+        };
+
         // Without a Settings Folder, new filters are kept in the browser.
-        const newBtn = document.createElement('button');
-        newBtn.className = 'glyph-filter-new-btn';
-        newBtn.title = 'Create new filter';
-        newBtn.innerHTML = '<span class="material-symbols-outlined">add</span>';
-        newBtn.addEventListener('click', async (e) => {
-            e.stopPropagation();
-            await this.openFilterEditor(null);
-        });
-        buttonContainer.appendChild(newBtn);
+        addHeaderButton(
+            'glyph-filter-new-btn',
+            'Create new filter',
+            'add',
+            () => this.openFilterEditor(null)
+        );
 
         if (hasSettingsFolder) {
-            const newFolderBtn = document.createElement('button');
-            newFolderBtn.className = 'glyph-filter-new-folder-btn';
-            newFolderBtn.title = 'Create new folder';
-            newFolderBtn.innerHTML =
-                '<span class="material-symbols-outlined">create_new_folder</span>';
-            newFolderBtn.addEventListener('click', async (e) => {
-                e.stopPropagation();
-                await this.promptNewUserFolder(this.userFiltersNode);
-            });
-            buttonContainer.appendChild(newFolderBtn);
-
-            const refreshBtn = document.createElement('button');
-            refreshBtn.className = 'glyph-filter-refresh-btn';
-            refreshBtn.title = 'Refresh user filters';
-            refreshBtn.innerHTML =
-                '<span class="material-symbols-outlined">refresh</span>';
-            refreshBtn.addEventListener('click', async (e) => {
-                e.stopPropagation();
-                refreshBtn.classList.add('spinning');
-                await this.discoverUserFilters();
-                refreshBtn.classList.remove('spinning');
-            });
-            buttonContainer.appendChild(refreshBtn);
+            addHeaderButton(
+                'glyph-filter-new-folder-btn',
+                'Create new folder',
+                'create_new_folder',
+                () => this.promptNewUserFolder(this.userFiltersNode)
+            );
+            addHeaderButton(
+                'glyph-filter-refresh-btn',
+                'Refresh user filters',
+                'refresh',
+                async (refreshBtn) => {
+                    refreshBtn.classList.add('spinning');
+                    await this.discoverUserFilters();
+                    refreshBtn.classList.remove('spinning');
+                }
+            );
         }
         header.appendChild(buttonContainer);
 
@@ -2593,6 +2599,38 @@ export class GlyphOverviewFilterManager {
         return item;
     }
 
+    private attachUserFilterContextMenu(
+        element: HTMLElement,
+        items: Array<
+            | {
+                  action: string;
+                  icon: string;
+                  label: string;
+                  danger?: boolean;
+              }
+            | 'divider'
+        >,
+        onAction: (action: string | null) => void | Promise<void>
+    ): void {
+        const bodyHtml = items
+            .map((item) =>
+                item === 'divider'
+                    ? '<div class="plugin-menu-divider"></div>'
+                    : `<div class="plugin-menu-item${item.danger ? ' plugin-menu-item-danger' : ''}" data-action="${item.action}"><span class="material-symbols-outlined">${item.icon}</span><span>${item.label}</span></div>`
+            )
+            .join('');
+        const menuHtml = `<div class="plugin-menu">${bodyHtml}</div>`;
+        this.tippyInstances.push(
+            attachCursorContextMenu(element, {
+                backdropClass: 'user-filter-context-backdrop',
+                offset: [0, 0],
+                zIndex: 9999,
+                buildHtml: () => menuHtml,
+                onAction
+            })
+        );
+    }
+
     /**
      * Setup context menu for a user filter item
      */
@@ -2602,35 +2640,25 @@ export class GlyphOverviewFilterManager {
     ): void {
         const filePath = plugin.filePath!;
 
-        // Build menu HTML (the shared .plugin-menu structure)
-        const menuHtml = `
-            <div class="plugin-menu">
-                <div class="plugin-menu-item" data-action="edit-filter">
-                    <span class="material-symbols-outlined">tune</span>
-                    <span>Edit Filter…</span>
-                </div>
-                <div class="plugin-menu-item" data-action="open-script-editor">
-                    <span class="material-symbols-outlined">code</span>
-                    <span>Open in Script Editor</span>
-                </div>
-                <div class="plugin-menu-item" data-action="rename">
-                    <span class="material-symbols-outlined">edit</span>
-                    <span>Rename</span>
-                </div>
-                <div class="plugin-menu-divider"></div>
-                <div class="plugin-menu-item plugin-menu-item-danger" data-action="delete">
-                    <span class="material-symbols-outlined">delete</span>
-                    <span>Delete</span>
-                </div>
-            </div>
-        `;
-
-        const tippyInstance = attachCursorContextMenu(element, {
-            backdropClass: 'user-filter-context-backdrop',
-            offset: [0, 0],
-            zIndex: 9999,
-            buildHtml: () => menuHtml,
-            onAction: async (action) => {
+        this.attachUserFilterContextMenu(
+            element,
+            [
+                { action: 'edit-filter', icon: 'tune', label: 'Edit Filter…' },
+                {
+                    action: 'open-script-editor',
+                    icon: 'code',
+                    label: 'Open in Script Editor'
+                },
+                { action: 'rename', icon: 'edit', label: 'Rename' },
+                'divider',
+                {
+                    action: 'delete',
+                    icon: 'delete',
+                    label: 'Delete',
+                    danger: true
+                }
+            ],
+            async (action) => {
                 switch (action) {
                     case 'edit-filter':
                         await this.openFilterEditor(filePath);
@@ -2646,9 +2674,7 @@ export class GlyphOverviewFilterManager {
                         break;
                 }
             }
-        });
-
-        this.tippyInstances.push(tippyInstance);
+        );
 
         element.addEventListener('dblclick', (e) => {
             e.preventDefault();
@@ -3320,15 +3346,10 @@ export class GlyphOverviewFilterManager {
         }
 
         if (plugin.unicodeCategories !== undefined) {
-            for (const glyph of namedGlyphs) {
-                if (
-                    plugin.unicodeCategories.has(this.unicodeCategoryOf(glyph))
-                ) {
-                    plugin.classifications.set(glyph.name, { groups: [] });
-                } else {
-                    plugin.classifications.delete(glyph.name);
-                }
-            }
+            const wanted = plugin.unicodeCategories;
+            classifyBy((glyph) =>
+                wanted.has(this.unicodeCategoryOf(glyph)) ? [] : null
+            );
             return;
         }
 
@@ -4122,28 +4143,14 @@ export class GlyphOverviewFilterManager {
      */
     areAllLoadedPluginCountsResolved(): boolean {
         const status = this.getPluginCountResolutionStatus();
-
-        if (!status.loaded) {
-            return false;
-        }
-
-        if (status.refreshRetryPending) {
-            return false;
-        }
-
-        if (status.deferredCountRefreshScheduled) {
-            return false;
-        }
-
-        if (status.inFlightCountRequests > 0) {
-            return false;
-        }
-
-        if (status.renderedPluginCount === 0) {
-            return false;
-        }
-
-        return status.unresolvedPlugins.length === 0;
+        return (
+            status.loaded &&
+            !status.refreshRetryPending &&
+            !status.deferredCountRefreshScheduled &&
+            status.inFlightCountRequests <= 0 &&
+            status.renderedPluginCount !== 0 &&
+            status.unresolvedPlugins.length === 0
+        );
     }
 
     private async listFilterStoreEntries(
@@ -4178,6 +4185,20 @@ export class GlyphOverviewFilterManager {
         );
     }
 
+    private async writeManagedFilterFile(
+        adapter: ReturnType<typeof this.filterStore>,
+        filePath: string,
+        code: string
+    ): Promise<void> {
+        markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+        try {
+            await adapter.writeFile(filePath, code);
+        } catch (error) {
+            cancelManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+            throw error;
+        }
+    }
+
     /**
      * Write a new filter file `<folder>/<name>.py` with `code`, without any
      * UI, then refresh the sidebar. Rejects an invalid or taken name.
@@ -4197,13 +4218,7 @@ export class GlyphOverviewFilterManager {
             throw new Error(nameError);
         }
         const filePath = `${folder}/${normalizeFilterName(name)}.py`;
-        markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-        try {
-            await adapter.writeFile(filePath, code);
-        } catch (error) {
-            cancelManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-            throw error;
-        }
+        await this.writeManagedFilterFile(adapter, filePath, code);
         console.log('[GlyphOverviewFilters] Created new filter:', filePath);
 
         // FileSystemObserver echo is suppressed via the internal-write marker.
@@ -4262,16 +4277,7 @@ export class GlyphOverviewFilterManager {
             });
         }
 
-        markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, targetPath);
-        try {
-            await adapter.writeFile(targetPath, code);
-        } catch (error) {
-            cancelManagedFileInternalWrite(
-                SETTINGS_FOLDER_SOURCE_ID,
-                targetPath
-            );
-            throw error;
-        }
+        await this.writeManagedFilterFile(adapter, targetPath, code);
 
         dispatchManagedFileChanged({
             pluginId: SETTINGS_FOLDER_SOURCE_ID,
@@ -4629,37 +4635,34 @@ export class GlyphOverviewFilterManager {
     ): void {
         const canNest =
             this.userFolderDepth(node) < USER_FILTER_MAX_FOLDER_DEPTH;
-        const menuHtml = `
-            <div class="plugin-menu">
-                ${
-                    canNest
-                        ? `<div class="plugin-menu-item" data-action="new-subfolder">
-                    <span class="material-symbols-outlined">create_new_folder</span>
-                    <span>New Subfolder…</span>
-                </div>
-                <div class="plugin-menu-divider"></div>`
-                        : ''
+        this.attachUserFilterContextMenu(
+            element,
+            [
+                ...(canNest
+                    ? [
+                          {
+                              action: 'new-subfolder',
+                              icon: 'create_new_folder',
+                              label: 'New Subfolder…'
+                          },
+                          'divider' as const
+                      ]
+                    : []),
+                {
+                    action: 'delete-folder',
+                    icon: 'folder_delete',
+                    label: 'Delete Folder…',
+                    danger: true
                 }
-                <div class="plugin-menu-item plugin-menu-item-danger" data-action="delete-folder">
-                    <span class="material-symbols-outlined">folder_delete</span>
-                    <span>Delete Folder…</span>
-                </div>
-            </div>
-        `;
-        const tippyInstance = attachCursorContextMenu(element, {
-            backdropClass: 'user-filter-context-backdrop',
-            offset: [0, 0],
-            zIndex: 9999,
-            buildHtml: () => menuHtml,
-            onAction: (action) => {
+            ],
+            (action) => {
                 if (action === 'new-subfolder') {
                     void this.promptNewUserFolder(node, openContent());
                 } else if (action === 'delete-folder') {
                     void this.deleteUserFilterFolder(node);
                 }
             }
-        });
-        this.tippyInstances.push(tippyInstance);
+        );
     }
 
     /** Select a user filter in the sidebar, e.g. one the editor just created. */

@@ -1677,11 +1677,6 @@ export class TextRunEditor {
 
     updateCursorVisualPosition() {
         // Calculate the visual X position of the cursor based on logical position
-        console.log(
-            '[TextRun]',
-            'updateCursorVisualPosition: cursor at logical position',
-            this.cursorPosition
-        );
         this.cursorX = 0;
         const caretLine = this.getLineRangeAt(this.cursorPosition);
         this.cursorY = lineBaselineY(
@@ -1690,154 +1685,53 @@ export class TextRunEditor {
         );
 
         if (!this.clusterMap || this.clusterMap.length === 0) {
-            console.log('No cluster map');
             return;
         }
 
-        // Get glyph names for each cluster for debugging
-        // Use glyphNameBuffer instead of looking up GIDs in font manager
-        // to avoid GID mismatch issues with subsetted fonts
-        const clusterWithNames = this.clusterMap.map((c) => {
-            const glyphNames = [];
-            for (let i = 0; i < c.glyphCount; i++) {
-                const glyphIndex = c.glyphIndex + i;
-                const glyphName = this.glyphNameBuffer[glyphIndex];
-                if (glyphName) {
-                    glyphNames.push(glyphName);
-                } else {
-                    const glyph = this.shapedGlyphs[glyphIndex];
-                    const glyphId = glyph ? glyph.g : '?';
-                    glyphNames.push(`GID${glyphId}`);
-                }
+        const pos = this.cursorPosition;
+        type Cluster = (typeof this.clusterMap)[number];
+        let startMatch: Cluster | null = null;
+        let endMatch: Cluster | null = null;
+        let insideMatch: Cluster | null = null;
+
+        // Priority: START of a cluster > END of a cluster > INSIDE a cluster.
+        for (const cluster of this.clusterMap) {
+            if ((cluster.lineIndex ?? 0) !== caretLine.lineIndex) {
+                continue;
             }
-            return `[${c.start}-${c.end}) @ x=${c.x.toFixed(0)}, RTL=${c.isRTL}, glyphs=[${glyphNames.join(', ')}]`;
-        });
-        console.log('Cluster map:', clusterWithNames);
-
-        const lineClusters = this.clusterMap.filter(
-            (cluster) => (cluster.lineIndex ?? 0) === caretLine.lineIndex
-        );
-
-        // Find the cluster that contains or is adjacent to this position
-        // Priority: Check if position is the START of a cluster FIRST (more important than END)
-        let found = false;
-
-        // First pass: Check if this position is at the START of any cluster
-        for (const cluster of lineClusters) {
-            if (this.cursorPosition === cluster.start) {
-                console.log(
-                    '[TextRun]',
-                    `Position ${this.cursorPosition} is at START of cluster [${cluster.start}-${cluster.end}), isRTL: ${cluster.isRTL}`
-                );
-
-                if (cluster.isRTL) {
-                    // RTL: cursor before first char = right edge
-                    this.cursorX = cluster.x + cluster.width;
-                    console.log(
-                        '[TextRun]',
-                        'RTL cluster start -> right edge x =',
-                        this.cursorX
-                    );
-                } else {
-                    // LTR: cursor before first char = left edge
-                    this.cursorX = cluster.x;
-                    console.log(
-                        '[TextRun]',
-                        'LTR cluster start -> left edge x =',
-                        this.cursorX
-                    );
-                }
-                found = true;
+            if (pos === cluster.start) {
+                startMatch = cluster;
                 break;
             }
-        }
-
-        // Second pass: Check if this position is at the END of any cluster
-        if (!found) {
-            for (const cluster of lineClusters) {
-                if (
-                    this.cursorPosition === cluster.end &&
-                    this.cursorPosition > cluster.start
-                ) {
-                    console.log(
-                        '[TextRun]',
-                        `Position ${this.cursorPosition} is at END of cluster [${cluster.start}-${cluster.end}), isRTL: ${cluster.isRTL}`
-                    );
-
-                    if (cluster.isRTL) {
-                        // RTL: cursor after last char = left edge
-                        this.cursorX = cluster.x;
-                        console.log(
-                            '[TextRun]',
-                            'RTL cluster end -> left edge x =',
-                            this.cursorX
-                        );
-                    } else {
-                        // LTR: cursor after last char = right edge
-                        this.cursorX = cluster.x + cluster.width;
-                        console.log(
-                            '[TextRun]',
-                            'LTR cluster end -> right edge x =',
-                            this.cursorX
-                        );
-                    }
-                    found = true;
-                    break;
-                }
+            if (!endMatch && pos === cluster.end && pos > cluster.start) {
+                endMatch = cluster;
+            } else if (
+                !insideMatch &&
+                pos > cluster.start &&
+                pos < cluster.end
+            ) {
+                insideMatch = cluster;
             }
         }
 
-        // Third pass: Check if position is INSIDE a cluster
-        if (!found) {
-            for (const cluster of lineClusters) {
-                if (
-                    this.cursorPosition > cluster.start &&
-                    this.cursorPosition < cluster.end
-                ) {
-                    console.log(
-                        '[TextRun]',
-                        `Position ${this.cursorPosition} is INSIDE cluster [${cluster.start}-${cluster.end}), isRTL: ${cluster.isRTL}`
-                    );
-
-                    // Inside a cluster - interpolate
-                    const progress =
-                        (this.cursorPosition - cluster.start) /
-                        (cluster.end - cluster.start);
-                    if (cluster.isRTL) {
-                        // RTL: interpolate from right to left
-                        this.cursorX =
-                            cluster.x + cluster.width * (1 - progress);
-                        console.log(
-                            '[TextRun]',
-                            'RTL inside cluster, progress',
-                            progress.toFixed(2),
-                            '-> x =',
-                            this.cursorX
-                        );
-                    } else {
-                        // LTR: interpolate from left to right
-                        this.cursorX = cluster.x + cluster.width * progress;
-                        console.log(
-                            '[TextRun]',
-                            'LTR inside cluster, progress',
-                            progress.toFixed(2),
-                            '-> x =',
-                            this.cursorX
-                        );
-                    }
-                    found = true;
-                    break;
-                }
-            }
-        }
-
-        if (!found) {
+        const matched = startMatch ?? endMatch ?? insideMatch;
+        if (!matched) {
             console.warn(
                 '[TextRun]',
                 'Could not find visual position for logical position',
-                this.cursorPosition
+                pos
             );
+            return;
         }
+
+        const progress = startMatch
+            ? 0
+            : endMatch
+              ? 1
+              : (pos - matched.start) / (matched.end - matched.start);
+        this.cursorX =
+            matched.x +
+            matched.width * (matched.isRTL ? 1 - progress : progress);
     }
 
     handleKeyDown(e: KeyboardEvent) {
@@ -1873,130 +1767,108 @@ export class TextRunEditor {
 
         this.typeHeldSpaceBeforeNextKey(e);
 
-        // Cmd+A / Ctrl+A - Select All
-        if ((e.metaKey || e.ctrlKey) && e.key === 'a') {
-            e.preventDefault();
-            this.selectAll();
-            return;
-        }
-
-        // Cmd+C / Ctrl+C - Copy
-        if ((e.metaKey || e.ctrlKey) && e.key === 'c') {
-            e.preventDefault();
-            this.copySelection();
-            return;
-        }
-
-        // Cmd+X / Ctrl+X - Cut
-        if ((e.metaKey || e.ctrlKey) && e.key === 'x') {
-            e.preventDefault();
-            this.cutSelection();
-            return;
-        }
-
-        // Cmd+V / Ctrl+V - Paste text only when #view-editor has .focused.
-        // Do not preventDefault when another view is focused — that would
-        // suppress the document `paste` event (overview whole-glyph paste).
-        if ((e.metaKey || e.ctrlKey) && e.key === 'v') {
-            if (!isViewFocused('view-editor')) {
+        const hasModifier = e.metaKey || e.ctrlKey;
+        switch (e.key) {
+            case 'Backspace':
+                e.preventDefault();
+                this.deleteBackward();
                 return;
-            }
-            e.preventDefault();
-            this.paste();
-            return;
-        }
-
-        // Arrow keys without modifier - cursor movement
-        if (e.key === 'ArrowLeft' && !e.metaKey && !e.ctrlKey) {
-            e.preventDefault();
-            if (e.shiftKey) {
-                this.moveCursorLeftWithSelection();
-            } else {
-                this.clearSelection();
-                this.moveCursorLeft();
-            }
-            return;
-        }
-
-        if (e.key === 'ArrowRight' && !e.metaKey && !e.ctrlKey) {
-            e.preventDefault();
-            if (e.shiftKey) {
-                this.moveCursorRightWithSelection();
-            } else {
-                this.clearSelection();
-                this.moveCursorRight();
-            }
-            return;
-        }
-
-        if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
-            e.preventDefault();
-            this.insertText('\n');
-            return;
-        }
-
-        if (e.key === 'ArrowUp' && !e.metaKey && !e.ctrlKey) {
-            e.preventDefault();
-            this.moveCursorVertically(-1, e.shiftKey);
-            return;
-        }
-
-        if (e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey) {
-            e.preventDefault();
-            this.moveCursorVertically(1, e.shiftKey);
-            return;
-        }
-
-        // Backspace and Delete
-        if (e.key === 'Backspace') {
-            e.preventDefault();
-            this.deleteBackward();
-            return;
-        }
-
-        if (e.key === 'Delete') {
-            e.preventDefault();
-            this.deleteForward();
-            return;
-        }
-
-        // Home and End keys
-        if (e.key === 'Home') {
-            e.preventDefault();
-            if (e.metaKey || e.ctrlKey) {
-                this.moveCursorToBufferEdge(0, e.shiftKey);
+            case 'Delete':
+                e.preventDefault();
+                this.deleteForward();
                 return;
-            }
-            this.moveCursorToLineEdge('start', e.shiftKey);
-            return;
-        }
-
-        if (e.key === 'End') {
-            e.preventDefault();
-            if (e.metaKey || e.ctrlKey) {
-                this.moveCursorToBufferEdge(this.textBuffer.length, e.shiftKey);
+            case 'Home':
+                e.preventDefault();
+                if (hasModifier) {
+                    this.moveCursorToBufferEdge(0, e.shiftKey);
+                } else {
+                    this.moveCursorToLineEdge('start', e.shiftKey);
+                }
                 return;
+            case 'End':
+                e.preventDefault();
+                if (hasModifier) {
+                    this.moveCursorToBufferEdge(
+                        this.textBuffer.length,
+                        e.shiftKey
+                    );
+                } else {
+                    this.moveCursorToLineEdge('end', e.shiftKey);
+                }
+                return;
+        }
+
+        if (hasModifier) {
+            switch (e.key) {
+                case 'a':
+                    e.preventDefault();
+                    this.selectAll();
+                    return;
+                case 'c':
+                    e.preventDefault();
+                    this.copySelection();
+                    return;
+                case 'x':
+                    e.preventDefault();
+                    this.cutSelection();
+                    return;
+                case 'v':
+                    // Paste text only when #view-editor has .focused.
+                    // Do not preventDefault when another view is focused — that would
+                    // suppress the document `paste` event (overview whole-glyph paste).
+                    if (isViewFocused('view-editor')) {
+                        e.preventDefault();
+                        this.paste();
+                    }
+                    return;
             }
-            this.moveCursorToLineEdge('end', e.shiftKey);
             return;
         }
 
-        // Regular character input (only if not a modifier key combo)
-        if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+        switch (e.key) {
+            case 'ArrowLeft':
+                e.preventDefault();
+                if (e.shiftKey) {
+                    this.moveCursorLeftWithSelection();
+                } else {
+                    this.clearSelection();
+                    this.moveCursorLeft();
+                }
+                return;
+            case 'ArrowRight':
+                e.preventDefault();
+                if (e.shiftKey) {
+                    this.moveCursorRightWithSelection();
+                } else {
+                    this.clearSelection();
+                    this.moveCursorRight();
+                }
+                return;
+            case 'Enter':
+                e.preventDefault();
+                this.insertText('\n');
+                return;
+            case 'ArrowUp':
+                e.preventDefault();
+                this.moveCursorVertically(-1, e.shiftKey);
+                return;
+            case 'ArrowDown':
+                e.preventDefault();
+                this.moveCursorVertically(1, e.shiftKey);
+                return;
+        }
+
+        // Regular character input (no Cmd/Ctrl modifier)
+        if (e.key.length === 1) {
             e.preventDefault();
             this.lastTextChangeWasKeystroke = true;
             const typedCodepoint = e.key.codePointAt(0);
             if (typedCodepoint !== undefined) {
                 this.typedCodepointsAwaitingCompile.add(typedCodepoint);
             }
-            if (e.key === '/') {
-                // Escape literal slash typing in the raw text buffer.
-                // Token parser will resolve "//" back to a single Unicode slash.
-                this.insertText('//');
-            } else {
-                this.insertText(e.key);
-            }
-            return;
+            // Escape literal slash typing in the raw text buffer;
+            // the token parser resolves "//" back to a single Unicode slash.
+            this.insertText(e.key === '/' ? '//' : e.key);
         }
 
         // Don't prevent default for unhandled keys - let browser shortcuts work
@@ -2205,23 +2077,15 @@ export class TextRunEditor {
 
     // Load text buffer from font.format_specific via Python
     async loadTextBufferFromFont() {
-        // Check if loading from font is enabled
         if (!window.APP_SETTINGS?.TEXT_DISPLAY?.LOAD_FROM_FONT) {
-            console.log(
-                '[TextRun]',
-                'ℹ️ Loading display string from font is disabled'
-            );
             return;
         }
 
-        if (
-            this.textBufferWriteGeneration > 0 ||
-            userTextBufferHasBeenWritten()
-        ) {
-            console.log(
-                '[TextRun]',
-                'ℹ️ Skipping font display string; the text buffer was already written'
-            );
+        const wasWrittenSince = (expectedGeneration: number): boolean =>
+            this.textBufferWriteGeneration !== expectedGeneration ||
+            userTextBufferHasBeenWritten();
+
+        if (wasWrittenSince(0)) {
             return;
         }
 
@@ -2229,63 +2093,22 @@ export class TextRunEditor {
             const appId = window.APP_SETTINGS?.APP_ID;
             const key = `${appId}.display_string`;
             const generationAtStart = this.textBufferWriteGeneration;
-
-            console.log(
-                '[TextRun]',
-                '🔍 Looking for display string with key:',
-                key
-            );
-
             const result = window.fontManager?.getFormatSpecific(key);
+
             // If we got a display string from the font, use it (prioritize over localStorage)
             if (result !== null && result !== undefined && result !== '') {
-                if (
-                    generationAtStart !== this.textBufferWriteGeneration ||
-                    userTextBufferHasBeenWritten()
-                ) {
-                    console.log(
-                        '[TextRun]',
-                        'ℹ️ Skipping font display string; the text buffer was already written'
-                    );
+                if (wasWrittenSince(generationAtStart)) {
                     return;
                 }
                 if (this.textBuffer && this.textBuffer !== result) {
-                    console.log(
-                        '[TextRun]',
-                        'ℹ️ Skipping font display string; live buffer already differs',
-                        this.textBuffer,
-                        result
-                    );
                     return;
                 }
-                console.log(
-                    '[TextRun]',
-                    '✅ Loaded display string from font:',
-                    result
-                );
                 this.textBuffer = result;
                 this.syncTextBufferToStateManager();
-                // Update localStorage to match
-                try {
-                    localStorage.setItem(
-                        'glyphCanvasTextBuffer',
-                        this.textBuffer
-                    );
-                } catch (e) {
-                    console.warn(
-                        '[TextRun]',
-                        'Failed to save text buffer to localStorage:',
-                        e
-                    );
-                }
+                this.persistTextBufferToLocalStorage();
                 // Don't call shapeText() here - let the caller handle it after setFont completes
                 // Don't save back to font - we just loaded it from there!
             } else {
-                console.log(
-                    '[TextRun]',
-                    'ℹ️ No display string in font, using current text buffer:',
-                    this.textBuffer
-                );
                 // Font doesn't have a display string, so save the current one (from localStorage or default)
                 // This ensures new fonts get the display string saved
                 await this.saveTextBufferToFont();

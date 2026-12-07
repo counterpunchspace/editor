@@ -2038,64 +2038,59 @@ class FontManager {
                   }
                 : null;
 
-        const presentation = hasConnectionProblem
-            ? status === 'connecting'
+        type CloudBadgePresentation = {
+            icon: string;
+            tone: 'idle' | 'warning' | 'error';
+            fallbackReason: string;
+        };
+        const statusTone: 'warning' | 'idle' = hasConnectionProblem
+            ? 'warning'
+            : 'idle';
+        const statusPresentations: Record<string, CloudBadgePresentation> = {
+            connecting: {
+                icon: 'cloud_sync',
+                tone: statusTone,
+                fallbackReason: hasConnectionProblem
+                    ? 'Reconnecting to the cloud room'
+                    : 'Connecting to the cloud room'
+            },
+            authenticating: {
+                icon: 'cloud_sync',
+                tone: statusTone,
+                fallbackReason: 'Authenticating cloud room access'
+            },
+            syncing: {
+                icon: 'sync',
+                tone: statusTone,
+                fallbackReason: 'Syncing cloud room state'
+            },
+            ...(hasConnectionProblem
                 ? {
-                      icon: 'cloud_sync',
-                      tone: 'warning' as const,
-                      fallbackReason: 'Reconnecting to the cloud room'
-                  }
-                : status === 'authenticating'
-                  ? {
-                        icon: 'cloud_sync',
-                        tone: 'warning' as const,
-                        fallbackReason: 'Authenticating cloud room access'
-                    }
-                  : status === 'syncing'
-                    ? {
-                          icon: 'sync',
+                      disconnected: {
+                          icon: 'cloud_off',
                           tone: 'warning' as const,
-                          fallbackReason: 'Syncing cloud room state'
+                          fallbackReason: 'Cloud room is disconnected'
                       }
-                    : status === 'disconnected'
-                      ? {
-                            icon: 'cloud_off',
-                            tone: 'warning' as const,
-                            fallbackReason: 'Cloud room is disconnected'
-                        }
-                      : {
-                            icon: 'cloud_alert',
-                            tone: 'error' as const,
-                            fallbackReason: 'Cloud connection error'
-                        }
-            : transferPresentation
-              ? transferPresentation
-              : connectedPendingPresentation
-                ? connectedPendingPresentation
-                : status === 'connecting'
-                  ? {
-                        icon: 'cloud_sync',
-                        tone: 'idle' as const,
-                        fallbackReason: 'Connecting to the cloud room'
-                    }
-                  : status === 'authenticating'
-                    ? {
-                          icon: 'cloud_sync',
-                          tone: 'idle' as const,
-                          fallbackReason: 'Authenticating cloud room access'
-                      }
-                    : status === 'syncing'
-                      ? {
-                            icon: 'sync',
-                            tone: 'idle' as const,
-                            fallbackReason: 'Syncing cloud room state'
-                        }
-                      : {
-                            icon: 'cloud_done',
-                            tone: 'idle' as const,
-                            fallbackReason:
-                                'Connected. Changes sync continuously.'
-                        };
+                  }
+                : {})
+        };
+        const fallbackPresentation: CloudBadgePresentation =
+            hasConnectionProblem
+                ? {
+                      icon: 'cloud_alert',
+                      tone: 'error',
+                      fallbackReason: 'Cloud connection error'
+                  }
+                : {
+                      icon: 'cloud_done',
+                      tone: 'idle',
+                      fallbackReason: 'Connected. Changes sync continuously.'
+                  };
+        const presentation =
+            (!hasConnectionProblem &&
+                (transferPresentation ?? connectedPendingPresentation)) ||
+            (status ? statusPresentations[status] : undefined) ||
+            fallbackPresentation;
 
         return {
             visible: true,
@@ -5192,6 +5187,16 @@ class FontManager {
         });
 
         let consumedStartupCompileSlot = false;
+        const skipEditingCompile = (reason: string): Uint8Array | null => {
+            console.log(`[FontManager] ${reason}`);
+            this.clearEditingCompileContextIfCurrentRequest(
+                incrementalChangeSource,
+                editTypeAtRequest,
+                requestedRevisionKey
+            );
+            window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
+            return this.editingFont;
+        };
 
         try {
             const preCompileContext = this.getEditingCompileContextForRequest(
@@ -5243,16 +5248,9 @@ class FontManager {
                         if (fallbackSubsetGlyphs.length > 0) {
                             glyphsToInclude = fallbackSubsetGlyphs;
                         } else {
-                            console.log(
-                                '[FontManager] Skipping editing font compile without subset glyphs'
+                            return skipEditingCompile(
+                                'Skipping editing font compile without subset glyphs'
                             );
-                            this.clearEditingCompileContextIfCurrentRequest(
-                                incrementalChangeSource,
-                                editTypeAtRequest,
-                                requestedRevisionKey
-                            );
-                            window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
-                            return this.editingFont;
                         }
                     }
                 }
@@ -5301,16 +5299,9 @@ class FontManager {
                     fontOpenSessionState.editingCompileCount >= 1 &&
                     incomingSubsetKey === fontOpenSessionState.compiledSubsetKey
                 ) {
-                    console.log(
-                        '[FontManager] Skipping extra editing compile during font.openSession'
+                    return skipEditingCompile(
+                        'Skipping extra editing compile during font.openSession'
                     );
-                    this.clearEditingCompileContextIfCurrentRequest(
-                        incrementalChangeSource,
-                        editTypeAtRequest,
-                        requestedRevisionKey
-                    );
-                    window.glyphCanvas?.releaseDeferredPaintAfterFailedCompile?.();
-                    return this.editingFont;
                 }
                 fontOpenSessionState.editingCompileCount += 1;
                 fontOpenSessionState.compiledSubsetKey = incomingSubsetKey;
@@ -7654,6 +7645,47 @@ class FontManager {
         }
     }
 
+    private normalizeGlyphNames(glyphNames?: Iterable<unknown>): string[] {
+        return Array.from(
+            new Set(
+                Array.from(glyphNames || []).filter(
+                    (glyphName): glyphName is string =>
+                        typeof glyphName === 'string' && glyphName.length > 0
+                )
+            )
+        );
+    }
+
+    private dispatchGlyphChangedEvent(
+        uniqueGlyphNames: string[],
+        drawingId?: string | null,
+        explicitTargets: WorkerReplayTarget[] = []
+    ): void {
+        const detail =
+            explicitTargets.length === 1
+                ? {
+                      glyphName: explicitTargets[0].glyphName,
+                      layerId: explicitTargets[0].layerId
+                  }
+                : explicitTargets.length > 1
+                  ? {
+                        glyphName: explicitTargets[0].glyphName,
+                        glyphNames: uniqueGlyphNames,
+                        layerTargets: explicitTargets
+                    }
+                  : uniqueGlyphNames.length === 1
+                    ? {
+                          glyphName: uniqueGlyphNames[0],
+                          layerId: drawingId ?? undefined
+                      }
+                    : {
+                          glyphName: uniqueGlyphNames[0],
+                          glyphNames: uniqueGlyphNames,
+                          layerId: drawingId ?? undefined
+                      };
+        window.dispatchEvent(new CustomEvent('glyphChanged', { detail }));
+    }
+
     async refreshGlyphsAfterModelBatch(
         glyphNames: Iterable<string>,
         drawingId?: string | null,
@@ -7665,15 +7697,7 @@ class FontManager {
     ): Promise<void> {
         const refreshPromise = (async () => {
             const currentFont = this.currentFont;
-            const uniqueGlyphNames = Array.from(
-                new Set(
-                    Array.from(glyphNames || []).filter(
-                        (glyphName): glyphName is string =>
-                            typeof glyphName === 'string' &&
-                            glyphName.length > 0
-                    )
-                )
-            );
+            const uniqueGlyphNames = this.normalizeGlyphNames(glyphNames);
 
             if (!currentFont || !uniqueGlyphNames.length) {
                 return;
@@ -7686,21 +7710,7 @@ class FontManager {
                 return;
             }
 
-            window.dispatchEvent(
-                new CustomEvent('glyphChanged', {
-                    detail:
-                        uniqueGlyphNames.length === 1
-                            ? {
-                                  glyphName: uniqueGlyphNames[0],
-                                  layerId: drawingId ?? undefined
-                              }
-                            : {
-                                  glyphName: uniqueGlyphNames[0],
-                                  glyphNames: uniqueGlyphNames,
-                                  layerId: drawingId ?? undefined
-                              }
-                })
-            );
+            this.dispatchGlyphChangedEvent(uniqueGlyphNames, drawingId);
         })();
 
         this.trackWorkerCacheUpdate(refreshPromise);
@@ -7736,20 +7746,10 @@ class FontManager {
 
         const uniqueGlyphNames =
             explicitTargets.length > 0
-                ? Array.from(
-                      new Set(explicitTargets.map((target) => target.glyphName))
+                ? this.normalizeGlyphNames(
+                      explicitTargets.map((target) => target.glyphName)
                   )
-                : Array.from(
-                      new Set(
-                          Array.from(
-                              glyphNamesOrTargets as Iterable<string>
-                          ).filter(
-                              (glyphName): glyphName is string =>
-                                  typeof glyphName === 'string' &&
-                                  glyphName.length > 0
-                          )
-                      )
-                  );
+                : this.normalizeGlyphNames(glyphNamesOrTargets);
 
         if (!this.currentFont || uniqueGlyphNames.length === 0) {
             return;
@@ -7822,31 +7822,10 @@ class FontManager {
             return;
         }
 
-        window.dispatchEvent(
-            new CustomEvent('glyphChanged', {
-                detail:
-                    explicitTargets.length === 1
-                        ? {
-                              glyphName: explicitTargets[0].glyphName,
-                              layerId: explicitTargets[0].layerId
-                          }
-                        : explicitTargets.length > 1
-                          ? {
-                                glyphName: explicitTargets[0].glyphName,
-                                glyphNames: uniqueGlyphNames,
-                                layerTargets: explicitTargets
-                            }
-                          : uniqueGlyphNames.length === 1
-                            ? {
-                                  glyphName: uniqueGlyphNames[0],
-                                  layerId: drawingId ?? undefined
-                              }
-                            : {
-                                  glyphName: uniqueGlyphNames[0],
-                                  glyphNames: uniqueGlyphNames,
-                                  layerId: drawingId ?? undefined
-                              }
-            })
+        this.dispatchGlyphChangedEvent(
+            uniqueGlyphNames,
+            drawingId,
+            explicitTargets
         );
     }
 

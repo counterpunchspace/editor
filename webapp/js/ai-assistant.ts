@@ -404,31 +404,48 @@ const BINARY_FONT_SNAPSHOT_PROFILES: BinaryFontSnapshotProfile[] = [
     }
 ];
 
+const BINARY_FONT_SUMMARY_KEYS = [
+    'unitsPerEm',
+    'numGlyphs',
+    'familyName',
+    'subfamilyName',
+    'fullName',
+    'version',
+    'postScriptName',
+    'copyright',
+    'uniqueId'
+] as const;
+
+const BINARY_FONT_SNAPSHOT_LIST_KEYS: Record<string, string> = {
+    '/tables/name/records': 'nameRecords',
+    '/tables/fvar/axes': 'variationAxes',
+    '/tables/hmtx/metrics': 'horizontalMetrics',
+    '/tables/glyf': 'glyphs'
+};
+
+function matchesBinaryFontPathScope(
+    entryPath: string,
+    scope?: string
+): boolean {
+    const normalized = String(scope || '').trim();
+    if (!normalized) {
+        return true;
+    }
+    const prefix = normalized.endsWith('/') ? normalized : `${normalized}/`;
+    return entryPath === normalized || entryPath.startsWith(prefix);
+}
+
 function getBinaryFontSurfaceDescription(path?: string): {
     collections: BinaryFontSurfaceEntry[];
     leaves: BinaryFontSurfaceEntry[];
     snapshotProfiles: BinaryFontSnapshotProfile[];
 } {
-    const normalizedPath = String(path || '').trim();
-    if (!normalizedPath) {
-        return {
-            collections: BINARY_FONT_SURFACE_COLLECTIONS,
-            leaves: BINARY_FONT_SURFACE_LEAVES,
-            snapshotProfiles: BINARY_FONT_SNAPSHOT_PROFILES
-        };
-    }
-
-    const prefix = normalizedPath.endsWith('/')
-        ? normalizedPath
-        : `${normalizedPath}/`;
     return {
-        collections: BINARY_FONT_SURFACE_COLLECTIONS.filter(
-            (entry) =>
-                entry.path === normalizedPath || entry.path.startsWith(prefix)
+        collections: BINARY_FONT_SURFACE_COLLECTIONS.filter((entry) =>
+            matchesBinaryFontPathScope(entry.path, path)
         ),
-        leaves: BINARY_FONT_SURFACE_LEAVES.filter(
-            (entry) =>
-                entry.path === normalizedPath || entry.path.startsWith(prefix)
+        leaves: BINARY_FONT_SURFACE_LEAVES.filter((entry) =>
+            matchesBinaryFontPathScope(entry.path, path)
         ),
         snapshotProfiles: BINARY_FONT_SNAPSHOT_PROFILES
     };
@@ -443,7 +460,6 @@ function searchBinaryFontSurface(
         return [];
     }
 
-    const scopePrefix = withinPath ? withinPath.trim() : '';
     const entries = [
         ...BINARY_FONT_SURFACE_COLLECTIONS,
         ...BINARY_FONT_SURFACE_LEAVES,
@@ -454,19 +470,11 @@ function searchBinaryFontSurface(
             description: profile.description,
             pathTemplate: profile.inspectPaths[0] || ''
         }))
-    ].filter((entry) => {
-        if (!scopePrefix) {
-            return true;
-        }
-        return (
-            entry.path === scopePrefix ||
-            entry.path.startsWith(`${scopePrefix}/`)
-        );
-    });
+    ].filter((entry) => matchesBinaryFontPathScope(entry.path, withinPath));
 
     return entries
-        .filter((entry) => {
-            const haystack = [
+        .filter((entry) =>
+            [
                 entry.path,
                 entry.label,
                 entry.kind,
@@ -474,15 +482,15 @@ function searchBinaryFontSurface(
                 entry.pathTemplate || ''
             ]
                 .join('\n')
-                .toLowerCase();
-            return haystack.includes(normalizedQuery);
-        })
-        .map((entry) => ({
-            kind: entry.kind,
-            path: entry.path,
-            label: entry.label,
-            description: entry.description,
-            pathTemplate: entry.pathTemplate
+                .toLowerCase()
+                .includes(normalizedQuery)
+        )
+        .map(({ kind, path, label, description, pathTemplate }) => ({
+            kind,
+            path,
+            label,
+            description,
+            pathTemplate
         }));
 }
 
@@ -597,18 +605,12 @@ async function buildBinaryFontSnapshot(
         fontIndex,
         paths: profile.inspectPaths
     });
-    const summaryValues = summary.values;
-    const summaryRecord = {
-        unitsPerEm: summaryValues[0] ?? null,
-        numGlyphs: summaryValues[1] ?? null,
-        familyName: summaryValues[2] ?? null,
-        subfamilyName: summaryValues[3] ?? null,
-        fullName: summaryValues[4] ?? null,
-        version: summaryValues[5] ?? null,
-        postScriptName: summaryValues[6] ?? null,
-        copyright: summaryValues[7] ?? null,
-        uniqueId: summaryValues[8] ?? null
-    };
+    const summaryRecord = Object.fromEntries(
+        BINARY_FONT_SUMMARY_KEYS.map((key, index) => [
+            key,
+            summary.values[index] ?? null
+        ])
+    );
 
     const result: Record<string, unknown> = {
         fontHash,
@@ -624,17 +626,9 @@ async function buildBinaryFontSnapshot(
             fontIndex,
             listRequest.limit
         );
-        if (listRequest.path === '/tables/name/records') {
-            result.nameRecords = listed;
-        } else if (listRequest.path === '/tables/fvar/axes') {
-            result.variationAxes = listed;
-        } else if (listRequest.path === '/tables/hmtx/metrics') {
-            result.horizontalMetrics = listed;
-        } else if (listRequest.path === '/tables/glyf') {
-            result.glyphs = listed;
-        } else {
-            result[listRequest.path] = listed;
-        }
+        result[
+            BINARY_FONT_SNAPSHOT_LIST_KEYS[listRequest.path] ?? listRequest.path
+        ] = listed;
     }
 
     return JSON.stringify(result);
@@ -794,14 +788,19 @@ function filterFiniteNumberRecord(value: unknown): Record<string, number> {
     ) as Record<string, number>;
 }
 
-function requireBinaryFontHash(args: Record<string, unknown>): string {
-    const fontHash = String(args.fontHash || '').trim();
-    if (!fontHash) {
-        throw new Error(
-            'Missing required parameter: fontHash. Call compile_binary_font first.'
-        );
+function requireTrimmedString(value: unknown, errorMessage: string): string {
+    const trimmed = String(value || '').trim();
+    if (!trimmed) {
+        throw new Error(errorMessage);
     }
-    return fontHash;
+    return trimmed;
+}
+
+function requireBinaryFontHash(args: Record<string, unknown>): string {
+    return requireTrimmedString(
+        args.fontHash,
+        'Missing required parameter: fontHash. Call compile_binary_font first.'
+    );
 }
 
 function assertOptionalNonNegativeInt(
@@ -1440,12 +1439,21 @@ class AIAssistant {
     ): any {
         const trimmed = rawValue.trim();
 
+        if (!trimmed) {
+            if (schema.type === 'array') return [];
+            if (schema.type === 'object') return {};
+            if (
+                schema.type === 'integer' ||
+                schema.type === 'number' ||
+                schema.type === 'boolean'
+            ) {
+                return undefined;
+            }
+            return rawValue;
+        }
+
         switch (schema.type) {
             case 'array': {
-                if (!trimmed) {
-                    return [];
-                }
-
                 if (trimmed.startsWith('[')) {
                     const parsed = JSON.parse(trimmed);
                     if (!Array.isArray(parsed)) {
@@ -1459,44 +1467,30 @@ class AIAssistant {
                     .map((value) => value.trim())
                     .filter(Boolean);
             }
-            case 'integer': {
-                if (!trimmed) {
-                    return undefined;
-                }
-                const value = Number(trimmed);
-                if (!Number.isInteger(value)) {
-                    throw new Error('Expected an integer value.');
-                }
-                return value;
-            }
+            case 'integer':
             case 'number': {
-                if (!trimmed) {
-                    return undefined;
-                }
                 const value = Number(trimmed);
-                if (!Number.isFinite(value)) {
-                    throw new Error('Expected a numeric value.');
+                const isInteger = schema.type === 'integer';
+                if (
+                    isInteger
+                        ? !Number.isInteger(value)
+                        : !Number.isFinite(value)
+                ) {
+                    throw new Error(
+                        isInteger
+                            ? 'Expected an integer value.'
+                            : 'Expected a numeric value.'
+                    );
                 }
                 return value;
             }
             case 'boolean': {
-                if (!trimmed) {
-                    return undefined;
-                }
-                if (trimmed === 'true') {
-                    return true;
-                }
-                if (trimmed === 'false') {
-                    return false;
-                }
+                if (trimmed === 'true') return true;
+                if (trimmed === 'false') return false;
                 throw new Error('Expected `true` or `false`.');
             }
-            case 'object': {
-                if (!trimmed) {
-                    return {};
-                }
+            case 'object':
                 return JSON.parse(trimmed);
-            }
             default:
                 return rawValue;
         }
@@ -2122,6 +2116,31 @@ class AIAssistant {
         );
     }
 
+    private requireManagedPythonPath(rawPath: unknown): string {
+        const path = String(rawPath || '');
+        if (!this.isManagedPythonPath(path)) {
+            throw new Error(
+                `Python files must be under ${SETTINGS_FOLDER_PATHS.scripts} or ${SETTINGS_FOLDER_PATHS.filters}.`
+            );
+        }
+        return path;
+    }
+
+    private applyPythonDocumentEdit(
+        session: AssistantChatSession,
+        apply: (target: PythonDocumentTarget) => {
+            state: PythonDocumentState;
+            oldText: string;
+            newText: string;
+        }
+    ): string {
+        this.requireDocumentEditPermission(session);
+        const target = this.requirePythonTarget(session);
+        const { state, oldText, newText } = apply(target);
+        session.markDocumentRead(state.revision);
+        return this.describePythonEdit(state, oldText, newText, target);
+    }
+
     private getPythonDocumentKind(
         path: string
     ): 'general-script' | 'glyph-filter' {
@@ -2669,12 +2688,7 @@ if '_assistant_output_buffer' in dir():
                 return JSON.stringify({ matches: matches.slice(0, 30) });
             }
             case 'read_python_file': {
-                const path = String(args.path || '');
-                if (!this.isManagedPythonPath(path)) {
-                    throw new Error(
-                        `Python files must be under ${SETTINGS_FOLDER_PATHS.scripts} or ${SETTINGS_FOLDER_PATHS.filters}.`
-                    );
-                }
+                const path = this.requireManagedPythonPath(args.path);
                 const active = session.target?.getDocumentState() ?? null;
                 const adapter = await this.getPythonSettingsFolderAdapter();
                 const content = decodeUtf8(
@@ -2705,12 +2719,7 @@ if '_assistant_output_buffer' in dir():
                 });
             }
             case 'open_python_document_in_editor': {
-                const path = String(args.path || '');
-                if (!this.isManagedPythonPath(path)) {
-                    throw new Error(
-                        `Python files must be under ${SETTINGS_FOLDER_PATHS.scripts} or ${SETTINGS_FOLDER_PATHS.filters}.`
-                    );
-                }
+                const path = this.requireManagedPythonPath(args.path);
                 const target = this.requirePythonTarget(session);
                 if (!target.openFile) {
                     throw new Error(
@@ -2738,41 +2747,34 @@ if '_assistant_output_buffer' in dir():
                 return JSON.stringify(state);
             }
             case 'replace_python_text_in_editor': {
-                this.requireDocumentEditPermission(session);
-                const target = this.requirePythonTarget(session);
-                const oldText = String(args.old_text || '');
-                const newText = String(args.new_text || '');
-                if (!oldText) throw new Error('old_text is required.');
-                const state = target.replaceExactText(
-                    oldText,
-                    newText,
-                    this.expectedDocumentRevision(session, args)
-                );
-                session.markDocumentRead(state.revision);
-                return this.describePythonEdit(state, oldText, newText, target);
+                return this.applyPythonDocumentEdit(session, (target) => {
+                    const oldText = String(args.old_text || '');
+                    const newText = String(args.new_text || '');
+                    if (!oldText) throw new Error('old_text is required.');
+                    const state = target.replaceExactText(
+                        oldText,
+                        newText,
+                        this.expectedDocumentRevision(session, args)
+                    );
+                    return { state, oldText, newText };
+                });
             }
             case 'replace_python_document_in_editor': {
-                this.requireDocumentEditPermission(session);
-                const target = this.requirePythonTarget(session);
-                if (typeof args.content !== 'string') {
-                    throw new Error('content is required.');
-                }
-                const expectedRevision = this.expectedDocumentRevision(
-                    session,
-                    args
-                );
-                const oldContent = target.getDocumentState().content;
-                const state = target.replaceContent(
-                    args.content,
-                    expectedRevision
-                );
-                session.markDocumentRead(state.revision);
-                return this.describePythonEdit(
-                    state,
-                    oldContent,
-                    args.content,
-                    target
-                );
+                return this.applyPythonDocumentEdit(session, (target) => {
+                    if (typeof args.content !== 'string') {
+                        throw new Error('content is required.');
+                    }
+                    const expectedRevision = this.expectedDocumentRevision(
+                        session,
+                        args
+                    );
+                    const oldText = target.getDocumentState().content;
+                    const state = target.replaceContent(
+                        args.content,
+                        expectedRevision
+                    );
+                    return { state, oldText, newText: args.content };
+                });
             }
             case 'validate_python_document': {
                 const target = this.requirePythonTarget(session);
@@ -3065,12 +3067,10 @@ if '_assistant_output_buffer' in dir():
                     'list_binary_font_children'
                 );
                 const fontHash = requireBinaryFontHash(args);
-                const path = String(args.path || '').trim();
-                if (!path) {
-                    throw new Error(
-                        'Missing required parameter: path (string).'
-                    );
-                }
+                const path = requireTrimmedString(
+                    args.path,
+                    'Missing required parameter: path (string).'
+                );
                 assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
                 assertOptionalNonNegativeInt(args.limit, 'limit');
 
@@ -3084,10 +3084,10 @@ if '_assistant_output_buffer' in dir():
                 return JSON.stringify(result);
             }
             case 'search_binary_font_surface': {
-                const query = String(args.query || '').trim();
-                if (!query) {
-                    throw new Error('Missing required parameter: query.');
-                }
+                const query = requireTrimmedString(
+                    args.query,
+                    'Missing required parameter: query.'
+                );
                 const path = optionalTrimmedString(args.path);
                 return JSON.stringify({
                     query,
@@ -3097,20 +3097,16 @@ if '_assistant_output_buffer' in dir():
             }
             case 'search_binary_font_children': {
                 assertBinaryFontMainWindow('search_binary_font_children');
-                const query = String(args.query || '').trim();
-                if (!query) {
-                    throw new Error('Missing required parameter: query.');
-                }
+                const query = requireTrimmedString(
+                    args.query,
+                    'Missing required parameter: query.'
+                );
                 const fontHash = requireBinaryFontHash(args);
-                const path =
+                const path = requireTrimmedString(
                     optionalTrimmedString(args.path) ||
-                    optionalTrimmedString(args.withinPath) ||
-                    '';
-                if (!path) {
-                    throw new Error(
-                        'Missing required parameter: path (string).'
-                    );
-                }
+                        optionalTrimmedString(args.withinPath),
+                    'Missing required parameter: path (string).'
+                );
                 assertOptionalNonNegativeInt(args.fontIndex, 'fontIndex');
                 assertOptionalNonNegativeInt(args.limit, 'limit');
 
@@ -3130,10 +3126,10 @@ if '_assistant_output_buffer' in dir():
                 );
             }
             case 'search_binary_font': {
-                const query = String(args.query || '').trim();
-                if (!query) {
-                    throw new Error('Missing required parameter: query.');
-                }
+                const query = requireTrimmedString(
+                    args.query,
+                    'Missing required parameter: query.'
+                );
                 const surfaceMatches = searchBinaryFontSurface(
                     query,
                     optionalTrimmedString(args.path)
@@ -3183,17 +3179,19 @@ if '_assistant_output_buffer' in dir():
                 const runtime = getBinaryFontRuntime();
                 const fontManager = runtime.fontManager;
                 const editingCompiler = runtime.fontCompilation;
-                const analysisCompiler = runtime.fullFontCompilation;
-                if (!fontManager || !editingCompiler || !analysisCompiler) {
+                if (
+                    !fontManager ||
+                    !editingCompiler ||
+                    !runtime.fullFontCompilation
+                ) {
                     throw new Error(
                         'compile_binary_font dependencies are not available yet.'
                     );
                 }
-                if (editingCompiler === analysisCompiler) {
-                    throw new Error(
-                        'compile_binary_font requires a separate analysis compiler.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'compile_binary_font',
+                    { requireSeparate: true, requireSendMessage: false }
+                );
                 assertBinaryFontMainWindow('compile_binary_font');
 
                 const target = args.target ?? 'full';
@@ -3274,13 +3272,10 @@ if '_assistant_output_buffer' in dir():
                         getBinaryFontAnalysisWorkerState(analysisCompiler)
                     );
                 }
-                const fontHash = String(result.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error(
-                        'compile_binary_font returned an empty font hash.'
-                    );
-                }
-                return fontHash;
+                return requireTrimmedString(
+                    result.fontHash,
+                    'compile_binary_font returned an empty font hash.'
+                );
             }
             case 'shape_binary_font': {
                 const fontHash = requireBinaryFontHash(args);
@@ -3296,30 +3291,28 @@ if '_assistant_output_buffer' in dir():
                 );
 
                 const runtime = getBinaryFontRuntime();
-                const analysisCompiler = runtime.fullFontCompilation;
                 const shapeWithFontDetailed = runtime.shapeTextWithFontDetailed;
                 if (
-                    !analysisCompiler ||
-                    typeof analysisCompiler.getDebugCachedFontBytes !==
-                        'function' ||
+                    !runtime.fullFontCompilation ||
+                    typeof runtime.fullFontCompilation
+                        .getDebugCachedFontBytes !== 'function' ||
                     !shapeWithFontDetailed
                 ) {
                     throw new Error(
                         'shape_binary_font dependencies are not available yet.'
                     );
                 }
-                if (runtime.fontCompilation === analysisCompiler) {
-                    throw new Error(
-                        'shape_binary_font requires a separate analysis compiler.'
-                    );
-                }
+                const analysisCompiler = requireBinaryFontAnalysisCompiler(
+                    'shape_binary_font',
+                    { requireSeparate: true, requireSendMessage: false }
+                );
                 assertBinaryFontMainWindow('shape_binary_font');
 
                 const variationLocation = filterFiniteNumberRecord(
                     args.variationLocation
                 );
                 const fontBytes =
-                    await analysisCompiler.getDebugCachedFontBytes(fontHash);
+                    await analysisCompiler.getDebugCachedFontBytes!(fontHash);
                 const shaped = await shapeWithFontDetailed(
                     fontBytes,
                     args.text,
