@@ -2554,15 +2554,20 @@ test.describe('cloud collaboration fuzz', () => {
                 const shape = pick(contoursOf(glyph));
                 const nodes = shapesOf(glyph, 'M1')[shape].nodes;
                 const index = Math.floor(random() * nodes.length);
-                const nodeType =
-                    shapesOf(glyph, master)?.[shape]?.nodes?.[index]
-                        ?.nodetype ?? nodes[index]?.nodetype;
-                // A 1-unit nudge on a cubic OffCurve handle shifts its TrueType
-                // quadratic control point by <= 0.75 units and can round to 0
-                // in integer glyf coordinates; use a 10-unit shift nudge on
-                // OffCurve handles so confirmEditChanged always sees a real
-                // binary outline change without weakening the assertion.
-                const pointShift = shift || nodeType === 'OffCurve';
+                const nodeTuple =
+                    shapesOf(glyph, master)?.[shape]?.nodes?.[index] ??
+                    nodes[index];
+                const nodeType = Array.isArray(nodeTuple)
+                    ? nodeTuple[2]
+                    : nodeTuple?.nodetype;
+                // A 1-unit nudge on a cubic OffCurve handle (snapshot tuple
+                // tag 'O') shifts its TrueType quadratic control point by
+                // <= 0.75 units and can round to 0 in integer glyf coordinates;
+                // use a 10-unit shift nudge on OffCurve handles so
+                // confirmEditChanged always sees a real binary outline change
+                // without weakening the assertion.
+                const pointShift =
+                    shift || nodeType === 'O' || nodeType === 'OffCurve';
                 return {
                     kind: 'nudge',
                     glyph,
