@@ -6497,6 +6497,12 @@ pub fn unload_ydoc_documents(document_ids_json: &str) -> Result<u32, JsValue> {
             }
         }
     }
+    if !removed_names.is_empty() {
+        // A stale previous name from an unloaded/renamed glyph shard must never
+        // delete a live replacement glyph that now owns that name in GLYPH_ID_BY_NAME.
+        let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME);
+        removed_names.retain(|name| !id_by_name.contains_key(name));
+    }
     for glyph_id in &glyph_ids {
         update_integrity::clear_broken_document(&format!("glyph:{}", glyph_id));
     }
@@ -7365,22 +7371,38 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         decode_glyph_shards_with_prev_names_str(&glyph_ids).map_err(|e| JsValue::from_str(&e))?;
 
     let mut touched_names: Vec<String> = Vec::with_capacity(decoded_shards.len());
-    let mut names_to_remove: HashSet<String> = HashSet::new();
-    for (prev_name, maybe_glyph) in &decoded_shards {
+    let mut candidate_removals: Vec<(&str, String)> = Vec::new();
+    for (glyph_id, (prev_name, maybe_glyph)) in glyph_ids.iter().zip(&decoded_shards) {
         match (prev_name, maybe_glyph) {
             (Some(old_name), None) => {
-                names_to_remove.insert(old_name.clone());
-                touched_names.push(old_name.clone());
+                candidate_removals.push((glyph_id.as_str(), old_name.clone()));
             }
             (Some(old_name), Some(glyph)) if old_name.as_str() != glyph.name.as_str() => {
-                names_to_remove.insert(old_name.clone());
-                touched_names.push(old_name.clone());
+                candidate_removals.push((glyph_id.as_str(), old_name.clone()));
                 touched_names.push(glyph.name.to_string());
             }
             (_, Some(glyph)) => {
                 touched_names.push(glyph.name.to_string());
             }
             (None, None) => {}
+        }
+    }
+    let mut names_to_remove: HashSet<String> = HashSet::new();
+    if !candidate_removals.is_empty() {
+        // A stale previous name from a deleted/renamed glyph shard must never
+        // remove a live replacement glyph that currently owns that name in
+        // GLYPH_ID_BY_NAME under a different glyph ID.
+        let id_by_name = lock_unpoisoned(&GLYPH_ID_BY_NAME);
+        for (glyph_id, old_name) in candidate_removals {
+            if id_by_name
+                .get(&old_name)
+                .is_some_and(|owner_id| owner_id != glyph_id)
+            {
+                continue;
+            }
+            if names_to_remove.insert(old_name.clone()) {
+                touched_names.push(old_name);
+            }
         }
     }
     // Probe SUBSET_FONT_CACHE sequentially (CW-05) so we know which decoded
@@ -28551,6 +28573,208 @@ mod tests {
             vec!["A.alt", "B"],
             "CM-1: renamed-away glyph A must not be resurrected from previous FONT_CACHE"
         );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m83_unload_ydoc_documents_preserves_live_replacement_glyph_on_stale_prev_name() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let make_glyph_state = |name: Option<&str>, width: f64| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let mut txn = doc.transact_mut();
+                let gmap = txn.get_or_insert_map("glyph");
+                if let Some(name) = name {
+                    gmap.insert(&mut txn, "name", name);
+                    gmap.insert(&mut txn, "category", "Base");
+                    gmap.insert(&mut txn, "exported", true);
+                    gmap.insert(&mut txn, "codepoints", yrs::ArrayPrelim::default());
+                    let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+                    let layer = layers.insert(&mut txn, "L1", yrs::MapPrelim::<yrs::Any>::new());
+                    layer.insert(&mut txn, "id", "L1");
+                    layer.insert(&mut txn, "width", width);
+                    let master =
+                        layer.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+                    master.insert(&mut txn, "type", "DefaultForMaster");
+                    master.insert(&mut txn, "master", "M1");
+                    layer.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+                }
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let order_arr = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order_arr.push_back(&mut txn, "A");
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+        seed_ydoc_document("glyph:g1", &make_glyph_state(Some("A"), 500.0)).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        // Rename g1 from "A" -> "B" (leaving PENDING_SHARD_PREV_NAMES["g1"] = "A").
+        seed_ydoc_document("glyph:g1", &make_glyph_state(Some("B"), 500.0)).unwrap();
+        // A new glyph g2 takes name "A" and is patched into FONT_CACHE.
+        seed_ydoc_document("glyph:g2", &make_glyph_state(Some("A"), 777.0)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["g2"]"#).unwrap();
+        assert_eq!(
+            lock_unpoisoned(&PENDING_SHARD_PREV_NAMES)
+                .get("g1")
+                .map(String::as_str),
+            Some("A")
+        );
+
+        // Unloading g1 must remove "B" (if present) without deleting live replacement "A" (g2).
+        let removed = unload_ydoc_documents(r#"["glyph:g1"]"#).unwrap();
+        assert_eq!(removed, 1);
+
+        let cached = get_or_rebuild_font_cache().unwrap();
+        let a_glyph = cached
+            .glyphs
+            .get("A")
+            .expect("CC-1: unloading g1 must not delete live replacement glyph A (g2)");
+        assert_eq!(
+            a_glyph.layers.first().map(|l| l.width),
+            Some(777.0),
+            "CC-1: live replacement glyph A must retain g2's width"
+        );
+        assert!(cached.glyphs.get("B").is_none());
+        assert_eq!(
+            lock_unpoisoned(&GLYPH_ID_BY_NAME)
+                .get("A")
+                .map(String::as_str),
+            Some("g2")
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m83_patch_seeded_glyph_shards_preserves_live_replacement_glyph_on_stale_prev_name() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        let make_glyph_state = |name: Option<&str>, width: f64| -> Vec<u8> {
+            let doc = yrs::Doc::new();
+            {
+                let mut txn = doc.transact_mut();
+                let gmap = txn.get_or_insert_map("glyph");
+                if let Some(name) = name {
+                    gmap.insert(&mut txn, "name", name);
+                    gmap.insert(&mut txn, "category", "Base");
+                    gmap.insert(&mut txn, "exported", true);
+                    gmap.insert(&mut txn, "codepoints", yrs::ArrayPrelim::default());
+                    let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+                    let layer = layers.insert(&mut txn, "L1", yrs::MapPrelim::<yrs::Any>::new());
+                    layer.insert(&mut txn, "id", "L1");
+                    layer.insert(&mut txn, "width", width);
+                    let master =
+                        layer.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+                    master.insert(&mut txn, "type", "DefaultForMaster");
+                    master.insert(&mut txn, "master", "M1");
+                    layer.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+                }
+            }
+            let bytes = doc
+                .transact()
+                .encode_state_as_update_v1(&yrs::StateVector::default());
+            bytes
+        };
+
+        let core_doc = yrs::Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Test");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let order_arr = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order_arr.push_back(&mut txn, "A");
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+        seed_ydoc_document("glyph:g1", &make_glyph_state(Some("A"), 500.0)).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        // Tombstone g1 (recording PENDING_SHARD_PREV_NAMES["g1"] = "A"), then seed & patch
+        // replacement glyph g2 taking name "A".
+        seed_ydoc_document("glyph:g1", &make_glyph_state(None, 0.0)).unwrap();
+        seed_ydoc_document("glyph:g2", &make_glyph_state(Some("A"), 777.0)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["g2"]"#).unwrap();
+
+        // Patching tombstoned g1 afterward must not delete live replacement glyph "A" (g2).
+        patch_seeded_glyph_shards_into_font_cache(r#"["g1"]"#).unwrap();
+
+        let cached = get_or_rebuild_font_cache().unwrap();
+        let a_glyph = cached
+            .glyphs
+            .get("A")
+            .expect("CC-1: patching tombstoned g1 must not delete live replacement glyph A (g2)");
+        assert_eq!(
+            a_glyph.layers.first().map(|l| l.width),
+            Some(777.0),
+            "CC-1: live replacement glyph A must retain g2's width"
+        );
+
+        // Also cover rename g2 ("A" -> "B") + g3 taking "A", then patching g2.
+        seed_ydoc_document("glyph:g2", &make_glyph_state(Some("B"), 777.0)).unwrap();
+        seed_ydoc_document("glyph:g3", &make_glyph_state(Some("A"), 888.0)).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["g3"]"#).unwrap();
+        patch_seeded_glyph_shards_into_font_cache(r#"["g2"]"#).unwrap();
+
+        let cached2 = get_or_rebuild_font_cache().unwrap();
+        let a_glyph2 = cached2
+            .glyphs
+            .get("A")
+            .expect("CC-1: patching renamed g2 must not delete live replacement glyph A (g3)");
+        assert_eq!(a_glyph2.layers.first().map(|l| l.width), Some(888.0));
+        let b_glyph = cached2
+            .glyphs
+            .get("B")
+            .expect("CC-1: renamed g2 must be present under B");
+        assert_eq!(b_glyph.layers.first().map(|l| l.width), Some(777.0));
 
         clear_font_cache();
         reset_ydoc_set();
