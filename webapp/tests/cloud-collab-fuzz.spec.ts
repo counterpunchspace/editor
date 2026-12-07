@@ -553,13 +553,81 @@ test.describe('cloud collaboration fuzz', () => {
                 await waitForFontLoaded(page);
                 await waitForOpenSessionReady(page, assetId);
                 await waitForBridgeReady(page);
-                await page.waitForFunction(
-                    () =>
-                        (window as any).cloudPlugin?.connectionStatus ===
-                        'connected',
-                    undefined,
-                    { timeout: 60000 }
-                );
+                try {
+                    await page.waitForFunction(
+                        () =>
+                            (window as any).cloudPlugin?.connectionStatus ===
+                            'connected',
+                        undefined,
+                        { timeout: 60000 }
+                    );
+                } catch (err) {
+                    const diag = await page
+                        .evaluate(() => {
+                            const cp = (window as any).cloudPlugin;
+                            const ls = cp?._liveSession;
+                            return {
+                                connectionStatus: cp?.connectionStatus ?? null,
+                                liveStatus: ls?.status ?? null,
+                                reportedConnected:
+                                    ls?._reportedConnected ?? null,
+                                coreStatus: ls?.coreAdapter?.status ?? null,
+                                pendingSyncCount: ls?.pendingSyncCount ?? null,
+                                walHealth: ls?.walHealth ?? null,
+                                walRecords:
+                                    ls?._wal?.recordsFor?.()?.map((r: any) => ({
+                                        documentId: r.documentId,
+                                        seq: r.seq,
+                                        state: r.state
+                                    })) ?? [],
+                                liveDocs: ls?.liveDocumentIds?.() ?? [],
+                                transportStates: ls?._transportStates
+                                    ? [
+                                          ...(
+                                              ls._transportStates as Map<
+                                                  string,
+                                                  any
+                                              >
+                                          ).entries()
+                                      ].map(([id, st]) => ({
+                                          id,
+                                          kind: st.kind,
+                                          outboxLen:
+                                              st.outbox?.packets?.length ??
+                                              st.packets?.length ??
+                                              0,
+                                          outboxPhase:
+                                              st.outbox?.phase?.kind ??
+                                              st.phase?.kind ??
+                                              null
+                                      }))
+                                    : []
+                            };
+                        })
+                        .catch((e) => ({ evalError: String(e) }));
+                    const trace = await readCollabTrace(page).catch(() => null);
+                    console.log(
+                        `[fuzz] openCloudWindow connected timeout diagnostics: ${JSON.stringify(diag)}`
+                    );
+                    if (trace?.length) {
+                        console.log(
+                            `[fuzz] openCloudWindow timeout trace (last 30 of ${trace.length}):\n${trace
+                                .slice(-30)
+                                .map(
+                                    (e: any) =>
+                                        `  #${e.sequence} ${e.at}ms ${e.kind} [${(e.glyphs ?? []).join(' ')}] ${JSON.stringify(e.detail)}`
+                                )
+                                .join('\n')}`
+                        );
+                    }
+                    const pageConsole = consoles.get(page);
+                    if (pageConsole?.length) {
+                        console.log(
+                            `[fuzz] openCloudWindow timeout console:\n${pageConsole.map((l) => `  ${l}`).join('\n')}`
+                        );
+                    }
+                    throw err;
+                }
                 await installEditingFontCompileTracker(page);
                 await waitForEditingCompile(page);
                 return { page, errors };
