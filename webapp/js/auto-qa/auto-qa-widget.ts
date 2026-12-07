@@ -1,8 +1,7 @@
 import tippy, { type Instance } from 'tippy.js';
 import type { QaLabel } from './auto-qa-matcher';
-import { formatQaLabel, isCorpusQaLabel } from './auto-qa-matcher';
+import { isCorpusQaLabel } from './auto-qa-matcher';
 import { getTheme } from '../tippy-utils';
-import { escapeHtml } from '../ui/escape-html';
 
 let autoQaTippy: Instance | null = null;
 
@@ -67,7 +66,7 @@ export function buildAutoQaPopup(labels: QaLabel[]): HTMLElement {
         row.className = 'glyph-auto-qa-item';
         row.dataset.kind = item.kind;
         row.dataset.missing = item.missing;
-        row.innerHTML = renderQaMarkdown(formatQaLabel(item));
+        row.appendChild(buildQaLabelParagraph(item));
         list.appendChild(row);
     }
     root.appendChild(list);
@@ -77,29 +76,63 @@ export function buildAutoQaPopup(labels: QaLabel[]): HTMLElement {
     }
     const explainer = document.createElement('div');
     explainer.className = 'glyph-auto-qa-explainer';
-    explainer.innerHTML = renderQaMarkdown(AUTO_QA_EXPLAINER);
+    const explainerText = document.createElement('p');
+    explainerText.textContent = AUTO_QA_EXPLAINER;
+    explainer.appendChild(explainerText);
     root.appendChild(explainer);
     return root;
 }
 
-function renderInlineCodeAsPre(text: string): string {
-    return `<pre>${escapeHtml(text)}</pre>`;
+function createTextElement(tag: 'pre' | 'strong', text: string): HTMLElement {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    return element;
 }
 
-function renderQaMarkdown(markdown: string): string {
-    if (typeof marked !== 'undefined') {
-        const renderer = new marked.Renderer();
-        renderer.codespan = (token: string | { text: string }) =>
-            renderInlineCodeAsPre(
-                typeof token === 'string' ? token : token.text
-            );
-        return marked.parse(markdown, {
-            renderer,
-            gfm: true,
-            breaks: true
-        }) as string;
+function buildQaLabelParagraph(label: QaLabel): HTMLParagraphElement {
+    const paragraph = document.createElement('p');
+    if (label.kind === 'wrong_contour_direction') {
+        const contours = label.n === 1 ? '1 contour' : `${label.n} contours`;
+        const drawings = label.k === 1 ? '1 drawing' : `${label.k} drawings`;
+        const verb = label.n === 1 ? 'runs' : 'run';
+        paragraph.append(
+            `${contours} in ${drawings} ${verb} the wrong way. ` +
+                'In Counterpunch, outer contours run counter-clockwise and counters ' +
+                'run clockwise, for TrueType and PostScript curves alike. ' +
+                'Export reverses them for TrueType fonts, so they come out right. ' +
+                'To fix a contour, right-click it and choose ',
+            createTextElement('strong', 'Reverse path direction'),
+            '.'
+        );
+        return paragraph;
     }
-    return `<p>${markdown.replace(/`([^`]+)`/g, (_match, name: string) =>
-        renderInlineCodeAsPre(name)
-    )}</p>`;
+    const name = createTextElement('pre', label.displayName || label.missing);
+    if (label.kind === 'wrong_component_order') {
+        const base = createTextElement(
+            'pre',
+            label.relatedDisplayName || 'the base'
+        );
+        paragraph.append(
+            'The mark ',
+            name,
+            ' usually comes after ',
+            base,
+            ', not before.'
+        );
+        return paragraph;
+    }
+    if (label.kind === 'missing_component') {
+        paragraph.append(
+            'Similar fonts usually include the component ',
+            name,
+            '. This glyph does not.'
+        );
+        return paragraph;
+    }
+    paragraph.append(
+        'Similar fonts usually have an anchor named ',
+        name,
+        '. This glyph does not.'
+    );
+    return paragraph;
 }

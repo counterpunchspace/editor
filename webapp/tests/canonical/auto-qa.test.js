@@ -806,6 +806,111 @@ describe('Auto QA property-panel widget', () => {
             })
         ).toContain('`acutecomb.case`');
     });
+
+    test('renders crafted glyph and anchor names with backticks and HTML as plain text without XSS', () => {
+        const craftedComponent = 'a`<img src=x onerror="window.__qaXss=1">`b';
+        const craftedBase = 'base`<script>window.__qaXss=2</script>`end';
+        const craftedAnchor = 'top`<svg onload="window.__qaXss=3">`';
+        const labels = [
+            {
+                glyph_name: 'Aacute',
+                identity: 'uni00C1',
+                kind: 'missing_component',
+                missing: 'uni0301',
+                displayName: craftedComponent,
+                n: 300,
+                k: 270,
+                confidence: 0.87
+            },
+            {
+                glyph_name: 'Aacute',
+                identity: 'uni00C1',
+                kind: 'wrong_component_order',
+                missing: 'uni0301>uni0041',
+                displayName: craftedComponent,
+                relatedDisplayName: craftedBase,
+                n: 0,
+                k: 0,
+                confidence: 0.5
+            },
+            {
+                glyph_name: 'A',
+                identity: 'uni0041',
+                kind: 'missing_anchor',
+                missing: craftedAnchor,
+                displayName: craftedAnchor,
+                n: 400,
+                k: 370,
+                confidence: 0.9
+            },
+            {
+                glyph_name: 'o',
+                identity: 'o',
+                kind: 'wrong_contour_direction',
+                missing: 'contour_direction',
+                displayName: '',
+                n: 2,
+                k: 1,
+                confidence: 1
+            }
+        ];
+
+        const assertSafePopup = (popup) => {
+            expect(popup.querySelector('img')).toBeNull();
+            expect(popup.querySelector('script')).toBeNull();
+            expect(popup.querySelector('svg')).toBeNull();
+            const items = popup.querySelectorAll('.glyph-auto-qa-item');
+            expect(items).toHaveLength(4);
+            expect(items[0].querySelectorAll('pre')).toHaveLength(1);
+            expect(items[0].querySelector('pre').textContent).toBe(
+                craftedComponent
+            );
+            const orderPres = items[1].querySelectorAll('pre');
+            expect(orderPres).toHaveLength(2);
+            expect(orderPres[0].textContent).toBe(craftedComponent);
+            expect(orderPres[1].textContent).toBe(craftedBase);
+            expect(items[2].querySelectorAll('pre')).toHaveLength(1);
+            expect(items[2].querySelector('pre').textContent).toBe(
+                craftedAnchor
+            );
+            expect(items[3].querySelector('strong')?.textContent).toBe(
+                'Reverse path direction'
+            );
+            expect(items[3].textContent).toMatch(
+                /2 contours in 1 drawing run the wrong way\./
+            );
+        };
+
+        // Fallback path (marked undefined).
+        const prevMarked = globalThis.marked;
+        delete globalThis.marked;
+        try {
+            assertSafePopup(buildAutoQaPopup(labels));
+        } finally {
+            if (prevMarked !== undefined) {
+                globalThis.marked = prevMarked;
+            }
+        }
+
+        // Browser path (marked installed and passing raw HTML outside codespans).
+        globalThis.marked = {
+            Renderer: class {},
+            parse(markdown, { renderer }) {
+                return `<p>${markdown.replace(/`([^`]+)`/g, (_match, text) =>
+                    renderer.codespan({ text })
+                )}</p>`;
+            }
+        };
+        try {
+            assertSafePopup(buildAutoQaPopup(labels));
+        } finally {
+            if (prevMarked !== undefined) {
+                globalThis.marked = prevMarked;
+            } else {
+                delete globalThis.marked;
+            }
+        }
+    });
 });
 
 describe('incremental observation refresh', () => {
