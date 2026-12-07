@@ -3999,9 +3999,6 @@ export class GlyphCanvasRenderer {
         const isChromeHoverCluster = (nodeIndex: number): boolean =>
             isOnCurveHoverCluster(nodeIndex) || isHandleHoverCluster(nodeIndex);
 
-        const isHandleLineHoverCluster = (handleIndex: number): boolean =>
-            isHandleHoverCluster(handleIndex);
-
         const isSegmentHoverCluster = (descriptor: {
             segmentId: number;
         }): boolean => hoveredSeg?.segmentId === descriptor.segmentId;
@@ -4244,7 +4241,6 @@ export class GlyphCanvasRenderer {
                 : `rgba(0, 0, 0, ${handleOpacity})`;
             const strokeHandleLine = (
                 fromIndex: number,
-                toIndex: number,
                 fromX: number,
                 fromY: number,
                 toX: number,
@@ -4255,7 +4251,7 @@ export class GlyphCanvasRenderer {
                 const isActive =
                     isNodeSelected(fromIndex) ||
                     isHandleImplicitlySelected(fromIndex);
-                const isHoveredLine = isHandleLineHoverCluster(fromIndex);
+                const isHoveredLine = isHandleHoverCluster(fromIndex);
                 this.ctx.strokeStyle = isActive
                     ? colors.HANDLE_LINE_SELECTED
                     : isHoveredLine
@@ -4273,80 +4269,19 @@ export class GlyphCanvasRenderer {
             };
 
             nodes.forEach((node: Babelfont.Node, nodeIndex: number) => {
-                const { x, y, nodetype: type } = node;
-
-                if (previewControlNodeIndices.has(nodeIndex)) {
-                    return;
-                }
-
-                // Only draw lines from off-curve points
-                if (type === 'OffCurve') {
-                    // Check if this is the first or second control point in a cubic bezier pair
-                    let prevIdx = nodeIndex - 1;
-                    if (prevIdx < 0) prevIdx = nodes.length - 1;
-                    const prevType = nodes[prevIdx].nodetype;
-
-                    let nextIdx = nodeIndex + 1;
-                    if (nextIdx >= nodes.length) nextIdx = 0;
-                    const nextType = nodes[nextIdx].nodetype;
-                    const isPrevOffCurve = prevType === 'OffCurve';
-                    const isNextOffCurve = nextType === 'OffCurve';
-
-                    if (isPrevOffCurve) {
-                        // This is the second control point - connect to NEXT on-curve point
-                        let targetIdx = nextIdx;
-                        // Skip the other off-curve point if needed
-                        if (isNextOffCurve) {
-                            targetIdx++;
-                            if (targetIdx >= nodes.length) targetIdx = 0;
-                        }
-
-                        const {
-                            x: targetX,
-                            y: targetY,
-                            nodetype: targetType
-                        } = nodes[targetIdx];
-                        // Connect to on-curve points, including Move for open contours.
-                        if (targetType !== 'OffCurve') {
-                            strokeHandleLine(
-                                nodeIndex,
-                                targetIdx,
-                                x,
-                                y,
-                                targetX,
-                                targetY,
-                                chromeOuterRadius(node, nodeIndex),
-                                chromeOuterRadius(nodes[targetIdx], targetIdx)
-                            );
-                        }
-                    } else {
-                        // This is the first control point - connect to PREVIOUS on-curve point
-                        let targetIdx = prevIdx;
-
-                        const {
-                            x: targetX,
-                            y: targetY,
-                            nodetype: targetType
-                        } = nodes[targetIdx];
-                        if (
-                            targetType === 'Move' ||
-                            targetType === 'Curve' ||
-                            targetType === 'QCurve' ||
-                            targetType === 'Line'
-                        ) {
-                            strokeHandleLine(
-                                nodeIndex,
-                                targetIdx,
-                                x,
-                                y,
-                                targetX,
-                                targetY,
-                                chromeOuterRadius(node, nodeIndex),
-                                chromeOuterRadius(nodes[targetIdx], targetIdx)
-                            );
-                        }
-                    }
-                }
+                if (previewControlNodeIndices.has(nodeIndex)) return;
+                const targetIdx = getOffCurveOnCurveIndex(nodeIndex);
+                if (targetIdx === null) return;
+                const target = nodes[targetIdx];
+                strokeHandleLine(
+                    nodeIndex,
+                    node.x,
+                    node.y,
+                    target.x,
+                    target.y,
+                    chromeOuterRadius(node, nodeIndex),
+                    chromeOuterRadius(target, targetIdx)
+                );
             });
 
             if (segmentPreview) {
@@ -4396,27 +4331,81 @@ export class GlyphCanvasRenderer {
             return;
         }
 
+        const drawNodeChrome = (
+            x: number,
+            y: number,
+            isOffCurve: boolean,
+            isSmooth: boolean,
+            stateScale: number,
+            strokeColor: string,
+            fillColor: string | null,
+            desaturate: boolean
+        ): number => {
+            const shapeKind: 'circle' | 'square' | 'diamond' = isOffCurve
+                ? 'circle'
+                : this.isOnCurveDiamondNode(x, y)
+                  ? 'diamond'
+                  : isSmooth
+                    ? 'circle'
+                    : 'square';
+            const radius =
+                pointSize *
+                stateScale *
+                (isOffCurve ? controlRatio : isSmooth ? smoothRatio : 1) *
+                (shapeKind === 'diamond' ? diamondRatio : 1);
+            if (!isOffCurve && this.shouldPaintZoneHalo(x, y)) {
+                this.paintZoneHalo(
+                    shapeKind,
+                    radius,
+                    strokeWidth,
+                    desaturate
+                        ? desaturateColor(colors.NODE_ZONE_HALO_STROKE)
+                        : colors.NODE_ZONE_HALO_STROKE,
+                    colors.NODE_ZONE_HALO_OPACITY,
+                    this.getZoneHaloWidth(pointSize * stateScale, shapeKind)
+                );
+            }
+            this.paintOutlineChrome(
+                shapeKind,
+                radius,
+                strokeColor,
+                fillColor,
+                strokeWidth
+            );
+            if (isSmooth) {
+                this.ctx.beginPath();
+                this.ctx.arc(
+                    0,
+                    0,
+                    pointSize * stateScale * smoothRatio * smoothDotRatio,
+                    0,
+                    Math.PI * 2
+                );
+                this.ctx.fillStyle = desaturate
+                    ? desaturateColor(colors.NODE_SMOOTH_DOT)
+                    : colors.NODE_SMOOTH_DOT;
+                this.ctx.fill();
+            }
+            return radius;
+        };
+
         nodes.forEach((node: Babelfont.Node, nodeIndex: number) => {
             const { x, y, nodetype: type } = node;
             const isHovered = isNodeHovered(nodeIndex);
             const isSelected = isNodeSelected(nodeIndex);
             const inHoverCluster = isChromeHoverCluster(nodeIndex);
 
-            if (previewControlNodeIndices.has(nodeIndex)) {
-                return;
-            }
+            if (previewControlNodeIndices.has(nodeIndex)) return;
 
             // Closed contours do not expose a Move start node in the editor.
-            if (type === 'Move' && closed) {
-                return;
-            }
+            if (type === 'Move' && closed) return;
 
             const isOffCurve = type === 'OffCurve';
             const onCurveOwnerSelected =
                 isOffCurve && isHandleImplicitlySelected(nodeIndex);
             const handleLooksSelected =
                 isOffCurve && (isSelected || onCurveOwnerSelected);
-            const restStroke = isOffCurve
+            let strokeColor = isOffCurve
                 ? handleLooksSelected
                     ? colors.HANDLE_LINE_SELECTED
                     : inHoverCluster
@@ -4426,7 +4415,6 @@ export class GlyphCanvasRenderer {
                         )
                       : colors.CONTROL_POINT_OUTLINE
                 : colors.NODE_NORMAL;
-            let strokeColor = restStroke;
             let fillColor = isOffCurve
                 ? isSelected
                     ? colors.CONTROL_POINT_SELECTED
@@ -4445,69 +4433,27 @@ export class GlyphCanvasRenderer {
                     : colors.NODE_UNSELECTED_FILL;
             if (isInterpolated) {
                 strokeColor = desaturateColor(strokeColor);
-                if (fillColor) {
-                    fillColor = desaturateColor(fillColor);
-                }
+                if (fillColor) fillColor = desaturateColor(fillColor);
             }
 
             const stateScale = outlineChromeStateScale(
                 isSelected,
                 isHovered || inHoverCluster
             );
-            let shapeKind: 'circle' | 'square' | 'diamond';
-            if (isOffCurve) {
-                shapeKind = 'circle';
-            } else if (this.isOnCurveDiamondNode(x, y)) {
-                shapeKind = 'diamond';
-            } else if (node.smooth) {
-                shapeKind = 'circle';
-            } else {
-                shapeKind = 'square';
-            }
-            const radius =
-                pointSize *
-                stateScale *
-                (isOffCurve ? controlRatio : node.smooth ? smoothRatio : 1) *
-                (shapeKind === 'diamond' ? diamondRatio : 1);
-            const dotRadius =
-                pointSize *
-                stateScale *
-                (node.smooth ? smoothRatio : 1) *
-                smoothDotRatio;
 
             this.ctx.save();
             this.ctx.translate(x, y);
             this.applyInverseComponentTransform();
-            if (!isOffCurve && this.shouldPaintZoneHalo(x, y)) {
-                this.paintZoneHalo(
-                    shapeKind,
-                    radius,
-                    strokeWidth,
-                    isInterpolated
-                        ? desaturateColor(colors.NODE_ZONE_HALO_STROKE)
-                        : colors.NODE_ZONE_HALO_STROKE,
-                    colors.NODE_ZONE_HALO_OPACITY,
-                    this.getZoneHaloWidth(pointSize * stateScale, shapeKind)
-                );
-            }
-            this.paintOutlineChrome(
-                shapeKind,
-                radius,
+            const radius = drawNodeChrome(
+                x,
+                y,
+                isOffCurve,
+                !!node.smooth,
+                stateScale,
                 strokeColor,
                 fillColor,
-                strokeWidth
+                isInterpolated
             );
-
-            if (node.smooth) {
-                let smoothColor = colors.NODE_SMOOTH_DOT;
-                if (isInterpolated) {
-                    smoothColor = desaturateColor(smoothColor);
-                }
-                this.ctx.beginPath();
-                this.ctx.arc(0, 0, dotRadius, 0, Math.PI * 2);
-                this.ctx.fillStyle = smoothColor;
-                this.ctx.fill();
-            }
 
             const nodePositionKey = getNodePositionKey(x, y);
             if (
@@ -4536,42 +4482,11 @@ export class GlyphCanvasRenderer {
 
         if (segmentPreview) {
             const previewPoints = segmentPreview.segments.flatMap((segment) => {
-                if (segment.type === 'line') {
-                    return [
-                        {
-                            point: segment.points[1],
-                            type: 'oncurve'
-                        }
-                    ];
-                }
-
-                if (segment.type === 'quadratic') {
-                    return [
-                        {
-                            point: segment.points[1],
-                            type: 'offcurve'
-                        },
-                        {
-                            point: segment.points[2],
-                            type: 'oncurve'
-                        }
-                    ];
-                }
-
-                return [
-                    {
-                        point: segment.points[1],
-                        type: 'offcurve'
-                    },
-                    {
-                        point: segment.points[2],
-                        type: 'offcurve'
-                    },
-                    {
-                        point: segment.points[3],
-                        type: 'oncurve'
-                    }
-                ];
+                const last = segment.points.length - 1;
+                return segment.points.slice(1).map((point, idx) => ({
+                    point,
+                    type: idx === last - 1 ? 'oncurve' : 'offcurve'
+                }));
             });
 
             previewPoints.slice(0, -1).forEach(({ point, type }) => {
@@ -4591,56 +4506,20 @@ export class GlyphCanvasRenderer {
                             segment.type === 'cubic' ||
                             segment.type === 'quadratic'
                     );
-                const previewKind = isOffCurve
-                    ? 'circle'
-                    : this.isOnCurveDiamondNode(point.x, point.y)
-                      ? 'diamond'
-                      : isSmoothInsertPreview
-                        ? 'circle'
-                        : 'square';
-                const previewRadius =
-                    pointSize *
-                    (isOffCurve
-                        ? controlRatio
-                        : isSmoothInsertPreview
-                          ? smoothRatio
-                          : 1) *
-                    (previewKind === 'diamond' ? diamondRatio : 1);
-                if (!isOffCurve && this.shouldPaintZoneHalo(point.x, point.y)) {
-                    this.paintZoneHalo(
-                        previewKind,
-                        previewRadius,
-                        strokeWidth,
-                        desaturateColor(colors.NODE_ZONE_HALO_STROKE),
-                        colors.NODE_ZONE_HALO_OPACITY,
-                        this.getZoneHaloWidth(pointSize, previewKind)
-                    );
-                }
-                this.paintOutlineChrome(
-                    previewKind,
-                    previewRadius,
+                drawNodeChrome(
+                    point.x,
+                    point.y,
+                    isOffCurve,
+                    isSmoothInsertPreview,
+                    1,
                     desaturateColor(
                         isOffCurve
                             ? colors.CONTROL_POINT_OUTLINE
                             : colors.NODE_NORMAL
                     ),
                     null,
-                    strokeWidth
+                    true
                 );
-                if (isSmoothInsertPreview) {
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        0,
-                        0,
-                        pointSize * smoothRatio * smoothDotRatio,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.fillStyle = desaturateColor(
-                        colors.NODE_SMOOTH_DOT
-                    );
-                    this.ctx.fill();
-                }
                 this.ctx.restore();
             });
         }
@@ -5273,57 +5152,23 @@ export class GlyphCanvasRenderer {
             !isCloseTargetSnap(snapTarget.snappedX, snapTarget.snappedY)
         ) {
             const highlightRadius = 5 * invScale;
-            const highlightRingRadius =
-                highlightRadius * (exactOriginReturn ? 2.75 : 2);
+            const highlightRingRadius = highlightRadius * 2;
             const lineWidth = 1 * invScale;
             const { xSource, ySource, snappedX, snappedY } = snapTarget;
 
-            type SnapSrc = NonNullable<typeof xSource>;
-
-            // Draw one guide: line from dragged node → snap candidate, circle
-            // on the snap candidate.
-            //
-            // Exception — metric/edge sources: the snap is to an infinite line,
-            // not a specific point. In that case the target circle is drawn on
-            // the dragged node and the line runs from the natural position to
-            // the dragged node.
-            const drawGuide = (source: SnapSrc) => {
-                const isLineSource =
-                    source.source === 'metric' || source.source === 'edge';
-
-                let lineStartX: number,
-                    lineStartY: number,
-                    lineEndX: number,
-                    lineEndY: number,
-                    targetX: number,
-                    targetY: number;
-
-                if (isLineSource) {
-                    // Line: natural pos → snap result (shows the "pull")
-                    lineStartX = naturalPos.x;
-                    lineStartY = naturalPos.y;
-                    lineEndX = snappedX;
-                    lineEndY = snappedY;
-                    // Target: on the dragged node (snap candidate is a line)
-                    targetX = snappedX;
-                    targetY = snappedY;
-                } else {
-                    // Line: dragged node (snapped position) → source candidate
-                    lineStartX = snappedX;
-                    lineStartY = snappedY;
-                    lineEndX = source.x;
-                    lineEndY = source.y;
-                    // Target: on the source candidate node
-                    targetX = source.x;
-                    targetY = source.y;
-                }
-
+            const drawSnapLineAndMarker = (
+                lineStartX: number,
+                lineStartY: number,
+                lineEndX: number,
+                lineEndY: number,
+                targetX: number,
+                targetY: number
+            ) => {
                 this.ctx.save();
                 this.ctx.strokeStyle = highlightLineColor;
                 this.ctx.fillStyle = highlightNodeColor;
                 this.ctx.lineWidth = lineWidth;
 
-                // Draw the line only if it has non-zero length
                 if (lineStartX !== lineEndX || lineStartY !== lineEndY) {
                     this.ctx.beginPath();
                     this.ctx.moveTo(lineStartX, lineStartY);
@@ -5331,11 +5176,9 @@ export class GlyphCanvasRenderer {
                     this.ctx.stroke();
                 }
 
-                // Filled dot at target
                 this.ctx.beginPath();
                 this.ctx.arc(targetX, targetY, highlightRadius, 0, Math.PI * 2);
                 this.ctx.fill();
-                // Ring around target
                 this.ctx.beginPath();
                 this.ctx.arc(
                     targetX,
@@ -5345,8 +5188,29 @@ export class GlyphCanvasRenderer {
                     Math.PI * 2
                 );
                 this.ctx.stroke();
-
                 this.ctx.restore();
+            };
+
+            const drawGuide = (source: NonNullable<typeof xSource>) => {
+                if (source.source === 'metric' || source.source === 'edge') {
+                    drawSnapLineAndMarker(
+                        naturalPos.x,
+                        naturalPos.y,
+                        snappedX,
+                        snappedY,
+                        snappedX,
+                        snappedY
+                    );
+                } else {
+                    drawSnapLineAndMarker(
+                        snappedX,
+                        snappedY,
+                        source.x,
+                        source.y,
+                        source.x,
+                        source.y
+                    );
+                }
             };
 
             // When both axes snap to the same object, draw one guide.
@@ -5369,42 +5233,19 @@ export class GlyphCanvasRenderer {
                 ySource &&
                 xSource === ySource &&
                 (xSource.source === 'metric' || xSource.source === 'edge');
-            if (isLineSnapXY && originPos) {
-                // Only draw if the origin differs from the current snapped pos
-                if (originPos.x !== snappedX || originPos.y !== snappedY) {
-                    this.ctx.save();
-                    this.ctx.strokeStyle = highlightLineColor;
-                    this.ctx.fillStyle = highlightNodeColor;
-                    this.ctx.lineWidth = lineWidth;
-
-                    this.ctx.beginPath();
-                    this.ctx.moveTo(snappedX, snappedY);
-                    this.ctx.lineTo(originPos.x, originPos.y);
-                    this.ctx.stroke();
-
-                    // Filled dot at origin
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        originPos.x,
-                        originPos.y,
-                        highlightRadius,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.fill();
-                    // Ring around origin
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        originPos.x,
-                        originPos.y,
-                        highlightRadius * 2,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.stroke();
-
-                    this.ctx.restore();
-                }
+            if (
+                isLineSnapXY &&
+                originPos &&
+                (originPos.x !== snappedX || originPos.y !== snappedY)
+            ) {
+                drawSnapLineAndMarker(
+                    snappedX,
+                    snappedY,
+                    originPos.x,
+                    originPos.y,
+                    originPos.x,
+                    originPos.y
+                );
             }
         }
 
@@ -6264,109 +6105,34 @@ export class GlyphCanvasRenderer {
                 const glyphName =
                     this.textRunEditor.glyphNameBuffer[glyphIndex];
 
-                console.log('[TextMeasure] Found glyph name:', glyphName);
-                if (!glyphName) {
-                    console.log('[TextMeasure] No glyph name, skipping');
-                    return;
-                }
-
-                // Find the glyph in the font model
-                const fontModel = window.currentFontModel;
-                if (!fontModel) {
-                    console.log('[TextMeasure] No font model, skipping');
-                    return;
-                }
+                if (!glyphName) return;
 
                 const glyphWrapper = fontModel.findGlyph(glyphName);
-                console.log(
-                    '[TextMeasure] Glyph wrapper:',
-                    !!glyphWrapper,
-                    'drawings:',
-                    glyphWrapper?.drawings?.length
-                );
-                if (!glyphWrapper || !glyphWrapper.drawings) {
-                    console.log(
-                        '[TextMeasure] No glyph wrapper or drawings, skipping'
-                    );
+                if (!glyphWrapper || !glyphWrapper.drawings || !stationId) {
                     return;
                 }
-
-                // Find the drawing for the selected station
-                // Use the stationId determined at the start of this function
-                if (!stationId) {
-                    return;
-                }
-
-                console.log(
-                    `[TextMeasure] ${glyphName}: Looking for station ${stationId}, available drawings:`,
-                    glyphWrapper.drawings.map((l: any) => ({
-                        id: l.id,
-                        stationType: l.station?.type,
-                        stationId: l.station?.master,
-                        hasShapes: !!l.shapes,
-                        shapeCount: l.shapes?.length || 0
-                    }))
-                );
 
                 const drawing = glyphWrapper.drawings.find(
                     (l: any) => l.station && l.station.master === stationId
                 );
-
-                // Fallback: if no matching drawing found, use the first drawing
                 const actualDrawing = drawing || glyphWrapper.drawings[0];
-
-                if (!actualDrawing) {
-                    console.log(
-                        `[TextMeasure] ${glyphName}: No drawing available!`
-                    );
-                    return;
-                }
-
-                console.log(
-                    `[TextMeasure] ${glyphName}: Found drawing with ${(actualDrawing as any).shapes?.length || 0} shapes`
-                );
+                if (!actualDrawing) return;
 
                 // Get the actual width from this drawing (not from shaped glyph which may be from a different station)
                 const actualWidth = (actualDrawing as any).width || xAdvance;
 
-                console.log(
-                    `[TextMeasure] ${glyphName}: shaped xAdvance=${xAdvance}, actual drawing width=${actualWidth}`
-                );
-
                 // Calculate measurement Y in glyph-local space
-                // mouseGlyphY is in font space (absolute Y), yOffset is the glyph's Y position
-                // To get the Y coordinate within the glyph's own coordinate system, subtract yOffset
                 const lineY = mouseGlyphY - glyphY;
-
-                console.log(
-                    `[TextMeasure] ${glyphName}: yOffset=${glyphY}, mouseGlyphY=${mouseGlyphY.toFixed(1)}, lineY=${lineY.toFixed(1)}, bbox=`,
-                    (actualDrawing as any).getBoundingBox(false)
-                );
-
-                // Use the Drawing's sidebearing method to get measurements
                 const sidebearings = (
                     actualDrawing as any
                 ).getSidebearingsAtHeight(lineY);
-
-                console.log(
-                    `[TextMeasure] ${glyphName}: sidebearings=`,
-                    sidebearings
-                );
 
                 // Only draw if we have valid sidebearings (i.e., outline intersects the line)
                 if (sidebearings !== null) {
                     const leftDistance = sidebearings.left;
                     const rightDistance = sidebearings.right;
-
-                    // Calculate intersection points in glyph-local space
-                    const firstIntersectionX = leftDistance;
-                    const lastIntersectionX = actualWidth - rightDistance;
-
-                    // Transform to world space for drawing
-                    const firstWorldX = firstIntersectionX + glyphX;
-                    const firstWorldY = mouseGlyphY;
-                    const lastWorldX = lastIntersectionX + glyphX;
-                    const lastWorldY = mouseGlyphY;
+                    const firstWorldX = leftDistance + glyphX;
+                    const lastWorldX = actualWidth - rightDistance + glyphX;
                     const glyphLeftX = glyphX;
                     const glyphRightX = glyphX + actualWidth;
 
@@ -6374,54 +6140,32 @@ export class GlyphCanvasRenderer {
 
                     // Draw dots at intersections
                     this.ctx.fillStyle = colors.MEASUREMENT_TOOL_LINE;
-                    const dotRadius = 3 * this.chromeInvScale();
+                    const dotRadius = 3 * invScale;
+                    for (const dotX of [firstWorldX, lastWorldX]) {
+                        this.ctx.beginPath();
+                        this.ctx.arc(
+                            dotX,
+                            mouseGlyphY,
+                            dotRadius,
+                            0,
+                            Math.PI * 2
+                        );
+                        this.ctx.fill();
+                    }
 
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        firstWorldX,
-                        firstWorldY,
-                        dotRadius,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.fill();
-
-                    this.ctx.beginPath();
-                    this.ctx.arc(
-                        lastWorldX,
-                        lastWorldY,
-                        dotRadius,
-                        0,
-                        Math.PI * 2
-                    );
-                    this.ctx.fill();
-
-                    // Draw measurement lines from glyph edges to intersections
+                    // Draw measurement lines from glyph edges to intersections & vertical edge ticks
                     this.ctx.strokeStyle = colors.MEASUREMENT_TOOL_LINE;
-                    this.ctx.lineWidth = this.chromeInvScale();
-
-                    // Left measurement line
+                    this.ctx.lineWidth = invScale;
+                    const halfTick = 10 * invScale;
                     this.ctx.beginPath();
                     this.ctx.moveTo(glyphLeftX, mouseGlyphY);
                     this.ctx.lineTo(firstWorldX, mouseGlyphY);
-                    this.ctx.stroke();
-
-                    // Right measurement line
-                    this.ctx.beginPath();
                     this.ctx.moveTo(lastWorldX, mouseGlyphY);
                     this.ctx.lineTo(glyphRightX, mouseGlyphY);
-                    this.ctx.stroke();
-
-                    // Draw vertical ticks at glyph edges
-                    const tickHeight = 20 * invScale;
-                    this.ctx.beginPath();
-                    this.ctx.moveTo(glyphLeftX, mouseGlyphY - tickHeight / 2);
-                    this.ctx.lineTo(glyphLeftX, mouseGlyphY + tickHeight / 2);
-                    this.ctx.stroke();
-
-                    this.ctx.beginPath();
-                    this.ctx.moveTo(glyphRightX, mouseGlyphY - tickHeight / 2);
-                    this.ctx.lineTo(glyphRightX, mouseGlyphY + tickHeight / 2);
+                    for (const edgeX of [glyphLeftX, glyphRightX]) {
+                        this.ctx.moveTo(edgeX, mouseGlyphY - halfTick);
+                        this.ctx.lineTo(edgeX, mouseGlyphY + halfTick);
+                    }
                     this.ctx.stroke();
 
                     // Draw labels for the measurements

@@ -633,20 +633,12 @@ import {
                             remainingWidth / otherViewsCount;
 
                         if (remainingWidthPerView >= 100) {
-                            const widths: Record<number, number> = {};
                             views.forEach((v, i) => {
-                                widths[i] =
+                                const width =
                                     i === viewIndex
                                         ? targetWidth
                                         : remainingWidthPerView;
-                            });
-
-                            const totalWidth = Object.values(widths).reduce(
-                                (sum, w) => sum + w,
-                                0
-                            );
-                            views.forEach((v, i) => {
-                                v.style.flex = `${widths[i] / totalWidth}`;
+                                v.style.flex = `${width / containerWidth}`;
                             });
                             didLayoutChange = true;
                         }
@@ -664,13 +656,17 @@ import {
         }
 
         finishLayoutMutation(editorWasCollapsed, () => {
-            window.dispatchEvent(
-                new CustomEvent('viewResized', { detail: { viewId } })
-            );
+            dispatchViewResized(viewId);
             if (viewId === 'view-editor') {
                 transferViewDomFocus('view-editor', true, false);
             }
         });
+    }
+
+    function dispatchViewResized(viewId: string) {
+        window.dispatchEvent(
+            new CustomEvent('viewResized', { detail: { viewId } })
+        );
     }
 
     function setLayoutTransitions(transition: string) {
@@ -825,24 +821,8 @@ import {
             // Collapse bottom row to minimum height (title bar height)
             const topRow = document.querySelector('.top-row') as HTMLElement;
             const bottomRow = view.closest('.bottom-row') as HTMLElement;
-            const minBottomHeight = 24; // Title bar height - same as SECONDARY_MIN_HEIGHT
-
-            const currentBottomHeight = bottomRow.offsetHeight;
-            const freedSpace = currentBottomHeight - minBottomHeight;
-
-            console.log(
-                '[KeyboardNav]',
-                'Collapsing bottom row, current:',
-                currentBottomHeight,
-                'min:',
-                minBottomHeight,
-                'freed:',
-                freedSpace
-            );
-
-            // Use fixed pixel height for collapsed bottom row
-            topRow.style.flex = `1`;
-            bottomRow.style.flex = `0 0 ${minBottomHeight}px`;
+            topRow.style.flex = '1';
+            bottomRow.style.flex = '0 0 24px';
         }
 
         finishLayoutMutation(editorWasCollapsed, () => {
@@ -854,10 +834,7 @@ import {
             ) {
                 focusView('view-editor');
             }
-            // Notify view title buttons to update
-            window.dispatchEvent(
-                new CustomEvent('viewResized', { detail: { viewId } })
-            );
+            dispatchViewResized(viewId);
         });
     }
 

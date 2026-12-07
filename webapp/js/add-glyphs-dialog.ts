@@ -30,8 +30,35 @@ import {
 } from './skills/skill-registry';
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
+import { createModalSearchControl } from './find-glyph-dialog';
 import type { FilesystemPlugin } from './filesystem-plugins/filesystem-plugin';
 import { loadSparseGlyphsAndDependents } from './sparse-rename';
+
+function el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+    attrs?: Record<string, string>
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    if (attrs) {
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    }
+    return node;
+}
+
+function createCoverageChip(
+    present: number,
+    total: number,
+    title: string
+): HTMLSpanElement {
+    const chip = el('span', 'add-glyph-set-coverage', `${present}/${total}`);
+    chip.classList.toggle('is-complete', total > 0 && present === total);
+    chip.title = title;
+    return chip;
+}
 
 function glyphComposition(font: Font, name: string): string[] {
     const components = glyphComponentNames(font.findGlyph(name));
@@ -481,66 +508,50 @@ export class AddGlyphsDialog {
         if (!this.content) {
             return;
         }
-        const providerBar = document.createElement('label');
-        providerBar.className = 'add-glyph-provider-control';
-        providerBar.textContent = 'Character Set Provider';
-        this.providerSelect = document.createElement('select');
-        this.providerSelect.className = 'add-glyph-provider-select';
-        this.providerSelect.setAttribute(
-            'aria-label',
+        const providerBar = el(
+            'label',
+            'add-glyph-provider-control',
             'Character Set Provider'
         );
-        providerBar.appendChild(this.providerSelect);
-        this.loadingSpinner = document.createElement('span');
-        this.loadingSpinner.className = 'add-glyph-loading-spinner';
-        this.loadingSpinner.setAttribute('role', 'status');
-        this.loadingSpinner.setAttribute('aria-label', 'Loading');
+        this.providerSelect = el(
+            'select',
+            'add-glyph-provider-select',
+            undefined,
+            {
+                'aria-label': 'Character Set Provider'
+            }
+        );
+        this.loadingSpinner = el(
+            'span',
+            'add-glyph-loading-spinner',
+            undefined,
+            {
+                'role': 'status',
+                'aria-label': 'Loading'
+            }
+        );
         this.loadingSpinner.hidden = true;
-        providerBar.appendChild(this.loadingSpinner);
+        providerBar.append(this.providerSelect, this.loadingSpinner);
 
-        this.compositionSettings = document.createElement('div');
-        this.compositionSettings.className = 'add-glyphs-composition';
+        this.compositionSettings = el('div', 'add-glyphs-composition');
         this.compositionSettings.hidden = true;
 
-        const search = document.createElement('div');
-        search.className = 'find-glyph-search overview-search-control';
-        const icon = document.createElement('span');
-        icon.className = 'material-symbols-outlined overview-search-icon';
-        icon.textContent = 'search';
-        search.appendChild(icon);
+        const { container: search, input: searchInput } =
+            createModalSearchControl('', 'Search glyph data');
+        this.searchInput = searchInput;
 
-        this.searchInput = document.createElement('input');
-        this.searchInput.className = 'find-glyph-search-input';
-        this.searchInput.type = 'search';
-        this.searchInput.setAttribute('aria-label', 'Search glyph data');
-        search.appendChild(this.searchInput);
-
-        this.setPanel = document.createElement('section');
-        this.setPanel.className = 'add-glyph-set-panel';
-        const setHeading = document.createElement('h3');
-        setHeading.textContent = 'Glyph Sets';
-        this.setCount = document.createElement('span');
-        this.setCount.className = 'add-glyph-set-count';
+        this.setPanel = el('section', 'add-glyph-set-panel');
+        const setHeading = el('h3', undefined, 'Glyph Sets');
+        this.setCount = el('span', 'add-glyph-set-count');
         setHeading.appendChild(this.setCount);
-        const setSearch = document.createElement('div');
-        setSearch.className = 'find-glyph-search overview-search-control';
-        const setSearchIcon = document.createElement('span');
-        setSearchIcon.className =
-            'material-symbols-outlined overview-search-icon';
-        setSearchIcon.textContent = 'search';
-        setSearch.appendChild(setSearchIcon);
-        this.setSearchInput = document.createElement('input');
-        this.setSearchInput.className = 'find-glyph-search-input';
-        this.setSearchInput.type = 'search';
-        this.setSearchInput.placeholder = 'Search glyph sets';
-        this.setSearchInput.setAttribute('aria-label', 'Search glyph sets');
-        setSearch.appendChild(this.setSearchInput);
-        this.setTree = document.createElement('div');
-        this.setTree.className = 'add-glyph-set-tree';
-        this.setTree.setAttribute('role', 'listbox');
-        this.setTree.setAttribute('aria-multiselectable', 'true');
-        this.facetBar = document.createElement('div');
-        this.facetBar.className = 'add-glyph-facets';
+        const { container: setSearch, input: setSearchInput } =
+            createModalSearchControl('Search glyph sets');
+        this.setSearchInput = setSearchInput;
+        this.setTree = el('div', 'add-glyph-set-tree', undefined, {
+            'role': 'listbox',
+            'aria-multiselectable': 'true'
+        });
+        this.facetBar = el('div', 'add-glyph-facets');
         this.facetBar.hidden = true;
         this.setPanel.append(
             setHeading,
@@ -549,78 +560,75 @@ export class AddGlyphsDialog {
             this.setTree
         );
 
-        this.list = document.createElement('div');
-        this.list.className = 'add-glyph-list';
-        this.list.setAttribute('role', 'listbox');
-        this.list.setAttribute('aria-multiselectable', 'true');
+        this.list = el('div', 'add-glyph-list', undefined, {
+            'role': 'listbox',
+            'aria-multiselectable': 'true'
+        });
         new ResizeObserver(() => this.syncAbbreviatedTitles()).observe(
             this.list
         );
 
-        const actions = document.createElement('div');
-        actions.className = 'find-glyph-actions';
-        this.quotaError = document.createElement('p');
-        this.quotaError.className = 'add-glyphs-quota-error';
-        this.quotaError.setAttribute('role', 'alert');
+        const actions = el('div', 'find-glyph-actions');
+        this.quotaError = el('p', 'add-glyphs-quota-error', undefined, {
+            role: 'alert'
+        });
         this.quotaError.hidden = true;
-        const cancel = document.createElement('button');
-        cancel.className = 'dialog-button';
-        cancel.type = 'button';
-        cancel.textContent = 'Cancel';
+        const cancel = el('button', 'dialog-button', 'Cancel', {
+            type: 'button'
+        });
         cancel.addEventListener('click', () => this.close());
-        actions.append(this.compositionSettings, this.quotaError, cancel);
-
-        this.confirmButton = document.createElement('button');
-        this.confirmButton.className = 'dialog-button dialog-button-primary';
-        this.confirmButton.type = 'button';
+        this.confirmButton = el(
+            'button',
+            'dialog-button dialog-button-primary',
+            undefined,
+            { type: 'button' }
+        );
         this.confirmButton.addEventListener('click', () => {
             void this.addSelected();
         });
-        actions.appendChild(this.confirmButton);
-        const body = document.createElement('div');
-        body.className = 'add-glyph-body';
-        const resultsPanel = document.createElement('section');
-        resultsPanel.className = 'add-glyph-results-panel';
-        const resultsHeading = document.createElement('h3');
-        resultsHeading.textContent = 'Glyphs';
-        const resultsToolbar = document.createElement('div');
-        resultsToolbar.className = 'add-glyph-results-toolbar';
+        actions.append(
+            this.compositionSettings,
+            this.quotaError,
+            cancel,
+            this.confirmButton
+        );
+
+        const body = el('div', 'add-glyph-body');
+        const resultsPanel = el('section', 'add-glyph-results-panel');
+        const resultsHeading = el('h3', undefined, 'Glyphs');
+        const resultsToolbar = el('div', 'add-glyph-results-toolbar');
         resultsToolbar.append(search);
-        this.categoryFilters = document.createElement('div');
-        this.categoryFilters.className = 'add-glyph-category-filters';
+        this.categoryFilters = el('div', 'add-glyph-category-filters');
         this.categoryFilters.hidden = true;
-        const presence = document.createElement('div');
-        presence.className = 'add-glyph-presence';
-        presence.setAttribute('role', 'radiogroup');
-        presence.setAttribute('aria-label', 'Which glyphs to show');
-        for (const option of [
+        const presence = el('div', 'add-glyph-presence', undefined, {
+            'role': 'radiogroup',
+            'aria-label': 'Which glyphs to show'
+        });
+        for (const [value, label] of [
             ['all', 'All'],
             ['present', 'Present'],
             ['missing', 'Missing']
         ] as const) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.dataset.presence = option[0];
-            button.textContent = option[1];
-            button.setAttribute('aria-pressed', String(option[0] === 'all'));
-            if (option[0] === 'all') {
-                button.classList.add('is-selected');
-            }
+            const button = el(
+                'button',
+                value === 'all' ? 'is-selected' : undefined,
+                label,
+                { 'type': 'button', 'aria-pressed': String(value === 'all') }
+            );
+            button.dataset.presence = value;
             presence.appendChild(button);
         }
-        this.categoryChips = document.createElement('div');
-        this.categoryChips.className = 'add-glyph-category-chips';
+        this.categoryChips = el('div', 'add-glyph-category-chips');
         this.categoryFilters.append(presence, this.categoryChips);
+        this.setDetail = el('aside', 'add-glyph-set-detail');
+        this.setDetail.hidden = true;
         resultsPanel.append(
             resultsHeading,
             resultsToolbar,
             this.categoryFilters,
-            this.list
+            this.list,
+            this.setDetail
         );
-        this.setDetail = document.createElement('aside');
-        this.setDetail.className = 'add-glyph-set-detail';
-        this.setDetail.hidden = true;
-        resultsPanel.appendChild(this.setDetail);
         body.append(this.setPanel, resultsPanel);
         this.content.replaceChildren(providerBar, body, actions);
         this.updateProviderLayout();
@@ -735,7 +743,7 @@ export class AddGlyphsDialog {
                         event.key === 'ArrowDown' ? 1 : -1,
                         event.shiftKey
                     );
-                } else if (event.key === ' ') {
+                } else if (event.key === ' ' || event.key === 'Enter') {
                     if (
                         event.target instanceof HTMLInputElement ||
                         event.target instanceof HTMLSelectElement
@@ -744,17 +752,11 @@ export class AddGlyphsDialog {
                     }
                     event.preventDefault();
                     event.stopImmediatePropagation();
-                    this.toggleActive();
-                } else if (event.key === 'Enter') {
-                    if (
-                        event.target instanceof HTMLInputElement ||
-                        event.target instanceof HTMLSelectElement
-                    ) {
-                        return;
+                    if (event.key === ' ') {
+                        this.toggleActive();
+                    } else {
+                        this.addSelected();
                     }
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    this.addSelected();
                 }
             },
             true
@@ -944,42 +946,32 @@ export class AddGlyphsDialog {
         const fontCoverage = indexFontCoverage(window.currentFontModel);
         const fragment = document.createDocumentFragment();
         sets.forEach((set, index) => {
-            const row = document.createElement('button');
-            row.type = 'button';
-            row.className = 'add-glyph-set-row';
-            const label = document.createElement('span');
-            label.className = 'add-glyph-set-label';
-            label.textContent = set.label;
-            row.appendChild(label);
+            const selected = this.selectedSetIds.has(set.id);
+            const row = el('button', 'add-glyph-set-row', undefined, {
+                'type': 'button',
+                'role': 'option',
+                'aria-selected': String(selected)
+            });
+            row.appendChild(el('span', 'add-glyph-set-label', set.label));
             const coverage = coverageForSet(
                 this.setMembers.get(set.id),
                 fontCoverage
             );
             if (coverage) {
-                const chip = document.createElement('span');
-                chip.className = 'add-glyph-set-coverage';
-                chip.classList.toggle(
-                    'is-complete',
-                    coverage.total > 0 && coverage.present === coverage.total
+                row.appendChild(
+                    createCoverageChip(
+                        coverage.present,
+                        coverage.total,
+                        `${coverage.present} of ${coverage.total} glyphs from this character set are in the font`
+                    )
                 );
-                chip.textContent = `${coverage.present}/${coverage.total}`;
-                chip.title = `${coverage.present} of ${coverage.total} glyphs from this character set are in the font`;
-                row.appendChild(chip);
                 row.setAttribute(
                     'aria-label',
                     `${set.label}, ${coverage.present} of ${coverage.total}`
                 );
             }
             row.classList.toggle('is-active', index === this.activeSetIndex);
-            row.classList.toggle(
-                'is-selected',
-                this.selectedSetIds.has(set.id)
-            );
-            row.setAttribute('role', 'option');
-            row.setAttribute(
-                'aria-selected',
-                String(this.selectedSetIds.has(set.id))
-            );
+            row.classList.toggle('is-selected', selected);
             row.addEventListener('click', (event) => {
                 this.selectSet(
                     sets,
@@ -1046,20 +1038,18 @@ export class AddGlyphsDialog {
             if (!values.length) {
                 continue;
             }
-            const row = document.createElement('label');
-            row.className = 'add-glyph-facet';
+            const row = el('label', 'add-glyph-facet');
             row.append(facet.label);
-            const select = document.createElement('select');
-            select.className = 'add-glyph-facet-select';
+            const select = el('select', 'add-glyph-facet-select');
             select.classList.toggle('is-active', Boolean(chosen[facet.id]));
-            const any = document.createElement('option');
-            any.value = '';
-            any.textContent = `Any ${facet.label.toLowerCase()} (${searched.length})`;
-            select.appendChild(any);
+            select.appendChild(
+                new Option(
+                    `Any ${facet.label.toLowerCase()} (${searched.length})`,
+                    ''
+                )
+            );
             for (const { value, count } of values) {
-                const option = document.createElement('option');
-                option.value = value;
-                option.textContent = `${value} (${count})`;
+                const option = new Option(`${value} (${count})`, value);
                 option.disabled = count === 0 && chosen[facet.id] !== value;
                 select.appendChild(option);
             }
@@ -1069,10 +1059,9 @@ export class AddGlyphsDialog {
             );
             row.appendChild(select);
             if (chosen[facet.id]) {
-                const clear = document.createElement('button');
-                clear.type = 'button';
-                clear.className = 'add-glyph-facet-clear';
-                clear.textContent = 'Clear';
+                const clear = el('button', 'add-glyph-facet-clear', 'Clear', {
+                    type: 'button'
+                });
                 clear.addEventListener('click', (event) => {
                     event.preventDefault();
                     this.chooseFacet(provider.id, facet.id, '');
@@ -1198,15 +1187,12 @@ export class AddGlyphsDialog {
             return;
         }
         this.setDetail.hidden = false;
-        const text = document.createElement('div');
-        text.className = 'add-glyph-set-detail-text';
-        const title = document.createElement('h4');
-        title.textContent = detail.title;
-        const description = document.createElement('p');
-        description.textContent = detail.description;
-        text.append(title, description);
-        const image = document.createElement('img');
-        image.alt = '';
+        const text = el('div', 'add-glyph-set-detail-text');
+        text.append(
+            el('h4', undefined, detail.title),
+            el('p', undefined, detail.description)
+        );
+        const image = el('img', undefined, undefined, { alt: '' });
         image.src = detail.image.trim().startsWith('<svg')
             ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(detail.image)}`
             : detail.image;
@@ -1247,19 +1233,21 @@ export class AddGlyphsDialog {
         }
         const fragment = document.createDocumentFragment();
         for (const category of categories) {
-            const chip = document.createElement('button');
-            chip.type = 'button';
-            chip.className = 'add-glyph-category-chip';
-            chip.dataset.category = category.id;
             const selected = !this.disabledCategories.has(category.id);
+            const chip = el('button', 'add-glyph-category-chip', undefined, {
+                'type': 'button',
+                'aria-pressed': String(selected)
+            });
+            chip.dataset.category = category.id;
             chip.classList.toggle('is-selected', selected);
-            chip.setAttribute('aria-pressed', String(selected));
-            const label = document.createElement('span');
-            label.textContent = category.label;
-            const count = document.createElement('span');
-            count.className = 'add-glyph-set-coverage';
-            count.textContent = String(counts.get(category.id) || 0);
-            chip.append(label, count);
+            chip.append(
+                el('span', undefined, category.label),
+                el(
+                    'span',
+                    'add-glyph-set-coverage',
+                    String(counts.get(category.id) || 0)
+                )
+            );
             fragment.appendChild(chip);
         }
         this.categoryChips.replaceChildren(fragment);
@@ -1406,32 +1394,28 @@ export class AddGlyphsDialog {
         level: (typeof COVERAGE_LEVELS)[number],
         rows: HTMLButtonElement[]
     ): HTMLElement {
-        const column = document.createElement('section');
-        column.className = rows.length
-            ? 'add-glyph-column'
-            : 'add-glyph-column is-empty';
-        const header = document.createElement('div');
-        header.className = 'add-glyph-column-header';
-        const titleGroup = document.createElement('div');
-        titleGroup.className = 'add-glyph-column-title';
-        const title = document.createElement('h4');
-        title.textContent = level.label;
+        const column = el(
+            'section',
+            rows.length ? 'add-glyph-column' : 'add-glyph-column is-empty'
+        );
+        const header = el('div', 'add-glyph-column-header');
+        const titleGroup = el('div', 'add-glyph-column-title');
         const present = rows.filter((row) =>
             row.classList.contains('is-existing')
         ).length;
-        const coverage = document.createElement('span');
-        coverage.className = 'add-glyph-set-coverage';
-        coverage.classList.toggle(
-            'is-complete',
-            rows.length > 0 && present === rows.length
+        titleGroup.append(
+            el('h4', undefined, level.label),
+            createCoverageChip(
+                present,
+                rows.length,
+                `${present} of ${rows.length} glyphs in this column are in the font`
+            )
         );
-        coverage.textContent = `${present}/${rows.length}`;
-        coverage.title = `${present} of ${rows.length} glyphs in this column are in the font`;
-        titleGroup.append(title, coverage);
-        const selectAll = document.createElement('label');
-        selectAll.className = 'add-glyph-select-all';
-        const input = document.createElement('input');
-        input.type = 'checkbox';
+        const selectAll = el('label', 'add-glyph-select-all');
+        const input = el('input', undefined, undefined, {
+            'type': 'checkbox',
+            'aria-label': `Select all ${level.label} glyphs`
+        });
         input.dataset.selectAll = level.id;
         const keys = rows.map((row) => row.dataset.resultKey || '');
         const selectedCount = keys.filter((key) =>
@@ -1440,14 +1424,13 @@ export class AddGlyphsDialog {
         input.checked = keys.length > 0 && selectedCount === keys.length;
         input.indeterminate = selectedCount > 0 && selectedCount < keys.length;
         input.disabled = keys.length === 0;
-        input.setAttribute('aria-label', `Select all ${level.label} glyphs`);
         selectAll.append(input, 'Select all');
         header.append(titleGroup, selectAll);
-        const list = document.createElement('div');
-        list.className = 'add-glyph-list';
-        list.setAttribute('role', 'listbox');
-        list.setAttribute('aria-label', level.label);
-        list.setAttribute('aria-multiselectable', 'true');
+        const list = el('div', 'add-glyph-list', undefined, {
+            'role': 'listbox',
+            'aria-label': level.label,
+            'aria-multiselectable': 'true'
+        });
         list.replaceChildren(...rows);
         column.append(header, list);
         return column;
@@ -1463,27 +1446,23 @@ export class AddGlyphsDialog {
                 ? font._hasKnownGlyphName(record.glyph_name)
                 : font?.findGlyph(record.glyph_name)
         );
-        const existing =
-            typeof record.codepoint === 'number' && record.codepoint >= 0
-                ? findKnownGlyphNameByCodepoint(font, record.codepoint)
-                : hasKnownName;
-        const nameCollision = hasKnownName;
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'add-glyph-row';
+        const hasCodepoint =
+            typeof record.codepoint === 'number' && record.codepoint >= 0;
+        const existing = hasCodepoint
+            ? findKnownGlyphNameByCodepoint(font, record.codepoint!)
+            : hasKnownName;
+        const key = resultKey(record);
+        const isSelected = this.selectedKeys.has(key);
+        const row = el('button', 'add-glyph-row', undefined, {
+            'type': 'button',
+            'role': 'option',
+            'aria-selected': String(isSelected)
+        });
         row.dataset.resultIndex = String(index);
-        row.dataset.resultKey = resultKey(record);
+        row.dataset.resultKey = key;
         row.classList.toggle('is-active', index === this.activeIndex);
         row.classList.toggle('is-existing', Boolean(existing));
-        row.classList.toggle(
-            'is-selected',
-            this.selectedKeys.has(resultKey(record))
-        );
-        row.setAttribute('role', 'option');
-        row.setAttribute(
-            'aria-selected',
-            String(this.selectedKeys.has(resultKey(record)))
-        );
+        row.classList.toggle('is-selected', isSelected);
         row.addEventListener('click', (event) =>
             this.selectRow(
                 index,
@@ -1496,82 +1475,68 @@ export class AddGlyphsDialog {
             this.addSelected();
         });
 
-        const preview = document.createElement('span');
-        preview.className = 'add-glyph-preview';
-        const unencoded =
-            typeof record.codepoint !== 'number' || record.codepoint < 0;
-        if (unencoded) {
+        const preview = el('span', 'add-glyph-preview');
+        if (!hasCodepoint) {
             preview.dataset.sampleGlyph = record.glyph_name;
         }
-        const previewChar = document.createElement('span');
-        previewChar.className = 'add-glyph-preview-char';
-        previewChar.textContent = record.general_category.startsWith('M')
-            ? `\u25cc${record.character}`
-            : record.character || '—';
-        preview.appendChild(previewChar);
-        row.appendChild(preview);
+        preview.appendChild(
+            el(
+                'span',
+                'add-glyph-preview-char',
+                record.general_category.startsWith('M')
+                    ? `\u25cc${record.character}`
+                    : record.character || '—'
+            )
+        );
 
-        const details = document.createElement('span');
-        details.className = 'add-glyph-details';
-        const name = document.createElement('strong');
-        name.textContent = record.glyph_name;
-        details.appendChild(name);
+        const details = el('span', 'add-glyph-details');
+        details.appendChild(el('strong', undefined, record.glyph_name));
 
-        const status = document.createElement('span');
-        status.className = 'add-glyph-status';
-        const extras = [
-            record.script,
-            record.joining_type ? `join ${record.joining_type}` : ''
-        ].filter(Boolean);
+        const status = el('span', 'add-glyph-status');
         if (existing) {
-            const chip = document.createElement('span');
-            chip.className =
-                'add-glyph-set-coverage is-complete add-glyph-present';
-            const mark = document.createElement('span');
-            mark.className = 'material-symbols-outlined';
-            mark.setAttribute('aria-hidden', 'true');
-            mark.textContent = 'check';
-            chip.append(mark, 'Already in font');
+            const chip = el(
+                'span',
+                'add-glyph-set-coverage is-complete add-glyph-present'
+            );
+            chip.append(
+                el('span', 'material-symbols-outlined', 'check', {
+                    'aria-hidden': 'true'
+                }),
+                'Already in font'
+            );
             status.appendChild(chip);
         } else {
-            status.textContent = nameCollision
+            const extras = [
+                record.script,
+                record.joining_type ? `join ${record.joining_type}` : ''
+            ].filter(Boolean);
+            status.textContent = hasKnownName
                 ? 'Glyph name already in font'
                 : extras.join(' · ');
         }
-        const unicodeName = document.createElement('span');
-        unicodeName.className = 'add-glyph-unicode-name';
-        if (typeof record.codepoint === 'number' && record.codepoint >= 0) {
-            const codepoint = document.createElement('span');
-            codepoint.className = 'add-glyph-codepoint';
-            codepoint.textContent = `0x${record.codepoint
-                .toString(16)
-                .toUpperCase()
-                .padStart(4, '0')}`;
-            unicodeName.append(codepoint, ` ${record.name}`);
+        const unicodeName = el('span', 'add-glyph-unicode-name');
+        if (hasCodepoint) {
+            unicodeName.append(
+                el(
+                    'span',
+                    'add-glyph-codepoint',
+                    `0x${record.codepoint!.toString(16).toUpperCase().padStart(4, '0')}`
+                ),
+                ` ${record.name}`
+            );
         } else {
             unicodeName.textContent = record.name;
         }
         details.appendChild(unicodeName);
-        row.appendChild(details);
 
-        const meta = document.createElement('span');
-        meta.className = 'add-glyph-meta';
-        meta.appendChild(status);
-
-        const category = document.createElement('span');
-        category.className = 'add-glyph-category';
-        if (record.categories?.length) {
-            category.textContent = record.categories
-                .map((id) => this.glyphCategoryLabel(id))
-                .join(' · ');
-        } else {
-            const categoryName =
-                GENERAL_CATEGORY_LABELS[record.general_category] ||
-                'Unicode Character';
-            category.textContent = `${categoryName} (${record.general_category})`;
-        }
-        meta.appendChild(category);
-        row.appendChild(meta);
+        const categoryText = record.categories?.length
+            ? record.categories
+                  .map((id) => this.glyphCategoryLabel(id))
+                  .join(' · ')
+            : `${GENERAL_CATEGORY_LABELS[record.general_category] || 'Unicode Character'} (${record.general_category})`;
+        const meta = el('span', 'add-glyph-meta');
+        meta.append(status, el('span', 'add-glyph-category', categoryText));
+        row.append(preview, details, meta);
         return row;
     }
 

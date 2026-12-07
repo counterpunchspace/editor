@@ -537,62 +537,60 @@ export class AxesManager {
 
         // Build content off-screen first, then swap in one operation
         const tempContainer = document.createElement('div');
+        const el = <K extends keyof HTMLElementTagNameMap>(
+            tag: K,
+            className: string,
+            text?: string
+        ): HTMLElementTagNameMap[K] => {
+            const node = document.createElement(tag);
+            node.className = className;
+            if (text !== undefined) node.textContent = text;
+            return node;
+        };
+        const createCoordInput = (tag: string, extraClass = '') => {
+            const input = el(
+                'input',
+                extraClass
+                    ? `editor-axis-value ${extraClass}`
+                    : 'editor-axis-value'
+            );
+            input.type = 'text';
+            input.setAttribute('data-axis-tag', tag);
+            input.setAttribute('inputmode', 'numeric');
+            return input;
+        };
 
-        // Add section title
-        const title = document.createElement('div');
-        title.className = 'editor-section-title';
-        title.textContent = 'Variable Axes';
-        tempContainer.appendChild(title);
+        tempContainer.appendChild(
+            el('div', 'editor-section-title', 'Variable Axes')
+        );
 
-        const valueColumnsHeader = document.createElement('div');
-        valueColumnsHeader.className = 'editor-axis-columns-header';
+        const valueColumnsHeader = el('div', 'editor-axis-columns-header');
         valueColumnsHeader.title =
             'US = userspace coordinate used by the editor. DS = designspace coordinate mapped through the axis map.';
-
-        const valueColumnsSpacer = document.createElement('span');
-        valueColumnsSpacer.className = 'editor-axis-columns-spacer';
-        valueColumnsHeader.appendChild(valueColumnsSpacer);
-
-        const userspaceHeader = document.createElement('span');
-        userspaceHeader.className = 'editor-axis-column-label';
-        userspaceHeader.textContent = 'US';
-        valueColumnsHeader.appendChild(userspaceHeader);
-
-        const designspaceHeader = document.createElement('span');
-        designspaceHeader.className = 'editor-axis-column-label';
-        designspaceHeader.textContent = 'DS';
-        valueColumnsHeader.appendChild(designspaceHeader);
+        valueColumnsHeader.append(
+            el('span', 'editor-axis-columns-spacer'),
+            el('span', 'editor-axis-column-label', 'US'),
+            el('span', 'editor-axis-column-label', 'DS')
+        );
         tempContainer.appendChild(valueColumnsHeader);
 
         // Create slider for each axis
         axes.forEach((axis: VariationAxis) => {
-            const axisContainer = document.createElement('div');
-            axisContainer.className = 'editor-axis-container';
-
-            // Label row (axis name and value)
-            const labelRow = document.createElement('div');
-            labelRow.className = 'editor-axis-label-row';
-
-            const axisLabel = document.createElement('span');
-            axisLabel.className = 'editor-axis-name';
-            axisLabel.textContent = axis.name || axis.tag;
-
-            const valueLabel = document.createElement('input');
-            valueLabel.type = 'text';
-            valueLabel.className = 'editor-axis-value';
-            valueLabel.setAttribute('data-axis-tag', axis.tag);
-            valueLabel.setAttribute('inputmode', 'numeric');
-
-            const designspaceValueLabel = document.createElement('input');
-            designspaceValueLabel.type = 'text';
-            designspaceValueLabel.className =
-                'editor-axis-value editor-axis-value-designspace';
-            designspaceValueLabel.setAttribute('data-axis-tag', axis.tag);
-            designspaceValueLabel.setAttribute('inputmode', 'numeric');
+            const axisContainer = el('div', 'editor-axis-container');
+            const labelRow = el('div', 'editor-axis-label-row');
+            const axisLabel = el(
+                'span',
+                'editor-axis-name',
+                axis.name || axis.tag
+            );
+            const valueLabel = createCoordInput(axis.tag);
+            const designspaceValueLabel = createCoordInput(
+                axis.tag,
+                'editor-axis-value-designspace'
+            );
 
             // Play/pause button — get persistent state, create if missing
-            const playButton = document.createElement('button');
-            playButton.className = 'editor-axis-play-button';
+            const playButton = el('button', 'editor-axis-play-button');
             playButton.setAttribute('data-axis-tag', axis.tag);
             playButton.title = 'Animate axis';
 
@@ -607,23 +605,14 @@ export class AxesManager {
                 this.loopAnimationStates.set(axis.tag, state);
             }
 
-            // Helper to update a specific button's icon from persistent state
             const updateButtonIcon = () => {
-                if (state!.active) {
-                    playButton.innerHTML =
-                        '<span class="material-symbols-outlined">pause</span>';
-                    playButton.classList.add('playing');
-                } else {
-                    playButton.innerHTML =
-                        '<span class="material-symbols-outlined">play_arrow</span>';
-                    playButton.classList.remove('playing');
-                }
+                playButton.innerHTML = `<span class="material-symbols-outlined">${state!.active ? 'pause' : 'play_arrow'}</span>`;
+                playButton.classList.toggle('playing', state!.active);
             };
             updateButtonIcon();
 
-            const slider = document.createElement('input');
+            const slider = el('input', 'editor-axis-slider');
             slider.type = 'range';
-            slider.className = 'editor-axis-slider';
             slider.min = axis.min.toString();
             slider.max = axis.max.toString();
             slider.step = '1';
@@ -631,19 +620,16 @@ export class AxesManager {
 
             // Reconciled above: present and inside the axis range.
             const initialValue = Number(this.variationSettings[axis.tag]);
-
             slider.value = initialValue.toString();
 
-            const sliderWrap = document.createElement('div');
-            sliderWrap.className = 'editor-axis-slider-wrap';
-            const sliderTrack = document.createElement('div');
-            sliderTrack.className = 'editor-axis-slider-track';
+            const sliderWrap = el('div', 'editor-axis-slider-wrap');
+            const sliderTrack = el('div', 'editor-axis-slider-track');
             sliderTrack.setAttribute('aria-hidden', 'true');
-            const drawingMarks = document.createElement('div');
-            drawingMarks.className = 'editor-axis-drawing-marks';
-            sliderWrap.appendChild(sliderTrack);
-            sliderWrap.appendChild(drawingMarks);
-            sliderWrap.appendChild(slider);
+            sliderWrap.append(
+                sliderTrack,
+                el('div', 'editor-axis-drawing-marks'),
+                slider
+            );
 
             // Initialize variation setting
             this.variationSettings[axis.tag] = initialValue;
@@ -743,33 +729,18 @@ export class AxesManager {
                     updateButtonIcon();
 
                     // Check if any other axis still has an active animation
-                    let hasActive = false;
-                    for (const [_, s] of this.loopAnimationStates) {
-                        if (s.active) {
-                            hasActive = true;
-                            break;
-                        }
-                    }
-                    if (!hasActive) {
-                        this.isLoopAnimating = false;
-                    }
+                    this.isLoopAnimating = [
+                        ...this.loopAnimationStates.values()
+                    ].some((s) => s.active);
 
                     await this.finishSliderInteraction();
                 }
             });
 
-            labelRow.appendChild(playButton);
-            labelRow.appendChild(axisLabel);
-
-            const valueFields = document.createElement('div');
-            valueFields.className = 'editor-axis-value-fields';
-            valueFields.appendChild(valueLabel);
-            valueFields.appendChild(designspaceValueLabel);
-            labelRow.appendChild(valueFields);
-
-            // Slider
-            axisContainer.appendChild(labelRow);
-            axisContainer.appendChild(sliderWrap);
+            const valueFields = el('div', 'editor-axis-value-fields');
+            valueFields.append(valueLabel, designspaceValueLabel);
+            labelRow.append(playButton, axisLabel, valueFields);
+            axisContainer.append(labelRow, sliderWrap);
             tempContainer.appendChild(axisContainer);
 
             const bindAxisCoordinateInput = (
@@ -882,17 +853,9 @@ export class AxesManager {
             );
         });
 
-        console.log(
-            '[Variations] About to swap DOM content in requestAnimationFrame'
-        );
         // Swap content in one frame to prevent flicker
         requestAnimationFrame(() => {
-            console.log('[Variations] Swapping DOM content now');
-            this.axesSection!.innerHTML = '';
-            while (tempContainer.firstChild) {
-                this.axesSection!.appendChild(tempContainer.firstChild);
-            }
-            console.log('[Variations] DOM swap complete');
+            this.axesSection!.replaceChildren(...tempContainer.childNodes);
         });
 
         console.log(

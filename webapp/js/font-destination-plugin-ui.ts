@@ -20,6 +20,7 @@ import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { getTheme } from './tippy-utils';
 import { Logger } from './logger';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
+import { createModalSearchControl } from './find-glyph-dialog';
 import { createFolderSetupCallout } from './folder-permissions-dialog';
 import { settingsFolder } from './settings-folder';
 import {
@@ -87,17 +88,50 @@ async function reloadPluginManager(content: HTMLElement): Promise<void> {
     scroller.scrollTop = scrollTop;
 }
 
+function el<K extends keyof HTMLElementTagNameMap>(
+    tagName: K,
+    className?: string,
+    ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+    const element = document.createElement(tagName);
+    if (className) element.className = className;
+    if (children.length) element.append(...children);
+    return element;
+}
+
 function createTextElement<K extends keyof HTMLElementTagNameMap>(
     tagName: K,
     text: string,
     className?: string
 ): HTMLElementTagNameMap[K] {
-    const element = document.createElement(tagName);
-    element.textContent = text;
-    if (className) {
-        element.className = className;
+    return el(tagName, className, text);
+}
+
+function createButton(
+    text: string,
+    className: string,
+    onClick?: () => void
+): HTMLButtonElement {
+    const button = el('button', className, text);
+    button.type = 'button';
+    if (onClick) button.addEventListener('click', onClick);
+    return button;
+}
+
+function findInstalledWheel(
+    paths: Iterable<string>,
+    prefix: string
+): string | undefined {
+    for (const path of paths) {
+        if ((path.split('/').pop() || '').startsWith(prefix)) return path;
     }
-    return element;
+    return undefined;
+}
+
+async function installCatalogPlugin(plugin: CatalogPlugin): Promise<void> {
+    await downloadPluginWheel(plugin);
+    invalidateCompileFilterCache();
+    await discoverCompileFilters();
 }
 
 function createMaterialIcon(
@@ -181,23 +215,28 @@ function closePluginManager(): void {
 async function renderPluginManager(content: HTMLElement): Promise<void> {
     const generation = ++pluginManagerRenderGeneration;
     const isStale = () => generation !== pluginManagerRenderGeneration;
-    const loading = document.createElement('div');
-    loading.className = 'plugin-manager-loading';
-    loading.setAttribute('role', 'status');
-    const spinner = document.createElement('span');
-    spinner.className = 'plugin-manager-spinner';
+    const spinner = el('span', 'plugin-manager-spinner');
     spinner.setAttribute('aria-hidden', 'true');
-    loading.append(spinner, 'Searching for plugins…');
+    const loading = el(
+        'div',
+        'plugin-manager-loading',
+        spinner,
+        'Searching for plugins…'
+    );
+    loading.setAttribute('role', 'status');
     destroyScreenedTippies();
     content.replaceChildren(loading);
     try {
         const settingsAccess = await settingsFolder.getAccessState();
         if (isStale()) return;
         if (settingsAccess !== 'ready') {
-            const notice = document.createElement('section');
-            notice.className = 'plugin-manager-storage-notice';
-            notice.appendChild(createFolderSetupCallout());
-            content.replaceChildren(notice);
+            content.replaceChildren(
+                el(
+                    'section',
+                    'plugin-manager-storage-notice',
+                    createFolderSetupCallout()
+                )
+            );
             return;
         }
         const storageStatus =
@@ -254,9 +293,11 @@ async function renderPluginManager(content: HTMLElement): Promise<void> {
         const installedNames = new Set(
             installedWheels.map((wheel) => wheel.path)
         );
-        const section = document.createElement('section');
-        section.className = 'plugin-manager-section';
-        section.appendChild(createTextElement('h4', 'Font Destinations'));
+        const section = el(
+            'section',
+            'plugin-manager-section',
+            createTextElement('h4', 'Font Destinations')
+        );
         const diagnostics = fontDestinationPluginManager.getDiagnostics();
         if (diagnostics.length) {
             section.appendChild(createPluginDiagnostics(diagnostics));
@@ -297,32 +338,12 @@ function createPluginStorageNotice(
     storageStatus: 'settings-folder-not-connected' | 'plugins-folder-missing',
     content: HTMLElement
 ): HTMLElement {
-    const notice = document.createElement('section');
-    notice.className = 'plugin-manager-storage-notice';
     const isSettingsFolderMissing =
         storageStatus === 'settings-folder-not-connected';
-    notice.appendChild(
-        createTextElement(
-            'h4',
-            isSettingsFolderMissing
-                ? 'Connect a Settings Folder'
-                : 'Create the Plugins Folder'
-        )
+    const action = createButton(
+        isSettingsFolderMissing ? 'Connect Folder' : 'Create Plugins Folder',
+        'dialog-button plugin-manager-action'
     );
-    notice.appendChild(
-        createTextElement(
-            'p',
-            isSettingsFolderMissing
-                ? 'Choose the Settings Folder Counterpunch should use for Font Destination plugins.'
-                : 'The connected Settings Folder has no /Plugins directory. Plugin wheels are stored there.'
-        )
-    );
-    const action = document.createElement('button');
-    action.className = 'dialog-button plugin-manager-action';
-    action.type = 'button';
-    action.textContent = isSettingsFolderMissing
-        ? 'Connect Folder'
-        : 'Create Plugins Folder';
     bindDisabledAction(
         action,
         content,
@@ -335,18 +356,32 @@ function createPluginStorageNotice(
             }
         }
     );
-    notice.appendChild(action);
-    return notice;
+    return el(
+        'section',
+        'plugin-manager-storage-notice',
+        createTextElement(
+            'h4',
+            isSettingsFolderMissing
+                ? 'Connect a Settings Folder'
+                : 'Create the Plugins Folder'
+        ),
+        createTextElement(
+            'p',
+            isSettingsFolderMissing
+                ? 'Choose the Settings Folder Counterpunch should use for Font Destination plugins.'
+                : 'The connected Settings Folder has no /Plugins directory. Plugin wheels are stored there.'
+        ),
+        action
+    );
 }
 
 function createPluginDiagnostics(messages: string[]): HTMLElement {
-    const notice = document.createElement('section');
-    notice.className = 'plugin-manager-diagnostics';
-    notice.appendChild(createTextElement('h4', 'Plugin Diagnostics'));
-    for (const message of messages) {
-        notice.appendChild(createTextElement('p', message));
-    }
-    return notice;
+    return el(
+        'section',
+        'plugin-manager-diagnostics',
+        createTextElement('h4', 'Plugin Diagnostics'),
+        ...messages.map((message) => createTextElement('p', message))
+    );
 }
 
 function openPurchaseSheet(
@@ -355,11 +390,8 @@ function openPurchaseSheet(
     content: HTMLElement
 ): void {
     document.querySelector('.plugin-purchase-sheet')?.remove();
-    const sheet = document.createElement('div');
-    sheet.className = 'plugin-purchase-sheet';
-    const card = document.createElement('div');
-    card.className = 'plugin-purchase-card';
-    sheet.appendChild(card);
+    const card = el('div', 'plugin-purchase-card');
+    const sheet = el('div', 'plugin-purchase-sheet', card);
     let escapeBinding: { release: () => void } | null = null;
     let cancelled = false;
     const isCancelled = () => cancelled;
@@ -369,90 +401,79 @@ function openPurchaseSheet(
         sheet.remove();
     };
     const renderQuote = (current: CatalogPlugin) => {
-        card.replaceChildren();
-        const header = document.createElement('header');
-        header.className = 'plugin-purchase-header';
-        header.appendChild(
-            createTextElement('p', 'Buy plugin', 'plugin-purchase-eyebrow')
-        );
-        header.appendChild(createTextElement('h4', current.name));
         const meta = [
             current.creatorName ? `By ${current.creatorName}` : '',
             current.package,
             current.version ? `v${current.version}` : ''
         ].filter(Boolean);
-        header.appendChild(
+        const header = el(
+            'header',
+            'plugin-purchase-header',
+            createTextElement('p', 'Buy plugin', 'plugin-purchase-eyebrow'),
+            createTextElement('h4', current.name),
             createTextElement('p', meta.join(' · '), 'plugin-purchase-meta')
         );
-        card.appendChild(header);
 
         const country =
             countryLabel(current.country) || current.countryName || '';
-        const summary = document.createElement('dl');
-        summary.className = 'plugin-purchase-summary';
-        const addLine = (label: string, value: string, className = '') => {
-            const row = document.createElement('div');
-            row.className = `plugin-purchase-line ${className}`.trim();
-            row.append(
+        const makeLine = (label: string, value: string, className = '') =>
+            el(
+                'div',
+                `plugin-purchase-line ${className}`.trim(),
                 createTextElement('dt', label),
                 createTextElement('dd', value)
             );
-            summary.appendChild(row);
-        };
-        addLine('Price', formatEuro(current.netCents || 0));
-        addLine(
-            country ? `VAT (${country})` : 'VAT',
-            formatEuro(current.taxCents || 0)
+        const summary = el(
+            'dl',
+            'plugin-purchase-summary',
+            makeLine('Price', formatEuro(current.netCents || 0)),
+            makeLine(
+                country ? `VAT (${country})` : 'VAT',
+                formatEuro(current.taxCents || 0)
+            ),
+            makeLine(
+                'Total',
+                formatEuro(current.grossCents || 0),
+                'plugin-purchase-total'
+            )
         );
-        addLine(
-            'Total',
-            formatEuro(current.grossCents || 0),
-            'plugin-purchase-total'
-        );
-        card.appendChild(summary);
 
-        const method = document.createElement('div');
-        method.className = 'plugin-purchase-method';
-        const methodIcon = createMaterialIcon(
-            'credit_card',
-            'plugin-purchase-method-icon'
+        const method = el(
+            'div',
+            'plugin-purchase-method',
+            createMaterialIcon('credit_card', 'plugin-purchase-method-icon'),
+            el(
+                'div',
+                'plugin-purchase-method-text',
+                createTextElement('span', 'Pay with', 'plugin-purchase-label'),
+                createTextElement('span', paymentMethodText(billing))
+            ),
+            createButton(
+                'Change',
+                'plugin-purchase-link',
+                openPaymentMethodPage
+            )
         );
-        const methodText = document.createElement('div');
-        methodText.className = 'plugin-purchase-method-text';
-        methodText.append(
-            createTextElement('span', 'Pay with', 'plugin-purchase-label'),
-            createTextElement('span', paymentMethodText(billing))
-        );
-        const change = document.createElement('button');
-        change.type = 'button';
-        change.className = 'plugin-purchase-link';
-        change.textContent = 'Change';
-        change.addEventListener('click', openPaymentMethodPage);
-        method.append(methodIcon, methodText, change);
-        card.appendChild(method);
 
         const error = createTextElement('p', '', 'plugin-purchase-error');
         error.hidden = true;
-        card.appendChild(error);
 
-        const pay = document.createElement('button');
-        pay.type = 'button';
-        pay.className = 'dialog-button dialog-button-primary';
-        pay.textContent = `Pay ${formatEuro(current.grossCents || 0)}`;
-        const cancel = document.createElement('button');
-        cancel.type = 'button';
-        cancel.className = 'dialog-button';
-        cancel.textContent = 'Cancel';
-        cancel.addEventListener('click', close);
-        pay.addEventListener('click', () => {
-            void payForPlugin(current, pay, error, card, content, close);
-        });
-        const actions = document.createElement('div');
-        actions.className = 'plugin-purchase-actions';
-        actions.append(cancel, pay);
-        card.appendChild(actions);
+        const pay = createButton(
+            `Pay ${formatEuro(current.grossCents || 0)}`,
+            'dialog-button dialog-button-primary',
+            () => {
+                void payForPlugin(current, pay, error, card, content, close);
+            }
+        );
+        const cancel = createButton('Cancel', 'dialog-button', close);
+        const actions = el('div', 'plugin-purchase-actions', cancel, pay);
 
-        card.appendChild(
+        card.replaceChildren(
+            header,
+            summary,
+            method,
+            error,
+            actions,
             createTextElement(
                 'p',
                 'The invoice is sent to you by email. Refunds within 14 days.',
@@ -475,6 +496,20 @@ function openPurchaseSheet(
         host: HTMLElement,
         closeSheet: () => void
     ) {
+        const payLabel = `Pay ${formatEuro(current.grossCents || 0)}`;
+        const showPaymentError = (
+            message: string,
+            {
+                resetLabel = true,
+                extra
+            }: { resetLabel?: boolean; extra?: Node[] } = {}
+        ) => {
+            error.hidden = false;
+            error.textContent = message;
+            if (extra) error.append(...extra);
+            pay.disabled = false;
+            if (resetLabel) pay.textContent = payLabel;
+        };
         pay.disabled = true;
         pay.textContent = 'Paying…';
         error.hidden = true;
@@ -484,11 +519,9 @@ function openPurchaseSheet(
         );
         if (isCancelled()) return;
         if (result.outcome === 'unreachable') {
-            error.hidden = false;
-            error.textContent =
-                'Could not reach the store. Check your purchases before trying again.';
-            pay.disabled = false;
-            pay.textContent = `Pay ${formatEuro(current.grossCents || 0)}`;
+            showPaymentError(
+                'Could not reach the store. Check your purchases before trying again.'
+            );
             return;
         }
         if (result.outcome === 'processing') {
@@ -498,9 +531,10 @@ function openPurchaseSheet(
             const paid = await pollPluginPurchase(current.package, isCancelled);
             if (isCancelled()) return;
             if (!paid) {
-                error.textContent =
-                    'The payment is still processing. It will finish in the background.';
-                pay.disabled = false;
+                showPaymentError(
+                    'The payment is still processing. It will finish in the background.',
+                    { resetLabel: false }
+                );
                 return;
             }
             await showPurchased(current, paid, card, host, closeSheet);
@@ -516,28 +550,28 @@ function openPurchaseSheet(
             const paid = await pollPluginPurchase(current.package, isCancelled);
             if (isCancelled()) return;
             if (!paid) {
-                error.hidden = false;
-                error.textContent =
-                    'The payment is still waiting. Finish it in the other tab, then try again.';
-                pay.disabled = false;
-                pay.textContent = `Pay ${formatEuro(current.grossCents || 0)}`;
+                showPaymentError(
+                    'The payment is still waiting. Finish it in the other tab, then try again.'
+                );
                 return;
             }
             await showPurchased(current, paid, card, host, closeSheet);
             return;
         }
         if (result.outcome === 'failed') {
-            error.hidden = false;
-            error.textContent =
-                result.error || 'The payment method was declined.';
-            const change = document.createElement('button');
-            change.type = 'button';
-            change.className = 'plugin-purchase-link';
-            change.textContent = 'Change payment method';
-            change.addEventListener('click', openPaymentMethodPage);
-            error.append(document.createElement('br'), change);
-            pay.disabled = false;
-            pay.textContent = `Pay ${formatEuro(current.grossCents || 0)}`;
+            showPaymentError(
+                result.error || 'The payment method was declined.',
+                {
+                    extra: [
+                        document.createElement('br'),
+                        createButton(
+                            'Change payment method',
+                            'plugin-purchase-link',
+                            openPaymentMethodPage
+                        )
+                    ]
+                }
+            );
             return;
         }
         await showPurchased(current, result, card, host, closeSheet);
@@ -656,22 +690,18 @@ async function showPurchased(
 ): Promise<void> {
     let installError: string | null = null;
     try {
-        await downloadPluginWheel(plugin);
-        invalidateCompileFilterCache();
-        await discoverCompileFilters();
+        await installCatalogPlugin(plugin);
     } catch (error: unknown) {
         installError = error instanceof Error ? error.message : String(error);
         console.warn('Plugin installed after purchase failed:', error);
     }
-    card.replaceChildren();
-    const success = document.createElement('div');
-    success.className = 'plugin-purchase-success';
-    const statusIcon = createMaterialIcon(
-        installError ? 'warning' : 'check_circle',
-        'plugin-purchase-success-icon'
-    );
-    success.append(
-        statusIcon,
+    const success = el(
+        'div',
+        'plugin-purchase-success',
+        createMaterialIcon(
+            installError ? 'warning' : 'check_circle',
+            'plugin-purchase-success-icon'
+        ),
         createTextElement('h4', 'Purchased'),
         createTextElement(
             'p',
@@ -680,29 +710,26 @@ async function showPurchased(
                 : `${plugin.name} is installed and ready to use.`
         )
     );
-    card.appendChild(success);
-    const actions = document.createElement('div');
-    actions.className = 'plugin-purchase-actions';
+    const actions = el('div', 'plugin-purchase-actions');
     const invoiceUrl = purchase.invoicePdf || purchase.hostedInvoiceUrl;
     if (invoiceUrl) {
-        const link = document.createElement('a');
-        link.className = 'dialog-button plugin-purchase-invoice';
+        const link = el(
+            'a',
+            'dialog-button plugin-purchase-invoice',
+            'View invoice'
+        );
         link.href = invoiceUrl;
         link.target = '_blank';
         link.rel = 'noopener';
-        link.textContent = 'View invoice';
         actions.appendChild(link);
     }
-    const done = document.createElement('button');
-    done.type = 'button';
-    done.className = 'dialog-button dialog-button-primary';
-    done.textContent = 'Done';
-    done.addEventListener('click', () => {
-        close();
-        void renderPluginManager(content);
-    });
-    actions.appendChild(done);
-    card.appendChild(actions);
+    actions.appendChild(
+        createButton('Done', 'dialog-button dialog-button-primary', () => {
+            close();
+            void renderPluginManager(content);
+        })
+    );
+    card.replaceChildren(success, actions);
 }
 
 function renderCatalog(
@@ -712,35 +739,21 @@ function renderCatalog(
     billing: CatalogBilling,
     content: HTMLElement
 ): HTMLElement {
-    const section = document.createElement('section');
-    section.className = 'plugin-manager-section';
-    const heading = document.createElement('div');
-    heading.className = 'plugin-manager-heading';
-    heading.appendChild(createTextElement('h4', 'Plugins'));
-    const reload = document.createElement('button');
-    reload.type = 'button';
-    reload.className = 'plugin-manager-reload';
-    reload.textContent = 'Reload';
-    reload.addEventListener('click', () => {
-        void reloadPluginManager(content);
-    });
-    heading.appendChild(reload);
-    section.appendChild(heading);
-    const search = document.createElement('div');
-    search.className =
-        'find-glyph-search overview-search-control plugin-manager-search-wrap';
-    const searchIcon = createMaterialIcon(
-        'search',
-        'overview-search-icon',
-        false
+    const heading = el(
+        'div',
+        'plugin-manager-heading',
+        createTextElement('h4', 'Plugins'),
+        createButton('Reload', 'plugin-manager-reload', () => {
+            void reloadPluginManager(content);
+        })
     );
-    const searchInput = document.createElement('input');
-    searchInput.type = 'search';
-    searchInput.className = 'find-glyph-search-input plugin-manager-search';
-    searchInput.placeholder = 'Search by name, package, or description';
-    searchInput.setAttribute('aria-label', 'Search plugins');
-    search.append(searchIcon, searchInput);
-    section.appendChild(search);
+    const { container: search, input: searchInput } = createModalSearchControl(
+        'Search by name, package, or description',
+        'Search plugins'
+    );
+    search.classList.add('plugin-manager-search-wrap');
+    searchInput.classList.add('plugin-manager-search');
+    const section = el('section', 'plugin-manager-section', heading, search);
     if (!plugins.length) {
         section.appendChild(
             createTextElement('p', 'No plugins are published yet.')
@@ -761,24 +774,22 @@ function renderCatalog(
             installedVersion: installed,
             signedIn
         });
-        const row = document.createElement('article');
-        row.className = 'plugin-manager-row';
-        row.dataset.search =
-            `${plugin.name} ${plugin.package} ${plugin.description}`.toLowerCase();
-        const details = document.createElement('div');
-        details.className = 'plugin-manager-details';
-        const title = document.createElement('h5');
-        title.className = 'plugin-manager-title';
-        title.appendChild(document.createTextNode(plugin.name));
-        title.appendChild(screenedMark());
-        if (installed) {
-            title.appendChild(installedBadge(installed));
-        }
+        const title = el(
+            'h5',
+            'plugin-manager-title',
+            plugin.name,
+            screenedMark()
+        );
+        if (installed) title.appendChild(installedBadge(installed));
         if (actionName === 'update' && plugin.version) {
             title.appendChild(updateBadge(plugin.version));
         }
-        details.appendChild(title);
-        details.appendChild(createTextElement('p', plugin.description));
+        const details = el(
+            'div',
+            'plugin-manager-details',
+            title,
+            createTextElement('p', plugin.description)
+        );
         if (
             plugin.kind === 'commercial' &&
             !plugin.purchased &&
@@ -794,24 +805,24 @@ function renderCatalog(
                 )
             );
         }
-        row.appendChild(details);
-        const actions = document.createElement('div');
-        actions.className = 'plugin-manager-actions';
+        const actions = el('div', 'plugin-manager-actions');
         if (
             actionName === 'buy' &&
             plugin.priceState === 'ready' &&
             plugin.grossCents != null
         ) {
-            const price = document.createElement('p');
-            price.className = 'plugin-manager-price';
-            price.textContent = `${formatEuro(plugin.grossCents)} incl. ${formatEuro(plugin.taxCents || 0)} VAT`;
-            actions.appendChild(price);
+            actions.appendChild(
+                createTextElement(
+                    'p',
+                    `${formatEuro(plugin.grossCents)} incl. ${formatEuro(plugin.taxCents || 0)} VAT`,
+                    'plugin-manager-price'
+                )
+            );
         }
         const uninstallInstalled = async () => {
-            const path = installedPaths.find((item) =>
-                (item.split('/').pop() || '').startsWith(
-                    plugin.package.replaceAll('-', '_') + '-'
-                )
+            const path = findInstalledWheel(
+                installedPaths,
+                plugin.package.replaceAll('-', '_') + '-'
             );
             if (path) {
                 await fontDestinationPluginManager.uninstall(path);
@@ -819,24 +830,23 @@ function renderCatalog(
                 await discoverCompileFilters().catch(() => undefined);
             }
         };
-        const action = document.createElement('button');
-        action.type = 'button';
-        if (actionName === 'payment-method') {
-            action.className = 'plugin-manager-pay-hint';
-            action.textContent = 'Add a payment method to see the price';
-        } else {
-            action.className = `dialog-button plugin-manager-action${pluginActionTone(actionName)}`;
-            const labels: Record<string, string> = {
-                'buy': 'Buy',
-                'sign-in': 'Sign in',
-                'install': 'Install',
-                'update': `Update to ${plugin.version}`,
-                'uninstall': 'Uninstall',
-                'incompatible': 'Incompatible'
-            };
-            action.textContent = labels[actionName];
-            action.disabled = actionName === 'incompatible';
-        }
+        const actionLabels: Record<string, string> = {
+            'buy': 'Buy',
+            'sign-in': 'Sign in',
+            'install': 'Install',
+            'update': `Update to ${plugin.version}`,
+            'uninstall': 'Uninstall',
+            'incompatible': 'Incompatible'
+        };
+        const action = createButton(
+            actionName === 'payment-method'
+                ? 'Add a payment method to see the price'
+                : actionLabels[actionName],
+            actionName === 'payment-method'
+                ? 'plugin-manager-pay-hint'
+                : `dialog-button plugin-manager-action${pluginActionTone(actionName)}`
+        );
+        action.disabled = actionName === 'incompatible';
         bindDisabledAction(
             action,
             content,
@@ -856,28 +866,26 @@ function renderCatalog(
                 } else if (actionName === 'uninstall' && installed) {
                     await uninstallInstalled();
                 } else {
-                    await downloadPluginWheel(plugin);
-                    invalidateCompileFilterCache();
-                    await discoverCompileFilters();
+                    await installCatalogPlugin(plugin);
                 }
             }
         );
-        const report = document.createElement('button');
-        report.type = 'button';
-        report.className = 'dialog-button plugin-manager-action';
-        report.textContent = 'Report';
-        report.addEventListener('click', async () => {
-            const reason = window.prompt(
-                'What should we know about this plugin?'
-            );
-            if (reason) await reportPlugin(plugin.package, reason);
-        });
+        const report = createButton(
+            'Report',
+            'dialog-button plugin-manager-action',
+            async () => {
+                const reason = window.prompt(
+                    'What should we know about this plugin?'
+                );
+                if (reason) await reportPlugin(plugin.package, reason);
+            }
+        );
         actions.append(action);
         if (actionName === 'update') {
-            const uninstall = document.createElement('button');
-            uninstall.type = 'button';
-            uninstall.className = `dialog-button plugin-manager-action${pluginActionTone('uninstall')}`;
-            uninstall.textContent = 'Uninstall';
+            const uninstall = createButton(
+                'Uninstall',
+                `dialog-button plugin-manager-action${pluginActionTone('uninstall')}`
+            );
             bindDisabledAction(
                 uninstall,
                 content,
@@ -887,7 +895,9 @@ function renderCatalog(
             actions.append(uninstall);
         }
         actions.append(report);
-        row.appendChild(actions);
+        const row = el('article', 'plugin-manager-row', details, actions);
+        row.dataset.search =
+            `${plugin.name} ${plugin.package} ${plugin.description}`.toLowerCase();
         section.appendChild(row);
         rows.push(row);
     }
@@ -922,29 +932,29 @@ function destroyScreenedTippies(): void {
 }
 
 function screenedPanel(): HTMLElement {
-    const panel = document.createElement('div');
-    panel.className = 'plugin-screened-panel';
-    const header = document.createElement('div');
-    header.className = 'plugin-screened-panel-header';
-    const icon = document.createElement('span');
-    icon.className = 'plugin-screened-panel-icon';
+    const icon = el('span', 'plugin-screened-panel-icon');
     icon.innerHTML = SHIELD_SVG;
-    header.append(icon, createTextElement('h5', 'Screened by Counterpunch'));
-    panel.appendChild(header);
-    panel.appendChild(
+    return el(
+        'div',
+        'plugin-screened-panel',
+        el(
+            'div',
+            'plugin-screened-panel-header',
+            icon,
+            createTextElement('h5', 'Screened by Counterpunch')
+        ),
         createTextElement(
             'p',
             'Before publication, every release in the Counterpunch catalog runs in a sandbox and is checked for:'
+        ),
+        el(
+            'ul',
+            undefined,
+            ...SCREENED_CHECKS.map((check) =>
+                el('li', undefined, createMaterialIcon('check'), check)
+            )
         )
     );
-    const list = document.createElement('ul');
-    for (const check of SCREENED_CHECKS) {
-        const item = document.createElement('li');
-        item.append(createMaterialIcon('check'), check);
-        list.appendChild(item);
-    }
-    panel.appendChild(list);
-    return panel;
 }
 
 function screenedMark(): HTMLElement {
@@ -989,12 +999,14 @@ function createPluginBadge(
     label: string,
     extraClass = ''
 ): HTMLElement {
-    const badge = document.createElement('span');
-    badge.className = extraClass
-        ? `plugin-installed-badge ${extraClass}`
-        : 'plugin-installed-badge';
-    badge.append(createMaterialIcon(iconName), label);
-    return badge;
+    return el(
+        'span',
+        extraClass
+            ? `plugin-installed-badge ${extraClass}`
+            : 'plugin-installed-badge',
+        createMaterialIcon(iconName),
+        label
+    );
 }
 
 function updateBadge(version: string): HTMLElement {
@@ -1017,27 +1029,25 @@ function createPluginRow(
     installedNames: Set<string>,
     content: HTMLElement
 ): HTMLElement {
-    const isInstalled = Array.from(installedNames).some((path) =>
-        path.split('/').pop()?.startsWith(manifest.wheelAssetPrefix)
+    const installedWheel = findInstalledWheel(
+        installedNames,
+        manifest.wheelAssetPrefix
     );
-    const row = document.createElement('article');
-    row.className = 'plugin-manager-row';
-
-    const details = document.createElement('div');
-    details.className = 'plugin-manager-details';
+    const isInstalled = Boolean(installedWheel);
     const title = createTextElement(
         'h5',
         manifest.name,
         'plugin-manager-title'
     );
-    if (isInstalled) {
-        title.appendChild(installedBadge());
-    }
-    details.appendChild(title);
-    details.appendChild(createTextElement('p', manifest.description));
+    if (isInstalled) title.appendChild(installedBadge());
+    const details = el(
+        'div',
+        'plugin-manager-details',
+        title,
+        createTextElement('p', manifest.description)
+    );
     if (manifest.imageUrl) {
-        const image = document.createElement('img');
-        image.className = 'plugin-manager-image';
+        const image = el('img', 'plugin-manager-image');
         image.alt = `${manifest.name} preview`;
         image.crossOrigin = 'anonymous';
         image.loading = 'lazy';
@@ -1045,37 +1055,29 @@ function createPluginRow(
         image.src = manifest.imageUrl;
         details.appendChild(image);
     }
-    const repository = document.createElement('a');
+    const repository = el('a', undefined, 'View on GitHub');
     repository.href = manifest.repositoryUrl;
     repository.target = '_blank';
     repository.rel = 'noreferrer';
-    repository.textContent = 'View on GitHub';
     details.appendChild(repository);
-    row.appendChild(details);
 
-    const action = document.createElement('button');
-    action.className = `dialog-button plugin-manager-action${pluginActionTone(isInstalled ? 'uninstall' : 'install')}`;
-    action.type = 'button';
-    action.textContent = isInstalled ? 'Uninstall' : 'Install';
+    const action = createButton(
+        isInstalled ? 'Uninstall' : 'Install',
+        `dialog-button plugin-manager-action${pluginActionTone(isInstalled ? 'uninstall' : 'install')}`
+    );
     bindDisabledAction(
         action,
         content,
         'Plugin installation failed.',
         async () => {
-            if (isInstalled) {
-                const wheel = Array.from(installedNames).find((path) =>
-                    path.split('/').pop()?.startsWith(manifest.wheelAssetPrefix)
-                );
-                if (wheel) {
-                    await fontDestinationPluginManager.uninstall(wheel);
-                }
+            if (installedWheel) {
+                await fontDestinationPluginManager.uninstall(installedWheel);
             } else {
                 await fontDestinationPluginManager.install(manifest);
             }
         }
     );
-    row.appendChild(action);
-    return row;
+    return el('article', 'plugin-manager-row', details, action);
 }
 
 /** Open the shared modal with catalogue entries and install controls. */

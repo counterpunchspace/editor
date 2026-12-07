@@ -58,6 +58,34 @@ import {
 import { awaitStableWorkerState } from './font-compilation';
 import { seedCompilerFromCommittedFont } from './committed-font-seed';
 import { SETTINGS_FOLDER_PATHS, settingsFolder } from './settings-folder';
+import { createModalSearchControl } from './find-glyph-dialog';
+
+function styledEl<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    cssText?: string,
+    text?: string,
+    className?: string
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (cssText) node.style.cssText = cssText;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
+
+function decodeUtf8(data: string | Uint8Array): string {
+    return typeof data === 'string' ? data : new TextDecoder().decode(data);
+}
+
+function optionalTrimmedString(value: unknown): string | undefined {
+    return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function sanitizeGlyphName(value: unknown): string | null {
+    return typeof value === 'string' && value && value !== 'undefined'
+        ? value
+        : null;
+}
 import { getPythonDocumentKindInfo } from './python-document-kind';
 import { getGlyphFilterEventAssistantView } from './glyph-filter-events';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
@@ -1196,28 +1224,24 @@ class AIAssistant {
             return infoBtn;
         };
 
-        const search = document.createElement('div');
-        search.className = 'find-glyph-search overview-search-control';
+        const { container: search, input: searchInput } =
+            createModalSearchControl('Search tool names');
 
-        const searchIcon = document.createElement('span');
-        searchIcon.className = 'material-symbols-outlined overview-search-icon';
-        searchIcon.textContent = 'search';
-        search.appendChild(searchIcon);
-
-        const searchInput = document.createElement('input');
-        searchInput.className = 'find-glyph-search-input';
-        searchInput.type = 'search';
-        searchInput.placeholder = 'Search tool names';
-        searchInput.setAttribute('aria-label', 'Search tool names');
-        search.appendChild(searchInput);
-
-        const categoryChips = document.createElement('div');
-        categoryChips.className = 'assistant-tool-category-chips';
+        const categoryChips = styledEl(
+            'div',
+            undefined,
+            undefined,
+            'assistant-tool-category-chips'
+        );
         categoryChips.setAttribute('aria-label', 'Tool categories');
         categoryChips.setAttribute('role', 'group');
 
-        const toolList = document.createElement('div');
-        toolList.className = 'assistant-tool-list';
+        const toolList = styledEl(
+            'div',
+            undefined,
+            undefined,
+            'assistant-tool-list'
+        );
 
         const categories = [
             ...new Set(
@@ -1247,37 +1271,46 @@ class AIAssistant {
                     continue;
                 }
 
-                const categorySection = document.createElement('section');
-                categorySection.className = 'assistant-tool-category';
-
-                const categoryTitle = document.createElement('h4');
-                categoryTitle.className = 'assistant-tool-category-title';
-                categoryTitle.textContent = category;
-                categorySection.appendChild(categoryTitle);
+                const categorySection = styledEl(
+                    'section',
+                    undefined,
+                    undefined,
+                    'assistant-tool-category'
+                );
+                categorySection.appendChild(
+                    styledEl(
+                        'h4',
+                        undefined,
+                        category,
+                        'assistant-tool-category-title'
+                    )
+                );
 
                 for (const tool of matchingTools) {
-                    const section = document.createElement('div');
-                    section.className = 'ai-info-section';
-                    section.style.marginBottom = '16px';
-
-                    const titleRow = document.createElement('div');
-                    titleRow.style.cssText =
-                        'display:flex;align-items:center;gap:6px;margin:0 0 4px 0;';
-
-                    const title = document.createElement('h4');
-                    title.style.cssText =
-                        'font-size:14px;margin:0;color:var(--text-primary);font-weight:600;';
-                    title.textContent = tool.function.name;
-                    titleRow.appendChild(title);
+                    const section = styledEl(
+                        'div',
+                        'margin-bottom:16px;',
+                        undefined,
+                        'ai-info-section'
+                    );
+                    const titleRow = styledEl(
+                        'div',
+                        'display:flex;align-items:center;gap:6px;margin:0 0 4px 0;'
+                    );
+                    titleRow.append(
+                        styledEl(
+                            'h4',
+                            'font-size:14px;margin:0;color:var(--text-primary);font-weight:600;',
+                            tool.function.name
+                        ),
+                        createLiveToolButton(tool)
+                    );
 
                     const properties = this.getToolParameterProperties(tool);
-                    titleRow.appendChild(createLiveToolButton(tool));
-
-                    section.appendChild(titleRow);
-
-                    const description = document.createElement('div');
-                    description.style.cssText =
-                        'margin:0 0 8px 0;font-size:12px;color:var(--text-tertiary);line-height:1.5';
+                    const description = styledEl(
+                        'div',
+                        'margin:0 0 8px 0;font-size:12px;color:var(--text-tertiary);line-height:1.5'
+                    );
                     if (typeof marked !== 'undefined') {
                         description.innerHTML = marked.parse(
                             tool.function.description
@@ -1285,30 +1318,30 @@ class AIAssistant {
                     } else {
                         description.textContent = tool.function.description;
                     }
-                    section.appendChild(description);
 
-                    const params = document.createElement('div');
-                    params.style.cssText =
-                        'font-size:11px;color:var(--text-faint)';
-                    if (Object.keys(properties).length > 0) {
-                        const strong = document.createElement('strong');
-                        strong.textContent = 'Parameters:';
-                        params.appendChild(strong);
-                        params.appendChild(document.createTextNode(' '));
-
-                        for (const name of Object.keys(properties)) {
-                            const code = document.createElement('code');
-                            code.style.cssText =
-                                'background:var(--background-hover);padding:1px 4px;border-radius:3px;margin-right:4px';
-                            code.textContent = name;
-                            params.appendChild(code);
-                        }
+                    const params = styledEl(
+                        'div',
+                        'font-size:11px;color:var(--text-faint)'
+                    );
+                    const paramNames = Object.keys(properties);
+                    if (paramNames.length > 0) {
+                        params.append(
+                            styledEl('strong', undefined, 'Parameters:'),
+                            ' ',
+                            ...paramNames.map((name) =>
+                                styledEl(
+                                    'code',
+                                    'background:var(--background-hover);padding:1px 4px;border-radius:3px;margin-right:4px',
+                                    name
+                                )
+                            )
+                        );
                     } else {
-                        const em = document.createElement('em');
-                        em.textContent = 'No parameters';
-                        params.appendChild(em);
+                        params.appendChild(
+                            styledEl('em', undefined, 'No parameters')
+                        );
                     }
-                    section.appendChild(params);
+                    section.append(titleRow, description, params);
                     categorySection.appendChild(section);
                 }
 
@@ -1316,10 +1349,14 @@ class AIAssistant {
             }
 
             if (!toolList.hasChildNodes()) {
-                const emptyState = document.createElement('p');
-                emptyState.className = 'assistant-tool-empty';
-                emptyState.textContent = 'No matching tools.';
-                toolList.appendChild(emptyState);
+                toolList.appendChild(
+                    styledEl(
+                        'p',
+                        undefined,
+                        'No matching tools.',
+                        'assistant-tool-empty'
+                    )
+                );
             }
         };
 
@@ -1512,28 +1549,30 @@ class AIAssistant {
             HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
         > = {};
 
-        const wrapper = document.createElement('div');
-        wrapper.style.cssText =
-            'min-width:320px;max-width:520px;padding:8px;color:var(--text-primary);';
-
-        const title = document.createElement('div');
-        title.textContent = tool.function.name;
-        title.style.cssText =
-            'font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-primary);';
-        wrapper.appendChild(title);
-
-        const form = document.createElement('form');
-        form.style.cssText = 'display:flex;flex-direction:column;gap:10px;';
+        const wrapper = styledEl(
+            'div',
+            'min-width:320px;max-width:520px;padding:8px;color:var(--text-primary);'
+        );
+        wrapper.appendChild(
+            styledEl(
+                'div',
+                'font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-primary);',
+                tool.function.name
+            )
+        );
+        const form = styledEl(
+            'form',
+            'display:flex;flex-direction:column;gap:10px;'
+        );
 
         for (const [paramName, schema] of fieldEntries) {
-            const fieldWrapper = document.createElement('label');
-            fieldWrapper.style.cssText =
-                'display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text-primary);';
-
-            const label = document.createElement('span');
-            label.textContent = paramName;
-            label.style.cssText = 'font-weight:600;';
-            fieldWrapper.appendChild(label);
+            const fieldWrapper = styledEl(
+                'label',
+                'display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text-primary);'
+            );
+            fieldWrapper.appendChild(
+                styledEl('span', 'font-weight:600;', paramName)
+            );
 
             const enumValues = Array.isArray(schema.enum)
                 ? schema.enum.filter(
@@ -1541,27 +1580,22 @@ class AIAssistant {
                           typeof value === 'string'
                   )
                 : [];
-            const input =
+            const input = styledEl(
                 enumValues.length > 0
-                    ? document.createElement('select')
+                    ? 'select'
                     : this.shouldUseTextareaForToolParameter(paramName, schema)
-                      ? document.createElement('textarea')
-                      : document.createElement('input');
-
-            input.style.cssText =
-                'width:100%;box-sizing:border-box;border:1px solid var(--border-primary);border-radius:6px;padding:8px;background:var(--background-primary);color:var(--text-primary);font:inherit;font-size:11px;';
+                      ? 'textarea'
+                      : 'input',
+                'width:100%;box-sizing:border-box;border:1px solid var(--border-primary);border-radius:6px;padding:8px;background:var(--background-primary);color:var(--text-primary);font:inherit;font-size:11px;'
+            );
             input.name = paramName;
             if (input instanceof HTMLSelectElement) {
-                const placeholder = document.createElement('option');
-                placeholder.value = '';
-                placeholder.textContent = `Choose ${paramName}`;
-                input.appendChild(placeholder);
-                for (const value of enumValues) {
-                    const option = document.createElement('option');
-                    option.value = value;
-                    option.textContent = value;
-                    input.appendChild(option);
-                }
+                input.append(
+                    new Option(`Choose ${paramName}`, ''),
+                    ...enumValues.map(
+                        (value: string) => new Option(value, value)
+                    )
+                );
             } else if (input instanceof HTMLTextAreaElement) {
                 input.rows = schema.type === 'array' ? 4 : 6;
                 if (schema.type === 'array') {
@@ -1581,55 +1615,58 @@ class AIAssistant {
             }
 
             fieldWrapper.appendChild(input);
-
             if (typeof schema.description === 'string' && schema.description) {
-                const description = document.createElement('div');
-                description.textContent = schema.description;
-                description.style.cssText =
-                    'font-size:10px;line-height:1.4;color:var(--text-tertiary);';
-                fieldWrapper.appendChild(description);
+                fieldWrapper.appendChild(
+                    styledEl(
+                        'div',
+                        'font-size:10px;line-height:1.4;color:var(--text-tertiary);',
+                        schema.description
+                    )
+                );
             }
 
             fields[paramName] = input;
             form.appendChild(fieldWrapper);
         }
 
-        const controls = document.createElement('div');
-        controls.style.cssText =
-            'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
-
-        const submitButton = document.createElement('button');
+        const controls = styledEl(
+            'div',
+            'display:flex;align-items:center;gap:8px;flex-wrap:wrap;'
+        );
+        const submitButton = styledEl(
+            'button',
+            'border:1px solid var(--border-primary);border-radius:6px;padding:6px 10px;background:var(--background-hover);color:var(--text-primary);font-size:11px;cursor:pointer;',
+            'Run tool'
+        );
         submitButton.type = 'submit';
-        submitButton.textContent = 'Run tool';
-        submitButton.style.cssText =
-            'border:1px solid var(--border-primary);border-radius:6px;padding:6px 10px;background:var(--background-hover);color:var(--text-primary);font-size:11px;cursor:pointer;';
-        controls.appendChild(submitButton);
-
-        const status = document.createElement('div');
-        status.style.cssText =
-            'font-size:10px;line-height:1.4;color:var(--text-tertiary);';
-        status.textContent =
+        const status = styledEl(
+            'div',
+            'font-size:10px;line-height:1.4;color:var(--text-tertiary);',
             fieldEntries.length > 0
                 ? 'Fill parameters, then invoke this tool.'
-                : 'Invoke this tool.';
-        controls.appendChild(status);
-
+                : 'Invoke this tool.'
+        );
+        controls.append(submitButton, status);
         form.appendChild(controls);
-        wrapper.appendChild(form);
 
-        const output = document.createElement('div');
-        output.style.marginTop = '10px';
-        wrapper.appendChild(output);
+        const output = styledEl('div', 'margin-top:10px;');
+        wrapper.append(form, output);
 
-        const setOutput = (element: HTMLElement) => {
-            output.innerHTML = '';
-            output.appendChild(element);
+        const setOutput = (resultText: string) => {
+            output.replaceChildren(
+                this.createToolCallMetaElement(
+                    tool.function.name,
+                    argsRef,
+                    resultText,
+                    new Date().toLocaleTimeString()
+                )
+            );
         };
+        let argsRef: Record<string, any> = {};
 
         const runTool = async () => {
-            let args: Record<string, any> = {};
             try {
-                args = this.collectToolInvocationArguments(tool, fields);
+                argsRef = this.collectToolInvocationArguments(tool, fields);
             } catch (error: any) {
                 status.textContent = error.message || 'Invalid parameters.';
                 status.style.color = 'var(--accent-red)';
@@ -1646,37 +1683,20 @@ class AIAssistant {
                     id: `info-${tool.function.name}`,
                     function: {
                         name: tool.function.name,
-                        arguments: JSON.stringify(args)
+                        arguments: JSON.stringify(argsRef)
                     }
                 });
-
                 status.textContent = 'Completed.';
-                setOutput(
-                    this.createToolCallMetaElement(
-                        tool.function.name,
-                        args,
-                        toolResult,
-                        new Date().toLocaleTimeString()
-                    )
-                );
+                setOutput(toolResult);
             } catch (error: any) {
                 status.textContent = 'Tool call failed.';
                 status.style.color = 'var(--accent-red)';
-                setOutput(
-                    this.createToolCallMetaElement(
-                        tool.function.name,
-                        args,
-                        `Error: ${error.message}`,
-                        new Date().toLocaleTimeString()
-                    )
-                );
+                setOutput(`Error: ${error.message}`);
                 return;
             } finally {
                 submitButton.disabled = false;
                 submitButton.style.opacity = '1';
             }
-
-            status.style.color = 'var(--text-tertiary)';
         };
 
         form.addEventListener('submit', async (event) => {
@@ -2384,24 +2404,11 @@ def classify_glyph(glyph):
                                 path: string;
                             };
                             const filePath = fileInfo.path || `/${name}`;
-                            const lowerName = name.toLowerCase();
-                            if (fileInfo.is_dir) {
-                                const format = fontFormatOf(lowerName);
-                                if (
-                                    format &&
-                                    fontFormatKind(format) === 'package'
-                                ) {
-                                    results.push(
-                                        `${name} — ${pluginId}:///${filePath.replace(/^\//, '')}`
-                                    );
-                                    found++;
-                                }
-                                continue;
-                            }
-                            const format = fontFormatOf(lowerName);
+                            const format = fontFormatOf(name.toLowerCase());
                             if (
                                 format &&
-                                fontFormatKind(format) !== 'package'
+                                (fontFormatKind(format) === 'package') ===
+                                    fileInfo.is_dir
                             ) {
                                 results.push(
                                     `${name} — ${pluginId}:///${filePath.replace(/^\//, '')}`
@@ -2635,11 +2642,9 @@ if '_assistant_output_buffer' in dir():
                     lines: string[];
                 }> = [];
                 for (const file of files) {
-                    const data = await adapter.readFile(file.path);
-                    const content =
-                        typeof data === 'string'
-                            ? data
-                            : new TextDecoder().decode(data);
+                    const content = decodeUtf8(
+                        await adapter.readFile(file.path)
+                    );
                     const lines = content
                         .split(/\r?\n/)
                         .map((line, index) => ({ line, index }))
@@ -2672,14 +2677,11 @@ if '_assistant_output_buffer' in dir():
                 }
                 const active = session.target?.getDocumentState() ?? null;
                 const adapter = await this.getPythonSettingsFolderAdapter();
-                const data =
+                const content = decodeUtf8(
                     active && active.path === path
                         ? active.content
-                        : await adapter.readFile(path);
-                const content =
-                    typeof data === 'string'
-                        ? data
-                        : new TextDecoder().decode(data);
+                        : await adapter.readFile(path)
+                );
                 const lines = content.split(/\r?\n/);
                 const startLine = Math.max(1, Number(args.start_line) || 1);
                 const endLine = Math.min(
@@ -2947,46 +2949,29 @@ if '_assistant_output_buffer' in dir():
                     (Number.isFinite(snapshotCursor) ? snapshotCursor : 0);
                 const glyphCanvas = (window as any).glyphCanvas;
                 const outlineEditor = glyphCanvas?.outlineEditor;
-                const outlineGlyphName =
-                    typeof outlineEditor?.currentGlyphName === 'string'
-                        ? outlineEditor.currentGlyphName
-                        : '';
-                const namedOutlineGlyph =
-                    outlineGlyphName && outlineGlyphName !== 'undefined'
-                        ? outlineGlyphName
-                        : null;
-                const getterGlyphName =
+                const namedOutlineGlyph = sanitizeGlyphName(
+                    outlineEditor?.currentGlyphName
+                );
+                const namedGetterGlyph = sanitizeGlyphName(
                     typeof glyphCanvas?.getCurrentGlyphName === 'function'
                         ? glyphCanvas.getCurrentGlyphName()
-                        : null;
-                const namedGetterGlyph =
-                    typeof getterGlyphName === 'string' &&
-                    getterGlyphName &&
-                    getterGlyphName !== 'undefined'
-                        ? getterGlyphName
-                        : null;
+                        : null
+                );
                 const activeGlyphName =
                     outlineEditor?.active === true && namedOutlineGlyph
                         ? namedOutlineGlyph
                         : namedGetterGlyph;
-                const glyphs = hasLiveShapingState
-                    ? liveGlyphNameBuffer.join(' ')
-                    : s.editor_harfbuzz_glyph_names || '';
-                const gids = hasLiveShapingState
-                    ? liveGlyphBuffer.map((glyph: { g?: number }) =>
-                          String(glyph.g ?? '')
-                      )
-                    : s.editor_harfbuzz_gids || '';
-                const advances = hasLiveShapingState
-                    ? liveGlyphBuffer.map((glyph: { ax?: number }) =>
-                          String(glyph.ax ?? '')
-                      )
-                    : s.editor_harfbuzz_ax || '';
-                const clusters = hasLiveShapingState
-                    ? liveGlyphBuffer.map((glyph: { cl?: number }) =>
-                          String(glyph.cl ?? '')
-                      )
-                    : s.editor_harfbuzz_cl || '';
+                const joinLiveField = (
+                    key: 'g' | 'ax' | 'cl',
+                    fallback: unknown
+                ) =>
+                    hasLiveShapingState
+                        ? liveGlyphBuffer
+                              .map((glyph: Record<string, unknown>) =>
+                                  String(glyph[key] ?? '')
+                              )
+                              .join(' ')
+                        : fallback || '';
 
                 return JSON.stringify({
                     textBufferRaw,
@@ -2997,14 +2982,12 @@ if '_assistant_output_buffer' in dir():
                         'Raw syntax: // is one literal slash; /glyphname is an explicit glyph reference only when it resolves. Never infer // unless textBufferRaw contains it.',
                     activeGlyphName,
                     cursorPosition,
-                    glyphs,
-                    gids: Array.isArray(gids) ? gids.join(' ') : gids,
-                    advances: Array.isArray(advances)
-                        ? advances.join(' ')
-                        : advances,
-                    clusters: Array.isArray(clusters)
-                        ? clusters.join(' ')
-                        : clusters,
+                    glyphs: hasLiveShapingState
+                        ? liveGlyphNameBuffer.join(' ')
+                        : s.editor_harfbuzz_glyph_names || '',
+                    gids: joinLiveField('g', s.editor_harfbuzz_gids),
+                    advances: joinLiveField('ax', s.editor_harfbuzz_ax),
+                    clusters: joinLiveField('cl', s.editor_harfbuzz_cl),
                     shapingStateSource: hasLiveShapingState
                         ? 'live-text-run'
                         : 'state-manager',
@@ -3070,11 +3053,11 @@ if '_assistant_output_buffer' in dir():
                 this.binaryFontApiDocsViewed = true;
                 return BINARY_FONT_API_DOCS;
             case 'describe_binary_font': {
-                const path =
-                    typeof args.path === 'string' && args.path.trim()
-                        ? args.path.trim()
-                        : undefined;
-                return JSON.stringify(getBinaryFontSurfaceDescription(path));
+                return JSON.stringify(
+                    getBinaryFontSurfaceDescription(
+                        optionalTrimmedString(args.path)
+                    )
+                );
             }
             case 'list_binary_font_children': {
                 assertBinaryFontMainWindow('list_binary_font_children');
@@ -3105,12 +3088,7 @@ if '_assistant_output_buffer' in dir():
                 if (!query) {
                     throw new Error('Missing required parameter: query.');
                 }
-
-                const path =
-                    typeof args.path === 'string' && args.path.trim()
-                        ? args.path.trim()
-                        : undefined;
-
+                const path = optionalTrimmedString(args.path);
                 return JSON.stringify({
                     query,
                     path: path || null,
@@ -3119,20 +3097,15 @@ if '_assistant_output_buffer' in dir():
             }
             case 'search_binary_font_children': {
                 assertBinaryFontMainWindow('search_binary_font_children');
-
                 const query = String(args.query || '').trim();
                 if (!query) {
                     throw new Error('Missing required parameter: query.');
                 }
-
                 const fontHash = requireBinaryFontHash(args);
                 const path =
-                    typeof args.path === 'string' && args.path.trim()
-                        ? args.path.trim()
-                        : typeof args.withinPath === 'string' &&
-                            args.withinPath.trim()
-                          ? args.withinPath.trim()
-                          : '';
+                    optionalTrimmedString(args.path) ||
+                    optionalTrimmedString(args.withinPath) ||
+                    '';
                 if (!path) {
                     throw new Error(
                         'Missing required parameter: path (string).'
@@ -3145,39 +3118,28 @@ if '_assistant_output_buffer' in dir():
                     'search_binary_font_children',
                     { requireSeparate: true }
                 );
-
-                const result = await searchBinaryFontChildren(
-                    analysisCompiler,
-                    fontHash,
-                    path,
-                    query,
-                    args.fontIndex ?? 0,
-                    args.limit ?? 64
+                return JSON.stringify(
+                    await searchBinaryFontChildren(
+                        analysisCompiler,
+                        fontHash,
+                        path,
+                        query,
+                        args.fontIndex ?? 0,
+                        args.limit ?? 64
+                    )
                 );
-                return JSON.stringify(result);
             }
             case 'search_binary_font': {
                 const query = String(args.query || '').trim();
                 if (!query) {
                     throw new Error('Missing required parameter: query.');
                 }
-
                 const surfaceMatches = searchBinaryFontSurface(
                     query,
-                    typeof args.path === 'string' && args.path.trim()
-                        ? args.path.trim()
-                        : undefined
+                    optionalTrimmedString(args.path)
                 );
-
-                const fontHash =
-                    typeof args.fontHash === 'string'
-                        ? String(args.fontHash).trim()
-                        : '';
-                const withinPath =
-                    typeof args.withinPath === 'string' &&
-                    args.withinPath.trim()
-                        ? args.withinPath.trim()
-                        : '';
+                const fontHash = optionalTrimmedString(args.fontHash) || '';
+                const withinPath = optionalTrimmedString(args.withinPath) || '';
                 const matches = [...surfaceMatches];
                 if (fontHash && withinPath) {
                     assertBinaryFontMainWindow('search_binary_font');
@@ -3193,7 +3155,6 @@ if '_assistant_output_buffer' in dir():
                     );
                     matches.push(...childResult.matches);
                 }
-
                 return JSON.stringify({
                     query,
                     fontHash: fontHash || null,
