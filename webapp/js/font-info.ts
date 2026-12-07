@@ -3591,20 +3591,30 @@ class FontInfoManager {
     }
 
     private createContentContainers(viewContent: HTMLElement) {
-        const general = this.createTabContainer(
-            'fontinfo-general-content',
-            'auto',
-            {
-                id: 'fontinfo-general-fields',
-                className: 'fontinfo-names-fields'
-            }
-        );
-        this.generalTab = general.tab;
-        this.generalFieldsContainer = general.fields;
+        const makeFieldsTab = (
+            id: string,
+            overflow: 'auto' | 'hidden',
+            className: string,
+            fieldsId?: string
+        ) =>
+            this.createTabContainer(id, overflow, {
+                ...(fieldsId ? { id: fieldsId } : {}),
+                className
+            });
+
+        ({ tab: this.generalTab, fields: this.generalFieldsContainer } =
+            makeFieldsTab(
+                'fontinfo-general-content',
+                'auto',
+                'fontinfo-names-fields',
+                'fontinfo-general-fields'
+            ));
 
         // Store existing content as Names tab
-        const names = this.createTabContainer('fontinfo-names-content', 'auto');
-        this.namesTab = names.tab;
+        this.namesTab = this.createTabContainer(
+            'fontinfo-names-content',
+            'auto'
+        ).tab;
         while (viewContent.firstChild) {
             this.namesTab.appendChild(viewContent.firstChild);
         }
@@ -3613,46 +3623,36 @@ class FontInfoManager {
         this.namesFieldsContainer.className = 'fontinfo-names-fields';
         this.namesTab.appendChild(this.namesFieldsContainer);
 
-        const stations = this.createTabContainer(
-            'fontinfo-stations-content',
-            'hidden',
-            {
-                id: 'fontinfo-stations-fields',
-                className: 'fontinfo-records-pane'
-            }
-        );
-        this.stationsTab = stations.tab;
-        this.stationsFieldsContainer = stations.fields;
-
-        const instances = this.createTabContainer(
-            'fontinfo-instances-content',
-            'hidden',
-            {
-                id: 'fontinfo-instances-fields',
-                className: 'fontinfo-records-pane'
-            }
-        );
-        this.instancesTab = instances.tab;
-        this.instancesFieldsContainer = instances.fields;
-
-        const axes = this.createTabContainer(
-            'fontinfo-axes-content',
-            'hidden',
-            { id: 'fontinfo-axes-fields', className: 'fontinfo-records-pane' }
-        );
-        this.axesTab = axes.tab;
-        this.axesFieldsContainer = axes.fields;
-
-        const customOT = this.createTabContainer(
+        ({ tab: this.stationsTab, fields: this.stationsFieldsContainer } =
+            makeFieldsTab(
+                'fontinfo-stations-content',
+                'hidden',
+                'fontinfo-records-pane',
+                'fontinfo-stations-fields'
+            ));
+        ({ tab: this.instancesTab, fields: this.instancesFieldsContainer } =
+            makeFieldsTab(
+                'fontinfo-instances-content',
+                'hidden',
+                'fontinfo-records-pane',
+                'fontinfo-instances-fields'
+            ));
+        ({ tab: this.axesTab, fields: this.axesFieldsContainer } =
+            makeFieldsTab(
+                'fontinfo-axes-content',
+                'hidden',
+                'fontinfo-records-pane',
+                'fontinfo-axes-fields'
+            ));
+        ({
+            tab: this.customOTValuesTab,
+            fields: this.customOTValuesFieldsContainer
+        } = makeFieldsTab(
             'fontinfo-custom-ot-values-content',
             'auto',
-            {
-                id: 'fontinfo-custom-ot-values-fields',
-                className: 'fontinfo-names-fields'
-            }
-        );
-        this.customOTValuesTab = customOT.tab;
-        this.customOTValuesFieldsContainer = customOT.fields;
+            'fontinfo-names-fields',
+            'fontinfo-custom-ot-values-fields'
+        ));
 
         // Create Features tab
         this.featuresTab = this.createTabContainer(
@@ -3763,22 +3763,14 @@ class FontInfoManager {
         window.ace.require('ace/ext/language_tools');
 
         // Set theme based on current theme preference
-        const getInitialTheme = () => {
-            const savedTheme = localStorage.getItem('preferredTheme') || 'auto';
-            if (savedTheme === 'auto') {
-                const isDark = window.matchMedia(
-                    '(prefers-color-scheme: dark)'
-                ).matches;
-                return isDark
-                    ? 'ace/theme/tomorrow_night'
-                    : 'ace/theme/tomorrow';
-            }
-            return savedTheme === 'light'
-                ? 'ace/theme/tomorrow'
-                : 'ace/theme/tomorrow_night';
-        };
-
-        this.featuresEditor.setTheme(getInitialTheme());
+        const savedTheme = localStorage.getItem('preferredTheme') || 'auto';
+        const isLight =
+            savedTheme === 'light' ||
+            (savedTheme === 'auto' &&
+                !window.matchMedia('(prefers-color-scheme: dark)').matches);
+        this.featuresEditor.setTheme(
+            isLight ? 'ace/theme/tomorrow' : 'ace/theme/tomorrow_night'
+        );
 
         // Set FEA mode with error handling
         try {
@@ -5412,6 +5404,42 @@ class FontInfoManager {
         const numberOrUndefined = (key: string): number | undefined =>
             Number.isFinite(metrics[key]) ? metrics[key] : undefined;
 
+        const createMetricPairRow = (options: {
+            label: string;
+            helper?: string;
+            valueKey: string;
+            zoneKey: string;
+            value: number | undefined;
+            positionPlaceholder?: string;
+            disabled?: boolean;
+            ariaPrefix: string;
+        }) =>
+            this.createMetricRow({
+                label: options.label,
+                helper: options.helper,
+                inputs: [
+                    this.createMetricNumberInput({
+                        value: options.value,
+                        caption: 'Position',
+                        placeholder: options.positionPlaceholder,
+                        ariaLabel: `${options.ariaPrefix} position`,
+                        dataField: `${prefix}.${options.valueKey}`,
+                        disabled: options.disabled,
+                        onCommit: (nextValue) =>
+                            setMetric(options.valueKey, nextValue)
+                    }),
+                    this.createMetricNumberInput({
+                        value: numberOrUndefined(options.zoneKey),
+                        caption: 'Zone',
+                        placeholder: '0',
+                        ariaLabel: `${options.ariaPrefix} zone`,
+                        dataField: `${prefix}.${options.zoneKey}`,
+                        onCommit: (nextValue) =>
+                            setMetric(options.zoneKey, nextValue)
+                    })
+                ]
+            });
+
         // Vertical metrics with zones and a preview.
         const vertical = this.createFontInfoSection(
             'Vertical metrics',
@@ -5422,29 +5450,14 @@ class FontInfoManager {
             const zoneKey = coreZoneKey(metrics, spec);
             const isBaseline = spec.type === 'baseline';
             vertical.fields.appendChild(
-                this.createMetricRow({
+                createMetricPairRow({
                     label: spec.label,
                     helper: spec.helper,
-                    inputs: [
-                        this.createMetricNumberInput({
-                            value: isBaseline ? 0 : numberOrUndefined(valueKey),
-                            caption: 'Position',
-                            ariaLabel: `${spec.label} position`,
-                            dataField: `${prefix}.${valueKey}`,
-                            disabled: isBaseline,
-                            onCommit: (nextValue) =>
-                                setMetric(valueKey, nextValue)
-                        }),
-                        this.createMetricNumberInput({
-                            value: numberOrUndefined(zoneKey),
-                            caption: 'Zone',
-                            placeholder: '0',
-                            ariaLabel: `${spec.label} zone`,
-                            dataField: `${prefix}.${zoneKey}`,
-                            onCommit: (nextValue) =>
-                                setMetric(zoneKey, nextValue)
-                        })
-                    ]
+                    valueKey,
+                    zoneKey,
+                    value: isBaseline ? 0 : numberOrUndefined(valueKey),
+                    disabled: isBaseline,
+                    ariaPrefix: spec.label
                 })
             );
         }
@@ -5546,31 +5559,14 @@ class FontInfoManager {
                     coreMetricKey(metrics, spec)
                 );
                 scriptSection.fields.appendChild(
-                    this.createMetricRow({
+                    createMetricPairRow({
                         label: spec.label,
-                        inputs: [
-                            this.createMetricNumberInput({
-                                value: numberOrUndefined(valueKey),
-                                caption: 'Position',
-                                placeholder:
-                                    fallback === undefined
-                                        ? ''
-                                        : String(fallback),
-                                ariaLabel: `${glyphsScriptLabel(script)} ${spec.label} position`,
-                                dataField: `${prefix}.${valueKey}`,
-                                onCommit: (nextValue) =>
-                                    setMetric(valueKey, nextValue)
-                            }),
-                            this.createMetricNumberInput({
-                                value: numberOrUndefined(zoneKey),
-                                caption: 'Zone',
-                                placeholder: '0',
-                                ariaLabel: `${glyphsScriptLabel(script)} ${spec.label} zone`,
-                                dataField: `${prefix}.${zoneKey}`,
-                                onCommit: (nextValue) =>
-                                    setMetric(zoneKey, nextValue)
-                            })
-                        ]
+                        valueKey,
+                        zoneKey,
+                        value: numberOrUndefined(valueKey),
+                        positionPlaceholder:
+                            fallback === undefined ? '' : String(fallback),
+                        ariaPrefix: `${glyphsScriptLabel(script)} ${spec.label}`
                     })
                 );
             }

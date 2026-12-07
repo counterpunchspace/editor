@@ -17,94 +17,91 @@
             console.log('[CacheManager]', 'Cache Manager loaded');
         }
 
-        async clearServiceWorkers(): Promise<CacheOpResult> {
-            if ('serviceWorker' in navigator) {
-                try {
-                    const registrations =
-                        await navigator.serviceWorker.getRegistrations();
-
-                    if (registrations.length === 0) {
-                        console.log(
-                            '[CacheManager]',
-                            'No service workers to clear'
-                        );
-                        return { success: true, count: 0 };
-                    }
-
-                    console.log(
-                        '[CacheManager]',
-                        `Found ${registrations.length} service worker(s)`
-                    );
-
-                    for (const registration of registrations) {
-                        await registration.unregister();
-                        console.log(
-                            '[CacheManager]',
-                            '✅ Unregistered service worker:',
-                            registration.scope
-                        );
-                    }
-
-                    return {
-                        success: true,
-                        count: registrations.length,
-                        message: `Cleared ${registrations.length} service worker(s)`
-                    };
-                } catch (error) {
-                    return this.cacheOpError(
-                        'Failed to clear service workers:',
-                        error
-                    );
-                }
-            } else {
+        private async clearBrowserStore<T>(options: {
+            supported: boolean;
+            unsupportedMessage: string;
+            label: string;
+            plural: string;
+            list: () => Promise<readonly T[]>;
+            remove: (item: T) => Promise<unknown>;
+            describeItem: (item: T) => unknown;
+            removedVerb: string;
+            logItems?: boolean;
+        }): Promise<CacheOpResult> {
+            if (!options.supported) {
                 return {
                     success: false,
                     count: 0,
-                    message: 'Service workers not supported'
+                    message: options.unsupportedMessage
                 };
+            }
+            try {
+                const items = await options.list();
+                if (items.length === 0) {
+                    console.log(
+                        '[CacheManager]',
+                        `No ${options.plural} to clear`
+                    );
+                    return { success: true, count: 0 };
+                }
+                if (options.logItems) {
+                    console.log(
+                        '[CacheManager]',
+                        `Found ${items.length} ${options.label}:`,
+                        items
+                    );
+                } else {
+                    console.log(
+                        '[CacheManager]',
+                        `Found ${items.length} ${options.label}`
+                    );
+                }
+                for (const item of items) {
+                    await options.remove(item);
+                    console.log(
+                        '[CacheManager]',
+                        `✅ ${options.removedVerb}:`,
+                        options.describeItem(item)
+                    );
+                }
+                return {
+                    success: true,
+                    count: items.length,
+                    message: `Cleared ${items.length} ${options.label}`
+                };
+            } catch (error) {
+                return this.cacheOpError(
+                    `Failed to clear ${options.plural}:`,
+                    error
+                );
             }
         }
 
+        async clearServiceWorkers(): Promise<CacheOpResult> {
+            return this.clearBrowserStore({
+                supported: 'serviceWorker' in navigator,
+                unsupportedMessage: 'Service workers not supported',
+                label: 'service worker(s)',
+                plural: 'service workers',
+                list: () => navigator.serviceWorker.getRegistrations(),
+                remove: (registration) => registration.unregister(),
+                describeItem: (registration) => registration.scope,
+                removedVerb: 'Unregistered service worker'
+            });
+        }
+
         async clearCaches(): Promise<CacheOpResult> {
-            if ('caches' in window) {
-                try {
-                    const cacheNames = await caches.keys();
-
-                    if (cacheNames.length === 0) {
-                        console.log('[CacheManager]', 'No caches to clear');
-                        return { success: true, count: 0 };
-                    }
-
-                    console.log(
-                        '[CacheManager]',
-                        `Found ${cacheNames.length} cache(s):`,
-                        cacheNames
-                    );
-
-                    for (const cacheName of cacheNames) {
-                        await caches.delete(cacheName);
-                        console.log(
-                            '[CacheManager]',
-                            '✅ Deleted cache:',
-                            cacheName
-                        );
-                    }
-
-                    return {
-                        success: true,
-                        count: cacheNames.length,
-                        message: `Cleared ${cacheNames.length} cache(s)`
-                    };
-                } catch (error) {
-                    return this.cacheOpError('Failed to clear caches:', error);
-                }
-            } else {
-                return {
-                    success: false,
-                    count: 0,
-                    message: 'Cache API not supported'
-                };
-            }
+            return this.clearBrowserStore({
+                supported: 'caches' in window,
+                unsupportedMessage: 'Cache API not supported',
+                label: 'cache(s)',
+                plural: 'caches',
+                list: () => caches.keys(),
+                remove: (cacheName) => caches.delete(cacheName),
+                describeItem: (cacheName) => cacheName,
+                removedVerb: 'Deleted cache',
+                logItems: true
+            });
         }
 
         private cacheOpError(label: string, error: unknown): CacheOpResult {
@@ -124,54 +121,44 @@
                 const databases = ['pyodide', 'pyodide-packages'];
                 let cleared = 0;
                 let failed = 0;
+                const finish = (
+                    ok: boolean,
+                    logMessage: string,
+                    failureLabel?: string
+                ) => {
+                    console.log('[CacheManager]', logMessage);
+                    if (ok) {
+                        cleared++;
+                    } else {
+                        failed++;
+                    }
+                    if (cleared + failed === databases.length) {
+                        resolve({
+                            success: ok ? true : cleared > 0,
+                            count: cleared,
+                            message: failureLabel
+                                ? `Cleared ${cleared} IndexedDB(s), ${failed} ${failureLabel}`
+                                : `Cleared ${cleared} IndexedDB(s)`
+                        });
+                    }
+                };
 
                 databases.forEach((dbName) => {
                     const request = indexedDB.deleteDatabase(dbName);
-
-                    request.onsuccess = () => {
-                        console.log(
-                            '[CacheManager]',
-                            `✅ Deleted IndexedDB: ${dbName}`
+                    request.onsuccess = () =>
+                        finish(true, `✅ Deleted IndexedDB: ${dbName}`);
+                    request.onerror = () =>
+                        finish(
+                            false,
+                            `⚠️ Could not delete IndexedDB: ${dbName}`,
+                            'failed'
                         );
-                        cleared++;
-                        if (cleared + failed === databases.length) {
-                            resolve({
-                                success: true,
-                                count: cleared,
-                                message: `Cleared ${cleared} IndexedDB(s)`
-                            });
-                        }
-                    };
-
-                    request.onerror = () => {
-                        console.log(
-                            '[CacheManager]',
-                            `⚠️ Could not delete IndexedDB: ${dbName}`
+                    request.onblocked = () =>
+                        finish(
+                            false,
+                            `⚠️ IndexedDB deletion blocked: ${dbName}`,
+                            'blocked'
                         );
-                        failed++;
-                        if (cleared + failed === databases.length) {
-                            resolve({
-                                success: cleared > 0,
-                                count: cleared,
-                                message: `Cleared ${cleared} IndexedDB(s), ${failed} failed`
-                            });
-                        }
-                    };
-
-                    request.onblocked = () => {
-                        console.log(
-                            '[CacheManager]',
-                            `⚠️ IndexedDB deletion blocked: ${dbName}`
-                        );
-                        failed++;
-                        if (cleared + failed === databases.length) {
-                            resolve({
-                                success: cleared > 0,
-                                count: cleared,
-                                message: `Cleared ${cleared} IndexedDB(s), ${failed} blocked`
-                            });
-                        }
-                    };
                 });
             });
         }
@@ -392,26 +379,4 @@ Manual cache access:
         // Document already loaded
         autoClearOnLoad();
     }
-
-    // Log helpful info
-    console.log(
-        '[CacheManager]',
-        `
-%c💡 Cache & Memory Management %c
-
-Manual access:
-  window.cacheManager.clearServiceWorkers()
-  window.cacheManager.clearCaches()
-  window.cacheManager.clearIndexedDB()
-
-%c✨ Auto-features enabled:
-   • Service worker FORCE RESET on every reload
-   • Memory growth tracked across reloads
-   
-%c⚠️  If memory still grows, try: hardReset()
-`,
-        'color: #0ff; font-weight: bold; font-size: 14px;',
-        'color: #0f0; font-style: italic;',
-        'color: #ff0; font-style: italic;'
-    );
 })();

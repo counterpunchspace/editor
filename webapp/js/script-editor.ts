@@ -364,22 +364,14 @@ import {
         editor = (window as any).ace.edit('script-editor');
 
         // Set theme based on current theme preference
-        const getInitialTheme = () => {
-            const savedTheme = localStorage.getItem('preferredTheme') || 'auto';
-            if (savedTheme === 'auto') {
-                const isDark = window.matchMedia(
-                    '(prefers-color-scheme: dark)'
-                ).matches;
-                return isDark
-                    ? 'ace/theme/tomorrow_night'
-                    : 'ace/theme/tomorrow';
-            }
-            return savedTheme === 'light'
-                ? 'ace/theme/tomorrow'
-                : 'ace/theme/tomorrow_night';
-        };
-
-        editor.setTheme(getInitialTheme());
+        const savedTheme = localStorage.getItem('preferredTheme') || 'auto';
+        const isLight =
+            savedTheme === 'light' ||
+            (savedTheme === 'auto' &&
+                !window.matchMedia('(prefers-color-scheme: dark)').matches);
+        editor.setTheme(
+            isLight ? 'ace/theme/tomorrow' : 'ace/theme/tomorrow_night'
+        );
         editor.session.setMode('ace/mode/python');
         editor.setValue(savedScript, -1); // -1 moves cursor to start
         savedContent = restoredSavedContent ?? savedScript;

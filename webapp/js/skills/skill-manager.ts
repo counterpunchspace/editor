@@ -101,6 +101,26 @@ json.dumps(recipe)
 `;
     }
 
+    private async runSkillPythonJson<T>(
+        body: string,
+        needGlyphData: boolean = false
+    ): Promise<T> {
+        if (needGlyphData) {
+            await Promise.all([
+                this.ensureReady(),
+                glyphDataIndex.ensureReady()
+            ]);
+        } else {
+            await this.ensureReady();
+        }
+        const result = await runHostPythonAsync(`
+import json, builtins
+${ENSURE_SKILLS}
+${body}
+`);
+        return JSON.parse(String(result)) as T;
+    }
+
     /**
      * Anchor names for a new glyph. `skillId` names the skill whose recipe
      * asked for the glyph; without it, the code point's writing script picks.
@@ -108,13 +128,10 @@ json.dumps(recipe)
     async anchors(codepoint: number, skillId?: string): Promise<string[]> {
         await Promise.all([this.ensureReady(), glyphDataIndex.ensureReady()]);
         const script = lookupRecord(codepoint)?.script;
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
-skill = builtins._cp_skill_for(${pythonValue(script)}, ${pythonValue(skillId)})
-json.dumps(skill["provider"].anchors(${codepoint}) if skill else [])
-`);
-        return JSON.parse(String(result)) as string[];
+        return this.runSkillPythonJson<string[]>(
+            `skill = builtins._cp_skill_for(${pythonValue(script)}, ${pythonValue(skillId)})
+json.dumps(skill["provider"].anchors(${codepoint}) if skill else [])`
+        );
     }
 
     async recipeForName(name: string): Promise<{
@@ -123,29 +140,23 @@ json.dumps(skill["provider"].anchors(${codepoint}) if skill else [])
         components?: string[];
         category?: string;
     } | null> {
-        await Promise.all([this.ensureReady(), glyphDataIndex.ensureReady()]);
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
-skill = builtins._cp_skill_for(${pythonValue(writingScriptForName(name))})
+        return this.runSkillPythonJson(
+            `skill = builtins._cp_skill_for(${pythonValue(writingScriptForName(name))})
 by_name = getattr(skill["provider"], "recipe_for_name", None) if skill else None
-json.dumps(by_name(${JSON.stringify(name)}) if callable(by_name) else None)
-`);
-        return JSON.parse(String(result));
+json.dumps(by_name(${JSON.stringify(name)}) if callable(by_name) else None)`,
+            true
+        );
     }
 
     /** Anchor names for a glyph token, from a skill that knows glyphs by name. */
     async anchorsFor(token: string): Promise<string[]> {
-        await Promise.all([this.ensureReady(), glyphDataIndex.ensureReady()]);
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
-skill = builtins._cp_skill_for(${pythonValue(writingScriptForName(token))})
+        return this.runSkillPythonJson<string[]>(
+            `skill = builtins._cp_skill_for(${pythonValue(writingScriptForName(token))})
 provider = skill["provider"] if skill else None
 known = provider is not None and callable(getattr(provider, "recipe_for_name", None))
-json.dumps(provider.anchors(${JSON.stringify(token)}) if known else [])
-`);
-        return JSON.parse(String(result)) as string[];
+json.dumps(provider.anchors(${JSON.stringify(token)}) if known else [])`,
+            true
+        );
     }
 
     async drawings(
@@ -154,10 +165,7 @@ json.dumps(provider.anchors(${JSON.stringify(token)}) if known else [])
         if (!names.length) {
             return {};
         }
-        await this.ensureReady();
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
+        return this.runSkillPythonJson<Record<string, GlyphDrawing>>(`
 names = json.loads(${JSON.stringify(JSON.stringify(names))})
 found = {}
 for skill in builtins._cp_skills:
@@ -170,9 +178,7 @@ for skill in builtins._cp_skills:
     for key, value in payload.items():
         if key not in found and value:
             found[key] = value
-json.dumps(found)
-`);
-        return JSON.parse(String(result));
+json.dumps(found)`);
     }
 
     /**
@@ -186,10 +192,7 @@ json.dumps(found)
             positions: Record<string, [number, number]>;
         }>
     > {
-        await this.ensureReady();
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
+        return this.runSkillPythonJson(`
 requests = json.loads(${JSON.stringify(JSON.stringify(requests))})
 rows = [{} for _ in requests]
 pending = list(range(len(requests)))
@@ -212,9 +215,7 @@ json.dumps([
         "positions": row.get("positions") or {},
     }
     for row in rows
-])
-`);
-        return JSON.parse(String(result));
+])`);
     }
 
     /**
@@ -229,10 +230,7 @@ json.dumps([
         }>,
         renames: Record<string, string>
     ): Promise<Record<string, string>> {
-        await this.ensureReady();
-        const result = await runHostPythonAsync(`
-import json, builtins
-${ENSURE_SKILLS}
+        return this.runSkillPythonJson<Record<string, string>>(`
 glyphs = json.loads(${JSON.stringify(JSON.stringify(glyphs))})
 renames = json.loads(${JSON.stringify(JSON.stringify(renames))})
 found = {}
@@ -243,9 +241,7 @@ for skill in builtins._cp_skills:
     payload = suggest(glyphs, {**renames, **found}) or {}
     for key, value in payload.items():
         found.setdefault(key, value)
-json.dumps(found)
-`);
-        return JSON.parse(String(result));
+json.dumps(found)`);
     }
 
     glyphNameForCodepoint(codepoint: number): string | undefined {

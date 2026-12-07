@@ -1,58 +1,26 @@
 // View Settings Configuration
 // This file contains all configurable settings for view shortcuts and resizing behavior
 
+const viewShortcut = (
+    key: string,
+    secondaryBehavior: 'topRowStages' | 'expandToTarget'
+) => ({
+    key,
+    modifiers: { cmd: true, shift: true },
+    displayModifiers: ['⌘', '⇧'],
+    secondaryBehavior
+});
+
 const VIEW_SETTINGS = {
     // Keyboard shortcuts for each view
     shortcuts: {
-        'view-editor': {
-            // Editor view
-            key: 'e',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'topRowStages' // small → larger → max
-        },
-        'view-fontinfo': {
-            // Font Info view
-            key: 'i',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'topRowStages'
-        },
-        'view-overview': {
-            // Overview view
-            key: 'o',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'topRowStages'
-        },
-        'view-scripts': {
-            // Scripts view
-            key: 'y',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'expandToTarget'
-        },
-        'view-console': {
-            // Console view
-            key: 'k',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'expandToTarget'
-        },
-        'view-assistant': {
-            // Assistant view
-            key: 'a',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'expandToTarget'
-        },
-        'view-history': {
-            // History view
-            key: 'h',
-            modifiers: { cmd: true, shift: true },
-            displayModifiers: ['⌘', '⇧'],
-            secondaryBehavior: 'expandToTarget'
-        }
+        'view-editor': viewShortcut('e', 'topRowStages'), // small → larger → max
+        'view-fontinfo': viewShortcut('i', 'topRowStages'),
+        'view-overview': viewShortcut('o', 'topRowStages'),
+        'view-scripts': viewShortcut('y', 'expandToTarget'),
+        'view-console': viewShortcut('k', 'expandToTarget'),
+        'view-assistant': viewShortcut('a', 'expandToTarget'),
+        'view-history': viewShortcut('h', 'expandToTarget')
     },
 
     // Thresholds and targets for auto-expansion on view activation
@@ -90,41 +58,13 @@ const VIEW_SETTINGS = {
     // Resize behavior when shortcut is pressed again while view is focused (secondary shortcut)
     // Only applies to views with hasSecondaryResize: true
     resize: {
-        'view-editor': {
-            // Editor view - maximize on secondary shortcut
-            width: 0.95, // 95% of container width
-            height: 0.95 // 95% of container height
-        },
-        'view-fontinfo': {
-            // Font Info view (no secondary resize)
-            width: 0.33,
-            height: 0.7
-        },
-        'view-overview': {
-            // Overview view (no secondary resize)
-            width: 0.33,
-            height: 0.7
-        },
-        'view-assistant': {
-            // Assistant view (no secondary resize)
-            width: 0.33,
-            height: 0.5
-        },
-        'view-scripts': {
-            // Scripts view (no secondary resize)
-            width: 0.33,
-            height: 0.5
-        },
-        'view-console': {
-            // Console view (no secondary resize)
-            width: 0.33,
-            height: 0.5
-        },
-        'view-history': {
-            // History view (no secondary resize)
-            width: 0.33,
-            height: 0.5
-        }
+        'view-editor': { width: 0.95, height: 0.95 }, // maximize on secondary shortcut
+        'view-fontinfo': { width: 0.33, height: 0.7 },
+        'view-overview': { width: 0.33, height: 0.7 },
+        'view-assistant': { width: 0.33, height: 0.5 },
+        'view-scripts': { width: 0.33, height: 0.5 },
+        'view-console': { width: 0.33, height: 0.5 },
+        'view-history': { width: 0.33, height: 0.5 }
     },
 
     // Minimum sizes to prevent views from becoming too small (in pixels)

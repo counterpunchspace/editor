@@ -6156,56 +6156,82 @@ export class OutlineEditor {
         return closure.allTargets.length > 0;
     }
 
-    private queueLiveVisibleAnchorDependentRefresh(): void {
-        if (!this.prepareLiveVisibleAnchorDependentRefresh()) {
-            return;
-        }
-        const previewTargets = [...this._lastLiveAnchorPreviewTargets];
+    private queueLiveVisibleDependentRefresh(options: {
+        kind: 'anchor' | 'sidebearing';
+        changeSource: 'mouse-drag-anchor' | 'mouse-drag-sidebearing';
+        getTargets: () => Array<{ glyphName: string; layerId: string }>;
+        isActive: () => boolean;
+        beforeQueue?: () => boolean | void;
+        includeExplicitCacheInput?: boolean;
+        errorLabel: string;
+    }): void {
+        const previewTargets = [...options.getTargets()];
         const currentDrawingId = this.getCurrentDrawingId();
         if (!currentDrawingId || previewTargets.length === 0) {
             return;
         }
-
-        if (
-            this.isDraggingAnchor &&
-            this._anchorDragHasCascadeDependents &&
-            window.fontCompilation?.isInitialized
-        ) {
-            this.armAnchorPreviewFallbackTimer();
+        if (options.beforeQueue?.() === false) {
+            return;
         }
 
         this.liveDragEditFunnel.queue({
-            kind: 'anchor',
+            kind: options.kind,
             compile: {
-                changeSource: 'mouse-drag-anchor',
-                editType: 'anchor'
+                changeSource: options.changeSource,
+                editType: options.kind
             },
-            isActive: () =>
-                this.draggingSomething &&
-                (this.isDraggingAnchor || this.isResizingSelection),
+            isActive: options.isActive,
             run: async () => {
-                // Stage-only: mutation already ran in prepareLiveVisible*.
-                // Funnel coalescing owns "latest generation"; a successful
-                // stage must wake compile even if newer ticks arrived during
-                // the await — the next queued request will stage+compile again.
+                // Stage-only: mutation already ran before queueing. Funnel
+                // coalescing owns "latest generation"; a successful stage must
+                // wake compile even if newer ticks arrived during the await.
+                const current = options.getTargets();
                 const latestTargets =
-                    this._lastLiveAnchorPreviewTargets.length > 0
-                        ? this._lastLiveAnchorPreviewTargets
-                        : previewTargets;
+                    current.length > 0 ? current : previewTargets;
                 const drawingId =
                     this.getCurrentDrawingId() || currentDrawingId;
                 if (latestTargets.length === 0) {
                     return false;
                 }
-                await this.stageLivePreviewTargets(latestTargets, drawingId);
+                await this.stageLivePreviewTargets(
+                    latestTargets,
+                    drawingId,
+                    options.includeExplicitCacheInput
+                        ? this.getCurrentExplicitDrawingCacheInput()
+                        : undefined
+                );
                 return true;
             },
             onError: (error) => {
                 console.error(
-                    '[OutlineEditor] Error refreshing live anchor-dependent glyphs:',
+                    `[OutlineEditor] Error refreshing live ${options.errorLabel}:`,
                     error
                 );
             }
+        });
+    }
+
+    private queueLiveVisibleAnchorDependentRefresh(): void {
+        if (!this.prepareLiveVisibleAnchorDependentRefresh()) {
+            return;
+        }
+        this.queueLiveVisibleDependentRefresh({
+            kind: 'anchor',
+            changeSource: 'mouse-drag-anchor',
+            getTargets: () => this._lastLiveAnchorPreviewTargets,
+            isActive: () =>
+                this.draggingSomething &&
+                (this.isDraggingAnchor || this.isResizingSelection),
+            beforeQueue: () => {
+                if (
+                    this.isDraggingAnchor &&
+                    this._anchorDragHasCascadeDependents &&
+                    window.fontCompilation?.isInitialized
+                ) {
+                    this.armAnchorPreviewFallbackTimer();
+                }
+            },
+            errorLabel: 'anchor-dependent glyphs'
         });
     }
 
@@ -6625,55 +6651,22 @@ export class OutlineEditor {
     }
 
     private queueLiveVisibleSidebearingDependentRefresh(): void {
-        const previewTargets = [...this._lastLiveSidebearingPreviewTargets];
-        const currentDrawingId = this.getCurrentDrawingId();
-        if (!currentDrawingId || previewTargets.length === 0) {
-            return;
-        }
-
-        // Strict 1-in-flight gate: while a cascading sidebearing preview is in
-        // flight, pointer moves coalesce without mutating ahead of the compiled
-        // blob, and the next generation fires immediately on atomic paint.
-        if (this._sidebearingPreviewGate.isPending) {
-            return;
-        }
-        this.armSidebearingPreviewFallbackTimer();
-
-        this.liveDragEditFunnel.queue({
+        this.queueLiveVisibleDependentRefresh({
             kind: 'sidebearing',
-            compile: {
-                changeSource: 'mouse-drag-sidebearing',
-                editType: 'sidebearing'
-            },
+            changeSource: 'mouse-drag-sidebearing',
+            getTargets: () => this._lastLiveSidebearingPreviewTargets,
             isActive: () => this.isDraggingSidebearing,
-            run: async () => {
-                // Stage-only: tick-time applySidebearingDelta already mutated
-                // the model via computeRecompositionClosure(visible).
-                // Funnel coalescing owns "latest generation"; a successful
-                // stage must wake compile even if newer ticks arrived during
-                // the await — the next queued request will stage+compile again.
-                const latestTargets =
-                    this._lastLiveSidebearingPreviewTargets.length > 0
-                        ? this._lastLiveSidebearingPreviewTargets
-                        : previewTargets;
-                const drawingId =
-                    this.getCurrentDrawingId() || currentDrawingId;
-                if (latestTargets.length === 0) {
+            beforeQueue: () => {
+                // Strict 1-in-flight gate: while a cascading sidebearing preview
+                // is in flight, pointer moves coalesce without mutating ahead of
+                // the compiled blob, and the next generation fires on atomic paint.
+                if (this._sidebearingPreviewGate.isPending) {
                     return false;
                 }
-                await this.stageLivePreviewTargets(
-                    latestTargets,
-                    drawingId,
-                    this.getCurrentExplicitDrawingCacheInput()
-                );
-                return true;
+                this.armSidebearingPreviewFallbackTimer();
             },
-            onError: (error) => {
-                console.error(
-                    '[OutlineEditor] Error refreshing live sidebearing-dependent glyphs:',
-                    error
-                );
-            }
+            includeExplicitCacheInput: true,
+            errorLabel: 'sidebearing-dependent glyphs'
         });
     }
 
@@ -9783,22 +9776,42 @@ export class OutlineEditor {
 
         // Sync the complete drawing data to the Y.Doc so undo can restore
         // all fields. The model setters ran inside withSuppressedModelRecording.
-        const createBridge = window.patchSyncEngine;
+        await this.commitStructuralDrawingSyncAndRefresh(
+            sourceGlyphName,
+            newDrawing.id,
+            'Create interpolated drawing sync',
+            options.changeSource || 'drawing-create',
+            window.patchSyncEngine
+        );
+
+        if (options.selectNewDrawing !== false) {
+            await this.selectDrawing(newDrawing);
+        }
+
+        return newDrawing;
+    }
+
+    private async commitStructuralDrawingSyncAndRefresh(
+        sourceGlyphName: string,
+        drawingId: string,
+        syncLabel: string,
+        changeSource: string,
+        bridge: typeof window.patchSyncEngine
+    ): Promise<void> {
         let preparedStructuralChange = false;
-        if (createBridge) {
-            const changeSource = options.changeSource || 'drawing-create';
+        if (bridge) {
             const compileMetadata =
                 this.getCommittedCompileMetadata(changeSource);
             preparedStructuralChange =
                 this.prepareCommittedStructuralOutlineChange(changeSource, {
                     triggerCompile: false
                 });
-            createBridge.syncGlyphFromJson(
+            bridge.syncGlyphFromJson(
                 sourceGlyphName,
-                'Create interpolated drawing sync',
+                syncLabel,
                 undefined,
                 undefined,
-                newDrawing.id,
+                drawingId,
                 undefined,
                 undefined,
                 compileMetadata.editSource,
@@ -9809,15 +9822,9 @@ export class OutlineEditor {
 
         await this.refreshAfterStructuralDrawingEdit(
             sourceGlyphName,
-            options.changeSource || 'drawing-create',
+            changeSource,
             { scheduleCompile: !preparedStructuralChange }
         );
-
-        if (options.selectNewDrawing !== false) {
-            await this.selectDrawing(newDrawing);
-        }
-
-        return newDrawing;
     }
 
     async deleteDrawingById(
@@ -9885,34 +9892,12 @@ export class OutlineEditor {
             this.updateDrawingSelection();
         }
 
-        const deleteBridge = window.patchSyncEngine;
-        let preparedStructuralChange = false;
-        if (deleteBridge) {
-            const changeSource = options?.changeSource || 'drawing-delete';
-            const compileMetadata =
-                this.getCommittedCompileMetadata(changeSource);
-            preparedStructuralChange =
-                this.prepareCommittedStructuralOutlineChange(changeSource, {
-                    triggerCompile: false
-                });
-            deleteBridge.syncGlyphFromJson(
-                sourceGlyphName,
-                'Delete drawing sync',
-                undefined,
-                undefined,
-                drawingId,
-                undefined,
-                undefined,
-                compileMetadata.editSource,
-                compileMetadata.changeSource,
-                compileMetadata.editType
-            );
-        }
-
-        await this.refreshAfterStructuralDrawingEdit(
+        await this.commitStructuralDrawingSyncAndRefresh(
             sourceGlyphName,
+            drawingId,
+            'Delete drawing sync',
             options?.changeSource || 'drawing-delete',
-            { scheduleCompile: !preparedStructuralChange }
+            window.patchSyncEngine
         );
 
         if (wasSelected && userspaceLocation) {
@@ -10110,34 +10095,12 @@ export class OutlineEditor {
             // setters above ran inside withSuppressedModelRecording, so
             // the Y.Doc only has the minimal addDrawing data. Without this
             // sync, undo would produce a drawing missing most fields.
-            let preparedStructuralChange = false;
-            if (bridge) {
-                const compileMetadata =
-                    this.getCommittedCompileMetadata(changeSource);
-                preparedStructuralChange =
-                    this.prepareCommittedStructuralOutlineChange(changeSource, {
-                        triggerCompile: false
-                    });
-                bridge.syncGlyphFromJson(
-                    sourceGlyphName,
-                    'Reinterpolate drawing sync',
-                    undefined,
-                    undefined,
-                    newDrawing.id,
-                    undefined,
-                    undefined,
-                    compileMetadata.editSource,
-                    compileMetadata.changeSource,
-                    compileMetadata.editType
-                );
-            }
-
-            await this.refreshAfterStructuralDrawingEdit(
+            await this.commitStructuralDrawingSyncAndRefresh(
                 sourceGlyphName,
+                newDrawing.id,
+                'Reinterpolate drawing sync',
                 changeSource,
-                {
-                    scheduleCompile: !preparedStructuralChange
-                }
+                bridge
             );
 
             await this.syncSelectionAfterDrawingReinterpolate(

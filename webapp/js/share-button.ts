@@ -39,20 +39,27 @@ type ShareDialogState = {
     latestTransferUrl: string | null;
 };
 
-let shareDialogState: ShareDialogState = {
-    isOpen: false,
-    isLoading: false,
-    isSubmitting: false,
-    error: null,
-    notice: null,
-    shareState: null,
-    inviteEmail: '',
-    inviteRole: 'editor',
-    transferEmail: '',
-    previousOwnerRole: 'editor',
-    latestInviteUrl: null,
-    latestTransferUrl: null
-};
+function createShareDialogState(
+    isOpen: boolean = false,
+    isLoading: boolean = false
+): ShareDialogState {
+    return {
+        isOpen,
+        isLoading,
+        isSubmitting: false,
+        error: null,
+        notice: null,
+        shareState: null,
+        inviteEmail: '',
+        inviteRole: 'editor',
+        transferEmail: '',
+        previousOwnerRole: 'editor',
+        latestInviteUrl: null,
+        latestTransferUrl: null
+    };
+}
+
+let shareDialogState: ShareDialogState = createShareDialogState();
 
 function getCloudPlugin(): CloudPlugin | null {
     return window.cloudPlugin || null;
@@ -100,6 +107,15 @@ function formatPreviousOwnerPolicy(
     return `Kept as ${formatRole(policy)}`;
 }
 
+function renderShareRow(
+    tag: 'li' | 'div',
+    titleHtml: string,
+    metaHtml: string,
+    trailingHtml: string
+): string {
+    return `<${tag} class="share-dialog-row"><div><strong>${titleHtml}</strong><p>${metaHtml}</p></div>${trailingHtml}</${tag}>`;
+}
+
 function renderMemberRow(
     member: CloudAssetMember,
     canManage: boolean,
@@ -110,31 +126,10 @@ function renderMemberRow(
     const disabled = isSubmitting ? ' disabled' : '';
     const controls =
         canManage && !isOwner
-            ? `
-            <form class="share-dialog-form" data-user-id="${escapeHtml(member.userId)}" data-share-role-form>
-                <select class="dialog-input" name="role"${disabled}>
-                    <option value="editor" ${member.role === 'editor' ? 'selected' : ''}>Editor</option>
-                    <option value="viewer" ${member.role === 'viewer' ? 'selected' : ''}>Viewer</option>
-                </select>
-                <button type="submit" class="dialog-button"${disabled}>Update</button>
-                <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="remove-member" data-user-id="${escapeHtml(member.userId)}"${disabled}>Remove</button>
-            </form>
-        `
+            ? `<form class="share-dialog-form" data-user-id="${escapeHtml(member.userId)}" data-share-role-form><select class="dialog-input" name="role"${disabled}><option value="editor" ${member.role === 'editor' ? 'selected' : ''}>Editor</option><option value="viewer" ${member.role === 'viewer' ? 'selected' : ''}>Viewer</option></select><button type="submit" class="dialog-button"${disabled}>Update</button><button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="remove-member" data-user-id="${escapeHtml(member.userId)}"${disabled}>Remove</button></form>`
             : '';
-
-    return `
-        <li class="share-dialog-row">
-            <div>
-                <strong>${escapeHtml(member.email)}</strong>
-                <p>
-                    ${isOwner ? 'Owner' : formatRole(member.role)}
-                    ${member.invitedByEmail ? ` · Invited by ${escapeHtml(member.invitedByEmail)}` : ''}
-                    · Added ${escapeHtml(formatTimestamp(member.createdAt))}
-                </p>
-            </div>
-            ${controls}
-        </li>
-    `;
+    const meta = `${isOwner ? 'Owner' : formatRole(member.role)}${member.invitedByEmail ? ` · Invited by ${escapeHtml(member.invitedByEmail)}` : ''} · Added ${escapeHtml(formatTimestamp(member.createdAt))}`;
+    return renderShareRow('li', escapeHtml(member.email), meta, controls);
 }
 
 function renderInvitationRow(
@@ -143,19 +138,11 @@ function renderInvitationRow(
     isSubmitting: boolean
 ): string {
     const disabled = isSubmitting ? ' disabled' : '';
-    return `
-        <li class="share-dialog-row">
-            <div>
-                <strong>${escapeHtml(invitation.email)}</strong>
-                <p>
-                    Pending ${formatRole(invitation.role).toLowerCase()}
-                    ${invitation.targetUserEmail ? ` · Matches ${escapeHtml(invitation.targetUserEmail)}` : ''}
-                    · Sent ${escapeHtml(formatTimestamp(invitation.lastSentAt || invitation.createdAt))}
-                </p>
-            </div>
-            ${canManage ? `<button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="revoke-invite" data-invitation-id="${escapeHtml(invitation.id)}"${disabled}>Revoke</button>` : ''}
-        </li>
-    `;
+    const meta = `Pending ${formatRole(invitation.role).toLowerCase()}${invitation.targetUserEmail ? ` · Matches ${escapeHtml(invitation.targetUserEmail)}` : ''} · Sent ${escapeHtml(formatTimestamp(invitation.lastSentAt || invitation.createdAt))}`;
+    const btn = canManage
+        ? `<button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="revoke-invite" data-invitation-id="${escapeHtml(invitation.id)}"${disabled}>Revoke</button>`
+        : '';
+    return renderShareRow('li', escapeHtml(invitation.email), meta, btn);
 }
 
 function renderOwnershipTransferCard(
@@ -163,20 +150,25 @@ function renderOwnershipTransferCard(
     isSubmitting: boolean
 ): string {
     const disabled = isSubmitting ? ' disabled' : '';
-    return `
-        <div class="share-dialog-row">
-            <div>
-                <strong>Pending transfer to ${escapeHtml(ownershipTransfer.email)}</strong>
-                <p>
-                    ${escapeHtml(formatPreviousOwnerPolicy(ownershipTransfer.previousOwnerRole))}
-                    ${ownershipTransfer.targetUserEmail ? ` · Matches ${escapeHtml(ownershipTransfer.targetUserEmail)}` : ''}
-                    · Requested ${escapeHtml(formatTimestamp(ownershipTransfer.createdAt))}
-                    ${ownershipTransfer.expiresAt ? ` · Expires ${escapeHtml(formatTimestamp(ownershipTransfer.expiresAt))}` : ''}
-                </p>
-            </div>
-            <button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="cancel-transfer"${disabled}>Cancel</button>
-        </div>
-    `;
+    const meta = `${escapeHtml(formatPreviousOwnerPolicy(ownershipTransfer.previousOwnerRole))}${ownershipTransfer.targetUserEmail ? ` · Matches ${escapeHtml(ownershipTransfer.targetUserEmail)}` : ''} · Requested ${escapeHtml(formatTimestamp(ownershipTransfer.createdAt))}${ownershipTransfer.expiresAt ? ` · Expires ${escapeHtml(formatTimestamp(ownershipTransfer.expiresAt))}` : ''}`;
+    const btn = `<button type="button" class="dialog-button dialog-button-danger" data-share-dialog-action="cancel-transfer"${disabled}>Cancel</button>`;
+    return renderShareRow(
+        'div',
+        `Pending transfer to ${escapeHtml(ownershipTransfer.email)}`,
+        meta,
+        btn
+    );
+}
+
+function renderDevLinkBanner(
+    show: boolean,
+    url: string | null,
+    title: string,
+    description: string,
+    action: string
+): string {
+    if (!show || !url) return '';
+    return `<div class="info-highlight"><strong>${title}</strong><p>${description}</p><div class="share-dialog-form"><input class="dialog-input" type="text" readonly value="${escapeHtml(url)}" /><button type="button" class="dialog-button" data-share-dialog-action="${action}">Copy</button></div></div>`;
 }
 
 function renderShareDialog(): void {
@@ -212,34 +204,20 @@ function renderShareDialog(): void {
                 </p>
                 ${shareDialogState.error ? `<p role="alert">${escapeHtml(shareDialogState.error)}</p>` : ''}
                 ${shareDialogState.notice ? `<div class="info-highlight"><p>${escapeHtml(shareDialogState.notice)}</p></div>` : ''}
-                ${
-                    showDevelopmentLinks && shareDialogState.latestInviteUrl
-                        ? `
-                    <div class="info-highlight">
-                        <strong>Latest invite link</strong>
-                        <p>Use this to test acceptance locally if email delivery is stubbed.</p>
-                        <div class="share-dialog-form">
-                            <input class="dialog-input" type="text" readonly value="${escapeHtml(shareDialogState.latestInviteUrl)}" />
-                            <button type="button" class="dialog-button" data-share-dialog-action="copy-latest-link">Copy</button>
-                        </div>
-                    </div>
-                `
-                        : ''
-                }
-                ${
-                    showDevelopmentLinks && shareDialogState.latestTransferUrl
-                        ? `
-                    <div class="info-highlight">
-                        <strong>Latest transfer link</strong>
-                        <p>Use this to review the ownership transfer locally if email delivery is stubbed.</p>
-                        <div class="share-dialog-form">
-                            <input class="dialog-input" type="text" readonly value="${escapeHtml(shareDialogState.latestTransferUrl)}" />
-                            <button type="button" class="dialog-button" data-share-dialog-action="copy-latest-transfer-link">Copy</button>
-                        </div>
-                    </div>
-                `
-                        : ''
-                }
+                ${renderDevLinkBanner(
+                    showDevelopmentLinks,
+                    shareDialogState.latestInviteUrl,
+                    'Latest invite link',
+                    'Use this to test acceptance locally if email delivery is stubbed.',
+                    'copy-latest-link'
+                )}
+                ${renderDevLinkBanner(
+                    showDevelopmentLinks,
+                    shareDialogState.latestTransferUrl,
+                    'Latest transfer link',
+                    'Use this to review the ownership transfer locally if email delivery is stubbed.',
+                    'copy-latest-transfer-link'
+                )}
                 ${
                     shareDialogState.isLoading
                         ? `<p>Loading sharing settings…</p>`
@@ -372,32 +350,16 @@ function renderShareDialog(): void {
                         await refreshShareDialogState();
                         break;
                     case 'copy-latest-link':
-                        if (shareDialogState.latestInviteUrl) {
-                            const success = await copyToClipboard(
-                                shareDialogState.latestInviteUrl
-                            );
-                            shareDialogState.notice = success
-                                ? 'Invite link copied to clipboard.'
-                                : 'Failed to copy invite link.';
-                            shareDialogState.error = success
-                                ? null
-                                : 'Clipboard access failed.';
-                            renderShareDialog();
-                        }
+                        await copyShareLink(
+                            shareDialogState.latestInviteUrl,
+                            'Invite'
+                        );
                         break;
                     case 'copy-latest-transfer-link':
-                        if (shareDialogState.latestTransferUrl) {
-                            const success = await copyToClipboard(
-                                shareDialogState.latestTransferUrl
-                            );
-                            shareDialogState.notice = success
-                                ? 'Transfer link copied to clipboard.'
-                                : 'Failed to copy transfer link.';
-                            shareDialogState.error = success
-                                ? null
-                                : 'Clipboard access failed.';
-                            renderShareDialog();
-                        }
+                        await copyShareLink(
+                            shareDialogState.latestTransferUrl,
+                            'Transfer'
+                        );
                         break;
                     case 'revoke-invite':
                         await handleRevokeInvitation(
@@ -440,20 +402,7 @@ function openShareDialog(): void {
 
     ensureShareDialog();
     shareDialogSessionGen += 1;
-    shareDialogState = {
-        isOpen: true,
-        isLoading: true,
-        isSubmitting: false,
-        error: null,
-        notice: null,
-        shareState: null,
-        inviteEmail: '',
-        inviteRole: 'editor',
-        transferEmail: '',
-        previousOwnerRole: 'editor',
-        latestInviteUrl: null,
-        latestTransferUrl: null
-    };
+    shareDialogState = createShareDialogState(true, true);
     shareDialogOverlay?.classList.add('visible');
     document.body.classList.add('share-dialog-open');
     if (!shareDialogEscapeBinding) {
@@ -574,69 +523,98 @@ async function runShareMutation(options: {
     }
 }
 
-async function handleInviteSubmit(form: HTMLFormElement): Promise<void> {
+async function copyShareLink(
+    url: string | null,
+    label: 'Invite' | 'Transfer'
+): Promise<void> {
+    if (!url) {
+        return;
+    }
+    const success = await copyToClipboard(url);
+    shareDialogState.notice = success
+        ? `${label} link copied to clipboard.`
+        : `Failed to copy ${label.toLowerCase()} link.`;
+    shareDialogState.error = success ? null : 'Clipboard access failed.';
+    renderShareDialog();
+}
+
+async function submitEmailShareForm<R extends string>(
+    form: HTMLFormElement,
+    options: {
+        roleField: string;
+        emptyEmailError: string;
+        confirmMessage?: string;
+        emailKey: 'inviteEmail' | 'transferEmail';
+        roleKey: 'inviteRole' | 'previousOwnerRole';
+        urlKey: 'latestInviteUrl' | 'latestTransferUrl';
+        preserveTransferUrl?: boolean;
+        submit: (
+            cloudPlugin: CloudPlugin,
+            email: string,
+            role: R
+        ) => Promise<string | null>;
+        noticeFor: (email: string) => string;
+    }
+): Promise<void> {
     const formData = new FormData(form);
     const email = String(formData.get('email') || '').trim();
-    const role = String(formData.get('role') || 'editor') as ShareRole;
+    const role = String(formData.get(options.roleField) || 'editor') as R;
     if (!email) {
-        shareDialogState.error = 'Enter an email address to send an invite.';
+        shareDialogState.error = options.emptyEmailError;
         renderShareDialog();
         return;
     }
-
     await runShareMutation({
+        confirmMessage: options.confirmMessage,
         beforeSubmit: () => {
-            shareDialogState.inviteEmail = email;
-            shareDialogState.inviteRole = role;
+            shareDialogState[options.emailKey] = email;
+            (shareDialogState as Record<string, unknown>)[options.roleKey] =
+                role;
         },
         run: async (cloudPlugin) => {
-            const result = await cloudPlugin.inviteUser(email, role);
-            shareDialogState.inviteEmail = '';
-            shareDialogState.inviteRole = 'editor';
-            shareDialogState.latestInviteUrl = result.inviteUrl || null;
+            const url = await options.submit(cloudPlugin, email, role);
+            shareDialogState[options.emailKey] = '';
+            (shareDialogState as Record<string, unknown>)[options.roleKey] =
+                'editor';
+            shareDialogState[options.urlKey] = url;
             return {
                 preserveInviteUrl: true,
-                notice: `Invitation sent to ${email}.`
+                preserveTransferUrl: options.preserveTransferUrl,
+                notice: options.noticeFor(email)
             };
         }
     });
 }
 
-async function handleTransferSubmit(form: HTMLFormElement): Promise<void> {
-    const formData = new FormData(form);
-    const email = String(formData.get('email') || '').trim();
-    const previousOwnerRole = String(
-        formData.get('previousOwnerRole') || 'editor'
-    ) as PreviousOwnerPolicy;
-    if (!email) {
-        shareDialogState.error =
-            'Enter an email address to request an ownership transfer.';
-        renderShareDialog();
-        return;
-    }
+async function handleInviteSubmit(form: HTMLFormElement): Promise<void> {
+    await submitEmailShareForm<ShareRole>(form, {
+        roleField: 'role',
+        emptyEmailError: 'Enter an email address to send an invite.',
+        emailKey: 'inviteEmail',
+        roleKey: 'inviteRole',
+        urlKey: 'latestInviteUrl',
+        submit: async (plugin, email, role) =>
+            (await plugin.inviteUser(email, role)).inviteUrl || null,
+        noticeFor: (email) => `Invitation sent to ${email}.`
+    });
+}
 
-    await runShareMutation({
+async function handleTransferSubmit(form: HTMLFormElement): Promise<void> {
+    await submitEmailShareForm<PreviousOwnerPolicy>(form, {
+        roleField: 'previousOwnerRole',
+        emptyEmailError:
+            'Enter an email address to request an ownership transfer.',
         confirmMessage: shareDialogState.shareState?.ownershipTransfer
             ? 'A pending ownership transfer already exists. Creating a new transfer will cancel it. Continue?'
             : undefined,
-        beforeSubmit: () => {
-            shareDialogState.transferEmail = email;
-            shareDialogState.previousOwnerRole = previousOwnerRole;
-        },
-        run: async (cloudPlugin) => {
-            const result = await cloudPlugin.createOwnershipTransfer(
-                email,
-                previousOwnerRole
-            );
-            shareDialogState.transferEmail = '';
-            shareDialogState.previousOwnerRole = 'editor';
-            shareDialogState.latestTransferUrl = result.transferUrl || null;
-            return {
-                preserveInviteUrl: true,
-                preserveTransferUrl: true,
-                notice: `Ownership transfer requested for ${email}.`
-            };
-        }
+        emailKey: 'transferEmail',
+        roleKey: 'previousOwnerRole',
+        urlKey: 'latestTransferUrl',
+        preserveTransferUrl: true,
+        submit: async (plugin, email, role) =>
+            (await plugin.createOwnershipTransfer(email, role)).transferUrl ||
+            null,
+        noticeFor: (email) => `Ownership transfer requested for ${email}.`
     });
 }
 
