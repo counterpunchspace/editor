@@ -10777,6 +10777,11 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBeTruthy();
 
                 try {
+                    await openFuzzGlyph(
+                        o2Page,
+                        liveDelGlyph,
+                        FUZZ_STATIONS[0].id
+                    );
                     await o2Page.evaluate((name) => {
                         const w = window as any;
                         const editor = w.glyphCanvas?.outlineEditor;
@@ -10896,6 +10901,9 @@ test.describe('cloud collaboration fuzz', () => {
                             w.fontManager?.notifyActiveEditorGlyphRoom?.();
                         }, liveDelGlyph)
                         .catch(() => {});
+                    await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id).catch(
+                        () => {}
+                    );
                     await mainPage
                         .evaluate(async (name) => {
                             const w = window as any;
