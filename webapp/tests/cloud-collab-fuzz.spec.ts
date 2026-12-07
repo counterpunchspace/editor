@@ -84,6 +84,17 @@ import {
     requestDebugRoomControl
 } from './helpers/cloud-collab-e2e';
 import {
+    PACK_CONTENT_TYPE,
+    PACK_FRAME_TYPE,
+    createPackParser,
+    encodePackBody,
+    encodePackDeferredFrame,
+    encodePackEndFrame,
+    encodePackErrorFrame,
+    encodePackReceiptFrame,
+    encodePackShardFrame
+} from '../js/generated/collab-protocol-pack';
+import {
     type BinaryDigest,
     collectBinaryFacts,
     compareBinaryWithModel,
@@ -12923,6 +12934,190 @@ test.describe('cloud collaboration fuzz', () => {
                         sparseTombHydrated.workerRenFromPresent,
                         'sparse tombstone/rename (FG-1): O2 worker FONT_CACHE did not resurrect renamed-away fuzz.sparse_ren1'
                     ).toBe(false);
+                    // FG-2 (Cycle 88 / 147a73be): resident sparse glyph delete +
+                    // same-name re-add → stale-shard unload_ydoc_documents.
+                    // Unlike the evicted check above, glyphId2 is now RESIDENT
+                    // in O2's sparse YDOC_SET + FONT_CACHE when M deletes
+                    // glyphId2 and re-adds fuzz.sparse_tomb under glyphId3;
+                    // unloading tombstoned glyphId2 must not wipe live glyphId3
+                    // from O2's worker FONT_CACHE via stale prev_name.
+                    const residentBeforeReplace = await o2Page.evaluate(
+                        (tombId2) =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.hasResidentGlyphDocument?.(
+                                `glyph:${tombId2}`
+                            ) === true,
+                        sparseTombMutated.tombGlyphId2!
+                    );
+                    expect(
+                        residentBeforeReplace,
+                        'sparse resident-tombstone (FG-2): glyphId2 is resident on O2 before remote delete+re-add'
+                    ).toBe(true);
+                    record(
+                        'sparse resident-tombstone (FG-2): M deletes+re-adds resident fuzz.sparse_tomb (glyphId2 -> glyphId3) on O2'
+                    );
+                    const residentTombReplaced = await mainPage.evaluate(
+                        async (tombName) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.deleteGlyphs([tombName]);
+                            font.addGlyph(tombName, 'Base');
+                            bridge.beginTransaction(
+                                `Re-add resident ${tombName} outline and width`,
+                                null,
+                                {
+                                    compileChangeSource: 'outline-drag',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const g = font.findGlyph(tombName);
+                                for (const drawing of g?.drawings ?? []) {
+                                    drawing.width = 577;
+                                    const path = drawing.addPath(true);
+                                    path.appendNode(70, 0, 'Line', false);
+                                    path.appendNode(510, 0, 'Line', false);
+                                    path.appendNode(510, 540, 'Line', false);
+                                    path.appendNode(70, 540, 'Line', false);
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                            const tombDocId3 =
+                                bridge?.glyphDocumentIdForName?.(tombName);
+                            return {
+                                tombGlyphId3:
+                                    typeof tombDocId3 === 'string' &&
+                                    tombDocId3.startsWith('glyph:')
+                                        ? tombDocId3.slice('glyph:'.length)
+                                        : null
+                            };
+                        },
+                        sparseTombName
+                    );
+                    expect(
+                        residentTombReplaced.tombGlyphId3,
+                        'sparse resident-tombstone (FG-2): re-added fuzz.sparse_tomb received glyphId3'
+                    ).toBeTruthy();
+                    expect(
+                        residentTombReplaced.tombGlyphId3,
+                        'sparse resident-tombstone (FG-2): glyphId3 differs from tombstoned glyphId2'
+                    ).not.toBe(sparseTombMutated.tombGlyphId2);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    ({ tombId2, tombId3, tombName }) => {
+                                        const bridge = (window as any)
+                                            .patchSyncEngine;
+                                        const liveIds: string[] =
+                                            bridge?.listLiveCatalogGlyphIds?.() ??
+                                            [];
+                                        return {
+                                            hasTombId3:
+                                                liveIds.includes(tombId3),
+                                            hasTombId2:
+                                                liveIds.includes(tombId2),
+                                            hasTombName:
+                                                bridge?.hasLiveCatalogGlyphName?.(
+                                                    tombName
+                                                ) === true
+                                        };
+                                    },
+                                    {
+                                        tombId2:
+                                            sparseTombMutated.tombGlyphId2!,
+                                        tombId3:
+                                            residentTombReplaced.tombGlyphId3!,
+                                        tombName: sparseTombName
+                                    }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'sparse resident-tombstone (FG-2): O2 catalog observed live glyphId3 and tombstoned glyphId2'
+                            }
+                        )
+                        .toEqual({
+                            hasTombId3: true,
+                            hasTombId2: false,
+                            hasTombName: true
+                        });
+                    const residentTombChecked = await o2Page.evaluate(
+                        async ({ tombId2, tombName, wght }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const fm = w.fontManager;
+                            await fm?.ensureSparseHydrationForCompile?.('', [
+                                tombName
+                            ]);
+                            await w.fontCompilation?.awaitWorkerDocumentSync?.();
+                            const tombGlyph =
+                                w.currentFontModel?.findGlyph?.(tombName);
+                            const outlinesResp =
+                                await w.fontCompilation?.sendMessage?.({
+                                    type: 'getGlyphOutlines',
+                                    glyphNames: [tombName],
+                                    location: { wght },
+                                    flattenComponents: false
+                                });
+                            const outlines: Array<{
+                                name: string;
+                                width?: number;
+                                shapes?: unknown[];
+                            }> = JSON.parse(
+                                String(outlinesResp?.outlinesJson || '[]')
+                            );
+                            const tombOutline = outlines.find(
+                                (o) => o?.name === tombName
+                            );
+                            return {
+                                oldTombResident:
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        `glyph:${tombId2}`
+                                    ) === true,
+                                tombDocIdAfter:
+                                    bridge?.glyphDocumentIdForName?.(
+                                        tombName
+                                    ) ?? null,
+                                tombWidth:
+                                    tombGlyph?.findDrawingById?.('M1')?.width ??
+                                    null,
+                                workerTombWidth: tombOutline?.width ?? null,
+                                workerTombShapes:
+                                    tombOutline?.shapes?.length ?? 0
+                            };
+                        },
+                        {
+                            tombId2: sparseTombMutated.tombGlyphId2!,
+                            tombName: sparseTombName,
+                            wght: FUZZ_STATIONS[0].wght
+                        }
+                    );
+                    expect(
+                        residentTombChecked.oldTombResident,
+                        'sparse resident-tombstone (FG-2): tombstoned glyphId2 unloaded from O2'
+                    ).toBe(false);
+                    expect(
+                        residentTombChecked.tombDocIdAfter,
+                        'sparse resident-tombstone (FG-2): O2 resolved fuzz.sparse_tomb to glyphId3'
+                    ).toBe(`glyph:${residentTombReplaced.tombGlyphId3}`);
+                    expect(
+                        residentTombChecked.tombWidth,
+                        'sparse resident-tombstone (FG-2): O2 model sees glyphId3 width 577'
+                    ).toBe(577);
+                    expect(
+                        residentTombChecked.workerTombWidth,
+                        'sparse resident-tombstone (FG-2): O2 worker FONT_CACHE preserved glyphId3 width 577 after glyphId2 unload'
+                    ).toBe(577);
+                    expect(
+                        residentTombChecked.workerTombShapes,
+                        'sparse resident-tombstone (FG-2): O2 worker FONT_CACHE preserved glyphId3 contour after glyphId2 unload'
+                    ).toBeGreaterThan(0);
                     // Exercise on-demand sparse hydration & sparse-rename
                     // FG-5 (part 1): while `idieresis` is evicted, hydrate base
                     // `idotless` (`purpose: 'compile'`, forward-only) and verify
@@ -13215,12 +13410,21 @@ test.describe('cloud collaboration fuzz', () => {
                     // `idieresis` depends on `dieresiscomb` and is evicted, so
                     // `listSparseWriteBlockers(['dieresiscomb'])` reports it
                     // before `ensureSparseHydration` hydrates both on demand.
-                    // FG-5: inject 1 transient 401 + 1 transient 503 on O2's
-                    // `POST **/room/*/pack*` to exercise sparse pack token
-                    // refresh (`cloud-plugin.ts`) and transport retry
+                    // FG-5 + Cycle 88 FG-1: inject 1 transient 401 + 1 transient
+                    // 503 + 1 partial binary pack (first SHARD + RECEIPT +
+                    // DEFERRED remainder) + 1 mid-stream PACK_FRAME_TYPE.ERROR
+                    // (503 state_unavailable) on the recursive deferred retry of
+                    // O2's `POST **/room/*/pack*` to exercise token refresh
+                    // (`cloud-plugin.ts`), transport retry, binary `DEFERRED`
+                    // split, and `accumulated` / `unreceived`-subset resume
                     // (`cloud-adapter-shard-io.ts`).
                     let o2Pack401Left = 1;
                     let o2Pack503Left = 1;
+                    let o2PackDeferredLeft = 1;
+                    let o2PackMidStreamErrorLeft = 1;
+                    let deferredDeliveredShardId: string | null = null;
+                    let expectedDeferredIds: string[] = [];
+                    let deferredRetryIds: string[] | null = null;
                     const isBenignPackRouteError = (err: unknown) => {
                         const msg =
                             err instanceof Error ? err.message : String(err);
@@ -13252,6 +13456,112 @@ test.describe('cloud collaboration fuzz', () => {
                                             retryable: true,
                                             error: 'fuzz transient 503 on sparse pack hydrate'
                                         })
+                                    });
+                                    return;
+                                }
+                                let requestedIds: string[] = [];
+                                try {
+                                    const parsed = JSON.parse(
+                                        route.request().postData() || '{}'
+                                    );
+                                    if (Array.isArray(parsed?.ids)) {
+                                        requestedIds = parsed.ids.filter(
+                                            (id: unknown): id is string =>
+                                                typeof id === 'string'
+                                        );
+                                    }
+                                } catch {
+                                    requestedIds = [];
+                                }
+                                if (
+                                    o2PackDeferredLeft > 0 &&
+                                    requestedIds.length >= 2
+                                ) {
+                                    const upstream = await route.fetch();
+                                    const raw = new Uint8Array(
+                                        await upstream.body()
+                                    );
+                                    const parser = createPackParser();
+                                    const frames = parser.push(raw);
+                                    parser.finish();
+                                    const firstShard = frames.find(
+                                        (frame: any) =>
+                                            frame.type ===
+                                                PACK_FRAME_TYPE.SHARD &&
+                                            !frame.missing &&
+                                            frame.payload?.byteLength > 0
+                                    );
+                                    if (firstShard) {
+                                        const remainingIds =
+                                            requestedIds.filter(
+                                                (id) =>
+                                                    id !== firstShard.shardId
+                                            );
+                                        if (remainingIds.length > 0) {
+                                            o2PackDeferredLeft -= 1;
+                                            deferredDeliveredShardId =
+                                                firstShard.shardId;
+                                            expectedDeferredIds = remainingIds;
+                                            const receiptFrames = frames
+                                                .filter(
+                                                    (frame: any) =>
+                                                        frame.type ===
+                                                            PACK_FRAME_TYPE.RECEIPT &&
+                                                        (frame.receipt
+                                                            ?.shardId ===
+                                                            firstShard.shardId ||
+                                                            frame.shardId ===
+                                                                firstShard.shardId)
+                                                )
+                                                .map((frame: any) =>
+                                                    encodePackReceiptFrame(
+                                                        frame.receipt
+                                                    )
+                                                );
+                                            const partialBody = encodePackBody([
+                                                ...receiptFrames,
+                                                encodePackShardFrame(
+                                                    firstShard.shardId,
+                                                    firstShard.payload,
+                                                    firstShard.digest
+                                                ),
+                                                encodePackDeferredFrame(
+                                                    remainingIds
+                                                ),
+                                                encodePackEndFrame(1)
+                                            ]);
+                                            await route.fulfill({
+                                                status: 200,
+                                                contentType: PACK_CONTENT_TYPE,
+                                                body: Buffer.from(partialBody)
+                                            });
+                                            return;
+                                        }
+                                    }
+                                    await route.fulfill({
+                                        response: upstream,
+                                        body: Buffer.from(raw)
+                                    });
+                                    return;
+                                }
+                                if (
+                                    o2PackDeferredLeft === 0 &&
+                                    o2PackMidStreamErrorLeft > 0
+                                ) {
+                                    o2PackMidStreamErrorLeft -= 1;
+                                    deferredRetryIds = requestedIds;
+                                    const errorPackBody = encodePackBody([
+                                        encodePackErrorFrame({
+                                            status: 503,
+                                            code: 'state_unavailable',
+                                            retryable: true,
+                                            error: 'fuzz mid-stream 503 pack error frame'
+                                        })
+                                    ]);
+                                    await route.fulfill({
+                                        status: 200,
+                                        contentType: PACK_CONTENT_TYPE,
+                                        body: Buffer.from(errorPackBody)
                                     });
                                     return;
                                 }
@@ -13394,6 +13704,22 @@ test.describe('cloud collaboration fuzz', () => {
                         o2Pack503Left,
                         'sparse eviction (FG-5): O2 POST /room/*/pack hit injected transient 503 and retried cleanly'
                     ).toBe(0);
+                    expect(
+                        o2PackDeferredLeft,
+                        'sparse eviction (FG-1): O2 POST /room/*/pack hit injected binary DEFERRED split'
+                    ).toBe(0);
+                    expect(
+                        o2PackMidStreamErrorLeft,
+                        'sparse eviction (FG-1): O2 recursive DEFERRED pack hit injected mid-stream 503 ERROR frame and retried cleanly'
+                    ).toBe(0);
+                    expect(
+                        [...(deferredRetryIds ?? [])].sort(),
+                        'sparse eviction (FG-1): O2 recursive DEFERRED follow-up requested only unreceived remainder shards'
+                    ).toEqual([...expectedDeferredIds].sort());
+                    expect(
+                        deferredRetryIds ?? [],
+                        'sparse eviction (FG-1): O2 recursive DEFERRED follow-up did not re-request already-delivered shard'
+                    ).not.toContain(deferredDeliveredShardId);
                     expect(
                         onDemand.stillSparse,
                         'sparse eviction: O2 stayed sparse during on-demand hydration'
