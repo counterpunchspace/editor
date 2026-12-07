@@ -1638,6 +1638,7 @@ import {
             return;
         }
 
+        const session = fileSessionId;
         try {
             const adapter = getAdapterForSource(currentPluginId);
             if (!adapter) {
@@ -1645,6 +1646,9 @@ import {
             }
 
             const fileInfo = await getFileInfo(adapter, currentFilePath);
+            if (session !== fileSessionId) {
+                return;
+            }
 
             if (!fileInfo) {
                 stopFileWatcher();

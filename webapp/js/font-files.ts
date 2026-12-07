@@ -1043,23 +1043,25 @@ async function saveCurrentFontAsIn(
             throw error;
         }
 
-        currentFont.path = path;
-        currentFont.sourcePlugin = plugin;
-        currentFont.fileHandle =
+        const nextFileHandle =
             pluginId === 'disk'
                 ? ((await (adapter as NativeAdapter).getFileHandle(path)) ??
                   undefined)
                 : undefined;
-        currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
-        currentFont.folderSource = undefined;
-        currentFont.sourceFileHash = hashBytes(
-            fileContentsBytes(serializedFont)
-        );
         await plugin.afterSave({
             fontName: currentFont.name,
             glyphs: null,
             fontLevel: true
         });
+
+        currentFont.path = path;
+        currentFont.sourcePlugin = plugin;
+        currentFont.fileHandle = nextFileHandle;
+        currentFont.directoryHandle = diskDirectoryHandleOf(plugin);
+        currentFont.folderSource = undefined;
+        currentFont.sourceFileHash = hashBytes(
+            fileContentsBytes(serializedFont)
+        );
         currentFont.folderSaveTracker.reset();
     }
     if (previousSourcePluginId === 'cloud' && pluginId !== 'cloud') {
