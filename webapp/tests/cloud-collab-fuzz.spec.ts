@@ -11600,25 +11600,29 @@ test.describe('cloud collaboration fuzz', () => {
                             await expect
                                 .poll(
                                     async () => {
-                                        const kind = await o2Page.evaluate(
-                                            (docId) =>
-                                                (
+                                        const isUnsyncedSocket =
+                                            await o2Page.evaluate((docId) => {
+                                                const st = (
                                                     window as any
                                                 ).cloudPlugin?._liveSession?.getGlyphTransportState?.(
                                                     docId
-                                                )?.kind ?? null,
-                                            behArDocIdFg3 as string
-                                        );
+                                                );
+                                                return (
+                                                    st?.kind === 'socket' &&
+                                                    st.adapter?.isTransportSynced?.() ===
+                                                        false
+                                                );
+                                            }, behArDocIdFg3 as string);
                                         return (
                                             connectingWsOpened &&
-                                            kind === 'connecting'
+                                            isUnsyncedSocket
                                         );
                                     },
                                     {
                                         timeout: 15000,
                                         intervals: [25, 50, 100],
                                         message:
-                                            'FG-1 (Cycle 85 / CL-1): O2 beh-ar entered GlyphTransportState connecting with held WS handshake'
+                                            'FG-1 (Cycle 85 / CL-1): O2 beh-ar entered unsynced glyph socket with held WS handshake'
                                     }
                                 )
                                 .toBe(true);
@@ -11634,12 +11638,14 @@ test.describe('cloud collaboration fuzz', () => {
                                                     docId
                                                 );
                                             const unacked =
-                                                st?.kind === 'connecting'
+                                                st?.kind === 'socket'
                                                     ? (st.adapter?.unacknowledgedOutboundPackets?.()
                                                           ?.length ?? 0)
                                                     : 0;
                                             return (
-                                                st?.kind === 'connecting' &&
+                                                st?.kind === 'socket' &&
+                                                st.adapter?.isTransportSynced?.() ===
+                                                    false &&
                                                 unacked > 0
                                             );
                                         }, behArDocIdFg3 as string),
@@ -11647,7 +11653,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         timeout: 10000,
                                         intervals: [25, 50, 100],
                                         message:
-                                            'FG-1 (Cycle 85 / CL-1): connecting adapter captured >= 1 unacked beh-ar outbound packet while still in connecting state'
+                                            'FG-1 (Cycle 85 / CL-1): unsynced glyph socket captured >= 1 unacked beh-ar outbound packet before handshake'
                                     }
                                 )
                                 .toBe(true);
