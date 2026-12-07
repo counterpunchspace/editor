@@ -15249,6 +15249,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         ?.replace(/^glyph:/, '')
                                 )
                                 .filter(Boolean);
+                            bridge?.beginSparseWorkingSet?.(keepIds);
                             bridge?.unloadCleanGlyphDocuments?.(keepIds, {
                                 ignorePeers: true
                             });
