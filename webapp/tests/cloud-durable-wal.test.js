@@ -689,3 +689,92 @@ test('FG-1: zero-IDB-op acknowledgeMany does not flip unavailable WAL to ready, 
 
     wal.close();
 });
+
+test('CL-1: acknowledgeMany deletes previously persisted IDB row even after failed same-key overwrite', async () => {
+    const idb = createIndexedDbMock();
+    globalThis.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-cl1');
+
+    const key = 'asset-cl1:font-core:tx-overwrite';
+    const first = {
+        ...sampleRecord('tx-overwrite'),
+        assetId: 'asset-cl1',
+        updateBytes: new Uint8Array([1, 2, 3])
+    };
+    const second = {
+        ...sampleRecord('tx-overwrite'),
+        assetId: 'asset-cl1',
+        updateBytes: new Uint8Array([4, 5, 6])
+    };
+
+    await wal.append(first);
+    expect(idb.records.has(key)).toBe(true);
+
+    // Subsequent same-key overwrite fails in IDB, marking the key unpersisted
+    // while the earlier version remains stored in IndexedDB.
+    idb.control.failPuts = 3;
+    await expect(wal.append(second)).rejects.toThrow();
+    expect(wal._unpersisted.has(key)).toBe(true);
+    expect(idb.records.has(key)).toBe(true);
+
+    idb.control.failPuts = 0;
+    await wal.acknowledge(second);
+    expect(idb.records.has(key)).toBe(false);
+
+    const reloaded = new CloudDurableWal();
+    expect(await reloaded.load('asset-cl1')).toEqual([]);
+    reloaded.close();
+    wal.close();
+});
+
+test('CL-1: acknowledgeMany deletes previously persisted IDB row re-marked unpersisted by out-of-order append (CT-268)', async () => {
+    const idb = createIndexedDbMock();
+    globalThis.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-cl1-ooo');
+
+    const key = 'asset-cl1-ooo:font-core:tx-ooo';
+    const first = {
+        ...sampleRecord('tx-ooo'),
+        assetId: 'asset-cl1-ooo',
+        updateBytes: new Uint8Array([1, 1, 1])
+    };
+    const second = {
+        ...sampleRecord('tx-ooo'),
+        assetId: 'asset-cl1-ooo',
+        updateBytes: new Uint8Array([2, 2, 2])
+    };
+
+    let releaseFirst;
+    const firstBlocked = new Promise((resolve) => {
+        releaseFirst = resolve;
+    });
+    const realPut = wal._putRowsWithRetry.bind(wal);
+    let callCount = 0;
+    wal._putRowsWithRetry = jest.fn(async (rows, attempts) => {
+        callCount += 1;
+        if (callCount === 1) {
+            await firstBlocked;
+        }
+        return realPut(rows, attempts);
+    });
+
+    const firstPromise = wal.append(first);
+    await wal.append(second);
+    releaseFirst();
+    await firstPromise;
+
+    // Out-of-order first append triggered CT-268 supersede -> key is in
+    // _unpersisted even though it exists in IndexedDB.
+    expect(wal._unpersisted.has(key)).toBe(true);
+    expect(idb.records.has(key)).toBe(true);
+
+    await wal.acknowledge(second);
+    expect(idb.records.has(key)).toBe(false);
+
+    const reloaded = new CloudDurableWal();
+    expect(await reloaded.load('asset-cl1-ooo')).toEqual([]);
+    reloaded.close();
+    wal.close();
+});

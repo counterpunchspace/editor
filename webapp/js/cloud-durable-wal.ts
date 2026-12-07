@@ -315,6 +315,8 @@ export class CloudDurableWal {
     private _changeListeners = new Set<() => void>();
     /** Keys of rows held only in memory because IndexedDB refused them. */
     private _unpersisted = new Set<string>();
+    /** Keys known to exist in IndexedDB (even if a later same-key write failed or raced). */
+    private _persistedKeys = new Set<string>();
     /** Monotonic per-key write version to detect overlapping same-key appends. */
     private _nextWriteVersion = 0;
     private _latestWriteVersion = new Map<string, number>();
@@ -395,6 +397,7 @@ export class CloudDurableWal {
                         continue;
                     }
                     this._rememberAcknowledged(key);
+                    this._persistedKeys.delete(key);
                     const deletedRecord = this._removeRecord(key);
                     const deletedPending = this._pendingDeletes.delete(key);
                     if (deletedRecord || deletedPending) {
@@ -945,6 +948,7 @@ export class CloudDurableWal {
             const key = recordKey(record);
             if (!this._ackedKeys.has(key)) {
                 this._putRecord(key, record);
+                this._persistedKeys.add(key);
                 if (typeof record.seq === 'number' && record.seq > maxSeq) {
                     maxSeq = record.seq;
                 }
@@ -971,6 +975,11 @@ export class CloudDurableWal {
         for (const key of [...this._unpersisted]) {
             if (!this._records.has(key)) {
                 this._unpersisted.delete(key);
+            }
+        }
+        for (const key of [...this._persistedKeys]) {
+            if (!this._records.has(key)) {
+                this._persistedKeys.delete(key);
             }
         }
         if (maxSeq >= this._nextSeq) {
@@ -1204,6 +1213,7 @@ export class CloudDurableWal {
                 await this._deleteKeysWithRetry(acked);
                 for (const key of acked) {
                     this._pendingDeletes.delete(key);
+                    this._persistedKeys.delete(key);
                 }
             } catch {
                 for (const key of acked) {
@@ -1253,11 +1263,15 @@ export class CloudDurableWal {
                 await this._deleteKeysWithRetry(toDelete);
                 for (const key of toDelete) {
                     this._pendingDeletes.delete(key);
+                    this._persistedKeys.delete(key);
                 }
             }
             const rows = this._unpersistedRows();
             if (rows.length) {
                 await this._putRowsWithRetry(rows);
+                for (const row of rows) {
+                    this._persistedKeys.add(row.key);
+                }
                 writtenRows = rows;
             } else {
                 await this._probe();
@@ -1339,6 +1353,9 @@ export class CloudDurableWal {
             throw new CloudWalPersistError(error);
         }
         const writtenKeys = rowsToWrite.map((row) => row.key);
+        for (const key of writtenKeys) {
+            this._persistedKeys.add(key);
+        }
         // Any row acknowledged while the IndexedDB write was in flight (this
         // row or an earlier unpersisted row riding along) must be deleted from
         // IndexedDB so it is never replayed after a reload.
@@ -1418,10 +1435,11 @@ export class CloudDurableWal {
         );
         const persistedKeys = keys.filter(
             (key) =>
-                !this._unpersisted.has(key) &&
-                (!this._lifecycle.loaded ||
-                    this._records.has(key) ||
-                    this._pendingDeletes.has(key))
+                this._persistedKeys.has(key) ||
+                (!this._unpersisted.has(key) &&
+                    (!this._lifecycle.loaded ||
+                        this._records.has(key) ||
+                        this._pendingDeletes.has(key)))
         );
         let hadLocal = false;
         for (const key of keys) {
@@ -1442,6 +1460,7 @@ export class CloudDurableWal {
                 await this._deleteKeysWithRetry(persistedKeys);
                 for (const key of persistedKeys) {
                     this._pendingDeletes.delete(key);
+                    this._persistedKeys.delete(key);
                 }
             } catch (error) {
                 deleteError = error;
@@ -1484,6 +1503,7 @@ export class CloudDurableWal {
         this._peerChannel?.close();
         this._peerChannel = null;
         this._latestWriteVersion.clear();
+        this._persistedKeys.clear();
         this._changeListeners.clear();
     }
 }
