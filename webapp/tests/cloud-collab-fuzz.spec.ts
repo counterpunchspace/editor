@@ -15210,92 +15210,142 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             l2Hydration: 'idle'
                         });
-                    const heldDeltaSetup = await Promise.all([
-                        iPage.evaluate(
-                            ({ name, docId }) => {
-                                const w = window as any;
-                                return {
-                                    iResident:
-                                        w.patchSyncEngine?.hasResidentGlyphDocument?.(
-                                            docId
-                                        ) === true,
-                                    widthBefore:
-                                        w.currentFontModel
-                                            ?.findGlyph?.(name)
-                                            ?.findDrawingById?.('M1')?.width ??
-                                        null
-                                };
-                            },
-                            {
-                                name: heldDeltaGlyph,
-                                docId: heldDeltaDocId as string
-                            }
-                        ),
-                        l2Page.evaluate((docId) => {
-                            const w = window as any;
-                            const bridge = w.patchSyncEngine;
-                            const keepNames = [
-                                '.notdef',
-                                'l',
-                                'n',
-                                'm',
-                                'a',
-                                'beh-ar'
-                            ];
-                            const keepIds = keepNames
-                                .map((n) =>
-                                    bridge
-                                        ?.glyphDocumentIdForName?.(n)
-                                        ?.replace(/^glyph:/, '')
-                                )
-                                .filter(Boolean);
-                            bridge?.beginSparseWorkingSet?.(keepIds);
-                            bridge?.unloadCleanGlyphDocuments?.(keepIds, {
-                                ignorePeers: true
-                            });
-                            return {
-                                l2Resident:
-                                    bridge?.hasResidentGlyphDocument?.(
-                                        docId
-                                    ) === true
-                            };
-                        }, heldDeltaDocId as string)
-                    ]);
-                    const heldDeltaWidthBefore = heldDeltaSetup[0].widthBefore;
-                    expect(
-                        heldDeltaSetup[0].iResident,
-                        `linked held-until-loaded (FG-1): ${heldDeltaGlyph} resident on I`
-                    ).toBe(true);
-                    expect(
-                        typeof heldDeltaWidthBefore,
-                        `linked held-until-loaded (FG-1): resolved ${heldDeltaGlyph}/M1 width on I`
-                    ).toBe('number');
-                    expect(
-                        heldDeltaSetup[1].l2Resident,
-                        `linked held-until-loaded (FG-1): ${heldDeltaGlyph} unloaded on L2 while resident on I`
-                    ).toBe(false);
                     try {
-                        const wrappedHold = await l2Page.evaluate((docId) => {
-                            const w = window as any;
-                            const held = w.windowSync?._heldUntilLoaded;
-                            if (!held || typeof held.hold !== 'function') {
-                                return false;
-                            }
-                            const origHold = held.hold.bind(held);
-                            w.__fuzzOrigHeldHold = origHold;
-                            w.__fuzzHeldDeltaCount = 0;
-                            held.hold = (documentId: string, item: unknown) => {
-                                if (documentId === docId) {
-                                    w.__fuzzHeldDeltaCount += 1;
+                        const heldDeltaSetup = await Promise.all([
+                            iPage.evaluate(
+                                ({ name, docId }) => {
+                                    const w = window as any;
+                                    return {
+                                        iResident:
+                                            w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                docId
+                                            ) === true,
+                                        widthBefore:
+                                            w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null
+                                    };
+                                },
+                                {
+                                    name: heldDeltaGlyph,
+                                    docId: heldDeltaDocId as string
                                 }
-                                return origHold(documentId, item);
-                            };
-                            return true;
-                        }, heldDeltaDocId as string);
+                            ),
+                            l2Page.evaluate(
+                                ({ name, docId, rawId }) => {
+                                    const w = window as any;
+                                    const held = w.windowSync?._heldUntilLoaded;
+                                    if (
+                                        !held ||
+                                        typeof held.hold !== 'function'
+                                    ) {
+                                        return {
+                                            wrappedHold: false,
+                                            l2Resident: true
+                                        };
+                                    }
+                                    const origHold = held.hold.bind(held);
+                                    w.__fuzzOrigHeldHold = origHold;
+                                    w.__fuzzHeldDeltaCount = 0;
+                                    held.hold = (
+                                        documentId: string,
+                                        item: unknown
+                                    ) => {
+                                        if (documentId === docId) {
+                                            w.__fuzzHeldDeltaCount += 1;
+                                        }
+                                        return origHold(documentId, item);
+                                    };
+                                    // Prevent L2's glyph overview rAF tile-hydration from
+                                    // re-hydrating `heldDeltaGlyph` during the setup gap
+                                    // before `I` commits; once `_heldUntilLoaded.hold`
+                                    // fires (`__fuzzHeldDeltaCount >= 1`), pass through
+                                    // unmodified so `_requestHydrationForHeldGlyph` runs.
+                                    const fm = w.fontManager;
+                                    if (
+                                        fm &&
+                                        typeof fm.ensureSparseHydration ===
+                                            'function'
+                                    ) {
+                                        const origEnsure =
+                                            fm.ensureSparseHydration.bind(fm);
+                                        w.__fuzzOrigEnsureSparseHydration =
+                                            origEnsure;
+                                        fm.ensureSparseHydration = (input: {
+                                            glyphNames?: string[];
+                                            [key: string]: unknown;
+                                        }) => {
+                                            if (
+                                                (w.__fuzzHeldDeltaCount ??
+                                                    0) === 0 &&
+                                                Array.isArray(input?.glyphNames)
+                                            ) {
+                                                const filtered =
+                                                    input.glyphNames.filter(
+                                                        (g: string) =>
+                                                            g !== name
+                                                    );
+                                                if (filtered.length === 0) {
+                                                    return Promise.resolve([]);
+                                                }
+                                                return origEnsure({
+                                                    ...input,
+                                                    glyphNames: filtered
+                                                });
+                                            }
+                                            return origEnsure(input);
+                                        };
+                                    }
+                                    const bridge = w.patchSyncEngine;
+                                    const liveIds: string[] =
+                                        bridge?.listLiveGlyphDocumentIds?.() ??
+                                        [];
+                                    const keepIds = liveIds
+                                        .map((d: string) =>
+                                            d.replace(/^glyph:/, '')
+                                        )
+                                        .filter((id: string) => id !== rawId);
+                                    bridge?.beginSparseWorkingSet?.(keepIds);
+                                    bridge?.unloadCleanGlyphDocuments?.(
+                                        keepIds,
+                                        {
+                                            ignorePeers: true
+                                        }
+                                    );
+                                    return {
+                                        wrappedHold: true,
+                                        l2Resident:
+                                            bridge?.hasResidentGlyphDocument?.(
+                                                docId
+                                            ) === true
+                                    };
+                                },
+                                {
+                                    name: heldDeltaGlyph,
+                                    docId: heldDeltaDocId as string,
+                                    rawId: heldDeltaRawId
+                                }
+                            )
+                        ]);
+                        const heldDeltaWidthBefore =
+                            heldDeltaSetup[0].widthBefore;
                         expect(
-                            wrappedHold,
+                            heldDeltaSetup[0].iResident,
+                            `linked held-until-loaded (FG-1): ${heldDeltaGlyph} resident on I`
+                        ).toBe(true);
+                        expect(
+                            typeof heldDeltaWidthBefore,
+                            `linked held-until-loaded (FG-1): resolved ${heldDeltaGlyph}/M1 width on I`
+                        ).toBe('number');
+                        expect(
+                            heldDeltaSetup[1].wrappedHold,
                             'linked held-until-loaded (FG-1): instrumented L2 WindowSync._heldUntilLoaded.hold'
                         ).toBe(true);
+                        expect(
+                            heldDeltaSetup[1].l2Resident,
+                            `linked held-until-loaded (FG-1): ${heldDeltaGlyph} unloaded on L2 while resident on I`
+                        ).toBe(false);
                         const burstOk = await iPage.evaluate((name) => {
                             const w = window as any;
                             const font = w.currentFontModel;
@@ -15436,7 +15486,16 @@ test.describe('cloud collaboration fuzz', () => {
                                 ) {
                                     held.hold = w.__fuzzOrigHeldHold;
                                 }
+                                if (
+                                    w.fontManager &&
+                                    typeof w.__fuzzOrigEnsureSparseHydration ===
+                                        'function'
+                                ) {
+                                    w.fontManager.ensureSparseHydration =
+                                        w.__fuzzOrigEnsureSparseHydration;
+                                }
                                 delete w.__fuzzOrigHeldHold;
+                                delete w.__fuzzOrigEnsureSparseHydration;
                                 delete w.__fuzzHeldDeltaCount;
                             })
                             .catch(() => {});
