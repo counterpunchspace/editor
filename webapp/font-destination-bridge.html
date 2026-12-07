@@ -23,66 +23,82 @@
             ).get('destinationUrl');
 
             if (destinationUrl) {
-                const destination = new URL(destinationUrl);
-                const destinationOrigin = destination.origin;
+                let destination = null;
+                try {
+                    const parsed = new URL(destinationUrl);
+                    const allowedProtocol =
+                        parsed.protocol === 'https:' ||
+                        (parsed.protocol === 'http:' &&
+                            (parsed.hostname === 'localhost' ||
+                                parsed.hostname === '127.0.0.1' ||
+                                parsed.hostname === '[::1]'));
+                    if (allowedProtocol && parsed.origin !== 'null') {
+                        destination = parsed;
+                    }
+                } catch {
+                    destination = null;
+                }
+                if (destination) {
+                    const destinationOrigin = destination.origin;
 
-                // Reopening a destination should refresh the receiver and its assets,
-                // even when the bridge window itself keeps this same URL.
-                destination.searchParams.set(
-                    'counterpunchCacheVersion',
-                    Date.now().toString()
-                );
-
-                const destinationFrame = document.createElement('iframe');
-                destinationFrame.setAttribute('credentialless', '');
-                destinationFrame.title = document.title;
-
-                let destinationReady = false;
-                let pendingExport = null;
-
-                // Forward from this popup realm so the receiver sees its parent.
-                const forwardToDestination = (message) => {
-                    const transfer =
-                        message?.bytes instanceof ArrayBuffer
-                            ? [message.bytes]
-                            : [];
-                    destinationFrame.contentWindow?.postMessage(
-                        message,
-                        destinationOrigin,
-                        transfer
+                    // Reopening a destination should refresh the receiver and its assets,
+                    // even when the bridge window itself keeps this same URL.
+                    destination.searchParams.set(
+                        'counterpunchCacheVersion',
+                        Date.now().toString()
                     );
-                };
 
-                window.addEventListener('message', (event) => {
-                    if (
-                        event.source === window.opener &&
-                        event.origin === window.location.origin
-                    ) {
-                        if (destinationReady) {
-                            forwardToDestination(event.data);
-                        } else {
-                            pendingExport = event.data;
+                    const destinationFrame = document.createElement('iframe');
+                    destinationFrame.setAttribute('credentialless', '');
+                    destinationFrame.title = document.title;
+
+                    let destinationReady = false;
+                    let pendingExport = null;
+
+                    // Forward from this popup realm so the receiver sees its parent.
+                    const forwardToDestination = (message) => {
+                        const transfer =
+                            message?.bytes instanceof ArrayBuffer
+                                ? [message.bytes]
+                                : [];
+                        destinationFrame.contentWindow?.postMessage(
+                            message,
+                            destinationOrigin,
+                            transfer
+                        );
+                    };
+
+                    window.addEventListener('message', (event) => {
+                        if (
+                            event.source === window.opener &&
+                            event.origin === window.location.origin
+                        ) {
+                            if (destinationReady) {
+                                forwardToDestination(event.data);
+                            } else {
+                                pendingExport = event.data;
+                            }
+                            return;
                         }
-                        return;
-                    }
 
-                    if (
-                        event.source === destinationFrame.contentWindow &&
-                        event.origin === destinationOrigin &&
-                        event.data?.type ===
-                            'counterpunch:font-destination-ready' &&
-                        event.data.version === 1
-                    ) {
-                        destinationReady = true;
-                        if (pendingExport) {
-                            forwardToDestination(pendingExport);
-                            pendingExport = null;
+                        if (
+                            event.source === destinationFrame.contentWindow &&
+                            event.origin === destinationOrigin &&
+                            event.data?.type ===
+                                'counterpunch:font-destination-ready' &&
+                            event.data.version === 1
+                        ) {
+                            destinationReady = true;
+                            if (pendingExport) {
+                                forwardToDestination(pendingExport);
+                                pendingExport = null;
+                            }
                         }
-                    }
-                });
+                    });
 
-                document.body.append(destinationFrame);
-                destinationFrame.src = destination.href;
+                    document.body.append(destinationFrame);
+                    destinationFrame.src = destination.href;
+                }
             }
         </script>
     </body>

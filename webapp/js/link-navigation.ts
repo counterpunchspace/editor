@@ -186,9 +186,8 @@ export function rewriteHtmlAnchorsForDocs(html: string): string {
         return html;
     }
 
-    const wrap = document.createElement('div');
-    wrap.innerHTML = html;
-    wrap.querySelectorAll('a[href]').forEach((anchor) => {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    doc.body.querySelectorAll('a[href]').forEach((anchor) => {
         const href = anchor.getAttribute('href');
         if (!href) {
             return;
@@ -199,7 +198,7 @@ export function rewriteHtmlAnchorsForDocs(html: string): string {
         }
         anchor.setAttribute('href', buildDocsHref(target.id, target.heading));
     });
-    return wrap.innerHTML;
+    return doc.body.innerHTML;
 }
 
 async function loadHandbookManifest(): Promise<void> {

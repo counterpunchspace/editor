@@ -70,9 +70,146 @@ export function formatUsageMetrics(
     return parts.length > 0 ? parts.join(' · ') : '';
 }
 
+const ALLOWED_MARKDOWN_TAGS = new Set([
+    'a',
+    'b',
+    'blockquote',
+    'br',
+    'code',
+    'dd',
+    'del',
+    'details',
+    'div',
+    'dl',
+    'dt',
+    'em',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'hr',
+    'i',
+    'input',
+    'kbd',
+    'li',
+    'ol',
+    'p',
+    'pre',
+    's',
+    'span',
+    'strong',
+    'sub',
+    'summary',
+    'sup',
+    'table',
+    'tbody',
+    'td',
+    'th',
+    'thead',
+    'tr',
+    'u',
+    'ul'
+]);
+
+const STRIP_SUBTREE_TAGS = new Set([
+    'base',
+    'embed',
+    'form',
+    'iframe',
+    'link',
+    'math',
+    'meta',
+    'noscript',
+    'object',
+    'script',
+    'style',
+    'svg',
+    'template',
+    'title'
+]);
+
+const ALLOWED_MARKDOWN_ATTRS: Record<string, ReadonlySet<string>> = {
+    a: new Set(['href', 'title', 'target', 'rel']),
+    code: new Set(['class']),
+    pre: new Set(['class']),
+    td: new Set(['align', 'colspan', 'rowspan']),
+    th: new Set(['align', 'colspan', 'rowspan']),
+    ol: new Set(['start']),
+    input: new Set(['type', 'checked', 'disabled'])
+};
+
+const SAFE_LINK_SCHEMES = new Set(['http', 'https', 'mailto', 'docs']);
+
+function isSafeMarkdownHref(raw: string): boolean {
+    const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, '').trim();
+    if (!cleaned || cleaned.startsWith('#')) {
+        return true;
+    }
+    const schemeMatch = cleaned.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (!schemeMatch) {
+        return !cleaned.startsWith('//');
+    }
+    return SAFE_LINK_SCHEMES.has(schemeMatch[1].toLowerCase());
+}
+
+function sanitizeMarkdownNode(node: Node): void {
+    for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+            continue;
+        }
+        if (child.nodeType !== Node.ELEMENT_NODE) {
+            child.parentNode?.removeChild(child);
+            continue;
+        }
+        const element = child as Element;
+        const tag = element.tagName.toLowerCase();
+        if (STRIP_SUBTREE_TAGS.has(tag)) {
+            element.remove();
+            continue;
+        }
+        if (!ALLOWED_MARKDOWN_TAGS.has(tag)) {
+            sanitizeMarkdownNode(element);
+            element.replaceWith(...Array.from(element.childNodes));
+            continue;
+        }
+        if (tag === 'input') {
+            if (element.getAttribute('type')?.toLowerCase() !== 'checkbox') {
+                element.remove();
+                continue;
+            }
+            element.setAttribute('disabled', '');
+        }
+        const allowedAttrs = ALLOWED_MARKDOWN_ATTRS[tag];
+        for (const attr of Array.from(element.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith('on') || !allowedAttrs?.has(name)) {
+                element.removeAttribute(attr.name);
+            }
+        }
+        if (tag === 'a') {
+            const href = element.getAttribute('href');
+            if (href !== null && !isSafeMarkdownHref(href)) {
+                element.removeAttribute('href');
+            }
+            if (element.getAttribute('target') === '_blank') {
+                element.setAttribute('rel', 'noopener noreferrer');
+            }
+        }
+        sanitizeMarkdownNode(element);
+    }
+}
+
+function sanitizeMarkdownHtml(html: string): string {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    sanitizeMarkdownNode(doc.body);
+    return doc.body.innerHTML;
+}
+
 function renderMarkdown(text: string): string {
     return typeof marked !== 'undefined'
-        ? rewriteHtmlAnchorsForDocs(marked.parse(text))
+        ? rewriteHtmlAnchorsForDocs(sanitizeMarkdownHtml(marked.parse(text)))
         : escapeHtml(text);
 }
 

@@ -914,4 +914,163 @@ describe('Font Destination plugins', () => {
             window.glyphOverviewFilterManager = originalOverview;
         }
     });
+
+    test('AP-2: rejects javascript:/data:/non-localhost http: destinationUrl, non-HTTPS repositoryUrl, and v2 non-HTTPS imageUrl', () => {
+        const {
+            FontDestinationPluginManager,
+            parseFontDestinationManifest
+        } = require('../js/font-destination-plugin-manager.ts');
+
+        const validV1 = {
+            schema: 'counterpunch-plugin-manifest:v1',
+            package: 'example-destination',
+            provides: ['counterpunch-plugin:font-destination:v1'],
+            fontDestination: {
+                entryPoint: 'example',
+                pluginId: 'example',
+                name: 'Example',
+                description: 'Example receiver',
+                destinationUrl: 'https://example.com/receiver',
+                targetOrigin: 'https://example.com',
+                repositoryUrl: 'https://github.com/example/repository',
+                imageUrl: 'https://example.com/preview.png'
+            },
+            release: {
+                repository: 'example/repository',
+                wheelAssetPrefix: 'example_destination-',
+                checksumAssetSuffix: '.sha256'
+            }
+        };
+
+        expect(() =>
+            parseFontDestinationManifest({
+                ...validV1,
+                fontDestination: {
+                    ...validV1.fontDestination,
+                    destinationUrl: 'javascript:alert(1)//',
+                    targetOrigin: 'null'
+                }
+            })
+        ).toThrow(/HTTPS/i);
+
+        expect(() =>
+            parseFontDestinationManifest({
+                ...validV1,
+                fontDestination: {
+                    ...validV1.fontDestination,
+                    destinationUrl: 'data:text/html,<script>alert(1)</script>',
+                    targetOrigin: 'null'
+                }
+            })
+        ).toThrow(/HTTPS/i);
+
+        expect(() =>
+            parseFontDestinationManifest({
+                ...validV1,
+                fontDestination: {
+                    ...validV1.fontDestination,
+                    destinationUrl: 'http://evil.example/receiver',
+                    targetOrigin: 'http://evil.example'
+                }
+            })
+        ).toThrow(/HTTPS/i);
+
+        expect(() =>
+            parseFontDestinationManifest({
+                ...validV1,
+                fontDestination: {
+                    ...validV1.fontDestination,
+                    repositoryUrl: 'javascript:alert(1)'
+                }
+            })
+        ).toThrow(/HTTPS/i);
+
+        // Localhost http: dev receiver remains allowed.
+        expect(
+            parseFontDestinationManifest({
+                ...validV1,
+                fontDestination: {
+                    ...validV1.fontDestination,
+                    destinationUrl: 'http://localhost:8788/receiver',
+                    targetOrigin: 'http://localhost:8788'
+                }
+            }).destinationUrl
+        ).toBe('http://localhost:8788/receiver');
+
+        // v2 manifest must validate imageUrl and destinationUrl identically.
+        const validV2 = {
+            schema: 'counterpunch-plugin-manifest:v2',
+            package: 'example-destination',
+            plugins: [
+                {
+                    type: 'font_destination',
+                    entryPoint: 'example',
+                    pluginId: 'example',
+                    name: 'Example',
+                    description: 'Example receiver',
+                    destinationUrl: 'https://example.com/receiver',
+                    targetOrigin: 'https://example.com',
+                    repositoryUrl: 'https://github.com/example/repository',
+                    imageUrl: 'javascript:alert(1)'
+                }
+            ]
+        };
+        expect(() => parseFontDestinationManifest(validV2)).toThrow(/HTTPS/i);
+
+        const manager = new FontDestinationPluginManager();
+        window.open = jest.fn();
+        expect(() =>
+            manager.openDestination({
+                pluginId: 'evil',
+                name: 'Evil',
+                description: 'Evil',
+                destinationUrl: 'javascript:alert(1)//',
+                targetOrigin: 'null',
+                repositoryUrl: 'https://github.com/example/repository',
+                imageUrl: null
+            })
+        ).toThrow(/HTTPS/i);
+        expect(window.open).not.toHaveBeenCalled();
+    });
+
+    test('AP-2: font-destination-bridge.html refuses non-HTTPS (non-localhost) destinationUrl query params', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const html = fs.readFileSync(
+            path.resolve(__dirname, '../font-destination-bridge.html'),
+            'utf8'
+        );
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        expect(scriptMatch).not.toBeNull();
+        const bridgeScript = scriptMatch[1];
+
+        const runBridgeWithUrl = (queryUrl) => {
+            document.body.innerHTML = '';
+            window.history.replaceState(
+                null,
+                '',
+                `/font-destination-bridge.html?destinationUrl=${encodeURIComponent(queryUrl)}`
+            );
+            new Function(bridgeScript)();
+            return document.body.querySelector('iframe');
+        };
+
+        expect(runBridgeWithUrl('javascript:alert(1)//')).toBeNull();
+        expect(
+            runBridgeWithUrl('data:text/html,<script>alert(1)</script>')
+        ).toBeNull();
+        expect(runBridgeWithUrl('http://evil.example/receiver')).toBeNull();
+
+        const httpsFrame = runBridgeWithUrl('https://example.com/receiver');
+        expect(httpsFrame).not.toBeNull();
+        expect(httpsFrame.src).toMatch(
+            /^https:\/\/example\.com\/receiver\?counterpunchCacheVersion=\d+$/
+        );
+
+        const localFrame = runBridgeWithUrl('http://localhost:8788/receiver');
+        expect(localFrame).not.toBeNull();
+        expect(localFrame.src).toMatch(
+            /^http:\/\/localhost:8788\/receiver\?counterpunchCacheVersion=\d+$/
+        );
+    });
 });

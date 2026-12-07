@@ -112,6 +112,43 @@ function getOptionalHttpsUrl(record: JsonRecord, key: string): string | null {
     return value;
 }
 
+function getRequiredHttpsUrl(record: JsonRecord, key: string): string {
+    const value = getRequiredString(record, key);
+    if (new URL(value).protocol !== 'https:') {
+        throw new Error(`Plugin manifest ${key} must be an HTTPS URL.`);
+    }
+    return value;
+}
+
+function isLocalhostHostname(hostname: string): boolean {
+    return (
+        hostname === 'localhost' ||
+        hostname === '127.0.0.1' ||
+        hostname === '[::1]'
+    );
+}
+
+function validateDestinationUrl(
+    destinationUrl: string,
+    targetOrigin: string
+): URL {
+    const url = new URL(destinationUrl);
+    const allowedProtocol =
+        url.protocol === 'https:' ||
+        (url.protocol === 'http:' && isLocalhostHostname(url.hostname));
+    if (!allowedProtocol || url.origin === 'null') {
+        throw new Error(
+            'Font Destination destinationUrl must be an HTTPS URL.'
+        );
+    }
+    if (url.origin !== targetOrigin) {
+        throw new Error(
+            'Font Destination targetOrigin must match destinationUrl.'
+        );
+    }
+    return url;
+}
+
 /** Return the normalized distribution name encoded in a wheel filename. */
 function getWheelDistributionName(wheelPath: string): string | null {
     const filename = wheelPath.split('/').pop() || '';
@@ -143,11 +180,7 @@ function parseDestinationMetadata(
 > {
     const destinationUrl = getRequiredString(destination, 'destinationUrl');
     const targetOrigin = getRequiredString(destination, 'targetOrigin');
-    if (new URL(destinationUrl).origin !== targetOrigin) {
-        throw new Error(
-            'Font Destination targetOrigin must match destinationUrl.'
-        );
-    }
+    validateDestinationUrl(destinationUrl, targetOrigin);
     return {
         entryPoint: getRequiredString(destination, 'entryPoint'),
         pluginId: getRequiredString(destination, 'pluginId'),
@@ -155,7 +188,7 @@ function parseDestinationMetadata(
         description: getRequiredString(destination, 'description'),
         destinationUrl,
         targetOrigin,
-        repositoryUrl: getRequiredString(destination, 'repositoryUrl')
+        repositoryUrl: getRequiredHttpsUrl(destination, 'repositoryUrl')
     };
 }
 
@@ -175,10 +208,7 @@ function parseFontDestinationManifestV2(
     return {
         packageName,
         ...metadata,
-        imageUrl:
-            typeof destination.imageUrl === 'string'
-                ? destination.imageUrl
-                : null,
+        imageUrl: getOptionalHttpsUrl(destination, 'imageUrl'),
         releaseRepository: metadata.repositoryUrl
             .replace(/^https:\/\/github.com\//, '')
             .replace(/\/$/, ''),
@@ -690,12 +720,10 @@ for entry in entries:
 
     /** Open a same-origin bridge that forwards later exports to the destination frame. */
     openDestination(destination: InstalledFontDestination): void {
-        const url = new URL(destination.destinationUrl);
-        if (url.origin !== destination.targetOrigin) {
-            throw new Error(
-                'Font Destination URL does not match its declared origin.'
-            );
-        }
+        const url = validateDestinationUrl(
+            destination.destinationUrl,
+            destination.targetOrigin
+        );
 
         const bridgeUrl = new URL(
             '/font-destination-bridge.html',
@@ -760,9 +788,7 @@ for entry in entries:
             }
             const destinationUrl = getRequiredString(value, 'destinationUrl');
             const targetOrigin = getRequiredString(value, 'targetOrigin');
-            if (new URL(destinationUrl).origin !== targetOrigin) {
-                return [];
-            }
+            validateDestinationUrl(destinationUrl, targetOrigin);
             return [
                 {
                     pluginId: getRequiredString(value, 'pluginId'),
@@ -770,7 +796,7 @@ for entry in entries:
                     description: getRequiredString(value, 'description'),
                     destinationUrl,
                     targetOrigin,
-                    repositoryUrl: getRequiredString(value, 'repositoryUrl'),
+                    repositoryUrl: getRequiredHttpsUrl(value, 'repositoryUrl'),
                     imageUrl: getOptionalHttpsUrl(value, 'imageUrl')
                 }
             ];
