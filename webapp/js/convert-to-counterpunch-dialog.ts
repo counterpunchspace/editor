@@ -162,25 +162,25 @@ async function runConvertToCounterpunch(
     if (!fontModel || (expectedFont && fontModel !== expectedFont)) {
         return;
     }
-    if (window.fontManager?.isLocalSparseFont?.()) {
-        await window.fontManager.hydrateAllLocalGlyphs?.();
-    }
-    if (selected.has('features')) {
-        await featureGeneratorEngine.ensureReady();
-    }
-    if (window.currentFontModel !== fontModel) {
-        return;
-    }
     const summary: ConvertSummary = {};
-    const renames =
-        selected.has('rename') && fontModel
-            ? (await planGlyphRenamesForFont(fontModel)).renames
-            : null;
-    if (window.currentFontModel !== fontModel) {
-        return;
-    }
-
     try {
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            await window.fontManager.hydrateAllLocalGlyphs?.();
+        }
+        if (selected.has('features')) {
+            await featureGeneratorEngine.ensureReady();
+        }
+        if (window.currentFontModel !== fontModel) {
+            return;
+        }
+        const renames =
+            selected.has('rename') && fontModel
+                ? (await planGlyphRenamesForFont(fontModel)).renames
+                : null;
+        if (window.currentFontModel !== fontModel) {
+            return;
+        }
+
         runBridgeTransaction(
             window.patchSyncEngine,
             'Convert to Counterpunch',
@@ -214,7 +214,9 @@ async function runConvertToCounterpunch(
             }
         );
     } catch (error) {
-        reportRefusedEdit(error);
+        if (window.currentFontModel === fontModel) {
+            reportRefusedEdit(error);
+        }
         return;
     }
 
@@ -420,43 +422,60 @@ export function openConvertToCounterpunchDialog(): void {
         void runConvertToCounterpunch(chosen, fontBefore);
     }
 
-    void computePreflights().then((pre) => {
-        if (!overlay.isConnected) {
-            return;
-        }
-        if (pre.rename) {
-            fillRow(
-                'rename',
-                pre.rename.renames.size,
-                `${pre.rename.renames.size} to rename`,
-                renamePreviewHtml(pre.rename)
-            );
-        } else {
-            fillRow('rename', 0, '', '');
-        }
-        if (pre.components) {
-            const n = pre.components.convertibleGlyphNames.length;
-            fillRow(
-                'components',
-                n,
-                `${n} of ${pre.components.compositeGlyphCount} composites`,
-                componentsPreviewHtml(pre.components)
-            );
-        }
-        if (pre.features) {
-            const counts = takeoverCounts(pre.features);
-            fillRow(
-                'features',
-                counts.removed + counts.generated,
-                counts.summary,
-                buildTakeoverPreviewHtml(pre.features)
-            );
-        } else {
-            fillRow('features', 0, '', '');
-        }
-        refreshConvertEnabled();
-        convertButton.focus();
-    });
+    void computePreflights()
+        .then((pre) => {
+            if (!overlay.isConnected) {
+                return;
+            }
+            if (window.currentFontModel !== fontBefore) {
+                close();
+                return;
+            }
+            if (pre.rename) {
+                fillRow(
+                    'rename',
+                    pre.rename.renames.size,
+                    `${pre.rename.renames.size} to rename`,
+                    renamePreviewHtml(pre.rename)
+                );
+            } else {
+                fillRow('rename', 0, '', '');
+            }
+            if (pre.components) {
+                const n = pre.components.convertibleGlyphNames.length;
+                fillRow(
+                    'components',
+                    n,
+                    `${n} of ${pre.components.compositeGlyphCount} composites`,
+                    componentsPreviewHtml(pre.components)
+                );
+            } else {
+                fillRow('components', 0, '', '');
+            }
+            if (pre.features) {
+                const counts = takeoverCounts(pre.features);
+                fillRow(
+                    'features',
+                    counts.removed + counts.generated,
+                    counts.summary,
+                    buildTakeoverPreviewHtml(pre.features)
+                );
+            } else {
+                fillRow('features', 0, '', '');
+            }
+            refreshConvertEnabled();
+            convertButton.focus();
+        })
+        .catch((error) => {
+            console.error('Convert to Counterpunch preflight failed', error);
+            if (!overlay.isConnected) {
+                return;
+            }
+            close();
+            if (window.currentFontModel === fontBefore) {
+                reportRefusedEdit(error);
+            }
+        });
 
     overlay.addEventListener('change', () => {
         rememberChoices();

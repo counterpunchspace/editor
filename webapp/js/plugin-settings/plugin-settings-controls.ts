@@ -211,6 +211,8 @@ function selectControl(
     return select;
 }
 
+let nextRadioGroupId = 0;
+
 function radioControl(
     setting: PluginSetting,
     value: string,
@@ -219,13 +221,14 @@ function radioControl(
 ): HTMLElement {
     const group = document.createElement('div');
     group.className = 'plugin-ui-radio-options';
+    const groupName = `${setting.id}__${++nextRadioGroupId}`;
     for (const option of setting.options || []) {
         const label = document.createElement('label');
         label.className = 'plugin-ui-radio-label';
         const input = document.createElement('input');
         input.type = 'radio';
         input.className = 'plugin-ui-radio-input';
-        input.name = setting.id;
+        input.name = groupName;
         input.value = option.value;
         input.checked = option.value === value;
         input.addEventListener('change', () => {

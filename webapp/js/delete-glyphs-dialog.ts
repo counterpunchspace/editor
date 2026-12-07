@@ -275,7 +275,12 @@ function buildKerningPreviewHtml(preflight: GlyphDeletePreflight): string {
 }
 
 export class DeleteGlyphsDialog {
+    private isActive = false;
+
     open(names?: string[]): void {
+        if (this.isActive) {
+            return;
+        }
         const rawNames: unknown[] = Array.isArray(names)
             ? names
             : window.glyphOverviewInstance?.getSelectedGlyphNames?.() || [];
@@ -289,43 +294,64 @@ export class DeleteGlyphsDialog {
         }
 
         const uniqueNames = [...new Set(selectedNames)];
+        this.isActive = true;
         void (async () => {
-            const { missingTargets, blockers } =
-                await loadSparseGlyphsAndDependents(uniqueNames);
-            if (missingTargets.length > 0) {
-                const shown = missingTargets.slice(0, 5).join(', ');
-                const more = missingTargets.length > 5 ? ', …' : '';
-                reportRefusedEdit(
-                    new Error(
-                        `Deleting has to wait until the selected glyphs are loaded (${shown}${more}).`
-                    )
-                );
-                return;
-            }
-            if (blockers.length > 0) {
-                const shown = blockers.slice(0, 5).join(', ');
-                const more = blockers.length > 5 ? ', …' : '';
-                reportRefusedEdit(
-                    new Error(
-                        `Deleting has to wait until the glyphs that use it are loaded (${shown}${more}).`
-                    )
-                );
-                return;
-            }
-            const activeFont = window.currentFontModel;
-            if (!activeFont || activeFont !== font) {
-                return;
-            }
-            const preflight = activeFont.preflightDeleteGlyphs(uniqueNames);
-            const confirmed = await this.showConfirm(uniqueNames, preflight);
-            if (!confirmed || window.currentFontModel !== activeFont) {
-                return;
-            }
             try {
-                activeFont.deleteGlyphs(uniqueNames);
-            } catch (error) {
-                console.error('Failed to delete glyphs', error);
-                reportRefusedEdit(error);
+                let missingTargets: string[];
+                let blockers: string[];
+                try {
+                    ({ missingTargets, blockers } =
+                        await loadSparseGlyphsAndDependents(uniqueNames));
+                } catch (error) {
+                    console.error(
+                        'Failed to hydrate glyphs before deletion',
+                        error
+                    );
+                    if (window.currentFontModel === font) {
+                        reportRefusedEdit(error);
+                    }
+                    return;
+                }
+                const activeFont = window.currentFontModel;
+                if (!activeFont || activeFont !== font) {
+                    return;
+                }
+                if (missingTargets.length > 0) {
+                    const shown = missingTargets.slice(0, 5).join(', ');
+                    const more = missingTargets.length > 5 ? ', …' : '';
+                    reportRefusedEdit(
+                        new Error(
+                            `Deleting has to wait until the selected glyphs are loaded (${shown}${more}).`
+                        )
+                    );
+                    return;
+                }
+                if (blockers.length > 0) {
+                    const shown = blockers.slice(0, 5).join(', ');
+                    const more = blockers.length > 5 ? ', …' : '';
+                    reportRefusedEdit(
+                        new Error(
+                            `Deleting has to wait until the glyphs that use it are loaded (${shown}${more}).`
+                        )
+                    );
+                    return;
+                }
+                const preflight = activeFont.preflightDeleteGlyphs(uniqueNames);
+                const confirmed = await this.showConfirm(
+                    uniqueNames,
+                    preflight
+                );
+                if (!confirmed || window.currentFontModel !== activeFont) {
+                    return;
+                }
+                try {
+                    activeFont.deleteGlyphs(uniqueNames);
+                } catch (error) {
+                    console.error('Failed to delete glyphs', error);
+                    reportRefusedEdit(error);
+                }
+            } finally {
+                this.isActive = false;
             }
         })();
     }
