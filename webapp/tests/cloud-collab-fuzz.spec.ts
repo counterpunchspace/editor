@@ -13048,13 +13048,33 @@ test.describe('cloud collaboration fuzz', () => {
                             hasTombName: true
                         });
                     const residentTombChecked = await o2Page.evaluate(
-                        async ({ tombId2, tombName, wght }) => {
+                        async ({ tombId2, tombId3, tombName, wght }) => {
                             const w = window as any;
                             const bridge = w.patchSyncEngine;
                             const fm = w.fontManager;
                             await fm?.ensureSparseHydrationForCompile?.('', [
                                 tombName
                             ]);
+                            // Explicitly unload tombstoned glyphId2 while live
+                            // glyphId3 is resident so Rust `unload_ydoc_documents`
+                            // runs against the stale prev_name (guarding 147a73be).
+                            const keepIds = [
+                                '.notdef',
+                                'reh-ar',
+                                'alef-ar',
+                                'beh-ar',
+                                tombName
+                            ]
+                                .map((name) =>
+                                    bridge
+                                        ?.glyphDocumentIdForName?.(name)
+                                        ?.replace(/^glyph:/, '')
+                                )
+                                .filter(Boolean);
+                            if (tombId3 && !keepIds.includes(tombId3)) {
+                                keepIds.push(tombId3);
+                            }
+                            bridge?.unloadCleanGlyphDocuments?.(keepIds);
                             await w.fontCompilation?.awaitWorkerDocumentSync?.();
                             const tombGlyph =
                                 w.currentFontModel?.findGlyph?.(tombName);
@@ -13094,6 +13114,7 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         {
                             tombId2: sparseTombMutated.tombGlyphId2!,
+                            tombId3: residentTombReplaced.tombGlyphId3!,
                             tombName: sparseTombName,
                             wght: FUZZ_STATIONS[0].wght
                         }
