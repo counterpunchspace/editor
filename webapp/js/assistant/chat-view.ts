@@ -18,39 +18,36 @@ import type {
 
 export { escapeHtml };
 
-export function highlightPython(code: string): string {
-    let html = escapeHtml(code);
+const PYTHON_HIGHLIGHT_RULES: ReadonlyArray<[RegExp, string]> = [
     // Triple-quoted strings (must come before single-line strings)
-    html = html.replace(
+    [
         /(&quot;&quot;&quot;[\s\S]*?&quot;&quot;&quot;|&#x27;&#x27;&#x27;[\s\S]*?&#x27;&#x27;&#x27;)/g,
-        '<span style="color:var(--accent-orange)">$1</span>'
-    );
-    html = html.replace(
-        /(#[^\n]*)/g,
-        '<span style="color:var(--accent-green);font-style:italic">$1</span>'
-    );
+        'color:var(--accent-orange)'
+    ],
+    [/(#[^\n]*)/g, 'color:var(--accent-green);font-style:italic'],
     // F-strings (before regular strings)
-    html = html.replace(
+    [
         /(f&quot;[^&]*?&quot;|f&#x27;[^&]*?&#x27;)/g,
-        '<span style="color:var(--accent-magenta)">$1</span>'
-    );
-    html = html.replace(
-        /(&quot;[^&]*?&quot;|&#x27;[^&]*?&#x27;)/g,
-        '<span style="color:var(--accent-orange)">$1</span>'
-    );
-    html = html.replace(
+        'color:var(--accent-magenta)'
+    ],
+    [/(&quot;[^&]*?&quot;|&#x27;[^&]*?&#x27;)/g, 'color:var(--accent-orange)'],
+    [
         /\b(def|class|if|elif|else|for|while|import|from|as|return|yield|try|except|finally|raise|with|pass|break|continue|and|or|not|in|is|lambda|async|await|True|False|None|self|del|global|nonlocal|assert)\b/g,
-        '<span style="color:var(--accent-blue);font-weight:bold">$1</span>'
-    );
-    html = html.replace(
+        'color:var(--accent-blue);font-weight:bold'
+    ],
+    [
         /\b(print|len|range|int|str|float|list|dict|set|tuple|type|open|map|filter|zip|enumerate|sorted|reversed|abs|min|max|sum|any|all|isinstance|hasattr|getattr|setattr|super|property|staticmethod|classmethod|object|__init__|__str__|__repr__|__len__|__getitem__|__setitem__|__delitem__|__iter__|__next__|__enter__|__exit__)\b/g,
-        '<span style="color:var(--accent-cyan)">$1</span>'
+        'color:var(--accent-cyan)'
+    ],
+    [/\b(\d+\.?\d*)\b/g, 'color:var(--accent-magenta)']
+];
+
+export function highlightPython(code: string): string {
+    return PYTHON_HIGHLIGHT_RULES.reduce(
+        (html, [pattern, style]) =>
+            html.replace(pattern, `<span style="${style}">$1</span>`),
+        escapeHtml(code)
     );
-    html = html.replace(
-        /\b(\d+\.?\d*)\b/g,
-        '<span style="color:var(--accent-magenta)">$1</span>'
-    );
-    return html;
 }
 
 /** Dev-mode token and cost summary. */
@@ -70,65 +67,17 @@ export function formatUsageMetrics(
     return parts.length > 0 ? parts.join(' · ') : '';
 }
 
-const ALLOWED_MARKDOWN_TAGS = new Set([
-    'a',
-    'b',
-    'blockquote',
-    'br',
-    'code',
-    'dd',
-    'del',
-    'details',
-    'div',
-    'dl',
-    'dt',
-    'em',
-    'h1',
-    'h2',
-    'h3',
-    'h4',
-    'h5',
-    'h6',
-    'hr',
-    'i',
-    'input',
-    'kbd',
-    'li',
-    'ol',
-    'p',
-    'pre',
-    's',
-    'span',
-    'strong',
-    'sub',
-    'summary',
-    'sup',
-    'table',
-    'tbody',
-    'td',
-    'th',
-    'thead',
-    'tr',
-    'u',
-    'ul'
-]);
+const ALLOWED_MARKDOWN_TAGS = new Set(
+    'a b blockquote br code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i input kbd li ol p pre s span strong sub summary sup table tbody td th thead tr u ul'.split(
+        ' '
+    )
+);
 
-const STRIP_SUBTREE_TAGS = new Set([
-    'base',
-    'embed',
-    'form',
-    'iframe',
-    'link',
-    'math',
-    'meta',
-    'noscript',
-    'object',
-    'script',
-    'style',
-    'svg',
-    'template',
-    'title'
-]);
+const STRIP_SUBTREE_TAGS = new Set(
+    'base embed form iframe link math meta noscript object script style svg template title'.split(
+        ' '
+    )
+);
 
 const ALLOWED_MARKDOWN_ATTRS: Record<string, ReadonlySet<string>> = {
     a: new Set(['href', 'title', 'target', 'rel']),
@@ -256,12 +205,52 @@ function toolCallHasNoArguments(args: Record<string, unknown>): boolean {
     return Object.keys(args).length === 0;
 }
 
+function el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    opts?: { className?: string; cssText?: string; text?: string },
+    ...children: Array<Node | string>
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (opts?.className) node.className = opts.className;
+    if (opts?.cssText) node.style.cssText = opts.cssText;
+    if (opts?.text !== undefined) node.textContent = opts.text;
+    if (children.length) node.append(...children);
+    return node;
+}
+
 function createInfoButton(title: string, extraClass = ''): HTMLButtonElement {
-    const button = document.createElement('button');
-    button.className = `assistant-tool-call-info-btn${extraClass ? ` ${extraClass}` : ''}`;
-    button.textContent = 'ⓘ';
+    const button = el('button', {
+        className: `assistant-tool-call-info-btn${extraClass ? ` ${extraClass}` : ''}`,
+        text: 'ⓘ'
+    });
     button.title = title;
     return button;
+}
+
+function createIconActionButton(
+    icon: string,
+    label: string,
+    onClick: () => void
+): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.innerHTML = `<span class="material-symbols-outlined">${escapeHtml(icon)}</span>`;
+    button.addEventListener('click', onClick);
+    return button;
+}
+
+function renderToolMetaContainer(
+    headerHtml: string,
+    toolResult: string
+): HTMLElement {
+    const container = el('div', {
+        cssText:
+            'font-size:11px;line-height:1.6;padding:4px;color:var(--text-primary);'
+    });
+    container.innerHTML = `${headerHtml}<hr style="margin:4px 0;border:none;border-top:1px solid var(--border-primary)"><pre style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:10px">${escapeHtml(toolResult)}</pre>`;
+    return container;
 }
 
 type PythonEditTexts = { old_text: string; new_text: string };
@@ -298,23 +287,14 @@ export function createToolCallDetailsElement(
     timeLabel: string,
     previousContent?: string
 ): HTMLElement {
-    const metaEl = document.createElement('div');
-    metaEl.style.cssText =
-        'font-size:11px;line-height:1.6;padding:4px;color:var(--text-primary);';
-
     const argsHtml =
         toolName === 'execute_python_code' && typeof args.code === 'string'
             ? `<b>Arguments:</b><br><pre style="margin:4px 0 0 0;padding:8px;background:var(--background-hover);border-radius:4px;font-size:11px;line-height:1.5;overflow-x:auto;font-family:var(--font-families-mono);tab-size:4">${highlightPython(args.code)}</pre>`
             : `<b>Arguments:</b> ${escapeHtml(JSON.stringify(args, null, 2))}`;
-
-    metaEl.innerHTML = `
-        <b>Tool:</b> ${escapeHtml(toolName)}<br>
-        ${argsHtml}<br>
-        <b>Result:</b> ${toolResult.length} characters<br>
-        <b>Time:</b> ${escapeHtml(timeLabel)}<br>
-        <hr style="margin:4px 0;border:none;border-top:1px solid var(--border-primary)">
-        <pre style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:10px">${escapeHtml(toolResult)}</pre>
-    `;
+    const metaEl = renderToolMetaContainer(
+        `<b>Tool:</b> ${escapeHtml(toolName)}<br>${argsHtml}<br><b>Result:</b> ${toolResult.length} characters<br><b>Time:</b> ${escapeHtml(timeLabel)}<br>`,
+        toolResult
+    );
 
     const edit = pythonEditTexts(toolName, args, previousContent);
     if (edit && !toolResult.startsWith('Error:')) {
@@ -340,60 +320,55 @@ function addPythonDocumentToolActions(
     const target = session.target;
     if (!revision || !target) return;
 
-    const actions = document.createElement('div');
-    actions.style.cssText =
-        'display:flex;gap:4px;margin-top:6px;align-items:center;';
-    const status = document.createElement('span');
-    status.style.cssText = 'font-size:10px;';
+    const actions = el('div', {
+        cssText: 'display:flex;gap:4px;margin-top:6px;align-items:center;'
+    });
+    const status = el('span', { cssText: 'font-size:10px;' });
 
     if (target.reveal) {
         const reveal = target.reveal;
-        const openButton = document.createElement('button');
-        openButton.type = 'button';
-        openButton.title = reveal.label;
-        openButton.setAttribute('aria-label', reveal.label);
-        openButton.innerHTML = `<span class="material-symbols-outlined">${escapeHtml(reveal.icon)}</span>`;
-        openButton.addEventListener('click', () => reveal.run());
-        actions.appendChild(openButton);
+        actions.appendChild(
+            createIconActionButton(reveal.icon, reveal.label, () =>
+                reveal.run()
+            )
+        );
     }
 
-    const revertButton = document.createElement('button');
-    revertButton.type = 'button';
-    revertButton.title = 'Revert this Assistant edit';
-    revertButton.setAttribute('aria-label', 'Revert this Assistant edit');
-    revertButton.innerHTML =
-        '<span class="material-symbols-outlined">undo</span>';
-    revertButton.addEventListener('click', () => {
-        if (!session.editPermissions().documentEdits) {
-            status.textContent = `${session.profile.editDisabledHint} before reverting.`;
-            return;
+    const revertButton = createIconActionButton(
+        'undo',
+        'Revert this Assistant edit',
+        () => {
+            if (!session.editPermissions().documentEdits) {
+                status.textContent = `${session.profile.editDisabledHint} before reverting.`;
+                return;
+            }
+            let currentRevision: string | null = null;
+            try {
+                currentRevision = target.getDocumentState().revision;
+            } catch {
+                currentRevision = null;
+            }
+            if (currentRevision !== revision) {
+                status.textContent = `The script changed since this Assistant edit. Use the ${target.label} recovery controls instead.`;
+                return;
+            }
+            try {
+                const restored =
+                    typeof previousContent === 'string'
+                        ? target.replaceContent(previousContent, revision)
+                        : target.replaceExactText(
+                              args.new_text,
+                              args.old_text,
+                              revision
+                          );
+                session.markDocumentRead(restored.revision);
+                revertButton.disabled = true;
+                status.textContent = 'Assistant edit reverted, not saved.';
+            } catch (error) {
+                status.textContent = (error as Error).message;
+            }
         }
-        let currentRevision: string | null = null;
-        try {
-            currentRevision = target.getDocumentState().revision;
-        } catch {
-            currentRevision = null;
-        }
-        if (currentRevision !== revision) {
-            status.textContent = `The script changed since this Assistant edit. Use the ${target.label} recovery controls instead.`;
-            return;
-        }
-        try {
-            const restored =
-                typeof previousContent === 'string'
-                    ? target.replaceContent(previousContent, revision)
-                    : target.replaceExactText(
-                          args.new_text,
-                          args.old_text,
-                          revision
-                      );
-            session.markDocumentRead(restored.revision);
-            revertButton.disabled = true;
-            status.textContent = 'Assistant edit reverted, not saved.';
-        } catch (error) {
-            status.textContent = (error as Error).message;
-        }
-    });
+    );
 
     actions.append(revertButton, status);
     metaEl.appendChild(actions);
@@ -404,50 +379,48 @@ function createToolCallOutputElement(
     toolResult: string,
     timeLabel: string
 ): HTMLElement {
-    const outputEl = document.createElement('div');
-    outputEl.style.cssText =
-        'font-size:11px;line-height:1.6;padding:4px;color:var(--text-primary);';
-    outputEl.innerHTML = `
-        <b>Tool:</b> ${escapeHtml(toolName)}<br>
-        <b>Time:</b> ${escapeHtml(timeLabel)}<br>
-        <hr style="margin:4px 0;border:none;border-top:1px solid var(--border-primary)">
-        <pre style="margin:0;white-space:pre-wrap;word-break:break-word;font-size:10px">${escapeHtml(toolResult)}</pre>
-    `;
-    return outputEl;
+    return renderToolMetaContainer(
+        `<b>Tool:</b> ${escapeHtml(toolName)}<br><b>Time:</b> ${escapeHtml(timeLabel)}<br>`,
+        toolResult
+    );
 }
 
 function createTurnToolCallsElement(
     toolCalls: ChatToolCallRecord[]
 ): HTMLElement {
-    const wrapper = document.createElement('div');
-    wrapper.style.cssText =
-        'min-width:260px;max-width:420px;padding:4px;color:var(--text-primary);';
-
-    const title = document.createElement('div');
-    title.textContent = 'Tool calls';
-    title.style.cssText =
-        'font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-primary);';
-    wrapper.appendChild(title);
+    const wrapper = el(
+        'div',
+        {
+            cssText:
+                'min-width:260px;max-width:420px;padding:4px;color:var(--text-primary);'
+        },
+        el('div', {
+            cssText:
+                'font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-primary);',
+            text: 'Tool calls'
+        })
+    );
 
     if (toolCalls.length === 0) {
-        const empty = document.createElement('div');
-        empty.textContent = 'No tool calls recorded.';
-        empty.style.cssText = 'font-size:11px;color:var(--text-tertiary);';
-        wrapper.appendChild(empty);
+        wrapper.appendChild(
+            el('div', {
+                cssText: 'font-size:11px;color:var(--text-tertiary);',
+                text: 'No tool calls recorded.'
+            })
+        );
         return wrapper;
     }
 
     for (const call of toolCalls) {
-        const row = document.createElement('div');
-        row.style.cssText =
-            'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px solid var(--border-primary);';
-        const left = document.createElement('div');
-        left.style.cssText = 'display:flex;align-items:center;gap:6px;';
-        const name = document.createElement('span');
-        name.textContent = call.name;
-        name.style.cssText =
-            'font-size:11px;font-family:var(--font-families-mono);color:var(--text-primary);';
-        left.appendChild(name);
+        const left = el(
+            'div',
+            { cssText: 'display:flex;align-items:center;gap:6px;' },
+            el('span', {
+                cssText:
+                    'font-size:11px;font-family:var(--font-families-mono);color:var(--text-primary);',
+                text: call.name
+            })
+        );
 
         const noArguments = toolCallHasNoArguments(call.args);
         if (noArguments) {
@@ -462,14 +435,23 @@ function createTurnToolCallsElement(
             left.appendChild(infoBtn);
         }
 
-        const meta = document.createElement('span');
-        meta.textContent = noArguments
-            ? 'no arguments'
-            : `${Object.keys(call.args).length} args`;
-        meta.style.cssText =
-            'font-size:10px;color:var(--text-tertiary);white-space:nowrap;';
-        row.append(left, meta);
-        wrapper.appendChild(row);
+        wrapper.appendChild(
+            el(
+                'div',
+                {
+                    cssText:
+                        'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px solid var(--border-primary);'
+                },
+                left,
+                el('span', {
+                    cssText:
+                        'font-size:10px;color:var(--text-tertiary);white-space:nowrap;',
+                    text: noArguments
+                        ? 'no arguments'
+                        : `${Object.keys(call.args).length} args`
+                })
+            )
+        );
     }
     return wrapper;
 }
@@ -596,66 +578,66 @@ export function formatPythonLineDiff(oldText: string, newText: string): string {
 }
 
 function renderPythonLineDiffRows(rows: PythonDiffRow[]): HTMLElement {
-    const list = document.createElement('div');
-    list.className = 'assistant-python-edit-diff-rows';
-    for (const row of rows) {
-        const line = document.createElement('div');
-        line.className = `assistant-python-edit-diff-row assistant-python-edit-diff-row-${row.type}`;
-        const marker = document.createElement('span');
-        marker.className = 'assistant-python-edit-diff-marker';
-        const text = document.createElement('span');
-        text.textContent = row.text;
-        marker.textContent =
-            row.type === 'added'
-                ? `+${row.newLine || ''}`
-                : row.type === 'removed'
-                  ? `-${row.oldLine || ''}`
-                  : row.type === 'omitted'
-                    ? '...'
-                    : ` ${row.oldLine || row.newLine || ''}`;
-        line.append(marker, text);
-        list.appendChild(line);
-    }
-    return list;
+    return el(
+        'div',
+        { className: 'assistant-python-edit-diff-rows' },
+        ...rows.map((row) =>
+            el(
+                'div',
+                {
+                    className: `assistant-python-edit-diff-row assistant-python-edit-diff-row-${row.type}`
+                },
+                el('span', {
+                    className: 'assistant-python-edit-diff-marker',
+                    text:
+                        row.type === 'added'
+                            ? `+${row.newLine || ''}`
+                            : row.type === 'removed'
+                              ? `-${row.oldLine || ''}`
+                              : row.type === 'omitted'
+                                ? '...'
+                                : ` ${row.oldLine || row.newLine || ''}`
+                }),
+                el('span', { text: row.text })
+            )
+        )
+    );
 }
 
 function createInlinePythonEditDiffElement(
     toolResult: string,
     edit: PythonEditTexts | null
 ): HTMLElement {
-    const outputEl = document.createElement('div');
-    outputEl.className = 'assistant-python-edit-diff';
-
-    const diffHeader = /^@@ .+ @@$/m.exec(toolResult);
-    const diffStart = diffHeader ? diffHeader.index : -1;
+    const diffStart = /^@@ .+ @@$/m.exec(toolResult)?.index ?? -1;
     const summary = diffStart >= 0 ? toolResult.slice(0, diffStart).trim() : '';
-    const title = document.createElement('div');
-    title.className = 'assistant-python-edit-diff-title';
-    title.textContent = 'Python edit diff';
-    outputEl.appendChild(title);
-
+    const children: HTMLElement[] = [
+        el('div', {
+            className: 'assistant-python-edit-diff-title',
+            text: 'Python edit diff'
+        })
+    ];
     if (summary) {
-        const summaryEl = document.createElement('div');
-        summaryEl.className = 'assistant-python-edit-diff-summary';
-        summaryEl.textContent = summary;
-        outputEl.appendChild(summaryEl);
-    }
-
-    if (edit) {
-        outputEl.appendChild(
-            renderPythonLineDiffRows(
-                createPythonLineDiffRows(edit.old_text, edit.new_text)
-            )
+        children.push(
+            el('div', {
+                className: 'assistant-python-edit-diff-summary',
+                text: summary
+            })
         );
-    } else {
-        const pre = document.createElement('pre');
-        pre.className = 'assistant-python-edit-diff-raw';
-        pre.textContent = (
-            diffStart >= 0 ? toolResult.slice(diffStart) : toolResult
-        ).trim();
-        outputEl.appendChild(pre);
     }
-    return outputEl;
+    children.push(
+        edit
+            ? renderPythonLineDiffRows(
+                  createPythonLineDiffRows(edit.old_text, edit.new_text)
+              )
+            : el('pre', {
+                  className: 'assistant-python-edit-diff-raw',
+                  text: (diffStart >= 0
+                      ? toolResult.slice(diffStart)
+                      : toolResult
+                  ).trim()
+              })
+    );
+    return el('div', { className: 'assistant-python-edit-diff' }, ...children);
 }
 
 type TurnElements = {
@@ -760,13 +742,12 @@ export class AssistantChatView {
             return;
         }
         if (!this.statusEl) {
-            this.statusEl = document.createElement('div');
-            this.statusEl.className = 'assistant-thinking';
-            const spinner = document.createElement('span');
-            spinner.className = 'spinner';
-            const label = document.createElement('span');
-            label.className = 'assistant-thinking-text';
-            this.statusEl.append(spinner, label);
+            this.statusEl = el(
+                'div',
+                { className: 'assistant-thinking' },
+                el('span', { className: 'spinner' }),
+                el('span', { className: 'assistant-thinking-text' })
+            );
             this.root.appendChild(this.statusEl);
         }
         const label = this.statusEl.querySelector('.assistant-thinking-text');
@@ -775,75 +756,74 @@ export class AssistantChatView {
     }
 
     private createHeader(icon: string, label: string): HTMLElement {
-        const header = document.createElement('div');
-        header.className = 'assistant-message-header';
-        const iconEl = document.createElement('span');
-        iconEl.className = 'material-symbols-outlined';
-        iconEl.textContent = icon;
-        const labelEl = document.createElement('span');
-        labelEl.textContent = label;
-        header.append(iconEl, labelEl);
-        return header;
+        return el(
+            'div',
+            { className: 'assistant-message-header' },
+            el('span', { className: 'material-symbols-outlined', text: icon }),
+            el('span', { text: label })
+        );
     }
 
     private appendEntry(entry: ChatTranscriptEntry): void {
-        const messageDiv = document.createElement('div');
         if (entry.kind === 'assistant') {
-            messageDiv.className =
-                'assistant-message assistant-message-assistant';
             const header = this.createHeader('robot_2', 'Assistant');
-            const body = document.createElement('div');
-            body.className = 'assistant-message-body';
-            messageDiv.append(header, body);
+            const body = el('div', { className: 'assistant-message-body' });
             this.turns.set(entry, {
                 header,
                 body,
                 toolCalls: [],
                 toolCallsButton: null
             });
-            this.appendToRoot(messageDiv);
+            this.appendToRoot(
+                el(
+                    'div',
+                    {
+                        className:
+                            'assistant-message assistant-message-assistant'
+                    },
+                    header,
+                    body
+                )
+            );
             entry.items.forEach((item) => this.appendItem(entry, item));
             return;
         }
-        if (entry.kind === 'user') {
-            messageDiv.className = `assistant-message assistant-message-user${
-                entry.automatic ? ' assistant-message-automatic' : ''
-            }`;
-            messageDiv.appendChild(
-                entry.automatic
-                    ? this.createHeader('sync', 'Sent automatically')
-                    : this.createHeader('person', 'You')
-            );
-        } else {
-            messageDiv.className = 'assistant-message assistant-message-error';
-            messageDiv.appendChild(this.createHeader('error', 'Error'));
-        }
-        messageDiv.appendChild(document.createTextNode(entry.text));
-        this.appendToRoot(messageDiv);
+        const [className, icon, label] =
+            entry.kind === 'user'
+                ? [
+                      `assistant-message assistant-message-user${entry.automatic ? ' assistant-message-automatic' : ''}`,
+                      entry.automatic ? 'sync' : 'person',
+                      entry.automatic ? 'Sent automatically' : 'You'
+                  ]
+                : [
+                      'assistant-message assistant-message-error',
+                      'error',
+                      'Error'
+                  ];
+        this.appendToRoot(
+            el(
+                'div',
+                { className },
+                this.createHeader(icon, label),
+                document.createTextNode(entry.text)
+            )
+        );
     }
 
     private appendItem(entry: ChatAssistantEntry, item: ChatTurnItem): void {
         const turn = this.turns.get(entry);
         if (!turn) return;
+        let main: HTMLElement;
         if (item.kind === 'text') {
-            const textEl = document.createElement('div');
-            textEl.className = 'assistant-round-text';
-            turn.body.appendChild(textEl);
-            this.items.set(item, { main: textEl, extra: null });
-            this.updateItem(entry, item);
+            main = el('div', { className: 'assistant-round-text' });
         } else if (item.kind === 'notice') {
-            const notice = document.createElement('div');
-            notice.className = 'assistant-connection-dropped';
-            notice.textContent = item.text;
-            turn.body.appendChild(notice);
-            this.items.set(item, { main: notice, extra: null });
+            main = el('div', {
+                className: 'assistant-connection-dropped',
+                text: item.text
+            });
         } else {
             const call = item.call;
-            const line = document.createElement('div');
-            line.className = 'assistant-tool-call-line';
-            line.textContent = `Calling ${call.name}`;
             const infoBtn = createInfoButton('Show tool call details');
-            line.appendChild(infoBtn);
             attachChatPopup(infoBtn, () =>
                 createToolCallDetailsElement(
                     this.session,
@@ -854,9 +834,22 @@ export class AssistantChatView {
                     call.previousContent
                 )
             );
-            turn.body.appendChild(line);
-            this.items.set(item, { main: line, extra: null });
-            if (call.result !== null) this.updateItem(entry, item);
+            main = el(
+                'div',
+                {
+                    className: 'assistant-tool-call-line',
+                    text: `Calling ${call.name}`
+                },
+                infoBtn
+            );
+        }
+        turn.body.appendChild(main);
+        this.items.set(item, { main, extra: null });
+        if (
+            item.kind === 'text' ||
+            (item.kind === 'tool' && item.call.result !== null)
+        ) {
+            this.updateItem(entry, item);
         }
     }
 
@@ -868,11 +861,11 @@ export class AssistantChatView {
             elements.main.innerHTML = renderMarkdown(item.text);
             const metrics = formatUsageMetrics(item.usage);
             if (metrics && !elements.extra && window.isDevelopment?.()) {
-                const metricsEl = document.createElement('div');
-                metricsEl.className = 'assistant-round-metrics';
-                metricsEl.textContent = metrics;
-                elements.main.insertAdjacentElement('afterend', metricsEl);
-                elements.extra = metricsEl;
+                elements.extra = el('div', {
+                    className: 'assistant-round-metrics',
+                    text: metrics
+                });
+                elements.main.insertAdjacentElement('afterend', elements.extra);
             }
             return;
         }

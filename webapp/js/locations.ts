@@ -27,8 +27,6 @@ export {
     type UserspaceLocation
 };
 
-export type AxisMap = UserspaceToDesignspaceMapping;
-
 function asUserspaceCoordinate(value: number): UserspaceCoordinate {
     return Number(value) as UserspaceCoordinate;
 }

@@ -358,27 +358,20 @@ export class FeaturesManager {
         }
 
         try {
-            const seenSourceTags = new Set<string>();
-            const sourceFeatureTags = fontModel.features.features
-                .map(([tag]: [string, unknown]) => tag)
-                .filter((tag: string): tag is string => {
-                    if (!tag || seenSourceTags.has(tag)) {
-                        return false;
-                    }
-                    seenSourceTags.add(tag);
-                    return true;
-                });
-
+            const sourceFeatureTags = Array.from(
+                new Set(
+                    fontModel.features.features
+                        .map(([tag]: [string, unknown]) => tag)
+                        .filter(Boolean)
+                )
+            );
             const featureInfo = getOpentypeFeatureInfo();
             const defaultOnFeatures = new Set(featureInfo.default_on);
-            const defaultOffFeatures = new Set(featureInfo.default_off);
             const descriptions = featureInfo.descriptions;
-
             const allDiscretionary = new Set([
-                ...defaultOnFeatures,
-                ...defaultOffFeatures
+                ...featureInfo.default_on,
+                ...featureInfo.default_off
             ]);
-
             const allFeatures = sourceFeatureTags.filter((tag: string) =>
                 allDiscretionary.has(tag)
             );
@@ -506,141 +499,76 @@ export class FeaturesManager {
 
         // Build content off-screen first, then swap in one operation
         const tempContainer = document.createElement('div');
-
-        // Add section header with reset button
-        const headerRow = document.createElement('div');
-        headerRow.className = 'editor-section-header';
-
-        const title = document.createElement('div');
-        title.className = 'editor-section-title';
-        title.textContent = 'OpenType Features';
-        title.style.margin = '0';
-
-        const resetButton = document.createElement('button');
-        resetButton.className = 'feature-reset-button';
-        resetButton.textContent = 'Reset';
-        resetButton.style.fontSize = '11px';
-        resetButton.style.opacity = '0.5';
-        resetButton.style.pointerEvents = 'none';
-        resetButton.disabled = true;
-
+        tempContainer.innerHTML =
+            '<div class="editor-section-header">' +
+            '<div class="editor-section-title" style="margin:0">OpenType Features</div>' +
+            '<button class="feature-reset-button" style="font-size:11px;opacity:0.5;pointer-events:none" disabled>Reset</button>' +
+            '</div>';
+        const resetButton = tempContainer.querySelector(
+            '.feature-reset-button'
+        ) as HTMLButtonElement;
         resetButton.addEventListener('click', () => {
             this.resetFeaturesToDefaults();
         });
-
-        headerRow.appendChild(title);
-        headerRow.appendChild(resetButton);
-        tempContainer.appendChild(headerRow);
-
-        // Store reset button reference
         this.featureResetButton = resetButton;
 
-        // Initialize default states and current states
+        this.featureAvailabilityInEditingSubset = {};
         features.forEach((feature: any) => {
             this.defaultFeatureSettings[feature.tag] = feature.defaultOn;
             if (this.featureSettings[feature.tag] === undefined) {
                 this.featureSettings[feature.tag] = feature.defaultOn;
             }
-        });
+            const isAvailable = feature.availableInEditingFont !== false;
+            this.featureAvailabilityInEditingSubset[feature.tag] = isAvailable;
 
-        // Track availability based on the same condition used for sidebar buttons
-        this.featureAvailabilityInEditingSubset = {};
-        features.forEach((feature: any) => {
-            this.featureAvailabilityInEditingSubset[feature.tag] =
-                feature.availableInEditingFont !== false;
-        });
-
-        // Create button for each feature (no separate scrollable container)
-        features.forEach((feature: any) => {
             const featureRow = document.createElement('div');
-            featureRow.className = 'editor-feature-row';
+            featureRow.className = isAvailable
+                ? 'editor-feature-row'
+                : 'editor-feature-row unavailable';
             featureRow.style.fontSize = '12px';
 
-            // Add GSUB/GPOS indicator
+            const tables = feature.tables || [];
             const tableIndicator = document.createElement('div');
             tableIndicator.className = 'feature-table-indicator';
-
-            const tables = feature.tables || [];
-            const hasGSUB = tables.includes('GSUB');
-            const hasGPOS = tables.includes('GPOS');
-
-            // GSUB indicator (left side)
-            const gsubCircle = document.createElement('div');
-            gsubCircle.style.width = '4px';
-            gsubCircle.style.height = '4px';
-            gsubCircle.style.borderRadius = '50%';
-            gsubCircle.style.backgroundColor = 'var(--text-primary)';
-            if (hasGSUB) {
-                gsubCircle.style.opacity = '0.7';
-                gsubCircle.title = 'GSUB';
-            } else {
-                gsubCircle.style.opacity = '0.1';
+            for (const tableName of ['GSUB', 'GPOS']) {
+                const dot = document.createElement('div');
+                const present = tables.includes(tableName);
+                dot.style.cssText = `width:4px;height:4px;border-radius:50%;background-color:var(--text-primary);opacity:${present ? '0.7' : '0.1'}`;
+                if (present) dot.title = tableName;
+                tableIndicator.appendChild(dot);
             }
-            tableIndicator.appendChild(gsubCircle);
-
-            // GPOS indicator (right side)
-            const gposCircle = document.createElement('div');
-            gposCircle.style.width = '4px';
-            gposCircle.style.height = '4px';
-            gposCircle.style.borderRadius = '50%';
-            gposCircle.style.backgroundColor = 'var(--text-primary)';
-            if (hasGPOS) {
-                gposCircle.style.opacity = '0.7';
-                gposCircle.title = 'GPOS';
-            } else {
-                gposCircle.style.opacity = '0.1';
-            }
-            tableIndicator.appendChild(gposCircle);
-
-            featureRow.appendChild(tableIndicator);
 
             const tagButton = document.createElement('button');
             tagButton.className = 'editor-feature-tag-button tag-button';
             tagButton.setAttribute('data-feature-tag', feature.tag);
             tagButton.textContent = feature.tag;
-
-            // Set initial state
-            const isEnabled = this.featureSettings[feature.tag];
-            tagButton.classList.toggle('enabled', isEnabled);
-
-            // Disable if not available in editing font
-            const isAvailable =
-                this.featureAvailabilityInEditingSubset[feature.tag] !== false;
+            tagButton.classList.toggle(
+                'enabled',
+                this.featureSettings[feature.tag]
+            );
             if (!isAvailable) {
-                featureRow.classList.add('unavailable');
                 tagButton.disabled = true;
                 tagButton.title = 'Not available in current subset';
             }
-
             tagButton.addEventListener('click', () => {
                 if (!isAvailable) return;
-                console.log('[Features]', `Toggling feature ${feature.tag}`);
                 this.featureSettings[feature.tag] =
                     !this.featureSettings[feature.tag];
                 tagButton.classList.toggle(
                     'enabled',
                     this.featureSettings[feature.tag]
                 );
-                console.log(
-                    '[Features]',
-                    `Feature ${feature.tag} is now ${this.featureSettings[feature.tag] ? 'enabled' : 'disabled'}`
-                );
                 this.updateFeatureResetButton();
-                console.log('[Features]', 'Calling change callback');
                 this.call('change');
             });
 
             const descSpan = document.createElement('span');
-            descSpan.className = 'editor-feature-description tag-description';
-            if (feature.hasCustomName) {
-                descSpan.classList.add('custom-name');
-            }
-            // Extract just the feature name (before the dash)
-            const shortDesc = feature.description.split(' - ')[0];
-            descSpan.textContent = shortDesc;
+            descSpan.className = feature.hasCustomName
+                ? 'editor-feature-description tag-description custom-name'
+                : 'editor-feature-description tag-description';
+            descSpan.textContent = feature.description.split(' - ')[0];
 
-            featureRow.appendChild(tagButton);
-            featureRow.appendChild(descSpan);
+            featureRow.append(tableIndicator, tagButton, descSpan);
             tempContainer.appendChild(featureRow);
         });
 
@@ -649,41 +577,25 @@ export class FeaturesManager {
             if (generation !== this.renderGeneration) {
                 return;
             }
-            this.featuresSection!.innerHTML = '';
-            while (tempContainer.firstChild) {
-                this.featuresSection!.appendChild(tempContainer.firstChild);
-            }
+            this.featuresSection!.replaceChildren(...tempContainer.childNodes);
         });
 
         this.updateFeatureResetButton();
-
-        // Notify listeners that feature state/UI has been fully refreshed.
-        // This allows external state synchronizers to capture initial/default states
-        // (e.g. default-on features like kern) without implying a user change.
         this.call('updated');
-
         console.log('[Features]', `Created ${features.length} feature buttons`);
     }
 
     updateFeatureResetButton() {
         if (!this.featureResetButton) return;
-
-        // Check if any feature is not in default state
-        const isNonDefault = Object.keys(this.featureSettings).some((tag) => {
-            return (
+        const isNonDefault = Object.keys(this.featureSettings).some(
+            (tag) =>
                 this.featureSettings[tag] !== this.defaultFeatureSettings[tag]
-            );
-        });
-
-        if (isNonDefault) {
-            this.featureResetButton.style.opacity = '1';
-            this.featureResetButton.style.pointerEvents = 'auto';
-            this.featureResetButton.disabled = false;
-        } else {
-            this.featureResetButton.style.opacity = '0.5';
-            this.featureResetButton.style.pointerEvents = 'none';
-            this.featureResetButton.disabled = true;
-        }
+        );
+        this.featureResetButton.style.opacity = isNonDefault ? '1' : '0.5';
+        this.featureResetButton.style.pointerEvents = isNonDefault
+            ? 'auto'
+            : 'none';
+        this.featureResetButton.disabled = !isNonDefault;
     }
 
     syncFeatureButtonEnabledClasses(): void {
@@ -780,18 +692,7 @@ export class FeaturesManager {
             this.featureSettings[tag] = this.defaultFeatureSettings[tag];
         });
 
-        // Update buttons
-        if (this.featuresSection) {
-            const buttons = this.featuresSection.querySelectorAll(
-                'button[data-feature-tag]'
-            );
-            buttons.forEach((button: Element) => {
-                const tag = button.getAttribute('data-feature-tag');
-                const isEnabled = this.defaultFeatureSettings[tag!];
-                button.classList.toggle('enabled', isEnabled);
-            });
-        }
-
+        this.syncFeatureButtonEnabledClasses();
         this.updateFeatureResetButton();
         this.call('change');
     }

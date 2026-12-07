@@ -103,71 +103,86 @@ export function getLocalizedStringPrimarySelection(
     };
 }
 
-function cloneLocalizedStringValue(
-    value?: Babelfont.I18NDictionary | null
-): Babelfont.I18NDictionary {
-    return { ...normalizeLocalizedStringValue(value) };
+function el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+    ...children: Node[]
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    if (children.length) node.append(...children);
+    return node;
+}
+
+function createTextField(
+    multiline: boolean | undefined,
+    extraClass = '',
+    placeholder?: string
+): HTMLInputElement | HTMLTextAreaElement {
+    const field = document.createElement(multiline ? 'textarea' : 'input');
+    field.className = [
+        'localized-string-input',
+        multiline ? 'localized-string-textarea' : '',
+        extraClass
+    ]
+        .filter(Boolean)
+        .join(' ');
+    if (!(field instanceof HTMLTextAreaElement)) field.type = 'text';
+    if (placeholder) field.placeholder = placeholder;
+    return field;
 }
 
 export function createLocalizedStringEditor(
     options: LocalizedStringEditorOptions
 ): LocalizedStringEditorHandle {
-    const root = document.createElement('div');
-    root.className = 'localized-string-editor';
-
-    const header = document.createElement('div');
-    header.className = 'localized-string-editor-header';
-
-    const label = document.createElement('label');
-    label.className = 'localized-string-label';
-    label.textContent = options.label;
+    const label = el('label', 'localized-string-label', options.label);
     if (options.labelDetail) {
-        const detail = document.createElement('small');
-        detail.className = 'fontinfo-field-key';
-        detail.textContent = options.labelDetail;
-        label.appendChild(detail);
+        label.appendChild(
+            el('small', 'fontinfo-field-key', options.labelDetail)
+        );
     }
-
-    const toolbar = document.createElement('div');
-    toolbar.className = 'localized-string-toolbar';
-
-    const localesButton = document.createElement('button');
+    const localesButton = el('button', 'localized-string-locales-button');
     localesButton.type = 'button';
-    localesButton.className = 'localized-string-locales-button';
-
-    const helper = document.createElement('div');
-    helper.className = 'localized-string-helper';
-
-    const input = options.multiline
-        ? document.createElement('textarea')
-        : document.createElement('input');
-    input.className = options.multiline
-        ? 'localized-string-input localized-string-textarea'
-        : 'localized-string-input';
-    if (!(input instanceof HTMLTextAreaElement)) {
-        input.type = 'text';
-    }
-    if (options.placeholder) {
-        input.placeholder = options.placeholder;
-    }
-
-    header.appendChild(label);
-    toolbar.appendChild(localesButton);
-    header.appendChild(toolbar);
-    root.appendChild(header);
-    root.appendChild(input);
-    root.appendChild(helper);
+    const helper = el('div', 'localized-string-helper');
+    const input = createTextField(options.multiline, '', options.placeholder);
+    const root = el(
+        'div',
+        'localized-string-editor',
+        undefined,
+        el(
+            'div',
+            'localized-string-editor-header',
+            undefined,
+            label,
+            el('div', 'localized-string-toolbar', undefined, localesButton)
+        ),
+        input,
+        helper
+    );
     if (options.note) {
-        const note = document.createElement('div');
-        note.className = 'localized-string-helper localized-string-note';
-        note.textContent = options.note;
-        root.appendChild(note);
+        root.appendChild(
+            el(
+                'div',
+                'localized-string-helper localized-string-note',
+                options.note
+            )
+        );
     }
 
-    let currentValue = cloneLocalizedStringValue(options.value);
+    let currentValue = normalizeLocalizedStringValue(options.value);
     let modalEl: HTMLElement | null = null;
     let modalOpen = false;
     let escapeBinding: ModalEscapeBinding | null = null;
+
+    const commitNormalized = (nextValue: Babelfont.I18NDictionary): void => {
+        const normalized = normalizeLocalizedStringValue(nextValue);
+        if (!areLocalizedStringValuesEqual(currentValue, normalized)) {
+            currentValue = normalized;
+            options.onCommit(normalized);
+        }
+    };
 
     const renderInline = (): void => {
         const selection = getLocalizedStringPrimarySelection(currentValue);
@@ -185,19 +200,13 @@ export function createLocalizedStringEditor(
 
     const commitInline = (): void => {
         const selection = getLocalizedStringPrimarySelection(currentValue);
-        const nextValue = cloneLocalizedStringValue(currentValue);
+        const nextValue = normalizeLocalizedStringValue(currentValue);
         if (input.value.length > 0) {
             nextValue[selection.locale] = input.value;
         } else {
             delete nextValue[selection.locale];
         }
-
-        const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
-        if (!areLocalizedStringValuesEqual(currentValue, normalizedNextValue)) {
-            currentValue = normalizedNextValue;
-            options.onCommit(normalizedNextValue);
-        }
-
+        commitNormalized(nextValue);
         renderInline();
     };
 
@@ -245,26 +254,17 @@ export function createLocalizedStringEditor(
             isOpen: () => modalOpen
         });
 
-        const localeSelect = modal.querySelector(
+        const q = <T extends HTMLElement>(sel: string) =>
+            modal.querySelector(sel) as T;
+        const localeSelect = q<HTMLSelectElement>(
             '.localized-string-locale-select'
-        ) as HTMLSelectElement;
-        const rows = modal.querySelector(
-            '.localized-string-modal-rows'
-        ) as HTMLElement;
-        const closeButton = modal.querySelector(
-            '.localized-string-modal-close'
-        ) as HTMLButtonElement;
-        const cancelButton = modal.querySelector(
-            '.localized-string-cancel-btn'
-        ) as HTMLButtonElement;
-        const saveButton = modal.querySelector(
-            '.localized-string-save-btn'
-        ) as HTMLButtonElement;
-        const addButton = modal.querySelector(
+        );
+        const rows = q('.localized-string-modal-rows');
+        const addButton = q<HTMLButtonElement>(
             '.localized-string-add-locale-btn'
-        ) as HTMLButtonElement;
+        );
 
-        const workingValue = cloneLocalizedStringValue(currentValue);
+        const workingValue = normalizeLocalizedStringValue(currentValue);
         const inputMap = new Map<
             string,
             HTMLInputElement | HTMLTextAreaElement
@@ -278,17 +278,17 @@ export function createLocalizedStringEditor(
                         Object.keys(workingValue)
                     )
             );
-            localeSelect.innerHTML = '';
-
-            availableLocales.forEach((languageSystem) => {
-                const optionEl = document.createElement('option');
-                optionEl.value = languageSystem.tag;
-                optionEl.textContent = formatLanguageSystemLabel(
-                    languageSystem.tag
-                );
-                localeSelect.appendChild(optionEl);
-            });
-
+            localeSelect.replaceChildren(
+                ...availableLocales.map((languageSystem) => {
+                    const optionEl = el(
+                        'option',
+                        undefined,
+                        formatLanguageSystemLabel(languageSystem.tag)
+                    );
+                    optionEl.value = languageSystem.tag;
+                    return optionEl;
+                })
+            );
             localeSelect.disabled = availableLocales.length === 0;
             addButton.disabled = availableLocales.length === 0;
         };
@@ -304,29 +304,18 @@ export function createLocalizedStringEditor(
             inputMap.clear();
 
             Object.entries(workingValue).forEach(([locale, text]) => {
-                const row = document.createElement('div');
-                row.className = 'localized-string-modal-row';
-
-                const localeLabel = document.createElement('div');
-                localeLabel.className = 'localized-string-modal-locale';
-                localeLabel.textContent = formatLanguageSystemLabel(locale);
-
-                const field = options.multiline
-                    ? document.createElement('textarea')
-                    : document.createElement('input');
-                field.className = options.multiline
-                    ? 'localized-string-input localized-string-textarea localized-string-modal-input'
-                    : 'localized-string-input localized-string-modal-input';
-                if (!(field instanceof HTMLTextAreaElement)) {
-                    field.type = 'text';
-                }
+                const field = createTextField(
+                    options.multiline,
+                    'localized-string-modal-input'
+                );
                 field.value = text;
 
-                const removeButton = document.createElement('button');
+                const removeButton = el(
+                    'button',
+                    'dialog-button localized-string-remove-locale-btn',
+                    'Remove'
+                );
                 removeButton.type = 'button';
-                removeButton.className =
-                    'dialog-button localized-string-remove-locale-btn';
-                removeButton.textContent = 'Remove';
                 removeButton.addEventListener('click', () => {
                     syncInputsToWorkingValue();
                     delete workingValue[locale];
@@ -334,19 +323,27 @@ export function createLocalizedStringEditor(
                     rebuildRows();
                 });
 
-                row.appendChild(localeLabel);
-                row.appendChild(field);
-                row.appendChild(removeButton);
-                rows.appendChild(row);
+                rows.appendChild(
+                    el(
+                        'div',
+                        'localized-string-modal-row',
+                        undefined,
+                        el(
+                            'div',
+                            'localized-string-modal-locale',
+                            formatLanguageSystemLabel(locale)
+                        ),
+                        field,
+                        removeButton
+                    )
+                );
                 inputMap.set(locale, field);
             });
         };
 
         addButton.addEventListener('click', () => {
             const addedLocale = localeSelect.value;
-            if (!addedLocale) {
-                return;
-            }
+            if (!addedLocale) return;
             syncInputsToWorkingValue();
             workingValue[addedLocale] = '';
             rebuildLocaleSelect();
@@ -354,32 +351,20 @@ export function createLocalizedStringEditor(
             inputMap.get(addedLocale)?.focus();
         });
 
-        closeButton.addEventListener('click', closeModal);
-        cancelButton.addEventListener('click', closeModal);
+        q('.localized-string-modal-close').addEventListener(
+            'click',
+            closeModal
+        );
+        q('.localized-string-cancel-btn').addEventListener('click', closeModal);
         modal.addEventListener('click', (event: MouseEvent) => {
-            if (event.target === modal) {
-                closeModal();
-            }
+            if (event.target === modal) closeModal();
         });
-        saveButton.addEventListener('click', () => {
+        q('.localized-string-save-btn').addEventListener('click', () => {
             inputMap.forEach((field, locale) => {
-                if (field.value.length > 0) {
-                    workingValue[locale] = field.value;
-                } else {
-                    delete workingValue[locale];
-                }
+                if (field.value.length > 0) workingValue[locale] = field.value;
+                else delete workingValue[locale];
             });
-            const normalizedNextValue =
-                normalizeLocalizedStringValue(workingValue);
-            if (
-                !areLocalizedStringValuesEqual(
-                    currentValue,
-                    normalizedNextValue
-                )
-            ) {
-                currentValue = normalizedNextValue;
-                options.onCommit(normalizedNextValue);
-            }
+            commitNormalized(workingValue);
             closeModal();
         });
 
@@ -413,7 +398,7 @@ export function createLocalizedStringEditor(
             if (modalOpen || document.activeElement === input) {
                 return;
             }
-            currentValue = cloneLocalizedStringValue(nextValue);
+            currentValue = normalizeLocalizedStringValue(nextValue);
             renderInline();
         },
         isEditing() {

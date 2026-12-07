@@ -13,32 +13,18 @@ import {
 } from './point-size';
 import { showScreenCalibrationDialog } from './screen-calibration-dialog';
 
+const ALIGN_BAR_WIDTHS = [14, 10, 14, 8];
+const ALIGN_BAR_XS: Record<TextAlign, number[]> = {
+    left: [3, 3, 3, 3],
+    center: [3, 5, 3, 6],
+    right: [3, 7, 3, 9]
+};
+
 function alignmentIconSvg(align: TextAlign): string {
-    const bars =
-        align === 'left'
-            ? [
-                  { x: 3, width: 14 },
-                  { x: 3, width: 10 },
-                  { x: 3, width: 14 },
-                  { x: 3, width: 8 }
-              ]
-            : align === 'center'
-              ? [
-                    { x: 3, width: 14 },
-                    { x: 5, width: 10 },
-                    { x: 3, width: 14 },
-                    { x: 6, width: 8 }
-                ]
-              : [
-                    { x: 3, width: 14 },
-                    { x: 7, width: 10 },
-                    { x: 3, width: 14 },
-                    { x: 9, width: 8 }
-                ];
-    const rects = bars
+    const rects = ALIGN_BAR_XS[align]
         .map(
-            (bar, index) =>
-                `<rect x="${bar.x}" y="${3 + index * 3.5}" width="${bar.width}" height="2" rx="0.5" fill="currentColor"/>`
+            (x, i) =>
+                `<rect x="${x}" y="${3 + i * 3.5}" width="${ALIGN_BAR_WIDTHS[i]}" height="2" rx="0.5" fill="currentColor"/>`
         )
         .join('');
     return `<svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">${rects}</svg>`;
@@ -82,16 +68,35 @@ function restoreCanvasAfterTextLayoutField(
     }, 0);
 }
 
-function bindFieldCommitAndCanvasFocus(
-    input: HTMLInputElement,
-    commit: () => void,
-    getArrowInput: () => ArrowAdjustableTextInput | null
-): void {
+function createNumericLayoutField(config: {
+    id: string;
+    label: string;
+    icon: string;
+    value: string;
+    suffix: string;
+    commit: (input: HTMLInputElement) => void;
+    getValue: () => number;
+    applyValue: (value: number, input: HTMLInputElement) => void;
+    extra?: HTMLElement;
+}): { field: HTMLDivElement; arrowInput: ArrowAdjustableTextInput } {
+    const field = document.createElement('div');
+    field.className = 'view-title-field text-layout-field';
+    field.innerHTML =
+        `<label class="text-layout-icon-label" for="${config.id}" title="${config.label}" aria-label="${config.label}">${iconLabelHtml(config.icon)}</label>` +
+        `<input id="${config.id}" type="text" inputmode="decimal" class="text-layout-input" aria-label="${config.label}" title="${config.label}">` +
+        `<span class="text-layout-suffix">${config.suffix}</span>`;
+    const input = field.querySelector('input') as HTMLInputElement;
+    input.value = config.value;
+    const arrowInput = new ArrowAdjustableTextInput({
+        input,
+        getValue: config.getValue,
+        applyValue: (value) => config.applyValue(value, input),
+        findReplacementInput: () => document.querySelector(`#${config.id}`)
+    });
+    const commit = () => config.commit(input);
     input.addEventListener('change', commit);
     input.addEventListener('keydown', (event) => {
-        if (event.key !== 'Enter') {
-            return;
-        }
+        if (event.key !== 'Enter') return;
         event.preventDefault();
         event.stopPropagation();
         commit();
@@ -99,8 +104,10 @@ function bindFieldCommitAndCanvasFocus(
     });
     input.addEventListener('blur', (event) => {
         commit();
-        restoreCanvasAfterTextLayoutField(getArrowInput(), event.relatedTarget);
+        restoreCanvasAfterTextLayoutField(arrowInput, event.relatedTarget);
     });
+    if (config.extra) field.appendChild(config.extra);
+    return { field, arrowInput };
 }
 
 export class TextLayoutControls {
@@ -186,128 +193,36 @@ export class TextLayoutControls {
         const pointSize = this.currentPointSize();
 
         const temp = document.createElement('div');
-
-        const lineHeightField = document.createElement('div');
-        lineHeightField.className = 'view-title-field text-layout-field';
-
-        const lineHeightLabel = document.createElement('label');
-        lineHeightLabel.className = 'text-layout-icon-label';
-        lineHeightLabel.setAttribute('for', 'glyph-line-height-input');
-        lineHeightLabel.setAttribute('title', 'Line height');
-        lineHeightLabel.setAttribute('aria-label', 'Line height');
-        lineHeightLabel.innerHTML = iconLabelHtml('format_line_spacing');
-
-        const input = document.createElement('input');
-        input.id = 'glyph-line-height-input';
-        input.type = 'text';
-        input.inputMode = 'decimal';
-        input.value = String(lineHeight);
-        input.className = 'text-layout-input';
-        input.setAttribute('aria-label', 'Line height');
-        input.title = 'Line height';
-
-        const suffix = document.createElement('span');
-        suffix.className = 'text-layout-suffix';
-        suffix.textContent = '%';
-
-        const commit = () => {
-            const parsed = Number.parseFloat(input.value);
-            const next = Number.isFinite(parsed)
-                ? parsed
-                : DEFAULT_LINE_HEIGHT_PERCENT;
-            window.glyphCanvas?.textRunEditor?.setLineHeightPercent(next);
-            input.value = String(
-                window.glyphCanvas?.textRunEditor?.lineHeightPercent ??
-                    DEFAULT_LINE_HEIGHT_PERCENT
-            );
-        };
-
-        this.arrowInput = new ArrowAdjustableTextInput({
-            input,
+        const lineHeightSpec = createNumericLayoutField({
+            id: 'glyph-line-height-input',
+            label: 'Line height',
+            icon: 'format_line_spacing',
+            value: String(lineHeight),
+            suffix: '%',
             getValue: () =>
                 window.glyphCanvas?.textRunEditor?.lineHeightPercent ??
                 DEFAULT_LINE_HEIGHT_PERCENT,
-            applyValue: (value) => {
-                window.glyphCanvas?.textRunEditor?.setLineHeightPercent(value);
+            commit: (input) => {
+                const parsed = Number.parseFloat(input.value);
+                window.glyphCanvas?.textRunEditor?.setLineHeightPercent(
+                    Number.isFinite(parsed)
+                        ? parsed
+                        : DEFAULT_LINE_HEIGHT_PERCENT
+                );
                 input.value = String(
                     window.glyphCanvas?.textRunEditor?.lineHeightPercent ??
                         DEFAULT_LINE_HEIGHT_PERCENT
                 );
             },
-            findReplacementInput: () =>
-                document.querySelector('#glyph-line-height-input')
-        });
-
-        bindFieldCommitAndCanvasFocus(input, commit, () => this.arrowInput);
-
-        lineHeightField.appendChild(lineHeightLabel);
-        lineHeightField.appendChild(input);
-        lineHeightField.appendChild(suffix);
-        temp.appendChild(lineHeightField);
-
-        const pointSizeField = document.createElement('div');
-        pointSizeField.className = 'view-title-field text-layout-field';
-
-        const pointSizeLabel = document.createElement('label');
-        pointSizeLabel.className = 'text-layout-icon-label';
-        pointSizeLabel.setAttribute('for', 'glyph-point-size-input');
-        pointSizeLabel.setAttribute('title', 'Point size');
-        pointSizeLabel.setAttribute('aria-label', 'Point size');
-        pointSizeLabel.innerHTML = iconLabelHtml('format_size');
-
-        const pointInput = document.createElement('input');
-        pointInput.id = 'glyph-point-size-input';
-        pointInput.type = 'text';
-        pointInput.inputMode = 'decimal';
-        pointInput.value = pointSize === null ? '' : formatPointSize(pointSize);
-        pointInput.className = 'text-layout-input';
-        pointInput.setAttribute('aria-label', 'Point size');
-        pointInput.title = 'Point size';
-
-        const pointSuffix = document.createElement('span');
-        pointSuffix.className = 'text-layout-suffix';
-        pointSuffix.textContent = 'pt';
-
-        const commitPointSize = () => {
-            const parsed = parsePointSize(pointInput.value);
-            if (parsed === null) {
-                this.syncPointSizeField();
-                return;
+            applyValue: (value, input) => {
+                window.glyphCanvas?.textRunEditor?.setLineHeightPercent(value);
+                input.value = String(
+                    window.glyphCanvas?.textRunEditor?.lineHeightPercent ??
+                        DEFAULT_LINE_HEIGHT_PERCENT
+                );
             }
-            this.applyPointSize(parsed);
-            const next = this.currentPointSize();
-            pointInput.value =
-                next === null ? formatPointSize(parsed) : formatPointSize(next);
-        };
-
-        this.pointSizeArrowInput = new ArrowAdjustableTextInput({
-            input: pointInput,
-            getValue: () => this.currentPointSize() ?? 12,
-            applyValue: (value) => {
-                if (!Number.isFinite(value) || value <= 0) {
-                    return;
-                }
-                this.applyPointSize(value);
-                const next = this.currentPointSize();
-                const liveInput = document.querySelector(
-                    '#glyph-point-size-input'
-                ) as HTMLInputElement | null;
-                if (liveInput) {
-                    liveInput.value =
-                        next === null
-                            ? formatPointSize(value)
-                            : formatPointSize(next);
-                }
-            },
-            findReplacementInput: () =>
-                document.querySelector('#glyph-point-size-input')
         });
-
-        bindFieldCommitAndCanvasFocus(
-            pointInput,
-            commitPointSize,
-            () => this.pointSizeArrowInput
-        );
+        this.arrowInput = lineHeightSpec.arrowInput;
 
         const calibrateButton = document.createElement('button');
         calibrateButton.type = 'button';
@@ -315,15 +230,43 @@ export class TextLayoutControls {
         calibrateButton.setAttribute('aria-label', 'Calibrate screen');
         calibrateButton.title = 'Calibrate screen';
         calibrateButton.innerHTML = iconLabelHtml('straighten');
-        calibrateButton.addEventListener('click', () => {
-            showScreenCalibrationDialog();
-        });
+        calibrateButton.addEventListener('click', () =>
+            showScreenCalibrationDialog()
+        );
 
-        pointSizeField.appendChild(pointSizeLabel);
-        pointSizeField.appendChild(pointInput);
-        pointSizeField.appendChild(pointSuffix);
-        pointSizeField.appendChild(calibrateButton);
-        temp.appendChild(pointSizeField);
+        const pointSizeSpec = createNumericLayoutField({
+            id: 'glyph-point-size-input',
+            label: 'Point size',
+            icon: 'format_size',
+            value: pointSize === null ? '' : formatPointSize(pointSize),
+            suffix: 'pt',
+            extra: calibrateButton,
+            getValue: () => this.currentPointSize() ?? 12,
+            commit: (input) => {
+                const parsed = parsePointSize(input.value);
+                if (parsed === null) {
+                    this.syncPointSizeField();
+                    return;
+                }
+                this.applyPointSize(parsed);
+                const next = this.currentPointSize();
+                input.value = formatPointSize(next ?? parsed);
+            },
+            applyValue: (value) => {
+                if (!Number.isFinite(value) || value <= 0) return;
+                this.applyPointSize(value);
+                const liveInput = document.querySelector(
+                    '#glyph-point-size-input'
+                ) as HTMLInputElement | null;
+                if (liveInput) {
+                    liveInput.value = formatPointSize(
+                        this.currentPointSize() ?? value
+                    );
+                }
+            }
+        });
+        this.pointSizeArrowInput = pointSizeSpec.arrowInput;
+        temp.append(lineHeightSpec.field, pointSizeSpec.field);
 
         const alignRow = document.createElement('div');
         alignRow.className = 'text-layout-align';

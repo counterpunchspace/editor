@@ -58,45 +58,17 @@ export function createPluginSettingControl(
 ): HTMLElement {
     const current = source.get(setting.id);
     const value = current == null ? setting.default : current;
-    if (setting.type === 'checkbox') {
-        return labeled(
-            setting,
-            checkbox(setting, Boolean(value), source, onAfterChange)
-        );
-    }
-    if (setting.type === 'slider' || setting.type === 'number') {
-        return labeled(
-            setting,
-            numberControl(setting, Number(value ?? 0), source, onAfterChange)
-        );
-    }
-    if (setting.type === 'textfield') {
-        return labeled(
-            setting,
-            textControl(setting, String(value ?? ''), source, onAfterChange)
-        );
-    }
-    if (setting.type === 'color') {
-        return labeled(
-            setting,
-            colorControl(
-                setting,
-                String(value || '#000000'),
-                source,
-                onAfterChange
-            )
-        );
-    }
-    if (setting.type === 'select') {
-        return labeled(
-            setting,
-            selectControl(setting, String(value ?? ''), source, onAfterChange)
-        );
-    }
-    return labeled(
-        setting,
-        radioControl(setting, String(value ?? ''), source, onAfterChange)
-    );
+    const commit = (next: unknown) => {
+        source.set(setting.id, next);
+        onAfterChange?.();
+    };
+    const control =
+        setting.type === 'select'
+            ? selectControl(setting, String(value ?? ''), commit)
+            : setting.type === 'radio'
+              ? radioControl(setting, String(value ?? ''), commit)
+              : inputControl(setting, value, commit);
+    return labeled(setting, control);
 }
 
 function labeled(setting: PluginSetting, control: HTMLElement): HTMLElement {
@@ -116,84 +88,46 @@ function labeled(setting: PluginSetting, control: HTMLElement): HTMLElement {
     return container;
 }
 
-function checkbox(
+function inputControl(
     setting: PluginSetting,
-    value: boolean,
-    source: SettingValueSource,
-    onAfterChange?: () => void
+    value: unknown,
+    commit: (next: unknown) => void
 ): HTMLElement {
     const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.className = 'plugin-ui-checkbox-input';
-    input.checked = value;
-    input.addEventListener('change', () => {
-        source.set(setting.id, input.checked);
-        onAfterChange?.();
-    });
-    return input;
-}
-
-function numberControl(
-    setting: PluginSetting,
-    value: number,
-    source: SettingValueSource,
-    onAfterChange?: () => void
-): HTMLElement {
-    const input = document.createElement('input');
-    input.type = setting.type === 'slider' ? 'range' : 'number';
-    input.className = 'plugin-ui-value';
-    if (setting.min != null) input.min = String(setting.min);
-    if (setting.max != null) input.max = String(setting.max);
-    if (setting.step != null) input.step = String(setting.step);
-    input.value = String(value);
-    input.addEventListener('change', () => {
-        source.set(setting.id, Number(input.value));
-        onAfterChange?.();
-    });
-    return input;
-}
-
-function textControl(
-    setting: PluginSetting,
-    value: string,
-    source: SettingValueSource,
-    onAfterChange?: () => void
-): HTMLElement {
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'plugin-ui-value';
-    input.value = value;
-    if (setting.placeholder) input.placeholder = setting.placeholder;
-    if (setting.max_length) input.maxLength = setting.max_length;
-    input.addEventListener('change', () => {
-        source.set(setting.id, input.value);
-        onAfterChange?.();
-    });
-    return input;
-}
-
-function colorControl(
-    setting: PluginSetting,
-    value: string,
-    source: SettingValueSource,
-    onAfterChange?: () => void
-): HTMLElement {
-    const input = document.createElement('input');
-    input.type = 'color';
-    input.className = 'plugin-ui-color-input';
-    input.value = value;
-    input.addEventListener('input', () => {
-        source.set(setting.id, input.value);
-        onAfterChange?.();
-    });
+    const type = setting.type;
+    if (type === 'checkbox') {
+        input.type = 'checkbox';
+        input.className = 'plugin-ui-checkbox-input';
+        input.checked = Boolean(value);
+        input.addEventListener('change', () => commit(input.checked));
+    } else if (type === 'slider' || type === 'number') {
+        input.type = type === 'slider' ? 'range' : 'number';
+        input.className = 'plugin-ui-value';
+        if (setting.min != null) input.min = String(setting.min);
+        if (setting.max != null) input.max = String(setting.max);
+        if (setting.step != null) input.step = String(setting.step);
+        input.value = String(Number(value ?? 0));
+        input.addEventListener('change', () => commit(Number(input.value)));
+    } else if (type === 'color') {
+        input.type = 'color';
+        input.className = 'plugin-ui-color-input';
+        input.value = String(value || '#000000');
+        input.addEventListener('input', () => commit(input.value));
+    } else {
+        input.type = 'text';
+        input.className = 'plugin-ui-value';
+        input.value = String(value ?? '');
+        if (setting.placeholder) input.placeholder = setting.placeholder;
+        if (setting.max_length) input.maxLength = setting.max_length;
+        input.addEventListener('change', () => commit(input.value));
+    }
     return input;
 }
 
 function selectControl(
     setting: PluginSetting,
     value: string,
-    source: SettingValueSource,
-    onAfterChange?: () => void
+    commit: (next: unknown) => void
 ): HTMLElement {
     const select = document.createElement('select');
     select.className = 'plugin-ui-value';
@@ -204,10 +138,7 @@ function selectControl(
         item.selected = option.value === value;
         select.appendChild(item);
     }
-    select.addEventListener('change', () => {
-        source.set(setting.id, select.value);
-        onAfterChange?.();
-    });
+    select.addEventListener('change', () => commit(select.value));
     return select;
 }
 
@@ -216,8 +147,7 @@ let nextRadioGroupId = 0;
 function radioControl(
     setting: PluginSetting,
     value: string,
-    source: SettingValueSource,
-    onAfterChange?: () => void
+    commit: (next: unknown) => void
 ): HTMLElement {
     const group = document.createElement('div');
     group.className = 'plugin-ui-radio-options';
@@ -232,10 +162,7 @@ function radioControl(
         input.value = option.value;
         input.checked = option.value === value;
         input.addEventListener('change', () => {
-            if (input.checked) {
-                source.set(setting.id, option.value);
-                onAfterChange?.();
-            }
+            if (input.checked) commit(option.value);
         });
         const text = document.createElement('span');
         text.textContent = option.label || option.value;

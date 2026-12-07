@@ -201,28 +201,23 @@ function collectFolderOptions(items: RunnableScript[]): string[] {
     });
 }
 
-function folderFilterPath(relativeFolder: string): string {
-    if (!relativeFolder) {
-        return ALL_SCRIPTS_FOLDER;
-    }
-    return `${SCRIPTS_ROOT}/${relativeFolder}`;
-}
-
-function matchesSearch(script: RunnableScript, query: string): boolean {
-    if (!query) {
-        return true;
-    }
-    const titleMatch = displayTitle(script).toLowerCase().includes(query);
-    const keywordMatch = script.keywords.some((keyword) =>
-        keyword.toLowerCase().includes(query)
-    );
-    return titleMatch || keywordMatch;
+function el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
 }
 
 function getScopedScripts(options?: {
     ignoreKeyword?: boolean;
 }): RunnableScript[] {
-    const folderPath = folderFilterPath(activeFolder);
+    const folderPath = activeFolder
+        ? `${SCRIPTS_ROOT}/${activeFolder}`
+        : ALL_SCRIPTS_FOLDER;
     const query = searchTerm.trim().toLowerCase();
     const keyword = options?.ignoreKeyword ? null : activeKeyword;
 
@@ -238,12 +233,18 @@ function getScopedScripts(options?: {
                 return false;
             }
         }
-        return matchesSearch(script, query);
+        if (!query) return true;
+        return (
+            displayTitle(script).toLowerCase().includes(query) ||
+            script.keywords.some((kw) => kw.toLowerCase().includes(query))
+        );
     });
 }
 
-function getVisibleScripts(): RunnableScript[] {
-    return getScopedScripts();
+function refreshFilteredView(): void {
+    ensureSelectionVisible();
+    renderKeywordChips();
+    renderScriptList();
 }
 
 function keywordCountsForScope(): Map<string, number> {
@@ -316,16 +317,16 @@ function renderKeywordChips(): void {
         keyword: string | null,
         count: number
     ) => {
-        const chip = document.createElement('button');
-        chip.className = 'assistant-tool-category-chip';
+        const chip = el(
+            'button',
+            'assistant-tool-category-chip',
+            `${label} (${count})`
+        );
         chip.type = 'button';
-        chip.textContent = `${label} (${count})`;
         chip.setAttribute('aria-pressed', String(activeKeyword === keyword));
         chip.addEventListener('click', () => {
             activeKeyword = keyword;
-            ensureSelectionVisible();
-            renderKeywordChips();
-            renderScriptList();
+            refreshFilteredView();
         });
         keywordChips!.appendChild(chip);
     };
@@ -341,77 +342,66 @@ function renderScriptList(): void {
         return;
     }
     scriptList.replaceChildren();
-    const visible = getVisibleScripts();
+    const visible = getScopedScripts();
 
     if (visible.length === 0) {
-        const empty = document.createElement('p');
-        empty.className = 'assistant-tool-empty';
-        empty.textContent = settingsFolder.hasFolder()
-            ? 'No matching scripts.'
-            : 'Select a Settings Folder to browse scripts.';
-        scriptList.appendChild(empty);
+        scriptList.appendChild(
+            el(
+                'p',
+                'assistant-tool-empty',
+                settingsFolder.hasFolder()
+                    ? 'No matching scripts.'
+                    : 'Select a Settings Folder to browse scripts.'
+            )
+        );
         return;
     }
 
     for (const script of visible) {
-        const item = document.createElement('button');
-        item.type = 'button';
-        item.className = 'run-python-script-item';
-        if (script.path === selectedPath) {
-            item.classList.add('selected');
-        }
-        item.setAttribute(
-            'aria-selected',
-            String(script.path === selectedPath)
+        const isSelected = script.path === selectedPath;
+        const item = el(
+            'button',
+            isSelected
+                ? 'run-python-script-item selected'
+                : 'run-python-script-item'
         );
+        item.type = 'button';
+        item.setAttribute('aria-selected', String(isSelected));
         item.dataset.path = script.path;
-
-        const title = document.createElement('div');
-        title.className = 'run-python-script-item-title';
-        title.textContent = displayTitle(script);
-        item.appendChild(title);
-
-        const path = document.createElement('div');
-        path.className = 'run-python-script-item-path';
-        path.textContent = script.relativePath;
-        item.appendChild(path);
-
+        item.append(
+            el('div', 'run-python-script-item-title', displayTitle(script)),
+            el('div', 'run-python-script-item-path', script.relativePath)
+        );
         if (script.description) {
-            const description = document.createElement('div');
-            description.className = 'run-python-script-item-description';
-            description.textContent = script.description
-                .replace(/\s*\n\s*/g, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-            item.appendChild(description);
+            item.appendChild(
+                el(
+                    'div',
+                    'run-python-script-item-description',
+                    script.description
+                        .replace(/\s*\n\s*/g, ' ')
+                        .replace(/\s+/g, ' ')
+                        .trim()
+                )
+            );
         }
-
         if (script.keywords.length > 0) {
-            const keywords = document.createElement('div');
-            keywords.className = 'run-python-script-item-keywords';
-            for (const keyword of script.keywords) {
-                const code = document.createElement('code');
-                code.textContent = keyword;
-                keywords.appendChild(code);
-            }
+            const keywords = el('div', 'run-python-script-item-keywords');
+            keywords.append(
+                ...script.keywords.map((kw) => el('code', undefined, kw))
+            );
             item.appendChild(keywords);
         }
-
-        item.addEventListener('click', () => {
-            setSelectedPath(script.path);
-        });
-
+        item.addEventListener('click', () => setSelectedPath(script.path));
         item.addEventListener('dblclick', () => {
             setSelectedPath(script.path);
             void runSelectedScript();
         });
-
         scriptList.appendChild(item);
     }
 }
 
 function ensureSelectionVisible(): void {
-    const visible = getVisibleScripts();
+    const visible = getScopedScripts();
     if (
         selectedPath &&
         visible.some((script) => script.path === selectedPath)
@@ -615,66 +605,34 @@ function ensureDom(): void {
         'Search titles and keywords'
     );
     searchInput = input;
+    contentEl.innerHTML = `
+        <p class="assistant-tool-empty" hidden>Select a Settings Folder in Preferences to enable Run Python Script.</p>
+        <select class="run-python-script-folder-select" aria-label="Scripts folder"></select>
+        <div class="assistant-tool-category-chips" aria-label="Script keywords" role="group"></div>
+        <div class="run-python-script-list"></div>
+        <div class="run-python-script-actions">
+            <button type="button" class="dialog-button" data-role="cancel">Cancel</button>
+            <button type="button" class="dialog-button dialog-button-primary" data-role="run" disabled>Run Script</button>
+        </div>`;
+    contentEl.prepend(search);
 
-    emptyNotice = document.createElement('p');
-    emptyNotice.className = 'assistant-tool-empty';
-    emptyNotice.textContent =
-        'Select a Settings Folder in Preferences to enable Run Python Script.';
-    emptyNotice.hidden = true;
+    emptyNotice = contentEl.querySelector('.assistant-tool-empty');
+    folderSelect = contentEl.querySelector('.run-python-script-folder-select');
+    keywordChips = contentEl.querySelector('.assistant-tool-category-chips');
+    scriptList = contentEl.querySelector('.run-python-script-list');
+    runButton = contentEl.querySelector('[data-role="run"]');
 
-    folderSelect = document.createElement('select');
-    folderSelect.className = 'run-python-script-folder-select';
-    folderSelect.setAttribute('aria-label', 'Scripts folder');
-
-    keywordChips = document.createElement('div');
-    keywordChips.className = 'assistant-tool-category-chips';
-    keywordChips.setAttribute('aria-label', 'Script keywords');
-    keywordChips.setAttribute('role', 'group');
-
-    scriptList = document.createElement('div');
-    scriptList.className = 'run-python-script-list';
-
-    const actions = document.createElement('div');
-    actions.className = 'run-python-script-actions';
-
-    const cancelButton = document.createElement('button');
-    cancelButton.type = 'button';
-    cancelButton.className = 'dialog-button';
-    cancelButton.textContent = 'Cancel';
-    cancelButton.addEventListener('click', closeDialog);
-
-    runButton = document.createElement('button');
-    runButton.type = 'button';
-    runButton.className = 'dialog-button dialog-button-primary';
-    runButton.textContent = 'Run Script';
-    runButton.disabled = true;
-    runButton.addEventListener('click', () => {
-        void runSelectedScript();
-    });
-
-    actions.append(cancelButton, runButton);
-
-    contentEl.replaceChildren(
-        search,
-        emptyNotice,
-        folderSelect,
-        keywordChips,
-        scriptList,
-        actions
-    );
-
+    contentEl
+        .querySelector('[data-role="cancel"]')!
+        .addEventListener('click', closeDialog);
+    runButton!.addEventListener('click', () => void runSelectedScript());
     searchInput.addEventListener('input', () => {
         searchTerm = searchInput?.value || '';
-        ensureSelectionVisible();
-        renderKeywordChips();
-        renderScriptList();
+        refreshFilteredView();
     });
-
-    folderSelect.addEventListener('change', () => {
+    folderSelect!.addEventListener('change', () => {
         activeFolder = folderSelect?.value || ALL_SCRIPTS_FOLDER;
-        ensureSelectionVisible();
-        renderKeywordChips();
-        renderScriptList();
+        refreshFilteredView();
     });
 
     closeBtn.addEventListener('click', closeDialog);

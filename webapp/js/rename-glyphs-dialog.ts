@@ -39,53 +39,33 @@ export function commonSuffix(names: string[]): string {
     return `.${endings[0].slice(endings[0].length - matched).join('.')}`;
 }
 
-/** Append `text` with each occurrence of `term` wrapped in a colored mark span. */
-function appendMarkedText(
-    parent: HTMLElement,
-    text: string,
-    term: string,
-    markClass: string
-): void {
-    if (!term) {
-        parent.appendChild(document.createTextNode(text));
-        return;
-    }
-    const parts = text.split(term);
-    parts.forEach((part, index) => {
-        if (part) parent.appendChild(document.createTextNode(part));
-        if (index < parts.length - 1) {
-            const mark = document.createElement('span');
-            mark.className = markClass;
-            mark.textContent = term;
-            parent.appendChild(mark);
-        }
-    });
+function createMarkSpan(className: string, text: string): HTMLSpanElement {
+    const mark = document.createElement('span');
+    mark.className = className;
+    mark.textContent = text;
+    return mark;
 }
 
 /**
- * Build the after-name display by mirroring search/replace, so only the
- * substituted segments are marked (not incidental occurrences of `replace`).
+ * Append `text` with each occurrence of `search` replaced by `replacement`
+ * wrapped in a colored mark span (omitting empty replacements).
  */
-function appendReplacedMarkedText(
+function appendSubstitutedText(
     parent: HTMLElement,
-    name: string,
+    text: string,
     search: string,
-    replace: string
+    replacement: string,
+    markClass: string
 ): void {
     if (!search) {
-        parent.appendChild(document.createTextNode(name));
+        parent.appendChild(document.createTextNode(text));
         return;
     }
-    const parts = name.split(search);
+    const parts = text.split(search);
     parts.forEach((part, index) => {
         if (part) parent.appendChild(document.createTextNode(part));
-        if (index < parts.length - 1) {
-            if (replace) {
-                const mark = document.createElement('span');
-                mark.className = 'rename-glyphs-replace-mark';
-                mark.textContent = replace;
-                parent.appendChild(mark);
-            }
+        if (index < parts.length - 1 && replacement) {
+            parent.appendChild(createMarkSpan(markClass, replacement));
         }
     });
 }
@@ -97,25 +77,35 @@ function appendRewiredReference(
     search: string,
     replace: string
 ): void {
-    parent.appendChild(document.createTextNode(ref));
-    parent.appendChild(document.createTextNode(' -> '));
+    parent.appendChild(document.createTextNode(`${ref} -> `));
     if (
         search &&
         ref.includes(search) &&
         ref.split(search).join(replace) === candidate
     ) {
-        appendReplacedMarkedText(parent, ref, search, replace);
+        appendSubstitutedText(
+            parent,
+            ref,
+            search,
+            replace,
+            'rename-glyphs-replace-mark'
+        );
         return;
     }
     if (replace && candidate === ref + replace) {
-        parent.appendChild(document.createTextNode(ref));
-        const mark = document.createElement('span');
-        mark.className = 'rename-glyphs-replace-mark';
-        mark.textContent = replace;
-        parent.appendChild(mark);
+        parent.append(
+            document.createTextNode(ref),
+            createMarkSpan('rename-glyphs-replace-mark', replace)
+        );
         return;
     }
     parent.appendChild(document.createTextNode(candidate));
+}
+
+function allKnownGlyphNames(font: typeof window.currentFontModel): Set<string> {
+    return font?._allKnownGlyphNames
+        ? font._allKnownGlyphNames()
+        : new Set(font?.glyphs.map((glyph) => glyph.name) || []);
 }
 
 export class RenameGlyphsDialog {
@@ -174,62 +164,42 @@ export class RenameGlyphsDialog {
 
     private buildContent(): void {
         if (!this.content) return;
-        const fields = document.createElement('div');
-        fields.className = 'rename-glyphs-fields';
-        const addField = (labelText: string): HTMLInputElement => {
-            const label = document.createElement('label');
-            label.textContent = labelText;
-            const input = document.createElement('input');
-            input.type = 'text';
-            input.className = 'rename-glyphs-input';
-            label.appendChild(input);
-            fields.appendChild(label);
-            return input;
-        };
-        this.searchInput = addField('Search');
-        this.replaceInput = addField('Replace');
-        this.rewireRow = document.createElement('label');
-        this.rewireRow.className = 'rename-glyphs-rewire';
-        this.rewireRow.hidden = true;
-        this.rewireInput = document.createElement('input');
-        this.rewireInput.type = 'checkbox';
-        this.rewireInput.className = 'rename-glyphs-rewire-input';
-        this.rewireInput.checked = true;
-        this.rewireRow.append(
-            this.rewireInput,
-            document.createTextNode(
-                'Re-wire components and metrics keys to renamed counterparts'
-            )
+        this.content.innerHTML = `
+            <div class="rename-glyphs-fields">
+                <label>Search<input type="text" class="rename-glyphs-input" data-role="search"></label>
+                <label>Replace<input type="text" class="rename-glyphs-input" data-role="replace"></label>
+            </div>
+            <label class="rename-glyphs-rewire" hidden>
+                <input type="checkbox" class="rename-glyphs-rewire-input" checked>Re-wire components and metrics keys to renamed counterparts
+            </label>
+            <div class="rename-glyphs-preview-wrap">
+                <table class="rename-glyphs-preview">
+                    <colgroup><col><col></colgroup>
+                    <thead><tr><th>Before</th><th>After</th></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+            <div class="find-glyph-actions">
+                <button type="button" class="dialog-button" data-role="cancel">Cancel</button>
+                <button type="button" class="dialog-button dialog-button-primary" data-role="confirm" disabled></button>
+            </div>`;
+        this.searchInput = this.content.querySelector('[data-role="search"]');
+        this.replaceInput = this.content.querySelector('[data-role="replace"]');
+        this.rewireRow = this.content.querySelector('.rename-glyphs-rewire');
+        this.rewireInput = this.content.querySelector(
+            '.rename-glyphs-rewire-input'
         );
-        const previewWrap = document.createElement('div');
-        previewWrap.className = 'rename-glyphs-preview-wrap';
-        const table = document.createElement('table');
-        table.className = 'rename-glyphs-preview';
-        table.innerHTML =
-            '<colgroup><col><col></colgroup><thead><tr><th>Before</th><th>After</th></tr></thead>';
-        this.previewTable = table;
-        this.preview = document.createElement('tbody');
-        table.appendChild(this.preview);
-        previewWrap.appendChild(table);
-        const actions = document.createElement('div');
-        actions.className = 'find-glyph-actions';
-        const cancel = document.createElement('button');
-        cancel.type = 'button';
-        cancel.className = 'dialog-button';
-        cancel.textContent = 'Cancel';
-        cancel.addEventListener('click', () => this.close());
-        this.confirmButton = document.createElement('button');
-        this.confirmButton.type = 'button';
-        this.confirmButton.className = 'dialog-button dialog-button-primary';
-        this.confirmButton.disabled = true;
-        this.confirmButton.addEventListener('click', () => void this.rename());
-        actions.append(cancel, this.confirmButton);
-        this.content.replaceChildren(
-            fields,
-            this.rewireRow,
-            previewWrap,
-            actions
+        this.previewTable = this.content.querySelector(
+            '.rename-glyphs-preview'
         );
+        this.preview = this.previewTable?.querySelector('tbody') || null;
+        this.confirmButton = this.content.querySelector(
+            '[data-role="confirm"]'
+        );
+        this.content
+            .querySelector('[data-role="cancel"]')
+            ?.addEventListener('click', () => this.close());
+        this.confirmButton?.addEventListener('click', () => void this.rename());
     }
 
     private registerEvents(): void {
@@ -268,11 +238,9 @@ export class RenameGlyphsDialog {
     private getPreflightErrors(
         renames: Map<string, string>
     ): Map<string, string> {
-        const font = window.currentFontModel;
-        const existingNames = font?._allKnownGlyphNames
-            ? [...font._allKnownGlyphNames()]
-            : font?.glyphs.map((glyph) => glyph.name) || [];
-        const errors = getGlyphRenamePreflightErrors(renames, existingNames);
+        const errors = getGlyphRenamePreflightErrors(renames, [
+            ...allKnownGlyphNames(window.currentFontModel)
+        ]);
         if (!this.searchInput?.value) {
             for (const name of this.selectedNames) {
                 errors.set(name, 'Enter text to search for.');
@@ -297,9 +265,7 @@ export class RenameGlyphsDialog {
         if (!font || !search || renames.size === 0) {
             return new Map();
         }
-        const postRenameNames = font._allKnownGlyphNames
-            ? font._allKnownGlyphNames()
-            : new Set(font.glyphs.map((glyph) => glyph.name));
+        const postRenameNames = allKnownGlyphNames(font);
         for (const [oldName, newName] of renames) {
             postRenameNames.delete(oldName);
             postRenameNames.add(newName);
@@ -356,42 +322,36 @@ export class RenameGlyphsDialog {
             );
             const colgroup = this.previewTable.querySelector('colgroup');
             if (colgroup) {
-                colgroup.replaceChildren(
-                    ...Array.from({ length: showReferences ? 3 : 2 }, () =>
-                        document.createElement('col')
-                    )
-                );
+                colgroup.innerHTML = showReferences
+                    ? '<col><col><col>'
+                    : '<col><col>';
             }
             const headRow = this.previewTable.querySelector('thead tr');
             if (headRow) {
-                headRow.replaceChildren(
-                    ...[
-                        'Before',
-                        'After',
-                        ...(showReferences ? ['References'] : [])
-                    ].map((label) => {
-                        const cell = document.createElement('th');
-                        cell.textContent = label;
-                        return cell;
-                    })
-                );
+                headRow.innerHTML = `<th>Before</th><th>After</th>${showReferences ? '<th>References</th>' : ''}`;
             }
         }
         this.preview?.replaceChildren(
             ...this.selectedNames.map((name) => {
                 const row = document.createElement('tr');
                 const before = document.createElement('td');
-                appendMarkedText(
+                appendSubstitutedText(
                     before,
                     name,
+                    search,
                     search,
                     'rename-glyphs-search-mark'
                 );
                 const after = document.createElement('td');
-                const glyphName = document.createElement('span');
-                glyphName.className = 'rename-glyphs-result';
+                const glyphName = createMarkSpan('rename-glyphs-result', '');
                 if (renames.has(name)) {
-                    appendReplacedMarkedText(glyphName, name, search, replace);
+                    appendSubstitutedText(
+                        glyphName,
+                        name,
+                        search,
+                        replace,
+                        'rename-glyphs-replace-mark'
+                    );
                 } else {
                     glyphName.textContent = name;
                 }
@@ -408,23 +368,19 @@ export class RenameGlyphsDialog {
                 row.append(before, after);
                 if (showReferences) {
                     const refsCell = document.createElement('td');
-                    const glyphRewires = rewires.get(name);
-                    if (glyphRewires) {
-                        for (const [ref, candidate] of glyphRewires) {
-                            const entry = document.createElement('span');
-                            entry.className = 'rename-glyphs-rewire-entry';
-                            if (!rewireActive) {
-                                entry.classList.add('is-inactive');
-                            }
-                            appendRewiredReference(
-                                entry,
-                                ref,
-                                candidate,
-                                search,
-                                replace
-                            );
-                            refsCell.appendChild(entry);
-                        }
+                    for (const [ref, candidate] of rewires.get(name) ?? []) {
+                        const entry = createMarkSpan(
+                            `rename-glyphs-rewire-entry${rewireActive ? '' : ' is-inactive'}`,
+                            ''
+                        );
+                        appendRewiredReference(
+                            entry,
+                            ref,
+                            candidate,
+                            search,
+                            replace
+                        );
+                        refsCell.appendChild(entry);
                     }
                     row.appendChild(refsCell);
                 }

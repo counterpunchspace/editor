@@ -8,7 +8,7 @@ import { GlyphCanvas } from './glyph-canvas';
 import ResizableViews from './resizer';
 import SaveButton from './save-button';
 import { Font } from './babelfont-model';
-import type { StateManager, EditorState } from './state-manager';
+import type { StateManager } from './state-manager';
 import type { PatchSyncEngine } from './patch-sync-engine';
 import type { WindowSync } from './window-sync';
 import type { WindowRoleManager } from './window-role';
@@ -321,11 +321,9 @@ declare global {
                 ctx: CanvasRenderingContext2D,
                 viewportManager: any
             ) => Promise<void>;
-            getPluginInstance: (entryPoint: string) => any;
             getPlugins: () => any[];
             isLoaded: () => boolean;
             isPluginEnabled: (entryPoint: string) => boolean;
-            hasEnabledPlugins?: () => boolean;
             enablePlugin: (entryPoint: string) => void;
             disablePlugin: (entryPoint: string) => void;
             togglePlugin: (entryPoint: string) => boolean;
@@ -376,9 +374,6 @@ declare global {
             updateSelectedGlyphGroups: (groups: Set<string>) => void;
             clearGroupSelection: () => void;
             syncWorkerPackages: (packages: string[]) => Promise<void>;
-            setSharedPluginContext: (context: Record<string, any>) => void;
-            updateSharedPluginContext: (patch: Record<string, any>) => void;
-            getSharedPluginContext: () => Record<string, any>;
             handleCommittedChangeEntries: (
                 entries: Array<{
                     path: string;

@@ -320,14 +320,6 @@ import { hasBoundModalEscape } from './ui/modal-escape';
         getCurrentTheme() {
             return localStorage.getItem(THEME_KEY) || THEMES.AUTO;
         }
-
-        getActualTheme() {
-            const preference = this.getCurrentTheme();
-            if (preference === THEMES.AUTO) {
-                return this.mediaQuery.matches ? THEMES.DARK : THEMES.LIGHT;
-            }
-            return preference;
-        }
     }
 
     // Initialize when DOM is ready

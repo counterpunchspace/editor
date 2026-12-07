@@ -81,10 +81,6 @@ export class CanvasPluginManager {
         return this.enabledPlugins.has(entryPoint);
     }
 
-    hasEnabledPlugins(): boolean {
-        return this.enabledPlugins.size > 0;
-    }
-
     /**
      * Enable a plugin
      */
@@ -361,18 +357,6 @@ export class CanvasPluginManager {
         } catch (error) {
             console.error(`Error in _drawPlugins (${hookName}):`, error);
         }
-    }
-
-    /**
-     * Get a plugin instance by entry point name.
-     * Used by Python code to access plugin instances.
-     *
-     * @param entryPoint - The entry point name
-     * @returns The plugin instance or null
-     */
-    getPluginInstance(entryPoint: string): any {
-        const plugin = this.plugins.find((p) => p.entry_point === entryPoint);
-        return plugin ? plugin.instance : null;
     }
 
     /**

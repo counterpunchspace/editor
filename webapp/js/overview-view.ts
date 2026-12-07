@@ -66,29 +66,24 @@ function emitInitialRenderComplete(
     );
 }
 
-function resolveCurrentOverviewLocation() {
+function resolveCurrentOverviewLocation(): Record<string, number> {
     // Prefer StateManager (URL restore source of truth) over live axes. Axes can
     // still hold the font default when a concurrent setFont stomps them after
     // restore; empty/default location would paint the font default implicitly.
     const stateLocation = window.stateManager?.editor_variation_location;
-    if (stateLocation && Object.keys(stateLocation).length > 0) {
-        const resolvedLocation: Record<string, number> = {};
-        for (const [tag, value] of Object.entries(stateLocation)) {
-            resolvedLocation[tag] = Number(value);
-        }
-        return resolvedLocation;
-    }
-
     const axesLocation = window.glyphCanvas?.axesManager?.variationSettings;
-    if (axesLocation && Object.keys(axesLocation).length > 0) {
-        const resolvedLocation: Record<string, number> = {};
-        for (const [tag, value] of Object.entries(axesLocation)) {
-            resolvedLocation[tag] = Number(value);
-        }
-        return resolvedLocation;
+    const source =
+        stateLocation && Object.keys(stateLocation).length > 0
+            ? stateLocation
+            : axesLocation && Object.keys(axesLocation).length > 0
+              ? axesLocation
+              : null;
+    if (!source) return {};
+    const resolvedLocation: Record<string, number> = {};
+    for (const [tag, value] of Object.entries(source)) {
+        resolvedLocation[tag] = Number(value);
     }
-
-    return {};
+    return resolvedLocation;
 }
 
 function buildGlyphData() {
@@ -298,54 +293,29 @@ async function initOverviewView() {
         '#view-overview .view-content'
     ) as HTMLElement | null;
     if (overviewContent) {
-        // Create main container with flexbox layout
         const mainContainer = document.createElement('div');
-        mainContainer.style.display = 'flex';
-        mainContainer.style.width = '100%';
-        mainContainer.style.height = '100%';
-        mainContainer.style.overflow = 'hidden';
+        mainContainer.style.cssText =
+            'display:flex;width:100%;height:100%;overflow:hidden';
+        mainContainer.innerHTML =
+            '<div id="overview-sidebar" class="view-sidebar view-sidebar-left"><div id="overview-filters"></div></div>' +
+            '<div id="overview-main" style="flex:1;height:100%;position:relative;overflow:hidden;display:flex;flex-direction:column">' +
+            '<div id="overview-group-legend" class="glyph-filter-legend" style="display:none"></div>' +
+            '<div id="overview-glyph-container" style="flex:1;overflow:hidden;position:relative;min-height:0"></div>' +
+            '<div id="overview-property-panel" class="glyph-property-panel"></div>' +
+            '</div>';
 
-        // Create left sidebar (uses consolidated sidebar styles)
-        const leftSidebar = document.createElement('div');
-        leftSidebar.id = 'overview-sidebar';
-        leftSidebar.className = 'view-sidebar view-sidebar-left';
-
-        // Create filter sidebar container
-        const filterSidebarContainer = document.createElement('div');
-        filterSidebarContainer.id = 'overview-filters';
-        leftSidebar.appendChild(filterSidebarContainer);
-
-        // Create main content area with flex column layout
-        const mainContent = document.createElement('div');
-        mainContent.id = 'overview-main';
-        mainContent.style.flex = '1';
-        mainContent.style.height = '100%';
-        mainContent.style.position = 'relative';
-        mainContent.style.overflow = 'hidden';
-        mainContent.style.display = 'flex';
-        mainContent.style.flexDirection = 'column';
-
-        // Create group legend container (hidden by default, shown when filter has groups)
-        const groupLegendContainer = document.createElement('div');
-        groupLegendContainer.id = 'overview-group-legend';
-        groupLegendContainer.className = 'glyph-filter-legend';
-        groupLegendContainer.style.display = 'none';
-        mainContent.appendChild(groupLegendContainer);
-
-        // Create glyph container that will hold the glyph overview
-        const glyphContainer = document.createElement('div');
-        glyphContainer.id = 'overview-glyph-container';
-        glyphContainer.style.flex = '1';
-        glyphContainer.style.overflow = 'hidden';
-        glyphContainer.style.position = 'relative';
-        glyphContainer.style.minHeight = '0';
-        mainContent.appendChild(glyphContainer);
-
-        // Property panel at the bottom (mirrors editing-view glyph-property-panel)
-        const propertyPanel = document.createElement('div');
-        propertyPanel.id = 'overview-property-panel';
-        propertyPanel.className = 'glyph-property-panel';
-        mainContent.appendChild(propertyPanel);
+        const filterSidebarContainer = mainContainer.querySelector(
+            '#overview-filters'
+        ) as HTMLElement;
+        const groupLegendContainer = mainContainer.querySelector(
+            '#overview-group-legend'
+        ) as HTMLElement;
+        const glyphContainer = mainContainer.querySelector(
+            '#overview-glyph-container'
+        ) as HTMLElement;
+        const propertyPanel = mainContainer.querySelector(
+            '#overview-property-panel'
+        ) as HTMLElement;
 
         // Initialize glyph overview in the glyph container
         if (window.GlyphOverview) {
@@ -378,59 +348,43 @@ async function initOverviewView() {
             );
         }
 
-        // Assemble layout (sidebar, main content)
-        mainContainer.appendChild(leftSidebar);
-        mainContainer.appendChild(mainContent);
         overviewContent.appendChild(mainContainer);
 
         const overviewView = document.getElementById('view-overview');
         if (overviewView) {
             attachTopRowSidebarInterpolation(overviewView);
-        }
 
-        // Observe when the overview view gains/loses focus (via 'focused' class)
-        // CSS handles sidebar background color changes based on .view.focused
-        const overviewViewElement = document.querySelector('#view-overview');
-        if (overviewViewElement) {
             let wasCollapsed: boolean | null = null;
             const updateCollapsedState = () => {
                 const isCollapsed =
-                    overviewViewElement.classList.contains('collapsed-width');
-                // Hide entire container when view is collapsed
+                    overviewView.classList.contains('collapsed-width');
                 mainContainer.style.display = isCollapsed ? 'none' : 'flex';
-
                 if (
                     wasCollapsed === true &&
                     !isCollapsed &&
                     glyphOverviewInstance &&
                     window.currentFontModel?.glyphs
                 ) {
-                    void (async () => {
-                        await renderOverviewAndEmit('view-opened');
-                    })();
+                    void renderOverviewAndEmit('view-opened');
                 }
-
                 wasCollapsed = isCollapsed;
             };
 
-            const observer = new MutationObserver(
-                (mutations: MutationRecord[]) => {
-                    mutations.forEach((mutation: MutationRecord) => {
-                        if (
-                            mutation.type === 'attributes' &&
-                            mutation.attributeName === 'class'
-                        ) {
-                            updateCollapsedState();
-                        }
-                    });
+            const observer = new MutationObserver((mutations) => {
+                if (
+                    mutations.some(
+                        (m) =>
+                            m.type === 'attributes' &&
+                            m.attributeName === 'class'
+                    )
+                ) {
+                    updateCollapsedState();
                 }
-            );
-            observer.observe(overviewViewElement, {
+            });
+            observer.observe(overviewView, {
                 attributes: true,
                 attributeFilter: ['class']
             });
-
-            // Set initial state
             updateCollapsedState();
         }
 
@@ -507,13 +461,14 @@ window.addEventListener('fontReady', (event: Event) => {
     );
 });
 
-window.addEventListener('settingsFolderAccessChanged', async () => {
-    await refreshOverviewSidebarForSettingsFolderAccessChange();
-});
-
-window.addEventListener('folderSetupStatusChanged', async () => {
-    await refreshOverviewSidebarForSettingsFolderAccessChange();
-});
+for (const eventName of [
+    'settingsFolderAccessChanged',
+    'folderSetupStatusChanged'
+]) {
+    window.addEventListener(eventName, () => {
+        void refreshOverviewSidebarForSettingsFolderAccessChange();
+    });
+}
 
 // Initialize when DOM is ready
 if (document.readyState === 'loading') {

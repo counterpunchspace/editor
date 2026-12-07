@@ -42,29 +42,6 @@ export interface ErrorReport {
     events: StateEvent[];
 }
 
-export interface EditorState {
-    file: string;
-    text_buffer: string;
-    cursor_position: number;
-    mode: 'text' | 'edit';
-    glyph_stack: string;
-    harfbuzz_glyph_names: string;
-    harfbuzz_gids: string;
-    harfbuzz_dx: string;
-    harfbuzz_dy: string;
-    harfbuzz_ax: string;
-    harfbuzz_ay: string;
-    harfbuzz_cl: string;
-    isInterpolating: boolean;
-    isAnimating: boolean;
-    opentype_features_in_subset: Record<string, boolean>;
-    opentype_features_not_in_subset: Record<string, boolean>;
-    variation_location: UserspaceLocation;
-    active_canvas_plugins: string[];
-    line_height: number;
-    text_align: 'left' | 'center' | 'right';
-}
-
 const HISTORY_RETENTION_MS = 10000; // 10 seconds
 const SYNC_DEBOUNCE_MS = 100; // Debounce URL updates
 const ERROR_REPORT_ENDPOINT = '/api/errors/report';

@@ -894,37 +894,6 @@ export class GlyphOverviewFilterManager {
         void packages;
     }
 
-    /**
-     * Replace shared plugin context snapshot and bump version.
-     */
-    setSharedPluginContext(context: Record<string, any>): void {
-        this.sharedPluginContext =
-            context && typeof context === 'object' ? { ...context } : {};
-        this.sharedPluginContextVersion += 1;
-    }
-
-    /**
-     * Apply a shallow patch to shared plugin context and bump version.
-     */
-    updateSharedPluginContext(patch: Record<string, any>): void {
-        if (!patch || typeof patch !== 'object') {
-            return;
-        }
-
-        this.sharedPluginContext = {
-            ...this.sharedPluginContext,
-            ...patch
-        };
-        this.sharedPluginContextVersion += 1;
-    }
-
-    /**
-     * Return a copy of the currently shared plugin context.
-     */
-    getSharedPluginContext(): Record<string, any> {
-        return { ...this.sharedPluginContext };
-    }
-
     /** Route one committed semantic batch to only subscribed filters. */
     async handleCommittedGlyphFilterBatch(
         batch: GlyphFilterChangeBatch

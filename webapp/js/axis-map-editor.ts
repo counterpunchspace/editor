@@ -48,55 +48,36 @@ export class AxisMapEditor {
 
         this.element = document.createElement('section');
         this.element.className = 'fontinfo-name-group fontinfo-axis-map-group';
-
-        const title = document.createElement('h3');
-        title.className = 'sidebar-section-title';
-        title.textContent = 'Mapping';
-        this.element.appendChild(title);
-
-        const toolbar = document.createElement('div');
-        toolbar.className = 'fontinfo-axis-map-toolbar';
-
-        const description = document.createElement('div');
-        description.className = 'localized-string-helper';
-        description.textContent =
-            'Edit the userspace-to-designspace mapping for this axis.';
-        toolbar.appendChild(description);
-
-        const actions = document.createElement('div');
-        actions.className = 'fontinfo-axis-map-actions';
-
-        const addButton = document.createElement('button');
-        addButton.type = 'button';
-        addButton.className = 'localized-string-locales-button';
-        addButton.textContent = 'Add point';
-        addButton.addEventListener('click', () => this.addPoint());
-        actions.appendChild(addButton);
-
-        this.removeButton = document.createElement('button');
-        this.removeButton.type = 'button';
-        this.removeButton.className = 'localized-string-locales-button';
-        this.removeButton.textContent = 'Remove selected';
+        this.element.innerHTML = `
+            <h3 class="sidebar-section-title">Mapping</h3>
+            <div class="fontinfo-axis-map-toolbar">
+                <div class="localized-string-helper">Edit the userspace-to-designspace mapping for this axis.</div>
+                <div class="fontinfo-axis-map-actions">
+                    <button type="button" class="localized-string-locales-button" data-action="add">Add point</button>
+                    <button type="button" class="localized-string-locales-button" data-action="remove">Remove selected</button>
+                </div>
+            </div>
+            <div class="fontinfo-axis-map-editor" tabindex="0">
+                <div class="fontinfo-axis-map-chart-panel"></div>
+                <div class="fontinfo-axis-map-list-panel">
+                    <div class="fontinfo-axis-map-list-title"><span>Userspace</span><span>Designspace</span></div>
+                    <div class="fontinfo-axis-map-list"></div>
+                </div>
+            </div>`;
+        this.element
+            .querySelector('[data-action="add"]')!
+            .addEventListener('click', () => this.addPoint());
+        this.removeButton = this.element.querySelector(
+            '[data-action="remove"]'
+        ) as HTMLButtonElement;
         this.removeButton.addEventListener('click', () =>
             this.removeSelectedPoint()
         );
-        actions.appendChild(this.removeButton);
-
-        toolbar.appendChild(actions);
-        this.element.appendChild(toolbar);
-
-        const editor = document.createElement('div');
-        editor.className = 'fontinfo-axis-map-editor';
-        editor.tabIndex = 0;
-        editor.addEventListener('keydown', (event) =>
-            this.handleKeyDown(event)
-        );
-        this.element.appendChild(editor);
-
-        const chartPanel = document.createElement('div');
-        chartPanel.className = 'fontinfo-axis-map-chart-panel';
-        editor.appendChild(chartPanel);
-
+        this.element
+            .querySelector('.fontinfo-axis-map-editor')!
+            .addEventListener('keydown', (event) =>
+                this.handleKeyDown(event as KeyboardEvent)
+            );
         this.svg = document.createElementNS(
             'http://www.w3.org/2000/svg',
             'svg'
@@ -108,33 +89,17 @@ export class AxisMapEditor {
             'aria-label',
             `${this.axis.tag || 'Axis'} userspace to designspace map editor`
         );
-        chartPanel.appendChild(this.svg);
-
         this.chartLayer = document.createElementNS(
             'http://www.w3.org/2000/svg',
             'g'
         );
         this.svg.appendChild(this.chartLayer);
-
-        const listPanel = document.createElement('div');
-        listPanel.className = 'fontinfo-axis-map-list-panel';
-        editor.appendChild(listPanel);
-
-        const listTitle = document.createElement('div');
-        listTitle.className = 'fontinfo-axis-map-list-title';
-        const userspaceHeader = document.createElement('span');
-        userspaceHeader.textContent = 'Userspace';
-        listTitle.appendChild(userspaceHeader);
-
-        const designspaceHeader = document.createElement('span');
-        designspaceHeader.textContent = 'Designspace';
-        listTitle.appendChild(designspaceHeader);
-
-        listPanel.appendChild(listTitle);
-
-        this.list = document.createElement('div');
-        this.list.className = 'fontinfo-axis-map-list';
-        listPanel.appendChild(this.list);
+        this.element
+            .querySelector('.fontinfo-axis-map-chart-panel')!
+            .appendChild(this.svg);
+        this.list = this.element.querySelector(
+            '.fontinfo-axis-map-list'
+        ) as HTMLElement;
 
         this.render();
     }
@@ -249,30 +214,13 @@ export class AxisMapEditor {
         return min + ratio * (max - min);
     }
 
-    private clampUserspace(value: number): number {
-        // Map points may extend past the current axis min/max (editing the
-        // endpoint is how users raise max). Only round — do not clamp to the
-        // declared userspace range.
-        return this.toEditableInteger(value);
-    }
-
-    private clampDesignspace(value: number): number {
-        return this.toEditableInteger(value);
-    }
-
-    private getUserspaceBoundsForUniqueness(): { min: number; max: number } {
-        const pointValues = this.points.map((point) => point.userspace);
-        const min = Math.min(this.getAxisMin(), ...pointValues);
-        const max = Math.max(this.getAxisMax(), ...pointValues);
-        return { min, max };
-    }
-
     private ensureUniqueUserspace(
         pointId: string,
         targetUserspace: number,
         direction: number
     ): number {
-        const clampedTarget = this.clampUserspace(targetUserspace);
+        // Map points may extend past the current axis min/max; only round.
+        const clampedTarget = this.toEditableInteger(targetUserspace);
         const otherValues = new Set(
             this.points
                 .filter((point) => point.id !== pointId)
@@ -282,26 +230,20 @@ export class AxisMapEditor {
             return clampedTarget;
         }
 
-        const { min, max } = this.getUserspaceBoundsForUniqueness();
+        const pointValues = this.points.map((point) => point.userspace);
+        const min = Math.min(this.getAxisMin(), ...pointValues);
+        const max = Math.max(this.getAxisMax(), ...pointValues);
         const preferredStep = direction >= 0 ? 1 : -1;
 
-        for (
-            let candidate = clampedTarget + preferredStep;
-            candidate >= min && candidate <= max;
-            candidate += preferredStep
-        ) {
-            if (!otherValues.has(candidate)) {
-                return candidate;
-            }
-        }
-
-        for (
-            let candidate = clampedTarget - preferredStep;
-            candidate >= min && candidate <= max;
-            candidate -= preferredStep
-        ) {
-            if (!otherValues.has(candidate)) {
-                return candidate;
+        for (const step of [preferredStep, -preferredStep]) {
+            for (
+                let candidate = clampedTarget + step;
+                candidate >= min && candidate <= max;
+                candidate += step
+            ) {
+                if (!otherValues.has(candidate)) {
+                    return candidate;
+                }
             }
         }
 
@@ -501,7 +443,7 @@ export class AxisMapEditor {
             );
         } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
             const dir = event.key === 'ArrowUp' ? 1 : -1;
-            nextDesignspace = this.clampDesignspace(
+            nextDesignspace = this.toEditableInteger(
                 selectedPoint.designspace + dir * step
             );
         } else {
@@ -509,19 +451,23 @@ export class AxisMapEditor {
         }
 
         event.preventDefault();
+        this.replacePoint(selectedPoint.id, nextUserspace, nextDesignspace);
+        this.render();
+        this.commit();
+    }
+
+    private replacePoint(
+        pointId: string,
+        userspace: number,
+        designspace: number
+    ) {
         this.points = this.points
             .map((point) =>
-                point.id === selectedPoint.id
-                    ? {
-                          ...point,
-                          userspace: nextUserspace,
-                          designspace: nextDesignspace
-                      }
+                point.id === pointId
+                    ? { ...point, userspace, designspace }
                     : point
             )
             .sort((a, b) => a.userspace - b.userspace);
-        this.render();
-        this.commit();
     }
 
     private selectPoint(pointId: string) {
@@ -539,28 +485,13 @@ export class AxisMapEditor {
         designspace: number
     ) {
         const selectedPoint = this.points.find((point) => point.id === pointId);
-        const direction = selectedPoint
-            ? userspace >= selectedPoint.userspace
-                ? 1
-                : -1
-            : 1;
-        const uniqueUserspace = this.ensureUniqueUserspace(
+        const direction =
+            selectedPoint && userspace < selectedPoint.userspace ? -1 : 1;
+        this.replacePoint(
             pointId,
-            userspace,
-            direction
+            this.ensureUniqueUserspace(pointId, userspace, direction),
+            this.toEditableInteger(designspace)
         );
-        const nextDesignspace = this.clampDesignspace(designspace);
-        this.points = this.points
-            .map((point) =>
-                point.id === pointId
-                    ? {
-                          ...point,
-                          userspace: uniqueUserspace,
-                          designspace: nextDesignspace
-                      }
-                    : point
-            )
-            .sort((a, b) => a.userspace - b.userspace);
         this.syncAxisUserspaceExtentFromPoints();
         this.render();
     }
