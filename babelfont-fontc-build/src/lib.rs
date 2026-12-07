@@ -6757,7 +6757,7 @@ fn layout_kerning_by_master(
 ) -> Result<Option<HashMap<String, MasterKerning>>, String> {
     let docs = lock_unpoisoned(&KERNING_DOCS);
     if docs.is_empty() {
-        return Ok(None);
+        return Ok(range.map(|_| HashMap::new()));
     }
     let mut by_master: HashMap<String, MasterKerning> = HashMap::new();
     for (bucket, doc) in docs.iter() {
@@ -29015,6 +29015,174 @@ mod tests {
             comp_ref,
             Some("A.renamed"),
             "CC-1: untouched local sparse composite must have its component reference rewritten to A.renamed"
+        );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m87_layout2_masters_update_with_empty_kerning_docs_preserves_ydoc() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        // 1. Room Layout 2 `font-core` with `layout` root map and a station in
+        // `masters` that omits `kerning` / `kerning_rtl`, while `KERNING_DOCS`
+        // is still empty (e.g. progressive cloud open or live Layout 1 -> 2
+        // adoption before `kerning:*` shards arrive).
+        let layout2_core = yrs::Doc::with_client_id(1);
+        {
+            let mut txn = layout2_core.transact_mut();
+            let layout_map = txn.get_or_insert_map("layout");
+            layout_map.insert(&mut txn, "version", 2i64);
+            layout_map.insert(&mut txn, "kerningBuckets", 2i64);
+            layout_map.insert(&mut txn, "catalogBuckets", 2i64);
+
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Layout2EmptyKerningTest");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            let masters = font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let m1 = masters.push_back(&mut txn, yrs::MapPrelim::<yrs::Any>::new());
+            m1.insert(&mut txn, "id", "M1");
+            let m1_name = m1.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            m1_name.insert(&mut txn, "dflt", "Regular");
+            m1.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            let metrics = m1.insert(&mut txn, "metrics", yrs::MapPrelim::<yrs::Any>::new());
+            metrics.insert(&mut txn, "Ascender", 800i64);
+            m1.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            // Intentionally no `kerning` or `kerning_rtl` key in Layout 2 font-core.
+        }
+        let layout2_state = layout2_core
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &layout2_state).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+        assert!(
+            lock_unpoisoned(&KERNING_DOCS).is_empty(),
+            "KERNING_DOCS must be empty before kerning:* shards arrive"
+        );
+
+        // Mutate station metric on `font-core` and mirror via `apply_yjs_update`.
+        let master_metric_update = {
+            let mut txn = layout2_core.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Some(yrs::types::Value::YArray(masters)) = font_map.get(&txn, "masters") else {
+                panic!("expected masters array");
+            };
+            let Some(yrs::types::Value::YMap(m1)) = masters.get(&txn, 0) else {
+                panic!("expected first master");
+            };
+            let Some(yrs::types::Value::YMap(metrics)) = m1.get(&txn, "metrics") else {
+                panic!("expected metrics map");
+            };
+            metrics.insert(&mut txn, "Ascender", 820i64);
+            txn.encode_update_v1()
+        };
+        apply_yjs_update(
+            &master_metric_update,
+            r#"{"documentId":"font-core","changedGlyphs":[],"nonGlyphChangeHints":["masters"],"layerTargets":[]}"#,
+        )
+        .expect("CC-1: Layout 2 masters update with empty KERNING_DOCS must not fail or wipe Y_DOC");
+
+        assert!(
+            lock_unpoisoned(&Y_DOC).is_some(),
+            "CC-1: Y_DOC must remain initialized after Layout 2 masters update"
+        );
+        let cached = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(
+            cached.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::Ascender),
+            Some(&820),
+            "CC-1: updated station metric must be reflected in FONT_CACHE"
+        );
+        assert!(
+            cached.masters[0].kerning.is_empty(),
+            "CC-1: Layout 2 station kerning must default to empty until kerning:* shards arrive"
+        );
+
+        // 2. Room Layout 1 (`layout` root map absent, `KERNING_DOCS` empty):
+        // inline `kerning` stored inside `font-core`'s `masters` must be preserved.
+        clear_font_cache();
+        reset_ydoc_set();
+        let layout1_core = yrs::Doc::with_client_id(2);
+        {
+            let mut txn = layout1_core.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "Layout1InlineKerningTest");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            let masters = font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let m1 = masters.push_back(&mut txn, yrs::MapPrelim::<yrs::Any>::new());
+            m1.insert(&mut txn, "id", "M1");
+            let m1_name = m1.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            m1_name.insert(&mut txn, "dflt", "Regular");
+            m1.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            let metrics = m1.insert(&mut txn, "metrics", yrs::MapPrelim::<yrs::Any>::new());
+            metrics.insert(&mut txn, "Ascender", 750i64);
+            m1.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            let kern = m1.insert(&mut txn, "kerning", yrs::MapPrelim::<yrs::Any>::new());
+            kern.insert(&mut txn, "A:V", -45i64);
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+        }
+        let layout1_state = layout1_core
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &layout1_state).unwrap();
+        rebuild_caches_from_ydoc_set().unwrap();
+
+        let l1_metric_update = {
+            let mut txn = layout1_core.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Some(yrs::types::Value::YArray(masters)) = font_map.get(&txn, "masters") else {
+                panic!("expected masters array");
+            };
+            let Some(yrs::types::Value::YMap(m1)) = masters.get(&txn, 0) else {
+                panic!("expected first master");
+            };
+            let Some(yrs::types::Value::YMap(metrics)) = m1.get(&txn, "metrics") else {
+                panic!("expected metrics map");
+            };
+            metrics.insert(&mut txn, "Ascender", 760i64);
+            txn.encode_update_v1()
+        };
+        apply_yjs_update(
+            &l1_metric_update,
+            r#"{"documentId":"font-core","changedGlyphs":[],"nonGlyphChangeHints":["masters"],"layerTargets":[]}"#,
+        )
+        .expect("Layout 1 masters update must succeed");
+
+        let cached_l1 = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(
+            cached_l1.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::Ascender),
+            Some(&760)
+        );
+        assert_eq!(
+            cached_l1.masters[0]
+                .kerning
+                .get(&(SmolStr::from("A"), SmolStr::from("V"))),
+            Some(&-45),
+            "Layout 1 inline kerning must be preserved when KERNING_DOCS is empty"
         );
 
         clear_font_cache();
