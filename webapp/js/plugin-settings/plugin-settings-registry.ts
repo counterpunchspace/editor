@@ -13,8 +13,6 @@ import { resolvePluginSettingTarget } from './plugin-settings-targets';
 
 const console = new Logger('PluginSettings');
 
-export const PLUGIN_SETTINGS_KEY = 'com.counterpunch.plugin-settings';
-
 interface RegisteredPluginSettings {
     pluginId: string;
     title: string;

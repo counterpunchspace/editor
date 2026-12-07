@@ -20,9 +20,6 @@ export const SCREEN_UNIT_SCALE_STORAGE_KEY = 'editorScreenUnitScale';
 
 export const SCREEN_UNIT_SCALE_CHANGED_EVENT = 'screenUnitScaleChanged';
 
-/** Canvas zoom (viewport.scale) changed. */
-export const GLYPH_CANVAS_VIEWPORT_CHANGED_EVENT = 'glyphCanvasViewportChanged';
-
 export type ScreenCalibrationUnit = 'cm' | 'in';
 
 export function parseUnitScale(value: unknown): number | null {

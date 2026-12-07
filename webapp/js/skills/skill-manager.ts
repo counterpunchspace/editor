@@ -16,8 +16,6 @@ import {
 
 const console = new Logger('Skills');
 
-export const COMPOSITION_PLUGIN_ID = 'space.counterpunch.latin';
-
 function lookupRecord(codepoint: number): Record<string, unknown> | null {
     const record = glyphDataIndex.getGlyphDataForUnicode([codepoint]);
     if (!record) {

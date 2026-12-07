@@ -14,6 +14,7 @@ import {
     COUNTERPUNCH_CLIPBOARD_VERSION,
     FONT_EDITOR_CLIPBOARD_SCHEMA,
     FONT_EDITOR_CLIPBOARD_SCHEMA_VERSION,
+    glyphsClosedPathToStartFirst,
     type PasteClipboardStation,
     type PasteFeatureVariation,
     type PasteGlyph,
@@ -259,17 +260,10 @@ function ensureStartFirstNodes(
     nodes: PasteNode[],
     closed: boolean
 ): PasteNode[] {
-    if (!closed || nodes.length < 2) {
+    if (!closed || nodes.length < 2 || nodes[0].nodetype !== 'OffCurve') {
         return nodes;
     }
-    if (nodes[0].nodetype !== 'OffCurve') {
-        return nodes;
-    }
-    const last = nodes[nodes.length - 1];
-    if (last.nodetype === 'OffCurve') {
-        return nodes;
-    }
-    return [last, ...nodes.slice(0, -1)];
+    return glyphsClosedPathToStartFirst(nodes);
 }
 
 export function serializeComponentForClipboard(component: {

@@ -745,8 +745,6 @@ function formMembers(family: ArabicConversionFamily): string[] {
         .map((position) => `${family.name}.${position}`);
 }
 
-export const CCMP_PLUGIN_ID = CCMP_GENERATOR;
-
 function uniToken(codepoint: number): string {
     return `uni${codepoint.toString(16).toUpperCase().padStart(4, '0')}`;
 }

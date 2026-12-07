@@ -44,6 +44,7 @@ import {
 import {
     SVG_MIME_TYPES,
     canParseSvg,
+    computePathsBounds,
     extractCounterpunchJsonFromSvg,
     parseSvg,
     serializePathsToSvg
@@ -1364,39 +1365,10 @@ function computeFragmentBounds(fragment: PasteFragment): {
     maxX: number;
     maxY: number;
 } | null {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    let found = false;
-
-    const consider = (x: number, y: number) => {
-        if (!Number.isFinite(x) || !Number.isFinite(y)) {
-            return;
-        }
-        found = true;
-        minX = Math.min(minX, x);
-        minY = Math.min(minY, y);
-        maxX = Math.max(maxX, x);
-        maxY = Math.max(maxY, y);
-    };
-
-    for (const path of fragment.paths) {
-        for (const node of path.nodes) {
-            consider(node.x, node.y);
-        }
-    }
-    for (const component of fragment.components) {
-        consider(component.x, component.y);
-    }
-    for (const anchor of fragment.anchors) {
-        consider(anchor.x, anchor.y);
-    }
-
-    if (!found) {
-        return null;
-    }
-    return { minX, minY, maxX, maxY };
+    return computePathsBounds(fragment.paths, [
+        ...fragment.components,
+        ...fragment.anchors
+    ]);
 }
 
 export function describePasteResult(result: ApplyPasteResult): string {

@@ -522,8 +522,6 @@ function fontPathsToSvgClipboardSpace(
     }));
 }
 
-export const COUNTERPUNCH_SVG_METADATA_ID = COUNTERPUNCH_CLIPBOARD_METADATA_ID;
-
 /** Extract embedded Counterpunch JSON from an SVG clipboard payload, if present. */
 export function extractCounterpunchJsonFromSvg(payload: string): string | null {
     const match = payload.match(
@@ -596,7 +594,10 @@ function pathToSvgD(path: PastePath): string | null {
     return parts.join('');
 }
 
-function computePathsBounds(paths: PastePath[]): {
+export function computePathsBounds(
+    paths: PastePath[],
+    extraPoints?: Iterable<{ x: number; y: number }>
+): {
     minX: number;
     minY: number;
     maxX: number;
@@ -607,22 +608,27 @@ function computePathsBounds(paths: PastePath[]): {
     let maxX = -Infinity;
     let maxY = -Infinity;
     let found = false;
+    const consider = (x: number, y: number) => {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            return;
+        }
+        found = true;
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+    };
     for (const path of paths) {
         for (const node of path.nodes) {
-            if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
-                continue;
-            }
-            found = true;
-            minX = Math.min(minX, node.x);
-            minY = Math.min(minY, node.y);
-            maxX = Math.max(maxX, node.x);
-            maxY = Math.max(maxY, node.y);
+            consider(node.x, node.y);
         }
     }
-    if (!found) {
-        return null;
+    if (extraPoints) {
+        for (const point of extraPoints) {
+            consider(point.x, point.y);
+        }
     }
-    return { minX, minY, maxX, maxY };
+    return found ? { minX, minY, maxX, maxY } : null;
 }
 
 function fmtSvgNumber(value: number): string {

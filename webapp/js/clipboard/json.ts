@@ -173,14 +173,14 @@ function parseNodeOrder(value: unknown): CounterpunchNodeOrder {
     return value === 'start-first' ? 'start-first' : 'glyphs';
 }
 
-function parseSelectionFragment(
-    raw: Record<string, unknown>,
-    nodeOrder: CounterpunchNodeOrder
+export function buildNonEmptyPasteFragment(
+    format: PasteFragment['format'],
+    paths: PastePath[],
+    components: PasteComponent[],
+    anchors: PasteAnchor[],
+    guides: PasteGuide[],
+    keepAbsoluteCoords: boolean
 ): PasteFragment | null {
-    const paths = parsePaths(raw.paths, nodeOrder);
-    const components = parseComponents(raw.components);
-    const anchors = parseAnchors(raw.anchors);
-    const guides = parseGuides(raw.guides);
     if (
         paths.length === 0 &&
         components.length === 0 &&
@@ -189,14 +189,21 @@ function parseSelectionFragment(
     ) {
         return null;
     }
-    return {
-        format: 'counterpunch-json',
-        paths,
-        components,
-        anchors,
-        guides,
-        keepAbsoluteCoords: raw.keepAbsoluteCoords !== false
-    };
+    return { format, paths, components, anchors, guides, keepAbsoluteCoords };
+}
+
+function parseSelectionFragment(
+    raw: Record<string, unknown>,
+    nodeOrder: CounterpunchNodeOrder
+): PasteFragment | null {
+    return buildNonEmptyPasteFragment(
+        'counterpunch-json',
+        parsePaths(raw.paths, nodeOrder),
+        parseComponents(raw.components),
+        parseAnchors(raw.anchors),
+        parseGuides(raw.guides),
+        raw.keepAbsoluteCoords !== false
+    );
 }
 
 function parseGlyphsDocument(

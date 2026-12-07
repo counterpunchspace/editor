@@ -33,11 +33,6 @@ export const PLUGIN_SETTING_TARGETS: Record<string, PluginSettingTarget> = {
 
 export const PLUGIN_SETTING_FALLBACK = 'font-info.skills';
 
-export const RESERVED_PLUGIN_SETTING_TARGETS = [
-    'font-info.general',
-    'glyph-overview.filters'
-];
-
 export function resolvePluginSettingTarget(target: string | undefined): string {
     if (target && PLUGIN_SETTING_TARGETS[target]?.implemented) {
         return target;

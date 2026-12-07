@@ -149,6 +149,28 @@ export function getPreselectedGlyphScrollTop(
 /**
  * A virtualized dialog for finding glyphs in the current font.
  */
+export function createModalSearchControl(
+    placeholder: string,
+    ariaLabel = placeholder
+): { container: HTMLDivElement; input: HTMLInputElement } {
+    const container = document.createElement('div');
+    container.className = 'find-glyph-search overview-search-control';
+
+    const searchIcon = document.createElement('span');
+    searchIcon.className = 'material-symbols-outlined overview-search-icon';
+    searchIcon.textContent = 'search';
+    container.appendChild(searchIcon);
+
+    const input = document.createElement('input');
+    input.className = 'find-glyph-search-input';
+    input.type = 'search';
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', ariaLabel);
+    container.appendChild(input);
+
+    return { container, input };
+}
+
 export class FindGlyphDialog {
     private readonly modal: HTMLElement | null;
     private readonly titleElement: HTMLElement | null;
@@ -628,24 +650,10 @@ export class FindGlyphDialog {
             return;
         }
 
-        const search = document.createElement('div');
-        search.className = 'find-glyph-search overview-search-control';
-
-        const searchIcon = document.createElement('span');
-        searchIcon.className = 'material-symbols-outlined overview-search-icon';
-        searchIcon.textContent = 'search';
-        search.appendChild(searchIcon);
-
-        this.searchInput = document.createElement('input');
-        this.searchInput.className = 'find-glyph-search-input';
-        this.searchInput.type = 'search';
-        this.searchInput.placeholder =
-            'Search glyph names, characters, or hex Unicodes.';
-        this.searchInput.setAttribute(
-            'aria-label',
+        const { container: search, input } = createModalSearchControl(
             'Search glyph names, characters, or hex Unicodes.'
         );
-        search.appendChild(this.searchInput);
+        this.searchInput = input;
 
         this.list = document.createElement('div');
         this.list.className = 'find-glyph-list';

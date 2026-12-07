@@ -1703,16 +1703,12 @@ class GlyphCanvas {
     ): void {
         this.rememberClipboardPasteKind(parsed.kind);
         if (!this.canPasteFocusedClipboard()) {
-            event?.preventDefault();
-            event?.stopPropagation();
-            event?.stopImmediatePropagation();
+            this.claimEvent(event);
             return;
         }
 
         if (parsed.kind === 'glyphs') {
-            event?.preventDefault();
-            event?.stopPropagation();
-            event?.stopImmediatePropagation();
+            this.claimEvent(event);
             this.pasteWholeGlyphsDocument(parsed.document);
             return;
         }
@@ -2339,18 +2335,7 @@ class GlyphCanvas {
             this.onMouseLeave(e);
         });
         this.canvas!.addEventListener('contextmenu', (e) => {
-            const rect = this.canvas!.getBoundingClientRect();
-            this.mouseX = e.clientX - rect.left;
-            this.mouseY = e.clientY - rect.top;
-            this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
-            this.mouseCanvasY =
-                (this.mouseY * this.canvas!.height) / rect.height;
-
-            if (!this.measurementTool.shouldBlockHitDetection()) {
-                this.outlineEditor.performHitDetection(e);
-                this.updateHoveredGlyph();
-            }
-
+            this.updateMouseCanvasPositionAndHitTest(e);
             this.outlineEditor.onContextMenu(e);
         });
 
@@ -2524,170 +2509,127 @@ class GlyphCanvas {
             }
         });
 
-        // Outline shortcuts stay available while another editor control has focus.
-        document.addEventListener(
-            'keydown',
-            (e) => {
-                if (
-                    window.glyphCanvas !== this ||
-                    !isViewFocused('view-editor')
-                ) {
-                    return;
-                }
-                if (isNativeEditableClipboardTarget(e.target)) {
-                    return;
-                }
-                if (document.activeElement === this.canvas) {
-                    return;
-                }
-                if (!this.shouldForwardUnfocusedEditorShortcut(e)) {
-                    return;
-                }
+        const addActiveCanvasDocumentListener = <
+            K extends keyof DocumentEventMap
+        >(
+            type: K,
+            handler: (e: DocumentEventMap[K]) => void
+        ) => {
+            document.addEventListener(
+                type,
+                (e) => {
+                    if (
+                        window.glyphCanvas !== this ||
+                        isNativeEditableClipboardTarget(e.target)
+                    ) {
+                        return;
+                    }
+                    handler(e);
+                },
+                true
+            );
+        };
 
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
-                this.onKeyDown(e);
-            },
-            true
-        );
+        // Outline shortcuts stay available while another editor control has focus.
+        addActiveCanvasDocumentListener('keydown', (e) => {
+            if (
+                !isViewFocused('view-editor') ||
+                document.activeElement === this.canvas ||
+                !this.shouldForwardUnfocusedEditorShortcut(e)
+            ) {
+                return;
+            }
+            this.claimEvent(e);
+            this.onKeyDown(e);
+        });
 
         // Outline / overview paste: use `.focused` for view routing. Drawing paste
         // additionally requires active glyph editing; outlineEditor.active alone
         // is not a view target because a glyph tab can stay active in overview.
         // Chromium web custom formats (Fontra) need async clipboard.read().
-        document.addEventListener(
-            'paste',
-            (e) => {
-                if (window.glyphCanvas !== this) {
-                    return;
-                }
-                if (isNativeEditableClipboardTarget(e.target)) {
-                    return;
-                }
-
-                const syncPayloads = collectClipboardPayloads(e.clipboardData);
-                const syncParsed = parseClipboardPayloads(syncPayloads);
-                if (syncParsed) {
-                    this.rememberClipboardPasteKind(syncParsed.kind);
-                }
-                if (isTaggedStructuredClipboard(syncParsed)) {
-                    if (!this.canPasteFocusedClipboard()) {
-                        const overviewFocused = isViewFocused('view-overview');
-                        const editorFocused = isViewFocused('view-editor');
-                        if (overviewFocused || editorFocused) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            e.stopImmediatePropagation();
-                        }
-                        return;
+        addActiveCanvasDocumentListener('paste', (e) => {
+            const syncPayloads = collectClipboardPayloads(e.clipboardData);
+            const syncParsed = parseClipboardPayloads(syncPayloads);
+            if (syncParsed) {
+                this.rememberClipboardPasteKind(syncParsed.kind);
+            }
+            if (isTaggedStructuredClipboard(syncParsed)) {
+                if (!this.canPasteFocusedClipboard()) {
+                    if (
+                        isViewFocused('view-overview') ||
+                        isViewFocused('view-editor')
+                    ) {
+                        this.claimEvent(e);
                     }
-                    this.applyParsedClipboardPaste(syncParsed!, e);
                     return;
                 }
+                this.applyParsedClipboardPaste(syncParsed!, e);
+                return;
+            }
 
-                const overviewFocused = isViewFocused('view-overview');
-                const editorFocused = isViewFocused('view-editor');
-                if (!overviewFocused && !editorFocused) {
+            if (
+                !isViewFocused('view-overview') &&
+                !isViewFocused('view-editor')
+            ) {
+                return;
+            }
+
+            // Claim before await so default insertion cannot race Fontra.
+            this.claimEvent(e);
+
+            void (async () => {
+                const asyncPayloads = await readClipboardPayloadsAsync();
+                const merged = mergeClipboardPayloads(
+                    asyncPayloads,
+                    syncPayloads
+                );
+                this.rememberClipboardPasteKind(
+                    classifyClipboardPayloads(merged)
+                );
+                if (!this.canPasteFocusedClipboard()) {
                     return;
                 }
-
-                // Claim before await so default insertion cannot race Fontra.
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
-
-                void (async () => {
-                    const asyncPayloads = await readClipboardPayloadsAsync();
-                    const merged = mergeClipboardPayloads(
-                        asyncPayloads,
-                        syncPayloads
-                    );
-                    this.rememberClipboardPasteKind(
-                        classifyClipboardPayloads(merged)
-                    );
-                    if (!this.canPasteFocusedClipboard()) {
-                        return;
-                    }
-                    const parsed = parseClipboardPayloads(merged);
-                    if (!parsed) {
-                        return;
-                    }
-                    this.applyParsedClipboardPaste(parsed, null);
-                })();
-            },
-            true
-        );
+                const parsed = parseClipboardPayloads(merged);
+                if (!parsed) {
+                    return;
+                }
+                this.applyParsedClipboardPaste(parsed, null);
+            })();
+        });
 
         // Outline / overview copy: route by `.focused`, not outlineEditor.active.
-        document.addEventListener(
-            'copy',
-            (e) => {
-                if (window.glyphCanvas !== this) {
-                    return;
-                }
-                if (isNativeEditableClipboardTarget(e.target)) {
-                    return;
-                }
-                if (hasNativeTextSelection()) {
-                    return;
-                }
-                const overviewFocused = isViewFocused('view-overview');
-                const editorFocused = isViewFocused('view-editor');
-                if (overviewFocused) {
-                    this.copySelectedOverviewGlyphsToClipboard(e);
-                    return;
-                }
-                if (editorFocused) {
-                    this.outlineEditor.copyToClipboardEvent(e);
-                }
-            },
-            true
-        );
+        addActiveCanvasDocumentListener('copy', (e) => {
+            if (hasNativeTextSelection()) {
+                return;
+            }
+            if (isViewFocused('view-overview')) {
+                this.copySelectedOverviewGlyphsToClipboard(e);
+                return;
+            }
+            if (isViewFocused('view-editor')) {
+                this.outlineEditor.copyToClipboardEvent(e);
+            }
+        });
 
         // Cut often has no DOM selection, so Chromium may not fire a `cut`
         // event. Handle Cmd/Ctrl+X on keydown, and still listen for `cut`.
-        document.addEventListener(
-            'cut',
-            (e) => {
-                if (window.glyphCanvas !== this) {
-                    return;
-                }
-                if (isNativeEditableClipboardTarget(e.target)) {
-                    return;
-                }
-                void this.cutFocusedClipboardSelection(e);
-            },
-            true
-        );
-        document.addEventListener(
-            'keydown',
-            (e) => {
-                if (window.glyphCanvas !== this) {
-                    return;
-                }
-                if (isNativeEditableClipboardTarget(e.target)) {
-                    return;
-                }
-                const cmdKey = e.metaKey || e.ctrlKey;
-                if (
-                    !cmdKey ||
-                    e.altKey ||
-                    e.shiftKey ||
-                    e.key.toLowerCase() !== 'x'
-                ) {
-                    return;
-                }
-                if (!this.canCutFocusedClipboardSelection()) {
-                    return;
-                }
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
-                void this.cutFocusedClipboardSelection();
-            },
-            true
-        );
+        addActiveCanvasDocumentListener('cut', (e) => {
+            void this.cutFocusedClipboardSelection(e);
+        });
+        addActiveCanvasDocumentListener('keydown', (e) => {
+            const cmdKey = e.metaKey || e.ctrlKey;
+            if (
+                !cmdKey ||
+                e.altKey ||
+                e.shiftKey ||
+                e.key.toLowerCase() !== 'x' ||
+                !this.canCutFocusedClipboardSelection()
+            ) {
+                return;
+            }
+            this.claimEvent(e);
+            void this.cutFocusedClipboardSelection();
+        });
 
         // Capture Tab at the document level while the editor view is focused so
         // browser focus traversal cannot move to other HTML elements first.
@@ -2709,9 +2651,7 @@ class GlyphCanvas {
                     return;
                 }
 
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
+                this.claimEvent(e);
 
                 this.focusCanvasForMeasurementTab();
 
@@ -2745,9 +2685,7 @@ class GlyphCanvas {
                     return;
                 }
 
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
+                this.claimEvent(e);
                 this.focusCanvasForMeasurementTab();
                 this.measurementKeyPressed = false;
                 this.measurementTool.handleMeasurementKeyRelease();
@@ -2801,9 +2739,7 @@ class GlyphCanvas {
                     return;
                 }
 
-                e.preventDefault();
-                e.stopPropagation();
-                e.stopImmediatePropagation();
+                this.claimEvent(e);
                 window.findGlyphDialog.open({
                     selectionMode: 'multiple',
                     confirmLabel: 'Insert',
@@ -2814,11 +2750,7 @@ class GlyphCanvas {
                             .join(' ');
                         this.textRunEditor?.insertText(`${tokenText} `);
                     },
-                    onClose: () => {
-                        if (this.canvas) {
-                            setTimeout(() => this.canvas!.focus(), 0);
-                        }
-                    }
+                    onClose: () => this.focusCanvasNextTick()
                 });
             },
             true
@@ -3778,15 +3710,7 @@ class GlyphCanvas {
         // Refresh mouse position + hover targets at click time.
         // Double-click handling relies on hovered* state and can otherwise use stale values
         // when the pointer did not move just before the click.
-        const rect = this.canvas!.getBoundingClientRect();
-        this.mouseX = e.clientX - rect.left;
-        this.mouseY = e.clientY - rect.top;
-        this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
-        this.mouseCanvasY = (this.mouseY * this.canvas!.height) / rect.height;
-        if (!this.measurementTool.shouldBlockHitDetection()) {
-            this.outlineEditor.performHitDetection(e);
-            this.updateHoveredGlyph();
-        }
+        const { rect } = this.updateMouseCanvasPositionAndHitTest(e);
 
         // Priority: If Space key is pressed, start canvas panning immediately
         if (this.outlineEditor.spaceKeyPressed) {
@@ -3920,18 +3844,8 @@ class GlyphCanvas {
             this.clearCmdZeroStage1();
             this.viewportManager!.pan(deltaX, deltaY);
 
-            // Update mouse position for hit-testing during pan
-            const rect = this.canvas!.getBoundingClientRect();
-            this.mouseX = e.clientX - rect.left;
-            this.mouseY = e.clientY - rect.top;
-            this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
-            this.mouseCanvasY =
-                (this.mouseY * this.canvas!.height) / rect.height;
-
-            // Perform hit-testing during panning (both text mode and editing mode)
-            if (!this.measurementTool.shouldBlockHitDetection()) {
-                this.outlineEditor.performHitDetection(e);
-                this.updateHoveredGlyph();
+            // Update mouse position and hit-test during pan
+            if (this.updateMouseCanvasPositionAndHitTest(e).hitTested) {
                 this.updateCursorStyle(e); // Update cursor after hit-testing
             }
 
@@ -4061,19 +3975,7 @@ class GlyphCanvas {
         // (covers synthetic Meta keydowns that never receive a keyup).
         this.noteModifierPointerOrKeyEvent(e);
 
-        const rect = this.canvas!.getBoundingClientRect();
-        // Store both canvas and client coordinates
-        this.mouseX = e.clientX - rect.left;
-        this.mouseY = e.clientY - rect.top;
-        // Scale for HiDPI
-        this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
-        this.mouseCanvasY = (this.mouseY * this.canvas!.height) / rect.height;
-
-        // Don't perform hit detection when measurement tool is active
-        if (!this.measurementTool.shouldBlockHitDetection()) {
-            this.outlineEditor.performHitDetection(e);
-            this.updateHoveredGlyph();
-        }
+        this.updateMouseCanvasPositionAndHitTest(e);
 
         if (this.updateTextModeKerningHandleHover()) {
             this.render();
@@ -7009,12 +6911,10 @@ class GlyphCanvas {
             return;
         }
 
-        const structuralDrawingTargets = [drawing, ...linkedDrawings]
-            .filter((targetDrawing) => !!targetDrawing.id)
-            .map((targetDrawing) => ({
-                glyphName,
-                layerId: targetDrawing.id!
-            }));
+        const structuralDrawingTargets = this.buildStructuralDrawingTargets(
+            glyphName,
+            [drawing, ...linkedDrawings]
+        );
         const tx = this.runDrawingPropertyPanelTransaction(
             'Replace component reference',
             'keyboard-outline',
@@ -7067,11 +6967,7 @@ class GlyphCanvas {
                     void this.addComponentToDrawing(drawing, reference);
                 }
             },
-            onClose: () => {
-                if (this.canvas) {
-                    setTimeout(() => this.canvas!.focus(), 0);
-                }
-            }
+            onClose: () => this.focusCanvasNextTick()
         });
     }
 
@@ -7088,18 +6984,9 @@ class GlyphCanvas {
         }
 
         const rawName = window.prompt('Anchor name');
-        if (rawName === null) {
-            if (this.canvas) {
-                setTimeout(() => this.canvas!.focus(), 0);
-            }
-            return;
-        }
-
-        const name = rawName.trim();
+        const name = rawName?.trim();
         if (!name) {
-            if (this.canvas) {
-                setTimeout(() => this.canvas!.focus(), 0);
-            }
+            this.focusCanvasNextTick();
             return;
         }
 
@@ -7107,9 +6994,7 @@ class GlyphCanvas {
             window.alert(
                 `An anchor named “${name}” already exists on this drawing.`
             );
-            if (this.canvas) {
-                setTimeout(() => this.canvas!.focus(), 0);
-            }
+            this.focusCanvasNextTick();
             return;
         }
 
@@ -7197,10 +7082,64 @@ class GlyphCanvas {
         }
 
         await this.finalizeGuidePropertyPanelMutation();
+        this.focusCanvasNextTick();
+    }
 
+    private claimEvent(e: Event | null): void {
+        e?.preventDefault();
+        e?.stopPropagation();
+        e?.stopImmediatePropagation();
+    }
+
+    private focusCanvasNextTick(): void {
         if (this.canvas) {
             setTimeout(() => this.canvas!.focus(), 0);
         }
+    }
+
+    private updateMouseCanvasPositionAndHitTest(e: MouseEvent): {
+        rect: DOMRect;
+        hitTested: boolean;
+    } {
+        const rect = this.canvas!.getBoundingClientRect();
+        this.mouseX = e.clientX - rect.left;
+        this.mouseY = e.clientY - rect.top;
+        this.mouseCanvasX = (this.mouseX * this.canvas!.width) / rect.width;
+        this.mouseCanvasY = (this.mouseY * this.canvas!.height) / rect.height;
+        if (this.measurementTool.shouldBlockHitDetection()) {
+            return { rect, hitTested: false };
+        }
+        this.outlineEditor.performHitDetection(e);
+        this.updateHoveredGlyph();
+        return { rect, hitTested: true };
+    }
+
+    private buildStructuralDrawingTargets(
+        glyphName: string,
+        drawings: Drawing[]
+    ): { glyphName: string; layerId: string }[] {
+        return drawings
+            .filter((targetDrawing) => !!targetDrawing.id)
+            .map((targetDrawing) => ({
+                glyphName,
+                layerId: targetDrawing.id!
+            }));
+    }
+
+    private requireActiveDrawingForMutation(
+        drawing: Drawing
+    ): { activeDrawing: Drawing; glyphName: string } | null {
+        const activeDrawing = this.getCurrentEditingDrawingModel();
+        const glyphName = activeDrawing?.parent()?.name;
+        if (
+            !activeDrawing ||
+            !glyphName ||
+            activeDrawing.id !== drawing.id ||
+            glyphName !== drawing.parent()?.name
+        ) {
+            return null;
+        }
+        return { activeDrawing, glyphName };
     }
 
     /**
@@ -7210,19 +7149,11 @@ class GlyphCanvas {
         drawing: Drawing,
         reference: string
     ): Promise<void> {
-        const activeDrawing = this.getCurrentEditingDrawingModel();
-        if (
-            !activeDrawing ||
-            activeDrawing.id !== drawing.id ||
-            activeDrawing.parent()?.name !== drawing.parent()?.name
-        ) {
+        const resolved = this.requireActiveDrawingForMutation(drawing);
+        if (!resolved) {
             return;
         }
-
-        const glyphName = activeDrawing.parent()?.name;
-        if (!glyphName) {
-            return;
-        }
+        const { activeDrawing, glyphName } = resolved;
 
         const linkedDrawings = activeDrawing._getLinkedDrawings?.() || [];
         const tx = this.runDrawingPropertyPanelTransaction(
@@ -7250,17 +7181,11 @@ class GlyphCanvas {
             {
                 recomputeGlyphName: glyphName,
                 afterRecompute: () => {
-                    const structuralDrawingTargets = [
-                        activeDrawing,
-                        ...linkedDrawings
-                    ]
-                        .filter((targetDrawing) => !!targetDrawing.id)
-                        .map((targetDrawing) => ({
-                            glyphName,
-                            layerId: targetDrawing.id!
-                        }));
                     this.outlineEditor.prepareComponentStructuralChange(
-                        structuralDrawingTargets
+                        this.buildStructuralDrawingTargets(glyphName, [
+                            activeDrawing,
+                            ...linkedDrawings
+                        ])
                     );
                 }
             }
@@ -7290,19 +7215,11 @@ class GlyphCanvas {
         name: string,
         position: { x: number; y: number }
     ): Promise<void> {
-        const activeDrawing = this.getCurrentEditingDrawingModel();
-        if (
-            !activeDrawing ||
-            activeDrawing.id !== drawing.id ||
-            activeDrawing.parent()?.name !== drawing.parent()?.name
-        ) {
+        const resolved = this.requireActiveDrawingForMutation(drawing);
+        if (!resolved) {
             return;
         }
-
-        const glyphName = activeDrawing.parent()?.name;
-        if (!glyphName) {
-            return;
-        }
+        const { activeDrawing, glyphName } = resolved;
 
         if (this.drawingHasAnchorNamed(activeDrawing, name)) {
             window.alert(
@@ -7322,12 +7239,10 @@ class GlyphCanvas {
             }
         }
 
-        const structuralDrawingTargets = targetDrawings
-            .filter((targetDrawing) => !!targetDrawing.id)
-            .map((targetDrawing) => ({
-                glyphName,
-                layerId: targetDrawing.id!
-            }));
+        const structuralDrawingTargets = this.buildStructuralDrawingTargets(
+            glyphName,
+            targetDrawings
+        );
         const roundedX = Math.round(position.x);
         const roundedY = Math.round(position.y);
         const tx = this.runDrawingPropertyPanelTransaction(
@@ -7687,12 +7602,10 @@ class GlyphCanvas {
             }
         }
 
-        const structuralDrawingTargets = [drawing, ...linkedDrawings]
-            .filter((targetDrawing) => !!targetDrawing.id)
-            .map((targetDrawing) => ({
-                glyphName,
-                layerId: targetDrawing.id!
-            }));
+        const structuralDrawingTargets = this.buildStructuralDrawingTargets(
+            glyphName,
+            [drawing, ...linkedDrawings]
+        );
 
         const tx = this.runDrawingPropertyPanelTransaction(
             'Rename anchor',
@@ -11243,33 +11156,31 @@ class GlyphCanvas {
             center.appendChild(code);
         }
 
-        const firstGlyphNames = context.firstGlyphName
-            ? [context.firstGlyphName]
-            : [];
-        const secondGlyphNames = context.secondGlyphName
-            ? [context.secondGlyphName]
-            : [];
-        const firstHasGroup = context.firstOptions.some(
-            (option) => option.kind === 'group'
-        );
-        const secondHasGroup = context.secondOptions.some(
-            (option) => option.kind === 'group'
-        );
-
-        const firstSide = {
-            pairSide: 'first' as const,
-            title: formatTextModeKerningSideTitle('first', context.isRTL),
-            glyphNames: firstGlyphNames,
-            missingGlyphNames: firstHasGroup ? [] : firstGlyphNames,
-            chips: context.firstOptions.map(toChip)
+        const buildKerningSide = (
+            pairSide: 'first' | 'second',
+            glyphName: string | null,
+            options: typeof context.firstOptions
+        ) => {
+            const glyphNames = glyphName ? [glyphName] : [];
+            const hasGroup = options.some((option) => option.kind === 'group');
+            return {
+                pairSide,
+                title: formatTextModeKerningSideTitle(pairSide, context.isRTL),
+                glyphNames,
+                missingGlyphNames: hasGroup ? [] : glyphNames,
+                chips: options.map(toChip)
+            };
         };
-        const secondSide = {
-            pairSide: 'second' as const,
-            title: formatTextModeKerningSideTitle('second', context.isRTL),
-            glyphNames: secondGlyphNames,
-            missingGlyphNames: secondHasGroup ? [] : secondGlyphNames,
-            chips: context.secondOptions.map(toChip)
-        };
+        const firstSide = buildKerningSide(
+            'first',
+            context.firstGlyphName,
+            context.firstOptions
+        );
+        const secondSide = buildKerningSide(
+            'second',
+            context.secondGlyphName,
+            context.secondOptions
+        );
         renderKerningGroupWidget(this.propertyPanel, {
             // The columns sit where the glyphs are: in right-to-left text the
             // first glyph is on the right, so its column is too. Either way
@@ -13102,6 +13013,36 @@ function setupFontLoadingListener() {
                     // shape once, and paint immediately without blocking on
                     // sidebar DOM rebuilds (axes/stations never change on typing;
                     // features UI updates asynchronously after paint).
+                    const forceShapeWithAnchors = (
+                        consumeIdleViewLock: boolean
+                    ) => {
+                        const spanId = timelineSpanStart(
+                            'canvas.editingFontCompiled.forceShapeText'
+                        );
+                        if (
+                            gc.pendingTextModeKerningCursorAnchor &&
+                            !deferredIdleViewLock
+                        ) {
+                            gc.captureTextModeKerningPanAnchor();
+                        }
+                        gc.textRunEditor!.shapeText(true);
+                        if (deferredIdleViewLock) {
+                            gc.reapplyIdleViewLock();
+                            if (consumeIdleViewLock) {
+                                gc.consumeIdleViewLockAfterReshape();
+                            }
+                            gc.pendingTextModeKerningCursorAnchor = false;
+                        } else if (gc.pendingTextModeKerningCursorAnchor) {
+                            gc.applyTextModeKerningPanAdjustment();
+                            gc.clearTextModeKerningPanAnchor();
+                            gc.pendingTextModeKerningCursorAnchor = false;
+                        }
+                        timelineSpanEnd(spanId);
+                        if (Number.isFinite(incomingRevision)) {
+                            latestAppliedEditingRevision = incomingRevision;
+                        }
+                    };
+
                     if (
                         compilationMode === 'text-input' &&
                         gc.initialFontLoaded &&
@@ -13116,30 +13057,7 @@ function setupFontLoadingListener() {
                         gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                         timelineSpanEnd(setFontSpanId);
 
-                        const forceShapeTextSpanId = timelineSpanStart(
-                            'canvas.editingFontCompiled.forceShapeText'
-                        );
-                        if (
-                            gc.pendingTextModeKerningCursorAnchor &&
-                            !deferredIdleViewLock
-                        ) {
-                            gc.captureTextModeKerningPanAnchor();
-                        }
-                        gc.textRunEditor!.shapeText(true);
-                        if (deferredIdleViewLock) {
-                            gc.reapplyIdleViewLock();
-                            gc.consumeIdleViewLockAfterReshape();
-                            gc.pendingTextModeKerningCursorAnchor = false;
-                        } else if (gc.pendingTextModeKerningCursorAnchor) {
-                            gc.applyTextModeKerningPanAdjustment();
-                            gc.clearTextModeKerningPanAnchor();
-                            gc.pendingTextModeKerningCursorAnchor = false;
-                        }
-                        timelineSpanEnd(forceShapeTextSpanId);
-
-                        if (Number.isFinite(incomingRevision)) {
-                            latestAppliedEditingRevision = incomingRevision;
-                        }
+                        forceShapeWithAnchors(true);
 
                         gc.requestRepaintAfterCompile();
                         gc.renderSuppressed = false;
@@ -13197,31 +13115,8 @@ function setupFontLoadingListener() {
                         '   ✅ Editing font loaded and text shaped'
                     );
 
-                    const forceShapeTextSpanId = timelineSpanStart(
-                        'canvas.editingFontCompiled.forceShapeText'
-                    );
-                    if (
-                        gc.pendingTextModeKerningCursorAnchor &&
-                        !deferredIdleViewLock
-                    ) {
-                        gc.captureTextModeKerningPanAnchor();
-                    }
-                    gc.textRunEditor!.shapeText(true);
-                    if (deferredIdleViewLock) {
-                        gc.reapplyIdleViewLock();
-                        gc.pendingTextModeKerningCursorAnchor = false;
-                    } else if (gc.pendingTextModeKerningCursorAnchor) {
-                        gc.applyTextModeKerningPanAdjustment();
-                        gc.clearTextModeKerningPanAnchor();
-                        gc.pendingTextModeKerningCursorAnchor = false;
-                    }
-                    timelineSpanEnd(forceShapeTextSpanId);
-
+                    forceShapeWithAnchors(false);
                     timelineMark('canvas.editingFontCompiled.shapeTextForced');
-
-                    if (Number.isFinite(incomingRevision)) {
-                        latestAppliedEditingRevision = incomingRevision;
-                    }
 
                     if (
                         deferredCommittedSidebearingRender ||

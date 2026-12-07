@@ -11,6 +11,7 @@ import {
     decomposedAffineToAffine,
     multiplyAffineTransforms
 } from '../glyph-path-geometry';
+import { buildNonEmptyPasteFragment } from './json';
 import type {
     CounterpunchClipboardDocument,
     CounterpunchGlyphsClipboard,
@@ -160,23 +161,14 @@ function parseFontraLayerGlyphs(
         guides.push(...parseFontraGuidelines(glyph.guidelines));
     }
 
-    if (
-        paths.length === 0 &&
-        components.length === 0 &&
-        anchors.length === 0 &&
-        guides.length === 0
-    ) {
-        return null;
-    }
-
-    return {
-        format: 'fontra-json',
+    return buildNonEmptyPasteFragment(
+        'fontra-json',
         paths,
         components,
         anchors,
         guides,
-        keepAbsoluteCoords: true
-    };
+        true
+    );
 }
 
 function parseFontraGlyphArray(

@@ -1105,13 +1105,18 @@ function realignSmoothHandlesForToggle(
     return realignSmoothHandles(contour, anchorIndex);
 }
 
-function realignOppositeSmoothHandle(
+function findSmoothHandleTriplet(
     contour: EditableContour,
-    offcurveIndex: number
-): boolean {
+    offcurveIndex: number,
+    isAnchorMatch: (node: Babelfont.Node) => boolean
+): {
+    offcurve: Babelfont.Node;
+    neighborNode: Babelfont.Node;
+    oppositeNode: Babelfont.Node;
+} | null {
     const offcurve = contour.nodes[offcurveIndex];
     if (!isOffCurveNode(offcurve)) {
-        return false;
+        return null;
     }
 
     for (const step of [1, -1] as const) {
@@ -1125,7 +1130,7 @@ function realignOppositeSmoothHandle(
             continue;
         }
         const neighborNode = contour.nodes[neighborIndex];
-        if (!isOnCurveNode(neighborNode) || !neighborNode.smooth) {
+        if (!isAnchorMatch(neighborNode) || !neighborNode.smooth) {
             continue;
         }
         const oppositeIndex = getNeighborNodeIndex(
@@ -1137,26 +1142,45 @@ function realignOppositeSmoothHandle(
         if (oppositeIndex === null || oppositeIndex === offcurveIndex) {
             continue;
         }
-        const oppositeNode = contour.nodes[oppositeIndex];
-        if (isOffCurveNode(oppositeNode)) {
-            alignHandleAlongDirection(
-                neighborNode,
-                oppositeNode,
-                neighborNode.x - offcurve.x,
-                neighborNode.y - offcurve.y
-            );
-            return true;
-        }
+        return {
+            offcurve,
+            neighborNode,
+            oppositeNode: contour.nodes[oppositeIndex]
+        };
+    }
+
+    return null;
+}
+
+function realignOppositeSmoothHandle(
+    contour: EditableContour,
+    offcurveIndex: number
+): boolean {
+    const triplet = findSmoothHandleTriplet(
+        contour,
+        offcurveIndex,
+        isOnCurveNode
+    );
+    if (!triplet) {
+        return false;
+    }
+    const { offcurve, neighborNode, oppositeNode } = triplet;
+    if (isOffCurveNode(oppositeNode)) {
         alignHandleAlongDirection(
             neighborNode,
-            offcurve,
-            neighborNode.x - oppositeNode.x,
-            neighborNode.y - oppositeNode.y
+            oppositeNode,
+            neighborNode.x - offcurve.x,
+            neighborNode.y - offcurve.y
         );
         return true;
     }
-
-    return false;
+    alignHandleAlongDirection(
+        neighborNode,
+        offcurve,
+        neighborNode.x - oppositeNode.x,
+        neighborNode.y - oppositeNode.y
+    );
+    return true;
 }
 
 function snapSmoothHandleTripletToAxis(
@@ -1165,47 +1189,21 @@ function snapSmoothHandleTripletToAxis(
     pointerX: number,
     pointerY: number
 ): boolean {
-    const offcurve = contour.nodes[offcurveIndex];
-    if (!isOffCurveNode(offcurve)) {
+    const triplet = findSmoothHandleTriplet(
+        contour,
+        offcurveIndex,
+        isCurveNode
+    );
+    if (!triplet || !isOffCurveNode(triplet.oppositeNode)) {
         return false;
     }
-
-    for (const step of [1, -1] as const) {
-        const neighborIndex = getNeighborNodeIndex(
-            offcurveIndex,
-            step,
-            contour.nodes.length,
-            contour.closed
-        );
-        if (neighborIndex === null) {
-            continue;
-        }
-        const neighborNode = contour.nodes[neighborIndex];
-        if (!isCurveNode(neighborNode) || !neighborNode.smooth) {
-            continue;
-        }
-        const otherHandleIndex = getNeighborNodeIndex(
-            neighborIndex,
-            step,
-            contour.nodes.length,
-            contour.closed
-        );
-        if (
-            otherHandleIndex !== null &&
-            otherHandleIndex !== offcurveIndex &&
-            isOffCurveNode(contour.nodes[otherHandleIndex])
-        ) {
-            return snapSmoothHandlePairToAxis(
-                neighborNode,
-                offcurve,
-                contour.nodes[otherHandleIndex],
-                pointerX,
-                pointerY
-            );
-        }
-    }
-
-    return false;
+    return snapSmoothHandlePairToAxis(
+        triplet.neighborNode,
+        triplet.offcurve,
+        triplet.oppositeNode,
+        pointerX,
+        pointerY
+    );
 }
 
 /** Lock a translation to horizontal or vertical, whichever is longer. */
@@ -1837,16 +1835,15 @@ export class OutlineEditor {
         return true;
     }
 
-    private withSyncTransaction<T>(
+    private beginSyncTransactionIfNeeded(
         label: string,
-        fn: (bridge: any) => T,
         options?: {
             reuseTransaction?: boolean;
             onlyIfNotInTransaction?: boolean;
             compileChangeSource?: string | null;
             compileEditType?: string | null;
         }
-    ): T {
+    ): { bridge: any; shouldStart: boolean } {
         const bridge = this.getSyncTransactionBridge();
         const shouldStart = Boolean(
             bridge &&
@@ -1860,6 +1857,23 @@ export class OutlineEditor {
                 compileEditType: options?.compileEditType ?? null
             });
         }
+        return { bridge, shouldStart };
+    }
+
+    private withSyncTransaction<T>(
+        label: string,
+        fn: (bridge: any) => T,
+        options?: {
+            reuseTransaction?: boolean;
+            onlyIfNotInTransaction?: boolean;
+            compileChangeSource?: string | null;
+            compileEditType?: string | null;
+        }
+    ): T {
+        const { bridge, shouldStart } = this.beginSyncTransactionIfNeeded(
+            label,
+            options
+        );
         try {
             return fn(bridge);
         } finally {
@@ -1879,19 +1893,10 @@ export class OutlineEditor {
             compileEditType?: string | null;
         }
     ): Promise<T> {
-        const bridge = this.getSyncTransactionBridge();
-        const shouldStart = Boolean(
-            bridge &&
-            !options?.reuseTransaction &&
-            (!options?.onlyIfNotInTransaction || !bridge.inTransaction)
+        const { bridge, shouldStart } = this.beginSyncTransactionIfNeeded(
+            label,
+            options
         );
-        if (shouldStart) {
-            bridge.beginTransaction(label, null, {
-                compileChangeSource:
-                    options?.compileChangeSource ?? 'keyboard-outline',
-                compileEditType: options?.compileEditType ?? null
-            });
-        }
         try {
             return await fn(bridge);
         } finally {
@@ -2414,54 +2419,37 @@ export class OutlineEditor {
         );
     }
 
-    private getRootDrawingModel(): any | null {
-        const drawingId = this.getRootDrawingId();
-        if (!drawingId) {
+    private resolveDrawingModelForGlyph(
+        glyph: any | null,
+        drawingId: string | null
+    ): any | null {
+        if (!drawingId || !glyph) {
             return null;
         }
-
-        const glyph = this.getRootGlyphModel();
-        if (!glyph) {
-            return null;
-        }
-
         const drawing = glyph.findDrawingById?.(drawingId);
         if (drawing) {
             return drawing;
         }
-
         if (drawingId.startsWith('background-')) {
             return glyph.findDrawingById?.(
                 drawingId.slice('background-'.length)
             )?.backgroundDrawing;
         }
-
         return null;
     }
 
+    private getRootDrawingModel(): any | null {
+        return this.resolveDrawingModelForGlyph(
+            this.getRootGlyphModel(),
+            this.getRootDrawingId()
+        );
+    }
+
     private getCurrentDrawingModel(): any | null {
-        const drawingId = this.getCurrentDrawingId();
-        if (!drawingId) {
-            return null;
-        }
-
-        const glyph = this.getCurrentGlyphModel();
-        if (!glyph) {
-            return null;
-        }
-
-        const drawing = glyph.findDrawingById?.(drawingId);
-        if (drawing) {
-            return drawing;
-        }
-
-        if (drawingId.startsWith('background-')) {
-            return glyph.findDrawingById?.(
-                drawingId.slice('background-'.length)
-            )?.backgroundDrawing;
-        }
-
-        return null;
+        return this.resolveDrawingModelForGlyph(
+            this.getCurrentGlyphModel(),
+            this.getCurrentDrawingId()
+        );
     }
 
     isEditingBackgroundDrawing(): boolean {
@@ -2770,6 +2758,35 @@ export class OutlineEditor {
         return true;
     }
 
+    private getSelectedPathShapeIndexes(currentDrawing: any): number[] {
+        return [
+            ...new Set(
+                this.selectedPoints
+                    .map((point) => point.contourIndex)
+                    .filter((index) =>
+                        Boolean(currentDrawing.shapes?.[index]?.isPath?.())
+                    )
+            )
+        ];
+    }
+
+    private getActiveDrawingSourceTargets(): {
+        activeDrawingId: string | null;
+        sourceTargets: { glyphName: string; layerId: string }[];
+    } {
+        const activeDrawingId = this.getCurrentDrawingId();
+        const glyphName =
+            this.parseGlyphStack().slice(-1)[0]?.glyphName ??
+            this.glyphCanvas.getCurrentGlyphName();
+        return {
+            activeDrawingId,
+            sourceTargets:
+                activeDrawingId && glyphName
+                    ? [{ glyphName, layerId: activeDrawingId }]
+                    : []
+        };
+    }
+
     setSelectedPathsSubtraction(enabled: boolean): boolean {
         const currentDrawing = this.getCurrentDrawingModel();
         const currentGlyph = this.getCurrentGlyphModel();
@@ -2777,16 +2794,8 @@ export class OutlineEditor {
         if (!currentDrawing || !currentGlyph || drawingData?.isInterpolated) {
             return false;
         }
-        const pathShapeIndexes = [
-            ...new Set(
-                this.selectedPoints
-                    .map((point) => point.contourIndex)
-                    .filter((index) => {
-                        const shape = currentDrawing.shapes?.[index];
-                        return !!shape?.isPath?.();
-                    })
-            )
-        ];
+        const pathShapeIndexes =
+            this.getSelectedPathShapeIndexes(currentDrawing);
         if (pathShapeIndexes.length === 0) {
             return false;
         }
@@ -2863,16 +2872,9 @@ export class OutlineEditor {
             return false;
         }
 
-        const pathShapeIndexes = [
-            ...new Set(
-                this.selectedPoints
-                    .map((point) => point.contourIndex)
-                    .filter((index) => {
-                        const shape = currentDrawing.shapes?.[index];
-                        return !!shape?.isPath?.();
-                    })
-            )
-        ].sort((a, b) => a - b);
+        const pathShapeIndexes = this.getSelectedPathShapeIndexes(
+            currentDrawing
+        ).sort((a, b) => a - b);
         if (pathShapeIndexes.length < 2) {
             return false;
         }
@@ -5126,14 +5128,8 @@ export class OutlineEditor {
     ): void {
         const isKeyboardSidebearing =
             committedChangeSource === 'keyboard-sidebearing';
-        const activeDrawingId = this.getCurrentDrawingId();
-        const glyphName =
-            this.parseGlyphStack().slice(-1)[0]?.glyphName ??
-            this.glyphCanvas.getCurrentGlyphName();
-        const sourceTargets =
-            activeDrawingId && glyphName
-                ? [{ glyphName, layerId: activeDrawingId }]
-                : [];
+        const { activeDrawingId, sourceTargets } =
+            this.getActiveDrawingSourceTargets();
         const editKinds = this.getCurrentSelectionEditKinds();
         if (editKinds.size === 0) {
             editKinds.add('outline');
@@ -13482,40 +13478,44 @@ export class OutlineEditor {
         return this._getCommandPathPreviewSnapVisualizationState();
     }
 
+    private getSingleSelectedEditableContour(): {
+        contourIndex: number;
+        nodeIndex: number;
+        contour: EditableContour;
+    } | null {
+        if (this.selectedPoints.length !== 1) {
+            return null;
+        }
+        const currentDrawingData = this.getCurrentDrawingDataFromStack();
+        if (!currentDrawingData?.shapes) {
+            return null;
+        }
+        const { contourIndex, nodeIndex } = this.selectedPoints[0];
+        const contour = getEditableContour(
+            currentDrawingData.shapes[contourIndex]
+        );
+        return contour ? { contourIndex, nodeIndex, contour } : null;
+    }
+
     /**
      * Capture the original anchor ray for a single non-smooth off-curve drag.
      */
     private _captureOffCurveAltDragConstraint(): void {
         this._offCurveAltDragConstraint = null;
-
-        if (this.selectedPoints.length !== 1) {
+        const selected = this.getSingleSelectedEditableContour();
+        if (!selected) {
             return;
         }
-
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes) {
-            return;
-        }
-
-        const { contourIndex, nodeIndex } = this.selectedPoints[0];
-        const contour = getEditableContour(
-            currentDrawingData.shapes[contourIndex]
-        );
-        if (!contour) {
-            return;
-        }
-
         const reference = getOffCurveDragConstraintReference(
-            contour,
-            nodeIndex
+            selected.contour,
+            selected.nodeIndex
         );
         if (!reference) {
             return;
         }
-
         this._offCurveAltDragConstraint = {
-            contourIndex,
-            nodeIndex,
+            contourIndex: selected.contourIndex,
+            nodeIndex: selected.nodeIndex,
             ...reference
         };
     }
@@ -13526,22 +13526,13 @@ export class OutlineEditor {
      */
     private _captureSmoothOnCurveAltDragConstraint(): void {
         this._smoothOnCurveAltDragConstraint = null;
-
-        if (this.selectedPoints.length !== 1) {
+        const selected = this.getSingleSelectedEditableContour();
+        if (!selected) {
             return;
         }
-
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawingData?.shapes) {
-            return;
-        }
-
-        const { contourIndex, nodeIndex } = this.selectedPoints[0];
-        const contour = getEditableContour(
-            currentDrawingData.shapes[contourIndex]
-        );
-        const node = contour?.nodes[nodeIndex];
-        if (!contour || !node || !isOnCurveNode(node) || !node.smooth) {
+        const { contourIndex, nodeIndex, contour } = selected;
+        const node = contour.nodes[nodeIndex];
+        if (!node || !isOnCurveNode(node) || !node.smooth) {
             return;
         }
 
@@ -18301,23 +18292,16 @@ export class OutlineEditor {
     }
 
     private getCommandPathPreviewStartPoint(): { x: number; y: number } | null {
-        const session = this.getCommandPathPreviewSeed();
-        if (!session) {
+        const endpoint = this.getCommandPathPreviewEndpointPoint();
+        if (!endpoint) {
             return null;
         }
-
-        const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const contour = getEditableContour(
-            currentDrawingData?.shapes?.[session.shapeIndex]
+            this.getCurrentDrawingDataFromStack()?.shapes?.[
+                endpoint.contourIndex
+            ]
         );
-
-        if (!contour?.nodes.length) {
-            return null;
-        }
-
-        const nodeIndex =
-            session.edge === 'start' ? 0 : contour.nodes.length - 1;
-        const node = contour.nodes[nodeIndex];
+        const node = contour?.nodes[endpoint.nodeIndex];
         return node ? { x: node.x, y: node.y } : null;
     }
 
@@ -19677,14 +19661,8 @@ export class OutlineEditor {
         // targets (source drawing + composite dependents + automatic composites
         // + metrics-key dependents).  This is the committed path, so scope
         // is always 'all'.
-        const activeDrawingId = this.getCurrentDrawingId();
-        const glyphName =
-            this.parseGlyphStack().slice(-1)[0]?.glyphName ??
-            this.glyphCanvas.getCurrentGlyphName();
-        const sourceTargets =
-            activeDrawingId && glyphName
-                ? [{ glyphName, layerId: activeDrawingId }]
-                : [];
+        const { activeDrawingId, sourceTargets } =
+            this.getActiveDrawingSourceTargets();
 
         const editKinds = this.getCurrentSelectionEditKinds();
         // Default to outline if the selection doesn't narrow it
@@ -20062,14 +20040,7 @@ export class OutlineEditor {
             this.saveDrawingData('keyboard-sidebearing');
 
             // Use unified recomposition closure.
-            const activeDrawingId = this.getCurrentDrawingId();
-            const glyphName =
-                this.parseGlyphStack().slice(-1)[0]?.glyphName ??
-                this.glyphCanvas.getCurrentGlyphName();
-            const sourceTargets =
-                activeDrawingId && glyphName
-                    ? [{ glyphName, layerId: activeDrawingId }]
-                    : [];
+            const { sourceTargets } = this.getActiveDrawingSourceTargets();
             const changedDrawingTargets = normalizeWorkerReplayTargets([
                 ...sourceTargets,
                 ...this._lastLiveSidebearingRecomposeTargets

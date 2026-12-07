@@ -2,6 +2,7 @@
  * Run Python Script dialog — browse and run scripts from the Settings Folder.
  */
 
+import { createModalSearchControl } from './find-glyph-dialog';
 import { Logger } from './logger';
 import {
     parsePythonScriptHeader,
@@ -610,20 +611,10 @@ function ensureDom(): void {
         return;
     }
 
-    const search = document.createElement('div');
-    search.className = 'find-glyph-search overview-search-control';
-
-    const searchIcon = document.createElement('span');
-    searchIcon.className = 'material-symbols-outlined overview-search-icon';
-    searchIcon.textContent = 'search';
-    search.appendChild(searchIcon);
-
-    searchInput = document.createElement('input');
-    searchInput.className = 'find-glyph-search-input';
-    searchInput.type = 'search';
-    searchInput.placeholder = 'Search titles and keywords';
-    searchInput.setAttribute('aria-label', 'Search titles and keywords');
-    search.appendChild(searchInput);
+    const { container: search, input } = createModalSearchControl(
+        'Search titles and keywords'
+    );
+    searchInput = input;
 
     emptyNotice = document.createElement('p');
     emptyNotice.className = 'assistant-tool-empty';
