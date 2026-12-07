@@ -2433,7 +2433,22 @@ export async function applyFuzzEdit(
                     connectionStatus: plugin?.connectionStatus ?? null,
                     walHealth: plugin?._liveSession?.walHealth ?? null,
                     offlineLevel: plugin?._offlineEditLimit?.level ?? null,
-                    role: plugin?.getCurrentAssetRole?.() ?? null
+                    role: plugin?.getCurrentAssetRole?.() ?? null,
+                    canMutateNow: plugin?.canMutateCurrentAsset?.() ?? null,
+                    outlineActive:
+                        w.glyphCanvas?.outlineEditor?.active === true,
+                    outlineGlyph:
+                        w.glyphCanvas?.outlineEditor?.currentGlyphName ?? null,
+                    currentGlyph:
+                        w.glyphCanvas?.getCurrentGlyphName?.() ?? null,
+                    sparseWorking:
+                        w.patchSyncEngine?.hasSparseWorkingSet?.() === true,
+                    writeBlockers:
+                        w.patchSyncEngine?.listSparseWriteBlockers?.([
+                            w.glyphCanvas?.outlineEditor?.currentGlyphName ??
+                                w.glyphCanvas?.getCurrentGlyphName?.() ??
+                                ''
+                        ]) ?? null
                 });
             })
             .catch(() => 'unknown');

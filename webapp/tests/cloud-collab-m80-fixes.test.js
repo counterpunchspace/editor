@@ -184,4 +184,39 @@ describe('Cycle 80 cloud/collab audit fixes (CL-1)', () => {
             window.removeEventListener('fontLoaded', onFontLoaded);
         }
     });
+
+    test('83002: canMutateCurrentAsset checks outlineEditor.currentGlyphName over drifted text-run getCurrentGlyphName', () => {
+        const plugin = new CloudPlugin();
+        plugin._activeAssetId = 'asset-sparse-83002';
+        plugin._liveSession = {
+            walHealth: 'ready',
+            accessRevoked: false,
+            reconnectForbidden: false
+        };
+        plugin._assetRoles = new Map([['asset-sparse-83002', 'owner']]);
+
+        window.fontManager = {
+            currentFont: {
+                isCloudBacked: () => true
+            }
+        };
+        window.windowRole = { isLinkedWindow: () => false };
+        window.patchSyncEngine = {
+            hasSparseWorkingSet: () => true,
+            isSparseWorkingGlyphName: (name) => name === 'alef-ar',
+            listSparseWriteBlockers: () => []
+        };
+        // Text-run cursor drifted onto an unloaded glyph ('beh-ar') after a
+        // sparse recompile, while outlineEditor is still actively editing
+        // 'alef-ar' (which is in the sparse working set).
+        window.glyphCanvas = {
+            outlineEditor: {
+                active: true,
+                currentGlyphName: 'alef-ar'
+            },
+            getCurrentGlyphName: () => 'beh-ar'
+        };
+
+        expect(plugin.canMutateCurrentAsset()).toBe(true);
+    });
 });

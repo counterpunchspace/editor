@@ -1246,13 +1246,23 @@ export class CloudPlugin extends FilesystemPlugin {
         if (!sessionAllows) {
             return false;
         }
-        const glyphName = window.glyphCanvas?.getCurrentGlyphName?.();
+        const outlineEditor = window.glyphCanvas?.outlineEditor as
+            { active?: boolean; currentGlyphName?: string | null } | undefined;
+        const outlineGlyphName =
+            outlineEditor?.active &&
+            typeof outlineEditor.currentGlyphName === 'string' &&
+            outlineEditor.currentGlyphName &&
+            outlineEditor.currentGlyphName !== 'undefined'
+                ? outlineEditor.currentGlyphName
+                : null;
+        const glyphName =
+            outlineGlyphName || window.glyphCanvas?.getCurrentGlyphName?.();
         // Text mode reports the sentinel string "undefined" from
-        // getCurrentGlyphName. That must not lock the canvas: it blocked
-        // double-click-to-edit while Cmd+Enter still worked. Only refuse
-        // writes once a real sparse-hidden glyph is being edited.
+        // getCurrentGlyphName, and a sparse recompile can reshape the text run
+        // so `getCurrentGlyphName()` drifts away from `outlineEditor.currentGlyphName`.
+        // Prefer the outline editor’s active glyph when editing outlines.
         const editingSparseHiddenGlyph =
-            !!window.glyphCanvas?.outlineEditor?.active &&
+            !!outlineEditor?.active &&
             !!glyphName &&
             glyphName !== 'undefined' &&
             window.patchSyncEngine?.hasSparseWorkingSet?.() &&
@@ -1262,7 +1272,7 @@ export class CloudPlugin extends FilesystemPlugin {
             return false;
         }
         if (
-            window.glyphCanvas?.outlineEditor?.active &&
+            outlineEditor?.active &&
             glyphName &&
             glyphName !== 'undefined' &&
             this._sparseWriteBlocked(glyphName)
