@@ -470,27 +470,10 @@ export const isProduction = () => {
 // Apply production overrides if in production mode
 if (isProduction()) {
     console.log('[Settings] Running in production mode - applying overrides');
-
-    // Deep merge production overrides into APP_SETTINGS
-    if (PRODUCTION_OVERRIDES.OUTLINE_EDITOR) {
-        Object.assign(
-            APP_SETTINGS.OUTLINE_EDITOR,
-            PRODUCTION_OVERRIDES.OUTLINE_EDITOR
-        );
-    }
-
-    if (PRODUCTION_OVERRIDES.FONT_MANAGER) {
-        Object.assign(
-            APP_SETTINGS.FONT_MANAGER,
-            PRODUCTION_OVERRIDES.FONT_MANAGER
-        );
-    }
-
-    if (PRODUCTION_OVERRIDES.IN_BROWSER_LIVE_TESTS) {
-        Object.assign(
-            APP_SETTINGS.IN_BROWSER_LIVE_TESTS,
-            PRODUCTION_OVERRIDES.IN_BROWSER_LIVE_TESTS
-        );
+    for (const key of Object.keys(PRODUCTION_OVERRIDES) as Array<
+        keyof typeof PRODUCTION_OVERRIDES
+    >) {
+        Object.assign(APP_SETTINGS[key], PRODUCTION_OVERRIDES[key]);
     }
 } else {
     console.log('[Settings] Running in development mode');
@@ -556,30 +539,21 @@ export function interpolateOutlineChromeScreenSize(
     sizeMid: number,
     sizeMax: number
 ): number {
-    const zoomMin = APP_SETTINGS.OUTLINE_EDITOR.MIN_ZOOM_FOR_HANDLES;
-    const zoomMid = APP_SETTINGS.OUTLINE_EDITOR.HANDLE_SIZE_INTERPOLATION_MID;
-    const zoomMax = APP_SETTINGS.OUTLINE_EDITOR.HANDLE_SIZE_INTERPOLATION_MAX;
+    const {
+        MIN_ZOOM_FOR_HANDLES: zoomMin,
+        HANDLE_SIZE_INTERPOLATION_MID: zoomMid,
+        HANDLE_SIZE_INTERPOLATION_MAX: zoomMax
+    } = APP_SETTINGS.OUTLINE_EDITOR;
 
-    if (scale >= zoomMax) {
-        return sizeMax;
-    }
-    if (scale <= zoomMin) {
-        return sizeMin;
-    }
-    if (scale <= zoomMid) {
-        const span = zoomMid - zoomMin;
-        if (span <= 0) {
-            return sizeMid;
-        }
-        const t = (scale - zoomMin) / span;
-        return sizeMin + (sizeMid - sizeMin) * t;
-    }
-    const span = zoomMax - zoomMid;
-    if (span <= 0) {
-        return sizeMax;
-    }
-    const t = (scale - zoomMid) / span;
-    return sizeMid + (sizeMax - sizeMid) * t;
+    if (scale >= zoomMax) return sizeMax;
+    if (scale <= zoomMin) return sizeMin;
+
+    const [z0, z1, s0, s1] =
+        scale <= zoomMid
+            ? [zoomMin, zoomMid, sizeMin, sizeMid]
+            : [zoomMid, zoomMax, sizeMid, sizeMax];
+    const span = z1 - z0;
+    return span <= 0 ? s1 : s0 + ((s1 - s0) * (scale - z0)) / span;
 }
 
 export function outlineChromeStateScale(

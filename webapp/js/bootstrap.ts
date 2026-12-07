@@ -109,21 +109,35 @@ fetch('worktree-config.json')
         /* No config — not a worktree */
     });
 
+function onDomReady(callback: () => void): void {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', callback);
+    } else {
+        callback();
+    }
+}
+
+function getBrowserBrands(): { brand: string; version: string }[] {
+    const navWithUAData = navigator as Navigator & {
+        userAgentData?: { brands?: { brand: string; version: string }[] };
+    };
+    return navWithUAData.userAgentData?.brands || [];
+}
+
+function hasBrowserBrand(
+    brands: { brand: string; version: string }[],
+    needle: string
+): boolean {
+    return brands.some((entry) => entry.brand.toLowerCase().includes(needle));
+}
+
 function isSupportedBrowser(): boolean {
     const ua = navigator.userAgent;
-    const navWithUAData = navigator as Navigator & {
-        userAgentData?: {
-            brands?: { brand: string; version: string }[];
-        };
-    };
-    const brands = navWithUAData.userAgentData?.brands || [];
-    const hasBrand = (needle: string) =>
-        brands.some((entry) => entry.brand.toLowerCase().includes(needle));
-
+    const brands = getBrowserBrands();
     return (
-        hasBrand('edge') ||
-        hasBrand('chromium') ||
-        hasBrand('chrome') ||
+        hasBrowserBrand(brands, 'edge') ||
+        hasBrowserBrand(brands, 'chromium') ||
+        hasBrowserBrand(brands, 'chrome') ||
         /Edg\/|Chrom(?:e|ium)\//.test(ua) ||
         isSafariUserAgent(ua)
     );
@@ -132,49 +146,40 @@ function isSupportedBrowser(): boolean {
 function getBrowserMatrixKey():
     'chrome' | 'edge' | 'safari' | 'firefox' | 'brave' | null {
     const ua = navigator.userAgent;
-    const navWithUAData = navigator as Navigator & {
-        userAgentData?: {
-            brands?: { brand: string; version: string }[];
-        };
-        brave?: unknown;
-    };
-    const brands = navWithUAData.userAgentData?.brands || [];
-
-    const hasBrand = (needle: string) =>
-        brands.some((entry) => entry.brand.toLowerCase().includes(needle));
-
-    const isBrave =
-        hasBrand('brave') ||
-        /Brave\//.test(ua) ||
-        typeof navWithUAData.brave !== 'undefined';
-    if (isBrave) {
-        return 'brave';
-    }
-
-    if (hasBrand('edge') || /Edg\//.test(ua)) {
-        return 'edge';
-    }
-
-    if (isSafariUserAgent(ua)) {
-        return 'safari';
-    }
-
-    if (hasBrand('firefox') || /Firefox\//.test(ua) || /FxiOS\//.test(ua)) {
-        return 'firefox';
-    }
+    const brands = getBrowserBrands();
+    const navWithBrave = navigator as Navigator & { brave?: unknown };
 
     if (
-        hasBrand('chromium') ||
-        hasBrand('chrome') ||
-        /Chrome\//.test(ua) ||
-        /Chromium\//.test(ua) ||
-        /CriOS\//.test(ua)
+        hasBrowserBrand(brands, 'brave') ||
+        /Brave\//.test(ua) ||
+        typeof navWithBrave.brave !== 'undefined'
+    ) {
+        return 'brave';
+    }
+    if (hasBrowserBrand(brands, 'edge') || /Edg\//.test(ua)) return 'edge';
+    if (isSafariUserAgent(ua)) return 'safari';
+    if (hasBrowserBrand(brands, 'firefox') || /Firefox\/|FxiOS\//.test(ua)) {
+        return 'firefox';
+    }
+    if (
+        hasBrowserBrand(brands, 'chromium') ||
+        hasBrowserBrand(brands, 'chrome') ||
+        /Chrom(?:e|ium)\/|CriOS\//.test(ua)
     ) {
         return 'chrome';
     }
-
     return null;
 }
+
+const BROWSER_MATRIX: ReadonlyArray<
+    [key: string, label: string, diskAccess: boolean, hotReload: boolean]
+> = [
+    ['chrome', 'Chrome/Chromium', true, true],
+    ['edge', 'Edge', true, false],
+    ['safari', 'Safari', true, false],
+    ['firefox', 'Firefox', false, false],
+    ['brave', 'Brave', false, false]
+];
 
 function showUnsupportedBrowserOverlay() {
     if (isSupportedBrowser()) {
@@ -235,36 +240,15 @@ function showUnsupportedBrowserOverlay() {
                         </tr>
                     </thead>
                     <tbody>
-                        <tr class="${highlightClass('chrome')}">
-                            <td>Chrome/Chromium</td>
-                            <td class="matrix-support-cell">${supportIcon(true)}</td>
-                            <td class="matrix-support-cell">${supportIcon(true)}</td>
-                            <td class="matrix-note-cell">${noteForBrowser('chrome')}</td>
-                        </tr>
-                        <tr class="${highlightClass('edge')}">
-                            <td>Edge</td>
-                            <td class="matrix-support-cell">${supportIcon(true)}</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-note-cell">${noteForBrowser('edge')}</td>
-                        </tr>
-                        <tr class="${highlightClass('safari')}">
-                            <td>Safari</td>
-                            <td class="matrix-support-cell">${supportIcon(true)}</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-note-cell">${noteForBrowser('safari')}</td>
-                        </tr>
-                        <tr class="${highlightClass('firefox')}">
-                            <td>Firefox</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-note-cell">${noteForBrowser('firefox')}</td>
-                        </tr>
-                        <tr class="${highlightClass('brave')}">
-                            <td>Brave</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-support-cell">${supportIcon(false)}</td>
-                            <td class="matrix-note-cell">${noteForBrowser('brave')}</td>
-                        </tr>
+                        ${BROWSER_MATRIX.map(
+                            ([key, label, diskAccess, hotReload]) => `
+                        <tr class="${highlightClass(key)}">
+                            <td>${label}</td>
+                            <td class="matrix-support-cell">${supportIcon(diskAccess)}</td>
+                            <td class="matrix-support-cell">${supportIcon(hotReload)}</td>
+                            <td class="matrix-note-cell">${noteForBrowser(key)}</td>
+                        </tr>`
+                        ).join('')}
                     </tbody>
                 </table>
             </div>
@@ -328,28 +312,15 @@ const handleURLFontOpen = () => {
 };
 
 // Initialize on DOM ready
+onDomReady(handleURLFontOpen);
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', handleURLFontOpen);
-} else {
-    handleURLFontOpen();
-}
-
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-        timelineMark('app.domContentLoaded');
-    });
+    document.addEventListener('DOMContentLoaded', () =>
+        timelineMark('app.domContentLoaded')
+    );
 } else {
     timelineMark('app.domContentLoaded.alreadyReady');
 }
-
-if (document.readyState === 'loading') {
-    document.addEventListener(
-        'DOMContentLoaded',
-        showUnsupportedBrowserOverlay
-    );
-} else {
-    showUnsupportedBrowserOverlay();
-}
+onDomReady(showUnsupportedBrowserOverlay);
 
 // Disable default browser context menu in production.
 // Custom Tippy menu targets opt in with data-has-context-menu so the native
@@ -404,11 +375,7 @@ const disableDefaultContextMenu = () => {
     }
 };
 
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', disableDefaultContextMenu);
-} else {
-    disableDefaultContextMenu();
-}
+onDomReady(disableDefaultContextMenu);
 
 import './auth-manager'; // Authentication with fonteditorwebsite
 import { trackEditorEvent } from './editor-analytics';
@@ -471,18 +438,9 @@ import { CloudPlugin } from './filesystem-plugins/plugins/cloud-plugin';
 import { pluginRegistry } from './filesystem-plugins';
 
 // Initialize view title buttons after DOM is ready and keyboard navigation is initialized
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-        // Delay slightly to ensure keyboard-navigation.js has initialized
-        setTimeout(() => {
-            initViewTitleButtons();
-        }, 100);
-    });
-} else {
-    setTimeout(() => {
-        initViewTitleButtons();
-    }, 100);
-}
+onDomReady(() => {
+    setTimeout(() => initViewTitleButtons(), 100);
+});
 
 initOfflineStrip();
 

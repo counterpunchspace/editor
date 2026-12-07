@@ -126,7 +126,7 @@ import {
 import { attachCursorContextMenu, getTheme } from './tippy-utils';
 import { syncModelSidebearingEditToCanvas } from './sidebearing-utils';
 import { getUndoRedoContext } from './undo-redo-context';
-import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
+import { mountModalOverlay } from './ui/confirm-dialog';
 import { getCommittedChangeRefreshPromise } from './change-bridge-init';
 import { recordLiveTextDiagnostic } from './live-text-diagnostics';
 import { QA_CORPUS_READY_EVENT } from './auto-qa/auto-qa-corpus';
@@ -530,6 +530,17 @@ type ViewportSnapshot = {
     contentAnchorScreenFractionX?: number;
     contentAnchorScreenFractionY?: number;
 };
+
+function createCanvasEl<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string
+): HTMLElementTagNameMap[K] {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+}
 
 class GlyphCanvas {
     static COLLAPSED_EDITOR_VIEWPORT_FREEZE_WIDTH = 96;
@@ -4806,42 +4817,43 @@ class GlyphCanvas {
         isEditing: boolean
     ): Promise<FeatureVariationAxisRule[] | null> {
         return new Promise((resolve) => {
-            const modal = document.createElement('div');
-            modal.className =
-                'info-popup-overlay feature-variation-settings-modal';
+            let settled = false;
+            const settle = (
+                result: FeatureVariationAxisRule[] | null
+            ): void => {
+                if (settled) return;
+                settled = true;
+                closeOverlay();
+                resolve(result);
+            };
+            const { overlay, close: closeOverlay } = mountModalOverlay({
+                closeSelector: '.info-popup-close',
+                onDismiss: () => settle(null),
+                innerHTML: `
+                    <div class="info-popup feature-variation-settings-modal-content">
+                        <div class="info-popup-header">
+                            <h3>${isEditing ? 'Edit Variation' : 'Add Variation'}</h3>
+                            <button type="button" class="info-popup-close" aria-label="Close">
+                                <span class="material-symbols-outlined">close</span>
+                            </button>
+                        </div>
+                        <form class="info-popup-content feature-variation-settings-modal-body">
+                            <div class="feature-variation-settings-description">Define the active range for each variation axis.</div>
+                            <div class="feature-variation-settings-rows"></div>
+                            <small class="feature-variation-settings-coordinate-note">Values are in designspace coordinates.</small>
+                            <div class="feature-variation-settings-actions">
+                                <button type="button" class="dialog-button" data-action="cancel">Cancel</button>
+                                <button type="submit" class="dialog-button dialog-button-primary">${isEditing ? 'Save' : 'Add'}</button>
+                            </div>
+                        </form>
+                    </div>`
+            });
+            overlay.classList.add('feature-variation-settings-modal');
 
-            const content = document.createElement('div');
-            content.className =
-                'info-popup feature-variation-settings-modal-content';
-            const header = document.createElement('div');
-            header.className = 'info-popup-header';
-            const title = document.createElement('h3');
-            title.textContent = isEditing ? 'Edit Variation' : 'Add Variation';
-            const closeButton = document.createElement('button');
-            closeButton.type = 'button';
-            closeButton.className = 'info-popup-close';
-            closeButton.setAttribute('aria-label', 'Close');
-            const closeIcon = document.createElement('span');
-            closeIcon.className = 'material-symbols-outlined';
-            closeIcon.textContent = 'close';
-            closeButton.appendChild(closeIcon);
-            header.append(title, closeButton);
-
-            const form = document.createElement('form');
-            form.className =
-                'info-popup-content feature-variation-settings-modal-body';
-            const description = document.createElement('div');
-            description.className = 'feature-variation-settings-description';
-            description.textContent =
-                'Define the active range for each variation axis.';
-            const coordinateNote = document.createElement('small');
-            coordinateNote.className =
-                'feature-variation-settings-coordinate-note';
-            coordinateNote.textContent =
-                'Values are in designspace coordinates.';
-            const rows = document.createElement('div');
-            rows.className = 'feature-variation-settings-rows';
-            form.append(description, rows, coordinateNote);
+            const form = overlay.querySelector('form') as HTMLFormElement;
+            const rows = overlay.querySelector(
+                '.feature-variation-settings-rows'
+            ) as HTMLElement;
             const axisRuleInputs: Array<{
                 min: HTMLInputElement;
                 max: HTMLInputElement;
@@ -4867,6 +4879,27 @@ class GlyphCanvas {
                     ? String(Math.round(mapped * 1000) / 1000)
                     : '';
             };
+            const makeBoundField = (
+                labelText: 'Min' | 'Max',
+                placeholder: string,
+                value: unknown
+            ) => {
+                const input = createCanvasEl(
+                    'input',
+                    'localized-string-input localized-string-modal-input feature-variation-settings-input'
+                );
+                input.type = 'number';
+                input.step = 'any';
+                input.placeholder = placeholder || labelText;
+                input.value = typeof value === 'number' ? String(value) : '';
+                const field = createCanvasEl(
+                    'label',
+                    'feature-variation-settings-bound',
+                    labelText
+                );
+                field.appendChild(input);
+                return { field, input };
+            };
             for (const [axisIndex, axis] of axes.entries()) {
                 const existingRule = existingAxisRules[axisIndex];
                 const rule =
@@ -4875,83 +4908,42 @@ class GlyphCanvas {
                     !Array.isArray(existingRule)
                         ? (existingRule as Record<string, unknown>)
                         : {};
-                const row = document.createElement('div');
-                row.className = 'feature-variation-settings-row';
-                const label = document.createElement('label');
-                label.className = 'feature-variation-settings-axis-label';
-                label.textContent =
+                const row = createCanvasEl(
+                    'div',
+                    'feature-variation-settings-row'
+                );
+                const axisLabel =
                     (typeof axis.name === 'string'
                         ? axis.name
                         : axis.name?.dflt) ||
                     axis.tag ||
                     `Axis ${axisIndex + 1}`;
-                const min = document.createElement('input');
-                min.type = 'number';
-                min.step = 'any';
-                min.className =
-                    'localized-string-input localized-string-modal-input feature-variation-settings-input';
-                min.placeholder = designspaceBound(axis, axis.min) || 'Min';
-                min.value =
-                    typeof rule.min === 'number' ? String(rule.min) : '';
-                const max = document.createElement('input');
-                max.type = 'number';
-                max.step = 'any';
-                max.className =
-                    'localized-string-input localized-string-modal-input feature-variation-settings-input';
-                max.placeholder = designspaceBound(axis, axis.max) || 'Max';
-                max.value =
-                    typeof rule.max === 'number' ? String(rule.max) : '';
-                const minField = document.createElement('label');
-                minField.className = 'feature-variation-settings-bound';
-                minField.textContent = 'Min';
-                minField.appendChild(min);
-                const maxField = document.createElement('label');
-                maxField.className = 'feature-variation-settings-bound';
-                maxField.textContent = 'Max';
-                maxField.appendChild(max);
-                row.append(label, minField, maxField);
+                const min = makeBoundField(
+                    'Min',
+                    designspaceBound(axis, axis.min),
+                    rule.min
+                );
+                const max = makeBoundField(
+                    'Max',
+                    designspaceBound(axis, axis.max),
+                    rule.max
+                );
+                row.append(
+                    createCanvasEl(
+                        'label',
+                        'feature-variation-settings-axis-label',
+                        axisLabel
+                    ),
+                    min.field,
+                    max.field
+                );
                 rows.appendChild(row);
-                axisRuleInputs.push({ min, max });
+                axisRuleInputs.push({ min: min.input, max: max.input });
             }
 
-            const actions = document.createElement('div');
-            actions.className = 'feature-variation-settings-actions';
-            const cancelButton = document.createElement('button');
-            cancelButton.type = 'button';
-            cancelButton.className = 'dialog-button';
-            cancelButton.textContent = 'Cancel';
-            const saveButton = document.createElement('button');
-            saveButton.type = 'submit';
-            saveButton.className = 'dialog-button dialog-button-primary';
-            saveButton.textContent = isEditing ? 'Save' : 'Add';
-            actions.append(cancelButton, saveButton);
-            form.appendChild(actions);
-            content.append(header, form);
-            modal.appendChild(content);
-            document.body.appendChild(modal);
-
-            let settled = false;
-            let escapeBinding: ModalEscapeBinding | null = null;
-            const close = (result: FeatureVariationAxisRule[] | null): void => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                escapeBinding?.release();
-                escapeBinding = null;
-                modal.remove();
-                resolve(result);
-            };
-            escapeBinding = bindModalEscape(() => close(null), {
-                isOpen: () => modal.isConnected
-            });
-            closeButton.addEventListener('click', () => close(null));
-            cancelButton.addEventListener('click', () => close(null));
-            modal.addEventListener('click', (event) => {
-                if (event.target === modal) {
-                    close(null);
-                }
-            });
+            overlay
+                .querySelector('[data-action="cancel"]')
+                ?.addEventListener('click', () => settle(null));
             form.addEventListener('submit', (event) => {
                 event.preventDefault();
                 const axisRules: FeatureVariationAxisRule[] = [];
@@ -4975,15 +4967,11 @@ class GlyphCanvas {
                         return;
                     }
                     const rule: Record<string, number> = {};
-                    if (parsedMin !== null) {
-                        rule.min = parsedMin;
-                    }
-                    if (parsedMax !== null) {
-                        rule.max = parsedMax;
-                    }
+                    if (parsedMin !== null) rule.min = parsedMin;
+                    if (parsedMax !== null) rule.max = parsedMax;
                     axisRules.push(rule);
                 }
-                close(axisRules);
+                settle(axisRules);
             });
             axisRuleInputs[0]?.min.focus();
         });
@@ -5079,17 +5067,18 @@ class GlyphCanvas {
             );
         }
 
-        const drawingsWidget = document.createElement('div');
-        drawingsWidget.className = 'editor-drawings-widget';
-
-        // Add section title
-        const sectionTitle = document.createElement('div');
-        sectionTitle.className = 'editor-section-title editor-drawings-header';
-
-        const sectionTitleText = document.createElement('span');
-        sectionTitleText.className = 'editor-section-title-text';
-        sectionTitleText.textContent = isEditMode ? 'Drawings' : 'Stations';
-        sectionTitle.appendChild(sectionTitleText);
+        const drawingsWidget = createCanvasEl('div', 'editor-drawings-widget');
+        const sectionTitle = createCanvasEl(
+            'div',
+            'editor-section-title editor-drawings-header'
+        );
+        sectionTitle.appendChild(
+            createCanvasEl(
+                'span',
+                'editor-section-title-text',
+                isEditMode ? 'Drawings' : 'Stations'
+            )
+        );
 
         const glyphNameForLinkState =
             this.outlineEditor.getDrawingLinkGlyphName() ||
@@ -5107,20 +5096,15 @@ class GlyphCanvas {
         const activeDrawingFingerprint = activeDrawing?.fingerprint || null;
         const displayedDrawingIds: string[] = [];
         const drawingLinkButtons: HTMLButtonElement[] = [];
-        const drawingRows: DrawingListContextTarget[] = [];
 
         const isDrawingCompatibleWithActive = (
             drawing: Drawing | undefined
-        ): boolean => {
-            if (!isEditMode || !drawing?.id || !activeDrawingFingerprint) {
-                return true;
-            }
-
-            return (
-                drawing.id === activeDrawing?.id ||
-                drawing.fingerprint === activeDrawingFingerprint
-            );
-        };
+        ): boolean =>
+            !isEditMode ||
+            !drawing?.id ||
+            !activeDrawingFingerprint ||
+            drawing.id === activeDrawing?.id ||
+            drawing.fingerprint === activeDrawingFingerprint;
 
         const setLinkButtonState = (
             button: HTMLButtonElement,
@@ -5128,34 +5112,31 @@ class GlyphCanvas {
             linkedTitle: string,
             unlinkedTitle: string
         ): void => {
-            button.setAttribute('data-linked', linked ? 'true' : 'false');
-            button.setAttribute('aria-pressed', linked ? 'true' : 'false');
+            const flag = String(linked);
+            button.setAttribute('data-linked', flag);
+            button.setAttribute('aria-pressed', flag);
             button.setAttribute('title', linked ? linkedTitle : unlinkedTitle);
             const icon = button.querySelector('.material-symbols-outlined');
-            if (icon) {
-                icon.textContent = linked ? 'link' : 'link_off';
-            }
+            if (icon) icon.textContent = linked ? 'link' : 'link_off';
         };
 
         const createLinkButton = (
             onClick: (event: MouseEvent) => void,
             extraClassName: string = ''
         ): HTMLButtonElement => {
-            const button = document.createElement('button');
+            const button = createCanvasEl(
+                'button',
+                `editor-drawing-link-toggle ${extraClassName}`.trim()
+            );
             button.type = 'button';
-            button.className =
-                `editor-drawing-link-toggle ${extraClassName}`.trim();
-
-            const icon = document.createElement('span');
-            icon.className = 'material-symbols-outlined';
-            button.appendChild(icon);
-
+            button.appendChild(
+                createCanvasEl('span', 'material-symbols-outlined')
+            );
             button.addEventListener('click', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
                 onClick(event);
             });
-
             return button;
         };
 
@@ -5169,22 +5150,23 @@ class GlyphCanvas {
             button.title = title;
             button.setAttribute('aria-label', title);
             const icon = button.querySelector('.material-symbols-outlined');
-            if (icon) {
-                icon.textContent = iconName;
-            }
+            if (icon) icon.textContent = iconName;
             return button;
         };
 
         const createCompatibilityIndicator = (): HTMLSpanElement => {
-            const indicator = document.createElement('span');
-            indicator.className = 'editor-drawing-compatibility-indicator';
+            const indicator = createCanvasEl(
+                'span',
+                'editor-drawing-compatibility-indicator'
+            );
             indicator.title = 'Outline is incompatible with the active drawing';
-
-            const icon = document.createElement('span');
-            icon.className = 'material-symbols-outlined';
-            icon.textContent = 'broken_image';
-            indicator.appendChild(icon);
-
+            indicator.appendChild(
+                createCanvasEl(
+                    'span',
+                    'material-symbols-outlined',
+                    'broken_image'
+                )
+            );
             return indicator;
         };
 
@@ -5247,9 +5229,6 @@ class GlyphCanvas {
                     if (!stationId) {
                         return;
                     }
-                    const station = (fontModel.stations || []).find(
-                        (candidate: any) => candidate.id === stationId
-                    );
                     const designLocation = userspaceToDesignspace(
                         currentUserspaceLocation,
                         fontModel.axes || []
@@ -5810,6 +5789,20 @@ class GlyphCanvas {
             return item;
         };
 
+        const buildContextTarget = (
+            stationId: string,
+            layerId: string | null,
+            location: DesignspaceLocation | undefined,
+            isStationBound: boolean
+        ): DrawingListContextTarget => ({
+            glyphName: glyphNameForLinkState,
+            stationId,
+            layerId,
+            userspaceLocation: getUserspaceLocationForDisplay(location),
+            designLocation: location || null,
+            isStationBound
+        });
+
         for (const station of fontModel.stations) {
             const stationName =
                 typeof station.name === 'string'
@@ -5820,11 +5813,8 @@ class GlyphCanvas {
                         ? station.name.en
                         : null;
 
-            let defaultDrawing: Drawing | undefined;
-            let freeDrawings: Drawing[] = [];
-
             if (isEditMode) {
-                defaultDrawing = glyphDrawings.find((drawing) => {
+                const defaultDrawing = glyphDrawings.find((drawing) => {
                     const drawingStation = drawing.station;
                     const isFeatureVariationStationDrawing =
                         glyph instanceof FeatureVariationGlyph &&
@@ -5844,91 +5834,77 @@ class GlyphCanvas {
                     );
                 });
 
-                freeDrawings = glyphDrawings.filter((drawing) => {
-                    return (
-                        isAssociatedFreeDrawing(drawing) &&
-                        getDrawingStationId(drawing) === station.id &&
-                        drawing.id !== defaultDrawing?.id
+                const freeDrawings = glyphDrawings
+                    .filter(
+                        (drawing) =>
+                            isAssociatedFreeDrawing(drawing) &&
+                            getDrawingStationId(drawing) === station.id &&
+                            drawing.id !== defaultDrawing?.id
+                    )
+                    .sort((left, right) =>
+                        compareLocationMaps(
+                            (left.location || {}) as Record<string, any>,
+                            (right.location || {}) as Record<string, any>,
+                            axesOrder
+                        )
                     );
-                });
 
-                freeDrawings.sort((left, right) => {
-                    return compareLocationMaps(
-                        (left.location || {}) as Record<string, any>,
-                        (right.location || {}) as Record<string, any>,
-                        axesOrder
-                    );
-                });
-            }
-
-            if (isEditMode) {
                 if (defaultDrawing) {
-                    const stationTarget: DrawingListContextTarget = {
-                        glyphName: glyphNameForLinkState,
-                        stationId: station.id,
-                        layerId: defaultDrawing.id || null,
-                        userspaceLocation: getUserspaceLocationForDisplay(
-                            station.location
-                        ),
-                        designLocation: station.location || null,
-                        isStationBound: true
-                    };
-
-                    const stationItem = createDrawingItem(
-                        station,
-                        defaultDrawing,
-                        stationName || 'Default',
-                        formatAxisValues(station.location),
-                        false,
-                        stationTarget
+                    stationsList.appendChild(
+                        createDrawingItem(
+                            station,
+                            defaultDrawing,
+                            stationName || 'Default',
+                            formatAxisValues(station.location),
+                            false,
+                            buildContextTarget(
+                                station.id,
+                                defaultDrawing.id || null,
+                                station.location,
+                                true
+                            )
+                        )
                     );
-                    stationsList.appendChild(stationItem);
-                    drawingRows.push(stationTarget);
                 }
 
-                if (freeDrawings.length > 0) {
-                    for (const freeDrawing of freeDrawings) {
-                        const braceTarget: DrawingListContextTarget = {
-                            glyphName: glyphNameForLinkState,
-                            stationId: station.id,
-                            layerId: freeDrawing.id || null,
-                            userspaceLocation: getUserspaceLocationForDisplay(
-                                freeDrawing.location
-                            ),
-                            designLocation: freeDrawing.location || null,
-                            isStationBound: false
-                        };
-                        const braceItem = createDrawingItem(
+                for (const freeDrawing of freeDrawings) {
+                    stationsList.appendChild(
+                        createDrawingItem(
                             station,
                             freeDrawing,
                             freeDrawing.getComputedName(),
                             formatAxisValues(freeDrawing.location),
                             true,
-                            braceTarget
-                        );
-                        stationsList.appendChild(braceItem);
-                        drawingRows.push(braceTarget);
-                    }
+                            buildContextTarget(
+                                station.id,
+                                freeDrawing.id || null,
+                                freeDrawing.location,
+                                false
+                            )
+                        )
+                    );
                 }
             } else {
-                const stationItem = createDrawingItem(
-                    station,
-                    glyphDrawings.find((l) => {
-                        const lm = l.station;
-                        return (
-                            lm &&
-                            typeof lm === 'object' &&
-                            'type' in lm &&
-                            lm.type === 'DefaultForMaster' &&
-                            getDrawingStationId(l) === station.id
-                        );
-                    }) as Drawing | undefined,
-                    stationName || 'Default',
-                    formatAxisValues(station.location),
-                    false,
-                    undefined
+                const stationDrawing = glyphDrawings.find((l) => {
+                    const lm = l.station;
+                    return (
+                        lm &&
+                        typeof lm === 'object' &&
+                        'type' in lm &&
+                        lm.type === 'DefaultForMaster' &&
+                        getDrawingStationId(l) === station.id
+                    );
+                });
+                stationsList.appendChild(
+                    createDrawingItem(
+                        station,
+                        stationDrawing,
+                        stationName || 'Default',
+                        formatAxisValues(station.location),
+                        false,
+                        undefined
+                    )
                 );
-                stationsList.appendChild(stationItem);
             }
         }
 
@@ -10420,22 +10396,26 @@ class GlyphCanvas {
                         isInterpolated: false
                     })
                 ) {
-                    const actions = document.createElement('div');
-                    actions.className = 'glyph-path-boolean-actions';
+                    const actions = createCanvasEl(
+                        'div',
+                        'glyph-path-boolean-actions'
+                    );
                     for (const operation of PATH_BOOLEAN_OPERATIONS) {
-                        const button = document.createElement('button');
+                        const button = createCanvasEl(
+                            'button',
+                            `glyph-path-boolean-button${operation.fill ? ' is-filled' : ''}`
+                        );
                         button.type = 'button';
-                        button.className = 'glyph-path-boolean-button';
-                        if (operation.fill) {
-                            button.classList.add('is-filled');
-                        }
                         button.dataset.propertyField = `path-boolean-${operation.op}`;
                         button.title = operation.label;
                         button.setAttribute('aria-label', operation.label);
-                        const icon = document.createElement('span');
-                        icon.className = 'material-symbols-outlined';
-                        icon.textContent = operation.icon;
-                        button.appendChild(icon);
+                        button.appendChild(
+                            createCanvasEl(
+                                'span',
+                                'material-symbols-outlined',
+                                operation.icon
+                            )
+                        );
                         button.addEventListener('click', () => {
                             void this.outlineEditor.applySelectedPathBoolean(
                                 operation.op
@@ -10526,29 +10506,25 @@ class GlyphCanvas {
 
             if (selectedComponents.length === 1) {
                 const component = selectedComponents[0];
-                const referenceControl = document.createElement('div');
-                referenceControl.className =
-                    'glyph-component-property-control glyph-component-property-reference';
-
-                const referenceLabel = document.createElement('span');
-                referenceLabel.className = 'glyph-property-control-label';
-                referenceLabel.textContent = 'Reference';
-                referenceControl.appendChild(referenceLabel);
-
-                const referenceBox = document.createElement('div');
-                referenceBox.className = 'glyph-component-reference-box';
-
-                const referenceName = document.createElement('span');
-                referenceName.className = 'glyph-component-reference-name';
-                referenceName.textContent = abbreviateGlyphNameMiddle(
-                    component.reference
+                const referenceControl = createCanvasEl(
+                    'div',
+                    'glyph-component-property-control glyph-component-property-reference'
+                );
+                const referenceBox = createCanvasEl(
+                    'div',
+                    'glyph-component-reference-box'
+                );
+                const referenceName = createCanvasEl(
+                    'span',
+                    'glyph-component-reference-name',
+                    abbreviateGlyphNameMiddle(component.reference)
                 );
                 referenceName.title = component.reference;
-                referenceBox.appendChild(referenceName);
-
-                const replaceButton = document.createElement('button');
+                const replaceButton = createCanvasEl(
+                    'button',
+                    'glyph-component-reference-replace'
+                );
                 replaceButton.type = 'button';
-                replaceButton.className = 'glyph-component-reference-replace';
                 replaceButton.title = 'Replace component reference';
                 replaceButton.setAttribute(
                     'aria-label',
@@ -10559,9 +10535,15 @@ class GlyphCanvas {
                 replaceButton.addEventListener('click', () =>
                     this.openComponentReferencePicker(currentDrawing, component)
                 );
-                referenceBox.appendChild(replaceButton);
-
-                referenceControl.appendChild(referenceBox);
+                referenceBox.append(referenceName, replaceButton);
+                referenceControl.append(
+                    createCanvasEl(
+                        'span',
+                        'glyph-property-control-label',
+                        'Reference'
+                    ),
+                    referenceBox
+                );
                 fieldsRow.appendChild(referenceControl);
             }
 
@@ -10610,40 +10592,35 @@ class GlyphCanvas {
             content.appendChild(fieldsRow);
 
             if (anchorOverrideOptions.length > 1) {
-                const anchorWrapper = document.createElement('div');
-                anchorWrapper.className = 'glyph-component-property-control';
-
-                const anchorLabel = document.createElement('span');
-                anchorLabel.className = 'glyph-property-control-label';
-                anchorLabel.textContent = 'Anchor';
+                const anchorWrapper = createCanvasEl(
+                    'div',
+                    'glyph-component-property-control'
+                );
+                const anchorLabel = createCanvasEl(
+                    'span',
+                    'glyph-property-control-label',
+                    'Anchor'
+                );
                 anchorLabel.title =
                     'Choose which eligible target anchor this automatic component attaches to';
-
-                const anchorSelect = document.createElement('select');
-                anchorSelect.className = 'glyph-property-input';
+                const anchorSelect = createCanvasEl(
+                    'select',
+                    'glyph-property-input'
+                );
                 anchorSelect.dataset.propertyField = 'component-anchor';
-
-                const automaticOption = document.createElement('option');
-                automaticOption.value = '';
-                automaticOption.textContent = 'Automatic';
-                anchorSelect.appendChild(automaticOption);
-
-                for (const anchorName of anchorOverrideOptions) {
-                    const option = document.createElement('option');
-                    option.value = anchorName;
-                    option.textContent = anchorName;
-                    anchorSelect.appendChild(option);
-                }
-
+                anchorSelect.append(
+                    new Option('Automatic', ''),
+                    ...anchorOverrideOptions.map(
+                        (anchorName) => new Option(anchorName, anchorName)
+                    )
+                );
                 anchorSelect.value = selectedComponents[0].anchor || '';
                 anchorSelect.addEventListener('change', () => {
                     void this.commitComponentAnchorPropertyPanelValue(
                         anchorSelect.value
                     );
                 });
-
-                anchorWrapper.appendChild(anchorLabel);
-                anchorWrapper.appendChild(anchorSelect);
+                anchorWrapper.append(anchorLabel, anchorSelect);
                 content.appendChild(anchorWrapper);
             }
 
@@ -10739,26 +10716,29 @@ class GlyphCanvas {
         };
 
         const createWidthDisplay = () => {
-            const wrapper = document.createElement('div');
-            wrapper.className = 'glyph-property-display';
-
-            const label = document.createElement('span');
-            label.className = 'glyph-property-control-label';
-            label.textContent = 'W';
+            const wrapper = createCanvasEl('div', 'glyph-property-display');
+            const label = createCanvasEl(
+                'span',
+                'glyph-property-control-label',
+                'W'
+            );
             label.title = 'Advance width';
-
-            const valueLabel = document.createElement('span');
-            valueLabel.className = 'glyph-property-display-value';
-            valueLabel.textContent = String(drawing.width);
-
-            wrapper.appendChild(label);
-            wrapper.appendChild(valueLabel);
+            wrapper.append(
+                label,
+                createCanvasEl(
+                    'span',
+                    'glyph-property-display-value',
+                    String(drawing.width)
+                )
+            );
             return wrapper;
         };
 
-        content.appendChild(createControl('left', 'LSB'));
-        content.appendChild(createWidthDisplay());
-        content.appendChild(createControl('right', 'RSB'));
+        content.append(
+            createControl('left', 'LSB'),
+            createWidthDisplay(),
+            createControl('right', 'RSB')
+        );
 
         const rawGlyphName = this.getCurrentGlyphName();
         const fontModel = fontManager.currentFont?.fontModel;
@@ -10825,14 +10805,13 @@ class GlyphCanvas {
             context.status === 'no-pair' ||
             context.status === 'bidi-boundary'
         ) {
-            const placeholder = document.createElement('div');
-            placeholder.className = 'glyph-property-panel-placeholder';
-
-            const message = document.createElement('span');
-            message.className = 'glyph-property-value';
-            message.textContent = context.message;
-
-            placeholder.appendChild(message);
+            const placeholder = createCanvasEl(
+                'div',
+                'glyph-property-panel-placeholder'
+            );
+            placeholder.appendChild(
+                createCanvasEl('span', 'glyph-property-value', context.message)
+            );
             this.propertyPanel.appendChild(placeholder);
             return;
         }
@@ -10857,28 +10836,18 @@ class GlyphCanvas {
         const center = document.createElement('div');
 
         if (context.status === 'off-station') {
-            const message = document.createElement('span');
-            message.className = 'glyph-property-value';
-            message.textContent = context.message;
-            center.appendChild(message);
+            center.appendChild(
+                createCanvasEl('span', 'glyph-property-value', context.message)
+            );
         } else {
-            const code = document.createElement('div');
-            code.className = 'glyph-kerning-code';
-            const pairLine = document.createElement('div');
-            pairLine.className = 'glyph-kerning-code-line';
-            const valueLine = document.createElement('div');
-            valueLine.className = 'glyph-kerning-code-line';
-
+            const code = createCanvasEl('div', 'glyph-kerning-code');
+            const pairLine = createCanvasEl('div', 'glyph-kerning-code-line');
+            const valueLine = createCanvasEl('div', 'glyph-kerning-code-line');
             const addCodeToken = (
                 parent: HTMLElement,
                 text: string,
-                className?: string
-            ) => {
-                const token = document.createElement('span');
-                token.className = className || 'glyph-property-value';
-                token.textContent = text;
-                parent.appendChild(token);
-            };
+                className = 'glyph-property-value'
+            ) => parent.appendChild(createCanvasEl('span', className, text));
 
             const pairKey =
                 context.selectedFirstKey && context.selectedSecondKey

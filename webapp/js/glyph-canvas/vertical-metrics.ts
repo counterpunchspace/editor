@@ -80,27 +80,14 @@ function collectUniqueMetricValues(
         metricValues.push(resolveDrawableMetricY(metricKey, metricValue));
     }
 
-    const uniqueMetricValues: number[] = [];
-    for (const metricValue of metricValues) {
-        const alreadyPresent = uniqueMetricValues.some(
-            (existingValue) => Math.abs(existingValue - metricValue) < 0.25
-        );
-        if (!alreadyPresent) {
-            uniqueMetricValues.push(metricValue);
-        }
-    }
+    const uniqueMetricValues = mergeUniqueMetricValues([], metricValues);
 
     if (uniqueMetricValues.length === 0) {
         return [];
     }
 
     if (options.includeBaseline !== false) {
-        const hasBaseline = uniqueMetricValues.some(
-            (value) => Math.abs(value) < 0.25
-        );
-        if (!hasBaseline) {
-            uniqueMetricValues.push(0);
-        }
+        return mergeUniqueMetricValues(uniqueMetricValues, [0]);
     }
 
     return uniqueMetricValues;

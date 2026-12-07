@@ -229,17 +229,29 @@ export function applyKerningGroupMembership(
     return changed;
 }
 
+function el<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className: string,
+    text?: string
+): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    node.className = className;
+    if (text !== undefined) {
+        node.textContent = text;
+    }
+    return node;
+}
+
 function formatAddChipTitle(side: KerningGroupWidgetSide): string {
     const missingGlyphNames = side.missingGlyphNames;
-    const hasGroupChip = side.chips.some((chip) => chip.kind === 'group');
-    if (hasGroupChip && missingGlyphNames.length > 0) {
+    if (
+        side.chips.some((chip) => chip.kind === 'group') &&
+        missingGlyphNames.length > 0
+    ) {
         return 'Only empty fields will be filled';
     }
     if (missingGlyphNames.length === 1) {
         return `Add kerning group to glyph "${missingGlyphNames[0]}"`;
-    }
-    if (missingGlyphNames.length > 1) {
-        return 'Add kerning group';
     }
     return 'Add kerning group';
 }
@@ -261,71 +273,65 @@ function createSide(
     side: KerningGroupWidgetSide,
     options: KerningGroupWidgetOptions
 ): HTMLElement {
-    const sideElement = document.createElement('div');
-    sideElement.className = 'glyph-kerning-side';
+    const sideElement = el('div', 'glyph-kerning-side');
 
-    const header = document.createElement('span');
-    header.className = 'glyph-property-control-label';
+    const header = el('span', 'glyph-property-control-label', side.title);
     header.dataset.kerningSide = side.pairSide;
-    header.textContent = side.title;
     header.title = formatKerningGroupKindTooltip(side.pairSide, options.isRTL);
-    sideElement.appendChild(header);
 
-    const pills = document.createElement('div');
-    pills.className = 'glyph-kerning-pills';
+    const pills = el('div', 'glyph-kerning-pills');
 
     for (const chip of side.chips) {
-        const button = document.createElement('button');
+        const button = el(
+            'button',
+            'glyph-filter-legend-item glyph-kerning-pill'
+        );
         button.type = 'button';
-        button.className = 'glyph-filter-legend-item glyph-kerning-pill';
         button.dataset.kerningSide = chip.pairSide;
         button.dataset.kerningKey = chip.key;
         button.title = chip.label;
-
-        const label = document.createElement('span');
-        label.className = 'glyph-filter-legend-label glyph-kerning-pill-label';
-        label.textContent = chip.label;
-        button.appendChild(label);
-
+        button.appendChild(
+            el(
+                'span',
+                'glyph-filter-legend-label glyph-kerning-pill-label',
+                chip.label
+            )
+        );
         button.classList.toggle(
             'glyph-kerning-pill-base',
             chip.kind === 'glyph'
         );
-        if (chip.participates) {
-            button.classList.add('glyph-kerning-pill-participates');
-        }
-        if (chip.compatible) {
-            button.classList.add('selected-glyph-group');
-        }
-        if (chip.active) {
-            button.classList.add('active');
-        }
+        button.classList.toggle(
+            'glyph-kerning-pill-participates',
+            !!chip.participates
+        );
+        button.classList.toggle('selected-glyph-group', !!chip.compatible);
+        button.classList.toggle('active', !!chip.active);
 
         if (chip.removable) {
-            const removeBadge = document.createElement('span');
-            removeBadge.className = 'glyph-kerning-pill-remove';
+            const removeBadge = el('span', 'glyph-kerning-pill-remove');
             removeBadge.title = formatRemoveChipTitle(side, chip);
             removeBadge.setAttribute('aria-hidden', 'true');
-
-            const removeIcon = document.createElement('span');
-            removeIcon.className =
-                'material-symbols-outlined glyph-kerning-pill-remove-icon';
-            removeIcon.textContent = 'close';
+            const removeIcon = el(
+                'span',
+                'material-symbols-outlined glyph-kerning-pill-remove-icon',
+                'close'
+            );
             removeIcon.setAttribute('aria-hidden', 'true');
             removeBadge.appendChild(removeIcon);
             button.appendChild(removeBadge);
         }
 
         button.addEventListener('click', (event) => {
-            const removeTarget = (event.target as HTMLElement | null)?.closest(
-                '.glyph-kerning-pill-remove'
-            );
-            if (removeTarget) {
+            if (
+                (event.target as HTMLElement | null)?.closest(
+                    '.glyph-kerning-pill-remove'
+                )
+            ) {
                 event.preventDefault();
                 options.onRemoveChip?.(chip);
                 return;
             }
-
             options.onSelectChip?.(chip);
         });
 
@@ -339,28 +345,27 @@ function createSide(
             !side.chips.some((chip) => chip.kind === 'group'));
     if (showAddChip) {
         const canAdd = missingGlyphNames.length > 0;
-        const placeholder = document.createElement(canAdd ? 'button' : 'span');
+        const placeholder = el(
+            canAdd ? 'button' : 'span',
+            'glyph-kerning-pill glyph-kerning-pill-placeholder',
+            '+'
+        );
         if (canAdd) {
             (placeholder as HTMLButtonElement).type = 'button';
+            placeholder.addEventListener('click', () =>
+                options.onAdd?.(side.pairSide, missingGlyphNames)
+            );
         }
-        placeholder.className =
-            'glyph-kerning-pill glyph-kerning-pill-placeholder';
         placeholder.dataset.kerningSide = side.pairSide;
-        placeholder.textContent = '+';
         placeholder.title = formatAddChipTitle(side);
-        if (canAdd) {
-            placeholder.addEventListener('click', () => {
-                options.onAdd?.(side.pairSide, missingGlyphNames);
-            });
-        }
         pills.appendChild(placeholder);
     }
 
-    sideElement.appendChild(pills);
-    const visualChipCount = side.chips.length + (showAddChip ? 1 : 0);
-    if (visualChipCount > 2) {
-        sideElement.classList.add('glyph-kerning-side-multiline');
-    }
+    sideElement.append(header, pills);
+    sideElement.classList.toggle(
+        'glyph-kerning-side-multiline',
+        side.chips.length + (showAddChip ? 1 : 0) > 2
+    );
     return sideElement;
 }
 
@@ -368,21 +373,18 @@ export function renderKerningGroupWidget(
     parent: HTMLElement,
     options: KerningGroupWidgetOptions
 ): HTMLElement {
-    const content = document.createElement('div');
-    content.className =
-        'glyph-property-panel-content glyph-kerning-panel-content';
-
-    const shell = document.createElement('div');
-    shell.className = 'glyph-kerning-panel-shell';
-
-    const center = document.createElement('div');
-    center.className = 'glyph-kerning-center';
+    const content = el(
+        'div',
+        'glyph-property-panel-content glyph-kerning-panel-content'
+    );
+    const shell = el('div', 'glyph-kerning-panel-shell');
+    const center = el('div', 'glyph-kerning-center');
     center.appendChild(options.center);
-
-    shell.appendChild(createSide(options.startSide, options));
-    shell.appendChild(center);
-    shell.appendChild(createSide(options.endSide, options));
-
+    shell.append(
+        createSide(options.startSide, options),
+        center,
+        createSide(options.endSide, options)
+    );
     content.appendChild(shell);
     parent.appendChild(content);
     return content;

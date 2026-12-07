@@ -4,6 +4,32 @@
 declare function loadPyodide(options?: unknown): Promise<any>;
 declare function showDirectoryPicker(options?: unknown): Promise<any>;
 
+const SYSTEM_MESSAGE_PATTERNS: readonly RegExp[] = [
+    /^Loading\s+\w+/i,
+    /^Loaded\s+\w+/i,
+    /^Installing\s+\w+/i,
+    /^Installed\s+\w+/i,
+    /^Downloading\s+/i,
+    /^Downloaded\s+/i,
+    /^Building\s+/i,
+    /^Built\s+/i,
+    /^Collecting\s+/i,
+    /^Successfully\s+installed\s+/i,
+    /^Requirement\s+already\s+satisfied/i,
+    /^WARNING:\s+/i,
+    /^Note:\s+/i,
+    /micropip\s+install/i,
+    /package\s+installed/i,
+    /imported\s+successfully/i,
+    /^Initializing/i,
+    /^FontEditor/i
+];
+
+function isSystemMessage(message: string): boolean {
+    const trimmed = message.trim();
+    return SYSTEM_MESSAGE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 function sleep(s: number) {
     return new Promise((resolve) => setTimeout(resolve, s));
 }
@@ -233,6 +259,11 @@ async function initPyodideConsoleInternal() {
             }
         }
 
+        const clearTerminalShortcut = (_event: Event, _original: unknown) => {
+            term.clear();
+            return false;
+        };
+
         // Initialize terminal in the console container.
         // Start disabled: jQuery Terminal's default enabled:true focuses its
         // hidden .cmd-clipboard textarea during construction, which steals DOM
@@ -264,16 +295,8 @@ async function initPyodideConsoleInternal() {
                     term.set_command('');
                     term.set_prompt(ps1);
                 },
-                'CTRL+K': function (_event: Event, _original: unknown) {
-                    // Clear the terminal output
-                    term.clear();
-                    return false;
-                },
-                'META+K': function (_event: Event, _original: unknown) {
-                    // Clear the terminal output (for macOS cmd+k)
-                    term.clear();
-                    return false;
-                },
+                'CTRL+K': clearTerminalShortcut,
+                'META+K': clearTerminalShortcut,
                 'TAB': (event: Event, original: (evt: Event) => unknown) => {
                     const command = term.before_cursor();
                     // Disable completion for whitespaces.
@@ -313,28 +336,18 @@ async function initPyodideConsoleInternal() {
                         );
 
                         // Find the actual scrollable element - could be terminal-scroller or terminal-output
-                        let scrollableElement =
-                            consoleContainer.querySelector(
-                                '.terminal-scroller'
+                        const scrollableElement = [
+                            '.terminal-scroller',
+                            '.terminal-output',
+                            '.terminal'
+                        ]
+                            .map((sel) => consoleContainer.querySelector(sel))
+                            .find(
+                                (el, idx) =>
+                                    el &&
+                                    (idx === 2 ||
+                                        el.scrollHeight > el.clientHeight)
                             );
-                        if (
-                            !scrollableElement ||
-                            scrollableElement.scrollHeight <=
-                                scrollableElement.clientHeight
-                        ) {
-                            scrollableElement =
-                                consoleContainer.querySelector(
-                                    '.terminal-output'
-                                );
-                        }
-                        if (
-                            !scrollableElement ||
-                            scrollableElement.scrollHeight <=
-                                scrollableElement.clientHeight
-                        ) {
-                            scrollableElement =
-                                consoleContainer.querySelector('.terminal');
-                        }
 
                         if (!scrollableElement) {
                             console.log(
@@ -366,98 +379,46 @@ async function initPyodideConsoleInternal() {
             }
         }, 500);
 
-        pyconsole.stdout_callback = (s: string) => {
-            // Filter system messages from interactive console too
+        const forwardOutput = (
+            s: string,
+            source: string,
+            isError: boolean,
+            autoNewline = false
+        ) => {
             if (isSystemMessage(s)) {
-                console.log(
+                (isError ? console.warn : console.log)(
                     '[PyodideConsole]',
-                    '[Pyodide Interactive]:',
+                    `[${source}]:`,
                     s.trim()
                 );
                 return;
             }
-            echo(s, { newline: false });
-        };
-        pyconsole.stderr_callback = (s: string) => {
-            // Filter stderr system messages from interactive console
-            if (isSystemMessage(s)) {
-                console.warn(
-                    '[PyodideConsole]',
-                    '[Pyodide Interactive]:',
-                    s.trim()
-                );
-                return;
+            if (isError) {
+                term.error(s.trimEnd());
+            } else if (autoNewline && s && !s.endsWith('\n')) {
+                echo(s);
+            } else {
+                echo(s, { newline: false });
             }
-            term.error(s.trimEnd());
         };
+
+        pyconsole.stdout_callback = (s: string) =>
+            forwardOutput(s, 'Pyodide Interactive', false);
+        pyconsole.stderr_callback = (s: string) =>
+            forwardOutput(s, 'Pyodide Interactive', true);
         term.ready = Promise.resolve();
 
         // Make console output functions globally available
         window.consoleEcho = echo;
         window.consoleError = (s: string) => term.error(s);
 
-        // Filter function to identify system messages vs user print output
-        function isSystemMessage(message: string): boolean {
-            const systemPatterns = [
-                /^Loading\s+\w+/i,
-                /^Loaded\s+\w+/i,
-                /^Installing\s+\w+/i,
-                /^Installed\s+\w+/i,
-                /^Downloading\s+/i,
-                /^Downloaded\s+/i,
-                /^Building\s+/i,
-                /^Built\s+/i,
-                /^Collecting\s+/i,
-                /^Successfully\s+installed\s+/i,
-                /^Requirement\s+already\s+satisfied/i,
-                /^WARNING:\s+/i,
-                /^Note:\s+/i,
-                /micropip\s+install/i,
-                /package\s+installed/i,
-                /imported\s+successfully/i,
-                /^Initializing/i,
-                /^FontEditor/i
-            ];
-
-            return systemPatterns.some((pattern) =>
-                pattern.test(message.trim())
-            );
-        }
-
         // Set global stdout/stderr callbacks for pyodide.runPython() calls
         pyodide.setStdout({
-            batched: (s: string) => {
-                // Filter out system messages - send them to browser console instead
-                if (isSystemMessage(s)) {
-                    console.log(
-                        '[PyodideConsole]',
-                        '[Pyodide System]:',
-                        s.trim()
-                    );
-                    return;
-                }
-
-                // Only show user print() output in the Python console
-                if (s && !s.endsWith('\n')) {
-                    echo(s); // Default behavior adds newline
-                } else {
-                    echo(s, { newline: false });
-                }
-            }
+            batched: (s: string) =>
+                forwardOutput(s, 'Pyodide System', false, true)
         });
         pyodide.setStderr({
-            batched: (s: string) => {
-                // Filter stderr system messages too
-                if (isSystemMessage(s)) {
-                    console.warn(
-                        '[PyodideConsole]',
-                        '[Pyodide System]:',
-                        s.trim()
-                    );
-                    return;
-                }
-                term.error(s.trimEnd());
-            }
+            batched: (s: string) => forwardOutput(s, 'Pyodide System', true)
         });
 
         pyodide._api.on_fatal = async (e: any) => {
@@ -479,49 +440,29 @@ async function initPyodideConsoleInternal() {
         };
 
         // Wrap pyodide.runPython to handle errors properly and release PyProxies
+        const unwrapPyResult = (r: any) => {
+            if (!r?.toJs) return r;
+            try {
+                return r.toJs();
+            } finally {
+                r.destroy?.();
+            }
+        };
+        const reportPythonError = (e: any) => {
+            term.error(
+                e.constructor.name === 'PythonError' ? e.message : e.toString()
+            );
+            throw e;
+        };
         const pyodide_py = pyodide.runPython;
         pyodide.runPython = (...args: any[]) => {
             try {
                 const result = pyodide_py(...args);
-                if (result && typeof result.then !== 'undefined') {
-                    return result
-                        .then((r: any) => {
-                            if (r && r.toJs) {
-                                try {
-                                    return r.toJs();
-                                } finally {
-                                    r.destroy?.();
-                                }
-                            }
-                            return r;
-                        })
-                        .catch((e: any) => {
-                            // Handle Python exceptions and display in console
-                            if (e.constructor.name === 'PythonError') {
-                                term.error(e.message);
-                            } else {
-                                term.error(e.toString());
-                            }
-                            throw e; // Re-throw for caller to handle if needed
-                        });
-                } else {
-                    if (result && result.toJs) {
-                        try {
-                            return result.toJs();
-                        } finally {
-                            result.destroy?.();
-                        }
-                    }
-                    return result;
-                }
+                return result && typeof result.then !== 'undefined'
+                    ? result.then(unwrapPyResult).catch(reportPythonError)
+                    : unwrapPyResult(result);
             } catch (e: any) {
-                // Handle synchronous Python exceptions
-                if (e.constructor.name === 'PythonError') {
-                    term.error(e.message);
-                } else {
-                    term.error(e.toString());
-                }
-                throw e; // Re-throw for caller to handle if needed
+                reportPythonError(e);
             }
         };
 
@@ -590,23 +531,17 @@ async function initPyodideConsoleInternal() {
             (window as any).unmountDirectory = unmountDirectory;
         } else {
             // Provide helpful error messages when File System Access API is not available
-            (window as any).mountDirectory = () => {
+            const unsupportedFsError = () => {
                 throw new Error(
                     'File System Access API not supported in this browser. Use Chrome or Edge.'
                 );
             };
-            (window as any).getMountedDirectoryInfo = () => {
-                return {
-                    mounted: false,
-                    message:
-                        'File System Access API not supported in this browser'
-                };
-            };
-            (window as any).unmountDirectory = () => {
-                throw new Error(
-                    'File System Access API not supported in this browser. Use Chrome or Edge.'
-                );
-            };
+            (window as any).mountDirectory = unsupportedFsError;
+            (window as any).getMountedDirectoryInfo = () => ({
+                mounted: false,
+                message: 'File System Access API not supported in this browser'
+            });
+            (window as any).unmountDirectory = unsupportedFsError;
         }
 
         // Hide loading spinner

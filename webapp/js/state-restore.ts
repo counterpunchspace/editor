@@ -11,6 +11,17 @@ import { userTextBufferHasBeenWritten } from './glyph-canvas/text-buffer-session
 import { waitForNextAnimationFrame } from './yield-to-ui';
 
 const console = new Logger('StateRestore');
+
+async function warnOnRestoreFailure(
+    message: string,
+    fn: () => Promise<unknown>
+): Promise<void> {
+    try {
+        await fn();
+    } catch (error) {
+        console.warn(message, error);
+    }
+}
 let startupStateReady = false;
 let startupStateReadyPromise: Promise<void> | null = null;
 let startupStateEpoch = 0;
@@ -290,14 +301,10 @@ async function applyStateToManagers(
         // If we're going to be in editing mode, select matching drawing
         const mode = window.stateManager.editor_mode;
         if (mode === 'edit' && glyphCanvas.outlineEditor) {
-            try {
-                await glyphCanvas.outlineEditor.autoSelectMatchingDrawing();
-            } catch (error) {
-                console.warn(
-                    'autoSelectMatchingDrawing failed during restore; continuing:',
-                    error
-                );
-            }
+            await warnOnRestoreFailure(
+                'autoSelectMatchingDrawing failed during restore; continuing:',
+                () => glyphCanvas.outlineEditor.autoSelectMatchingDrawing()
+            );
             if (epoch !== startupStateEpoch) {
                 return;
             }
@@ -339,18 +346,16 @@ async function applyStateToManagers(
     if (applied) {
         pendingUrlCursorRestore = null;
     } else if (!glyphCanvas.outlineEditor.active) {
-        try {
-            await glyphCanvas.autoSelectMatchingStation();
-            if (epoch !== startupStateEpoch) {
-                return;
+        await warnOnRestoreFailure(
+            'autoSelectMatchingStation failed during default text-mode restore; continuing:',
+            async () => {
+                await glyphCanvas.autoSelectMatchingStation();
+                if (epoch !== startupStateEpoch) {
+                    return;
+                }
+                glyphCanvas.alignTextModeEscapeStateWithCurrentStation();
             }
-            glyphCanvas.alignTextModeEscapeStateWithCurrentStation();
-        } catch (error) {
-            console.warn(
-                'autoSelectMatchingStation failed during default text-mode restore; continuing:',
-                error
-            );
-        }
+        );
         if (epoch !== startupStateEpoch) {
             return;
         }
@@ -435,14 +440,10 @@ async function applyUrlCursorToEditor(
         glyphIndex = Math.max(0, Math.min(glyphIndex, maxIndex));
 
         console.log('Selecting glyph at index:', glyphIndex);
-        try {
-            await textRunEditor.selectGlyphByIndex(glyphIndex);
-        } catch (error) {
-            console.warn(
-                'selectGlyphByIndex failed during restore; continuing in edit mode when possible:',
-                error
-            );
-        }
+        await warnOnRestoreFailure(
+            'selectGlyphByIndex failed during restore; continuing in edit mode when possible:',
+            () => textRunEditor.selectGlyphByIndex(glyphIndex)
+        );
 
         if (textRunEditor.selectedGlyphIndex >= 0) {
             glyphCanvas.outlineEditor.active = true;
@@ -450,25 +451,16 @@ async function applyUrlCursorToEditor(
                 textRunEditor.selectedGlyphIndex;
 
             if (glyphCanvas.outlineEditor.selectedDrawingId !== null) {
-                try {
-                    await glyphCanvas.outlineEditor.fetchDrawingData(true);
-                } catch (error) {
-                    console.warn(
-                        'fetchDrawingData failed during restore; continuing:',
-                        error
-                    );
-                }
+                await warnOnRestoreFailure(
+                    'fetchDrawingData failed during restore; continuing:',
+                    () => glyphCanvas.outlineEditor.fetchDrawingData(true)
+                );
             } else {
-                try {
-                    await glyphCanvas.outlineEditor.interpolateCurrentGlyph(
-                        true
-                    );
-                } catch (error) {
-                    console.warn(
-                        'interpolateCurrentGlyph failed during restore; continuing:',
-                        error
-                    );
-                }
+                await warnOnRestoreFailure(
+                    'interpolateCurrentGlyph failed during restore; continuing:',
+                    () =>
+                        glyphCanvas.outlineEditor.interpolateCurrentGlyph(true)
+                );
             }
 
             glyphCanvas.renderer?.render();
@@ -494,15 +486,13 @@ async function applyUrlCursorToEditor(
 
     if (mode === 'text' || !mode) {
         glyphCanvas.outlineEditor.active = false;
-        try {
-            await glyphCanvas.autoSelectMatchingStation();
-            glyphCanvas.alignTextModeEscapeStateWithCurrentStation();
-        } catch (error) {
-            console.warn(
-                'autoSelectMatchingStation failed during text-mode restore; continuing:',
-                error
-            );
-        }
+        await warnOnRestoreFailure(
+            'autoSelectMatchingStation failed during text-mode restore; continuing:',
+            async () => {
+                await glyphCanvas.autoSelectMatchingStation();
+                glyphCanvas.alignTextModeEscapeStateWithCurrentStation();
+            }
+        );
         glyphCanvas.renderer?.render();
     }
 

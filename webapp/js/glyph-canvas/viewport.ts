@@ -115,36 +115,21 @@ export class ViewportManager {
      * @returns {Point} The coordinates in font space.
      */
     getFontSpaceCoordinates(canvasX: number, canvasY: number): Point {
-        const transform = this.getTransformMatrix();
-        const det = transform.a * transform.d - transform.b * transform.c;
-
-        const fontX =
-            (transform.d * (canvasX - transform.e) -
-                transform.c * (canvasY - transform.f)) /
-            det;
-        const fontY =
-            (transform.a * (canvasY - transform.f) -
-                transform.b * (canvasX - transform.e)) /
-            det;
-
-        return { x: fontX, y: fontY };
+        return {
+            x: (canvasX - this.panX) / this.scale,
+            y: -(canvasY - this.panY) / this.scale
+        };
     }
 
     /**
      * Transforms font-space coordinates to canvas-space (screen) coordinates.
      * This is the inverse of getFontSpaceCoordinates.
-     * @param {number} fontX - The x-coordinate in font space.
-     * @param {number} fontY - The y-coordinate in font space.
-     * @returns {Point} The coordinates in canvas space.
      */
     fontToScreenCoordinates(fontX: number, fontY: number): Point {
-        const transform = this.getTransformMatrix();
-        // Apply the transform matrix: screen = transform * font
-        // screenX = a * fontX + c * fontY + e
-        // screenY = b * fontX + d * fontY + f
-        const screenX = transform.a * fontX + transform.c * fontY + transform.e;
-        const screenY = transform.b * fontX + transform.d * fontY + transform.f;
-        return { x: screenX, y: screenY };
+        return {
+            x: this.scale * fontX + this.panX,
+            y: -this.scale * fontY + this.panY
+        };
     }
 
     /**
@@ -312,41 +297,23 @@ export class ViewportManager {
         renderCallback: Function,
         margin: number | null = null
     ) {
-        // Use setting if no margin specified
-        if (margin === null) {
-            margin = APP_SETTINGS.OUTLINE_EDITOR.CMD_ZERO_FRAME_MARGIN;
-        }
-
-        const { centerX: fontSpaceCenterX, centerY: fontSpaceCenterY } =
-            this.computeGlyphFontSpaceBounds(bounds, glyphPosition);
-
-        // Calculate the scale needed to fit the bounding box with margin
-        const scaleX = (canvasRect.width - margin * 2) / bounds.width;
-        const scaleY = (canvasRect.height - margin * 2) / bounds.height;
-        const targetScale = Math.min(scaleX, scaleY);
-
-        // Clamp scale to reasonable limits (max zoom from settings to avoid over-zooming small glyphs)
-        const clampedScale = Math.max(
-            0.01,
-            Math.min(
-                APP_SETTINGS.OUTLINE_EDITOR.MAX_ZOOM_FOR_CMD_ZERO,
-                Number.isFinite(targetScale) ? targetScale : 0.01
-            )
+        const { minX, maxX, minY, maxY } = this.computeGlyphFontSpaceBounds(
+            bounds,
+            glyphPosition
         );
-
-        // Calculate pan to center the glyph both horizontally and vertically
-        const targetPanX =
-            viewportFrameCenterX(canvasRect) - fontSpaceCenterX * clampedScale;
-        // Note: Y is flipped in canvas, so we negate fontSpaceCenterY
-        const targetPanY =
-            viewportFrameCenterY(canvasRect) - -fontSpaceCenterY * clampedScale;
-
-        // Animate to target
-        this.animateZoomAndPan(
-            clampedScale,
-            targetPanX,
-            targetPanY,
-            renderCallback
+        this.fitFontBounds(
+            minX,
+            maxX,
+            minY,
+            maxY,
+            canvasRect,
+            renderCallback,
+            margin ?? APP_SETTINGS.OUTLINE_EDITOR.CMD_ZERO_FRAME_MARGIN,
+            undefined,
+            {
+                min: 0.01,
+                max: APP_SETTINGS.OUTLINE_EDITOR.MAX_ZOOM_FOR_CMD_ZERO
+            }
         );
     }
 
@@ -562,36 +529,25 @@ export class ViewportManager {
             ctrlKey: e.ctrlKey
         });
 
+        const clampMagnitude = (value: number, max: number) =>
+            Math.sign(value) * Math.min(Math.abs(value), max);
+
         // Pinch-to-zoom on trackpad (ctrlKey set by browser) OR Alt key + wheel = zoom
         if (e.ctrlKey || e.altKey) {
             const mouseX = e.clientX - canvasRect.left;
             const mouseY = e.clientY - canvasRect.top;
 
             // Determine zoom speed based on input method
-            // Pinch gestures (ctrlKey) get their own setting for better control
-            let zoomSpeed;
-            if (e.ctrlKey) {
-                // Pinch-to-zoom gesture
-                zoomSpeed = APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_PINCH;
-            } else {
-                // Alt+wheel/scroll
-                zoomSpeed = isTrackpad
-                    ? APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_TRACKPAD
-                    : APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_MOUSE;
-            }
+            const zoomSpeed = e.ctrlKey
+                ? APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_PINCH
+                : isTrackpad
+                  ? APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_TRACKPAD
+                  : APP_SETTINGS.OUTLINE_EDITOR.ZOOM_SPEED_MOUSE;
 
             // Normalize deltaY for consistent zoom behavior
-            // Mouse wheels send large discrete values (e.g., ±100-120)
-            // Trackpad sends smooth, smaller values (typically ±1-10)
-            let normalizedDeltaY = e.deltaY;
-            if (!isTrackpad) {
-                // Cap mouse wheel delta to prevent excessive zoom jumps
-                // Use a much lower cap to prevent speed-based zoom differences
-                const maxMouseDelta = 10;
-                normalizedDeltaY =
-                    Math.sign(e.deltaY) *
-                    Math.min(Math.abs(e.deltaY), maxMouseDelta);
-            }
+            const normalizedDeltaY = isTrackpad
+                ? e.deltaY
+                : clampMagnitude(e.deltaY, 10);
 
             // deltaY > 0 means scrolling down = zoom in
             // deltaY < 0 means scrolling up = zoom out
@@ -615,20 +571,9 @@ export class ViewportManager {
             return false;
         }
 
-        // For panning, we need to normalize mouse wheel values to prevent acceleration
-        // Mouse wheel typically sends large discrete values (e.g., ±100)
-        // Trackpad sends smooth, smaller values
-        let panDeltaX = e.deltaX;
-        let panDeltaY = e.deltaY;
-
-        // Normalize mouse wheel deltas to a maximum magnitude
-        if (!isTrackpad) {
-            const maxDelta = 40; // Cap the delta to prevent runaway panning
-            panDeltaX =
-                Math.sign(panDeltaX) * Math.min(Math.abs(panDeltaX), maxDelta);
-            panDeltaY =
-                Math.sign(panDeltaY) * Math.min(Math.abs(panDeltaY), maxDelta);
-        }
+        // For panning, cap mouse wheel deltas to prevent runaway panning
+        const panDeltaX = isTrackpad ? e.deltaX : clampMagnitude(e.deltaX, 40);
+        const panDeltaY = isTrackpad ? e.deltaY : clampMagnitude(e.deltaY, 40);
 
         // Shift key + wheel = force horizontal pan (mouse only, trackpad ignores shift for natural panning)
         if (e.shiftKey && !isTrackpad) {

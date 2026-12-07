@@ -74,7 +74,11 @@ import { openAddAxisDialog } from './add-axis-dialog';
 import type { AxisDialogFont } from './add-axis-plan';
 import { AxisMapEditor } from './axis-map-editor';
 import { bindModalEscape, type ModalEscapeBinding } from './ui/modal-escape';
-import { showChoiceDialog } from './ui/confirm-dialog';
+import {
+    mountModalOverlay,
+    showChoiceDialog,
+    type MountedModalOverlay
+} from './ui/confirm-dialog';
 import { showFeatureTagDialog } from './feature-tag-dialog';
 import {
     planClassReferenceRename,
@@ -105,6 +109,48 @@ import {
 import './mode-fea';
 import { escapeHtml as escapeFeatureHtml } from './ui/escape-html';
 const console = new Logger('FontInfo');
+
+function createEl<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string
+): HTMLElementTagNameMap[K] {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+}
+
+function createButton(
+    className: string,
+    text: string,
+    onClick: () => void,
+    ariaLabel?: string
+): HTMLButtonElement {
+    const btn = createEl('button', className, text);
+    btn.type = 'button';
+    if (ariaLabel) btn.setAttribute('aria-label', ariaLabel);
+    btn.addEventListener('click', onClick);
+    return btn;
+}
+
+function createLabeledTable(
+    className: string,
+    headers: readonly string[]
+): { table: HTMLTableElement; tbody: HTMLTableSectionElement } {
+    const table = createEl('table', className);
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    for (const title of headers) {
+        const cell = createEl('th', undefined, title);
+        cell.scope = 'col';
+        headRow.appendChild(cell);
+    }
+    thead.appendChild(headRow);
+    const tbody = document.createElement('tbody');
+    table.append(thead, tbody);
+    return { table, tbody };
+}
 
 const FEATURE_CODE_COMPILE_DEBOUNCE_MS = 5000;
 
@@ -1946,87 +1992,88 @@ class FontInfoManager {
         );
         container.replaceChildren();
 
-        const header = document.createElement('div');
-        header.className = 'compile-filter-header';
-        const intro = document.createElement('p');
-        intro.className = 'compile-filter-intro';
-        intro.textContent =
-            'Compile filters adjust the font while it is compiled. The source file stays unchanged.';
-        const add = document.createElement('button');
-        add.type = 'button';
-        add.className = 'dialog-button dialog-button-primary';
-        add.textContent = 'Add filter';
-        add.addEventListener('click', () => {
-            this.openCompileFilterPicker();
-        });
-        header.append(intro, add);
+        const header = createEl('div', 'compile-filter-header');
+        header.append(
+            createEl(
+                'p',
+                'compile-filter-intro',
+                'Compile filters adjust the font while it is compiled. The source file stays unchanged.'
+            ),
+            createButton(
+                'dialog-button dialog-button-primary',
+                'Add filter',
+                () => this.openCompileFilterPicker()
+            )
+        );
         container.appendChild(header);
 
         if (links.length === 0) {
-            const empty = document.createElement('p');
-            empty.className = 'compile-filter-empty';
-            empty.textContent = 'No compile filters in this font.';
-            container.appendChild(empty);
+            container.appendChild(
+                createEl(
+                    'p',
+                    'compile-filter-empty',
+                    'No compile filters in this font.'
+                )
+            );
             return;
         }
 
-        const list = document.createElement('div');
-        list.className = 'compile-filter-list';
+        const list = createEl('div', 'compile-filter-list');
         for (const link of links) {
             const pluginId = link.id;
             const info = byId.get(pluginId);
             const title = info?.name || pluginId;
-            const card = document.createElement('article');
-            card.className = 'compile-filter-card';
+            const card = createEl('article', 'compile-filter-card');
             const text = document.createElement('div');
-            const name = document.createElement('h3');
-            name.className = 'compile-filter-name';
-            name.textContent = title;
-            text.appendChild(name);
-            const status = document.createElement('p');
-            status.className = 'compile-filter-status';
-            status.textContent = link.active ? 'Active' : 'Inactive';
-            text.appendChild(status);
+            text.append(
+                createEl('h3', 'compile-filter-name', title),
+                createEl(
+                    'p',
+                    'compile-filter-status',
+                    link.active ? 'Active' : 'Inactive'
+                )
+            );
             if (info?.description) {
-                const description = document.createElement('p');
-                description.className = 'compile-filter-description';
-                description.textContent = info.description;
-                text.appendChild(description);
+                text.appendChild(
+                    createEl(
+                        'p',
+                        'compile-filter-description',
+                        info.description
+                    )
+                );
             }
-            const actions = document.createElement('div');
-            actions.className = 'compile-filter-actions';
-            const toggle = document.createElement('button');
-            toggle.type = 'button';
-            toggle.className = link.active
-                ? 'dialog-button'
-                : 'dialog-button dialog-button-primary';
-            toggle.textContent = link.active ? 'Deactivate' : 'Activate';
-            toggle.setAttribute('aria-label', `${toggle.textContent} ${title}`);
-            toggle.addEventListener('click', () => {
-                void this.setCompileFilterActive(pluginId, !link.active);
-            });
-            const remove = document.createElement('button');
-            remove.type = 'button';
-            remove.className = 'dialog-button';
-            remove.textContent = 'Remove';
-            remove.setAttribute('aria-label', `Remove ${title}`);
-            remove.addEventListener('click', () => {
-                void this.unlinkCompileFilter(pluginId);
-            });
-            actions.append(toggle, remove);
+            const toggleLabel = link.active ? 'Deactivate' : 'Activate';
+            const actions = createEl('div', 'compile-filter-actions');
+            actions.append(
+                createButton(
+                    link.active
+                        ? 'dialog-button'
+                        : 'dialog-button dialog-button-primary',
+                    toggleLabel,
+                    () =>
+                        void this.setCompileFilterActive(
+                            pluginId,
+                            !link.active
+                        ),
+                    `${toggleLabel} ${title}`
+                ),
+                createButton(
+                    'dialog-button',
+                    'Remove',
+                    () => void this.unlinkCompileFilter(pluginId),
+                    `Remove ${title}`
+                )
+            );
             card.append(text, actions);
             list.appendChild(card);
         }
         container.appendChild(list);
     }
 
-    private compileFilterPicker: HTMLElement | null = null;
-    private compileFilterPickerEscape: ModalEscapeBinding | null = null;
+    private compileFilterPicker: MountedModalOverlay | null = null;
 
     private closeCompileFilterPicker(): void {
-        this.compileFilterPickerEscape?.release();
-        this.compileFilterPickerEscape = null;
-        this.compileFilterPicker?.remove();
+        this.compileFilterPicker?.close();
         this.compileFilterPicker = null;
     }
 
@@ -2041,90 +2088,76 @@ class FontInfoManager {
             (plugin) => !linked.has(plugin.id)
         );
 
-        const overlay = document.createElement('div');
-        overlay.className = 'info-popup-overlay';
-        overlay.tabIndex = -1;
-        overlay.addEventListener('click', (event) => {
-            if (event.target === overlay) {
-                this.closeCompileFilterPicker();
+        const mounted = mountModalOverlay({
+            innerHTML: `
+                <div class="info-popup" role="dialog" aria-modal="true" aria-labelledby="compile-filter-picker-title">
+                    <div class="info-popup-header">
+                        <h3 id="compile-filter-picker-title">Add compile filter</h3>
+                        <button type="button" class="info-popup-close" aria-label="Close">
+                            <span class="material-symbols-outlined">close</span>
+                        </button>
+                    </div>
+                    <div class="info-popup-content"></div>
+                </div>`,
+            closeSelector: '.info-popup-close',
+            attributes: { tabindex: '-1' },
+            onDismiss: () => {
+                this.compileFilterPicker = null;
             }
         });
+        this.compileFilterPicker = mounted;
 
-        const popup = document.createElement('div');
-        popup.className = 'info-popup';
-        popup.setAttribute('role', 'dialog');
-        popup.setAttribute('aria-modal', 'true');
-        popup.setAttribute('aria-labelledby', 'compile-filter-picker-title');
-
-        const header = document.createElement('div');
-        header.className = 'info-popup-header';
-        const title = document.createElement('h3');
-        title.id = 'compile-filter-picker-title';
-        title.textContent = 'Add compile filter';
-        const close = document.createElement('button');
-        close.type = 'button';
-        close.className = 'info-popup-close';
-        close.setAttribute('aria-label', 'Close');
-        close.innerHTML =
-            '<span class="material-symbols-outlined">close</span>';
-        close.addEventListener('click', () => {
-            this.closeCompileFilterPicker();
-        });
-        header.append(title, close);
-
-        const content = document.createElement('div');
-        content.className = 'info-popup-content';
+        const content = mounted.overlay.querySelector(
+            '.info-popup-content'
+        ) as HTMLElement;
         if (available.length === 0) {
-            const empty = document.createElement('p');
-            empty.className = 'compile-filter-description';
-            empty.textContent =
-                discoveredCompileFilters().length === 0
-                    ? 'No compile filters are installed in this editor.'
-                    : 'Every available compile filter is already in this font.';
-            content.appendChild(empty);
+            content.appendChild(
+                createEl(
+                    'p',
+                    'compile-filter-description',
+                    discoveredCompileFilters().length === 0
+                        ? 'No compile filters are installed in this editor.'
+                        : 'Every available compile filter is already in this font.'
+                )
+            );
         } else {
-            const choices = document.createElement('div');
-            choices.className = 'compile-filter-choices';
+            const choices = createEl('div', 'compile-filter-choices');
             for (const plugin of available) {
-                const choice = document.createElement('div');
-                choice.className = 'compile-filter-choice';
+                const label = plugin.name || plugin.id;
+                const choice = createEl('div', 'compile-filter-choice');
                 const text = document.createElement('div');
-                const name = document.createElement('div');
-                name.className = 'compile-filter-name';
-                name.textContent = plugin.name || plugin.id;
-                text.appendChild(name);
+                text.appendChild(createEl('div', 'compile-filter-name', label));
                 if (plugin.description) {
-                    const description = document.createElement('p');
-                    description.className = 'compile-filter-description';
-                    description.textContent = plugin.description;
-                    text.appendChild(description);
+                    text.appendChild(
+                        createEl(
+                            'p',
+                            'compile-filter-description',
+                            plugin.description
+                        )
+                    );
                 }
-                const addChoice = document.createElement('button');
-                addChoice.type = 'button';
-                addChoice.className = 'dialog-button dialog-button-primary';
-                addChoice.textContent = 'Add';
-                addChoice.setAttribute(
-                    'aria-label',
-                    `Add ${plugin.name || plugin.id}`
+                choice.append(
+                    text,
+                    createButton(
+                        'dialog-button dialog-button-primary',
+                        'Add',
+                        () => {
+                            this.closeCompileFilterPicker();
+                            void this.linkCompileFilter(plugin.id);
+                        },
+                        `Add ${label}`
+                    )
                 );
-                addChoice.addEventListener('click', () => {
-                    this.closeCompileFilterPicker();
-                    void this.linkCompileFilter(plugin.id);
-                });
-                choice.append(text, addChoice);
                 choices.appendChild(choice);
             }
             content.appendChild(choices);
         }
 
-        popup.append(header, content);
-        overlay.appendChild(popup);
-        document.body.appendChild(overlay);
-        this.compileFilterPicker = overlay;
-        this.compileFilterPickerEscape = bindModalEscape(() =>
-            this.closeCompileFilterPicker()
-        );
-        close.focus();
+        (
+            mounted.overlay.querySelector(
+                '.info-popup-close'
+            ) as HTMLElement | null
+        )?.focus();
     }
 
     private async mutateLinkedCompileFilters(
@@ -4908,64 +4941,54 @@ class FontInfoManager {
         onRemove: () => void;
         disabledReason?: string;
     }): HTMLElement {
-        const header = document.createElement('div');
-        header.className = 'editor-drawings-header';
-
-        const title = document.createElement('div');
-        title.className = 'editor-section-title';
-        const titleText = document.createElement('span');
-        titleText.className = 'editor-section-title-text';
-        titleText.textContent = options.title;
-        title.appendChild(titleText);
-
-        const actions = document.createElement('div');
-        actions.className = 'editor-drawings-header-actions';
-
-        const addButton = document.createElement('button');
-        addButton.type = 'button';
-        addButton.className = 'editor-drawing-add-button';
-        addButton.setAttribute(
-            'aria-label',
-            `Add ${options.title.slice(0, -1).toLowerCase()}`
+        const header = createEl('div', 'editor-drawings-header');
+        const title = createEl('div', 'editor-section-title');
+        title.appendChild(
+            createEl('span', 'editor-section-title-text', options.title)
         );
-        addButton.setAttribute(
-            'data-fontinfo-list-action',
-            `${options.title.toLowerCase()}-add`
-        );
-        addButton.textContent = '+';
-        addButton.addEventListener('mousedown', (event) => {
-            event.preventDefault();
-        });
-        addButton.addEventListener('click', options.onAdd);
+        const actions = createEl('div', 'editor-drawings-header-actions');
 
-        const removeButton = document.createElement('button');
-        removeButton.type = 'button';
-        removeButton.className = 'editor-drawing-add-button';
-        removeButton.setAttribute(
-            'aria-label',
-            `Remove ${options.title.slice(0, -1).toLowerCase()}`
-        );
-        removeButton.setAttribute(
-            'data-fontinfo-list-action',
-            `${options.title.toLowerCase()}-remove`
-        );
-        removeButton.textContent = '−';
-        removeButton.disabled = !options.canRemove || !!options.disabledReason;
-        if (options.disabledReason) {
-            addButton.disabled = true;
-            addButton.title = options.disabledReason;
-            removeButton.title = options.disabledReason;
-        }
-        removeButton.addEventListener('mousedown', (event) => {
-            event.preventDefault();
-        });
-        removeButton.addEventListener('click', options.onRemove);
+        const makeActionButton = (
+            action: 'add' | 'remove',
+            symbol: string,
+            onClick: () => void,
+            disabled: boolean
+        ) => {
+            const btn = createButton(
+                'editor-drawing-add-button',
+                symbol,
+                onClick,
+                `${action === 'add' ? 'Add' : 'Remove'} ${options.title.slice(0, -1).toLowerCase()}`
+            );
+            btn.setAttribute(
+                'data-fontinfo-list-action',
+                `${options.title.toLowerCase()}-${action}`
+            );
+            btn.disabled = disabled;
+            if (options.disabledReason) {
+                btn.title = options.disabledReason;
+            }
+            btn.addEventListener('mousedown', (event) =>
+                event.preventDefault()
+            );
+            return btn;
+        };
 
-        actions.appendChild(addButton);
-        actions.appendChild(removeButton);
-        header.appendChild(title);
-        header.appendChild(actions);
-
+        actions.append(
+            makeActionButton(
+                'add',
+                '+',
+                options.onAdd,
+                !!options.disabledReason
+            ),
+            makeActionButton(
+                'remove',
+                '−',
+                options.onRemove,
+                !options.canRemove || !!options.disabledReason
+            )
+        );
+        header.append(title, actions);
         return header;
     }
 
@@ -5478,13 +5501,13 @@ class FontInfoManager {
                 ]
             })
         );
-        const body = document.createElement('div');
-        body.className = 'fontinfo-metrics-body';
+        const body = createEl('div', 'fontinfo-metrics-body');
         vertical.section.replaceChild(body, vertical.fields);
-        body.appendChild(vertical.fields);
-        const previewHolder = document.createElement('div');
-        previewHolder.className = 'fontinfo-metrics-preview-holder';
-        body.appendChild(previewHolder);
+        const previewHolder = createEl(
+            'div',
+            'fontinfo-metrics-preview-holder'
+        );
+        body.append(vertical.fields, previewHolder);
         const renderPreview = (): void => {
             previewHolder.replaceChildren(
                 createMetricsPreview({
@@ -5524,33 +5547,29 @@ class FontInfoManager {
         );
         const scripts = scriptsWithMetrics(metrics);
         for (const script of scripts) {
-            const header = document.createElement('div');
-            header.className = 'fontinfo-script-metrics-header';
-            const name = document.createElement('span');
-            name.className = 'fontinfo-script-metrics-name';
-            name.textContent = glyphsScriptLabel(script);
-            header.appendChild(name);
-            const remove = document.createElement('button');
-            remove.type = 'button';
-            remove.className = 'localized-string-locales-button';
-            remove.textContent = 'Remove';
-            remove.setAttribute(
-                'aria-label',
-                `Remove ${glyphsScriptLabel(script)} metrics`
+            const scriptLabel = glyphsScriptLabel(script);
+            const header = createEl('div', 'fontinfo-script-metrics-header');
+            header.append(
+                createEl('span', 'fontinfo-script-metrics-name', scriptLabel),
+                createButton(
+                    'localized-string-locales-button',
+                    'Remove',
+                    () => {
+                        setMetrics(
+                            'Remove writing-script metrics',
+                            Object.keys(metrics)
+                                .filter(
+                                    (key) =>
+                                        parseScopedMetricKey(key)?.script ===
+                                        script
+                                )
+                                .map((key) => ({ key, value: undefined }))
+                        );
+                        this.renderStationsContent();
+                    },
+                    `Remove ${scriptLabel} metrics`
+                )
             );
-            remove.addEventListener('click', () => {
-                setMetrics(
-                    'Remove writing-script metrics',
-                    Object.keys(metrics)
-                        .filter(
-                            (key) =>
-                                parseScopedMetricKey(key)?.script === script
-                        )
-                        .map((key) => ({ key, value: undefined }))
-                );
-                this.renderStationsContent();
-            });
-            header.appendChild(remove);
             scriptSection.fields.appendChild(header);
             for (const spec of SCRIPT_METRIC_TYPES) {
                 const valueKey = scriptMetricKey(spec.type, script);
@@ -5566,36 +5585,34 @@ class FontInfoManager {
                         value: numberOrUndefined(valueKey),
                         positionPlaceholder:
                             fallback === undefined ? '' : String(fallback),
-                        ariaPrefix: `${glyphsScriptLabel(script)} ${spec.label}`
+                        ariaPrefix: `${scriptLabel} ${spec.label}`
                     })
                 );
             }
         }
         if (scripts.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'localized-string-helper';
-            empty.textContent = 'No writing script has its own metrics.';
-            scriptSection.fields.appendChild(empty);
+            scriptSection.fields.appendChild(
+                createEl(
+                    'div',
+                    'localized-string-helper',
+                    'No writing script has its own metrics.'
+                )
+            );
         }
-        const addSelect = document.createElement('select');
-        addSelect.className = 'localized-string-input fontinfo-script-add';
+        const addSelect = createEl(
+            'select',
+            'localized-string-input fontinfo-script-add'
+        );
         addSelect.setAttribute(
             'aria-label',
             'Add metrics for a writing script'
         );
-        const placeholderOption = document.createElement('option');
-        placeholderOption.value = '';
-        placeholderOption.textContent = 'Add a writing script…';
-        addSelect.appendChild(placeholderOption);
-        for (const [script, label] of GLYPHS_METRIC_SCRIPTS) {
-            if (scripts.includes(script)) {
-                continue;
-            }
-            const option = document.createElement('option');
-            option.value = script;
-            option.textContent = label;
-            addSelect.appendChild(option);
-        }
+        addSelect.append(
+            new Option('Add a writing script…', ''),
+            ...GLYPHS_METRIC_SCRIPTS.filter(
+                ([script]) => !scripts.includes(script)
+            ).map(([script, label]) => new Option(label, script))
+        );
         addSelect.addEventListener('change', () => {
             const script = addSelect.value;
             if (!script) {
@@ -5627,19 +5644,12 @@ class FontInfoManager {
             'Line spacing',
             'How far apart lines of text sit. Written to the OS/2 and hhea tables. Empty fields show the value the compiler writes in their place.'
         );
-        const table = document.createElement('table');
-        table.className = 'fontinfo-line-spacing';
-        const head = document.createElement('tr');
-        for (const title of ['', 'Typo', 'hhea', 'Win']) {
-            const cell = document.createElement('th');
-            cell.scope = 'col';
-            cell.textContent = title;
-            head.appendChild(cell);
-        }
-        const thead = document.createElement('thead');
-        thead.appendChild(head);
-        table.appendChild(thead);
-        const tbody = document.createElement('tbody');
+        const { table, tbody } = createLabeledTable('fontinfo-line-spacing', [
+            '',
+            'Typo',
+            'hhea',
+            'Win'
+        ]);
         const spacingInputs: Array<{
             key: keyof ReturnType<typeof lineSpacingDefaults>;
             input: HTMLInputElement | null;
@@ -5654,9 +5664,8 @@ class FontInfoManager {
         const defaults = lineSpacingDefaults(metrics, upm);
         for (const [rowLabel, keys] of spacingRows) {
             const row = document.createElement('tr');
-            const header = document.createElement('th');
+            const header = createEl('th', undefined, rowLabel);
             header.scope = 'row';
-            header.textContent = rowLabel;
             row.appendChild(header);
             for (const key of keys) {
                 const cell = document.createElement('td');
@@ -5683,13 +5692,14 @@ class FontInfoManager {
             }
             tbody.appendChild(row);
         }
-        table.appendChild(tbody);
-        spacing.fields.appendChild(table);
-        const spacingHelp = document.createElement('div');
-        spacingHelp.className = 'localized-string-helper';
-        spacingHelp.textContent =
-            'Typo: OS/2 sTypo values, used when “Use typo metrics” (fsSelection bit 7) is set in Custom OT Values. hhea: used by macOS and iOS. Win: OS/2 usWin values; Windows clips glyphs outside them. Win descent is a positive number.';
-        spacing.fields.appendChild(spacingHelp);
+        spacing.fields.append(
+            table,
+            createEl(
+                'div',
+                'localized-string-helper',
+                'Typo: OS/2 sTypo values, used when “Use typo metrics” (fsSelection bit 7) is set in Custom OT Values. hhea: used by macOS and iOS. Win: OS/2 usWin values; Windows clips glyphs outside them. Win descent is a positive number.'
+            )
+        );
         afterCommitHooks.push(() => {
             const nextDefaults = lineSpacingDefaults(metrics, upm);
             for (const { key, input } of spacingInputs) {
@@ -6170,26 +6180,22 @@ class FontInfoManager {
                     'Range',
                     'User values are what people pick in apps, such as 400 for Regular; they go into the fvar table. Design values are the coordinates your stations and instances sit at. Each design value is stored as a point of the axis mapping below.'
                 );
-                const rangeTable = document.createElement('table');
-                rangeTable.className = 'fontinfo-range-table';
-                const rangeHead = document.createElement('tr');
-                for (const title of ['', 'Minimum', 'Default', 'Maximum']) {
-                    const cell = document.createElement('th');
-                    cell.scope = 'col';
-                    cell.textContent = title;
-                    rangeHead.appendChild(cell);
-                }
-                const rangeHeadGroup = document.createElement('thead');
-                rangeHeadGroup.appendChild(rangeHead);
-                rangeTable.appendChild(rangeHeadGroup);
-                const rangeBody = document.createElement('tbody');
+                const { table: rangeTable, tbody: rangeBody } =
+                    createLabeledTable('fontinfo-range-table', [
+                        '',
+                        'Minimum',
+                        'Default',
+                        'Maximum'
+                    ]);
                 const rangeFields = ['min', 'default', 'max'] as const;
                 for (const space of ['user', 'design'] as const) {
                     const row = document.createElement('tr');
-                    const header = document.createElement('th');
+                    const header = createEl(
+                        'th',
+                        undefined,
+                        space === 'user' ? 'User value' : 'Design value'
+                    );
                     header.scope = 'row';
-                    header.textContent =
-                        space === 'user' ? 'User value' : 'Design value';
                     row.appendChild(header);
                     for (const field of rangeFields) {
                         const cell = document.createElement('td');
@@ -6243,9 +6249,8 @@ class FontInfoManager {
                     }
                     rangeBody.appendChild(row);
                 }
-                rangeTable.appendChild(rangeBody);
-                range.fields.appendChild(rangeTable);
-                range.fields.appendChild(
+                range.fields.append(
+                    rangeTable,
                     this.createHelperText(
                         'Without a mapping, design values equal user values. With a mapping, the default user value must be one of its points, or the font does not compile. An axis whose minimum equals its maximum is left out of the variable font.'
                     )
@@ -8939,18 +8944,10 @@ class FontInfoManager {
         this.featureDragController.clearDropIndicator();
 
         const font = window.currentFontModel;
-        if (!font || !font.features) {
-            listContainer.innerHTML =
-                '<div class="features-empty">No features</div>';
-            this.featureListItems.clear();
-            this.settleFeatureEditorSelection([], options);
-            return;
-        }
-
-        const features = font.features.features || [];
+        const features = font?.features?.features || [];
         console.log('[FontInfo] Found', features.length, 'features');
 
-        if (features.length === 0) {
+        if (!font?.features || features.length === 0) {
             listContainer.innerHTML =
                 '<div class="features-empty">No features</div>';
             this.featureListItems.clear();
@@ -9522,69 +9519,37 @@ class FontInfoManager {
 
         // Three columns line every row up: the GSUB/GPOS dots (empty for
         // classes), the name, and the status icons.
-        const lead = document.createElement('div');
-        lead.className = 'feature-item-lead';
-        const main = document.createElement('div');
-        main.className = 'feature-item-main';
-        const icons = document.createElement('div');
-        icons.className = 'feature-item-icons';
+        const lead = createEl('div', 'feature-item-lead');
+        const main = createEl('div', 'feature-item-main');
+        const icons = createEl('div', 'feature-item-icons');
         item.append(lead, main, icons);
 
         // For features and prefixes, show GSUB/GPOS indicators
         if (type === 'feature' || type === 'prefix') {
-            // Analyze code for GSUB/GPOS content
             const font = window.currentFontModel;
-            let analysis = { hasGSUB: false, hasGPOS: false };
+            const analysis =
+                font && type === 'feature' && tag
+                    ? font.analyzeFeatureTables(tag)
+                    : font && type === 'prefix' && typeof key === 'string'
+                      ? font.analyzePrefix(key)
+                      : { hasGSUB: false, hasGPOS: false };
 
-            if (font) {
-                if (type === 'feature' && tag) {
-                    analysis = font.analyzeFeatureTables(tag);
-                } else if (type === 'prefix' && typeof key === 'string') {
-                    analysis = font.analyzePrefix(key);
-                }
+            const tableIndicator = createEl('div', 'feature-table-indicator');
+            for (const [present, title] of [
+                [analysis.hasGSUB, 'GSUB (Glyph Substitution)'],
+                [analysis.hasGPOS, 'GPOS (Glyph Positioning)']
+            ] as const) {
+                const circle = createEl('div', 'feature-table-circle');
+                circle.style.opacity = present ? '0.7' : '0.1';
+                circle.title = present ? title : '';
+                tableIndicator.appendChild(circle);
             }
-
-            // GSUB/GPOS indicators
-            const tableIndicator = document.createElement('div');
-            tableIndicator.className = 'feature-table-indicator';
-
-            // GSUB indicator (left circle)
-            const gsubCircle = document.createElement('div');
-            gsubCircle.className = 'feature-table-circle';
-            if (analysis.hasGSUB) {
-                gsubCircle.style.opacity = '0.7';
-                gsubCircle.title = 'GSUB (Glyph Substitution)';
-            } else {
-                gsubCircle.style.opacity = '0.1';
-                gsubCircle.title = '';
-            }
-            tableIndicator.appendChild(gsubCircle);
-
-            // GPOS indicator (right circle)
-            const gposCircle = document.createElement('div');
-            gposCircle.className = 'feature-table-circle';
-            if (analysis.hasGPOS) {
-                gposCircle.style.opacity = '0.7';
-                gposCircle.title = 'GPOS (Glyph Positioning)';
-            } else {
-                gposCircle.style.opacity = '0.1';
-                gposCircle.title = '';
-            }
-            tableIndicator.appendChild(gposCircle);
-
             lead.appendChild(tableIndicator);
         }
 
-        const nameSpan = document.createElement('span');
-        nameSpan.className = 'feature-name';
+        const nameSpan = createEl('span', 'feature-name');
         if (type === 'feature' && tag) {
-            // Feature tag (4-digit code)
-            const tagSpan = document.createElement('span');
-            tagSpan.className = 'feature-tag';
-            tagSpan.textContent = tag;
-            main.appendChild(tagSpan);
-
-            // Feature name
+            main.appendChild(createEl('span', 'feature-tag', tag));
             const tagCheck = validateFeatureTag(tag);
             nameSpan.textContent =
                 getFeatureName(tag) ||
@@ -9592,10 +9557,11 @@ class FontInfoManager {
                     ? tagCheck.message
                     : 'Unregistered tag');
             if (tagCheck.level !== 'ok') {
-                const issueIcon = document.createElement('span');
-                issueIcon.className = `material-symbols-outlined feature-tag-issue-icon is-${tagCheck.level}`;
-                issueIcon.textContent =
-                    tagCheck.level === 'error' ? 'error' : 'warning';
+                const issueIcon = createEl(
+                    'span',
+                    `material-symbols-outlined feature-tag-issue-icon is-${tagCheck.level}`,
+                    tagCheck.level === 'error' ? 'error' : 'warning'
+                );
                 issueIcon.title = tagCheck.message;
                 icons.appendChild(issueIcon);
             }
@@ -9607,8 +9573,6 @@ class FontInfoManager {
 
         // Automatic generation indicator
         if (codeData.automatic) {
-            const autoIcon = document.createElement('span');
-            autoIcon.className = 'material-symbols-outlined feature-auto-icon';
             const stamp = generatorStamp(codeData);
             const described = stamp
                 ? pluginSettingsRegistry.describe(stamp.generator)
@@ -9616,8 +9580,11 @@ class FontInfoManager {
             const managed =
                 !!stamp &&
                 !!window.currentFontModel?.counterpunchManagesFeatures;
-            autoIcon.textContent = managed ? 'sync' : 'sync_disabled';
-            autoIcon.classList.toggle('is-managed', managed);
+            const autoIcon = createEl(
+                'span',
+                `material-symbols-outlined feature-auto-icon${managed ? ' is-managed' : ''}`,
+                managed ? 'sync' : 'sync_disabled'
+            );
             autoIcon.title = managed
                 ? `Generated by Counterpunch${described ? ` (${described.title})` : ''}`
                 : 'Automatic in source. Counterpunch does not update it.';
