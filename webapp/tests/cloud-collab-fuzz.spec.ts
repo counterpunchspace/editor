@@ -79,7 +79,10 @@ import {
     type RoomCounters,
     type WindowCollabWorkAndMeta
 } from './helpers/cloud-collab-three-window';
-import { acceptCloudInviteAndGetEditorHref } from './helpers/cloud-collab-e2e';
+import {
+    acceptCloudInviteAndGetEditorHref,
+    requestDebugRoomControl
+} from './helpers/cloud-collab-e2e';
 import {
     type BinaryDigest,
     collectBinaryFacts,
@@ -17506,6 +17509,296 @@ test.describe('cloud collaboration fuzz', () => {
                     Number((snapshot.glyphs[flushGlyph] as any)?.M1?.width),
                     `edit burst (FG-1): M unrelated ${flushGlyph}/M1 edit stayed intact after L1 burst undo`
                 ).toBe(beforeFlushWidth + 7);
+                step++;
+            }
+
+            // ── Phase 5a (FG-1): real server-side room compaction (debug-compact) + offline WAL catch-up ─
+            // Takes O2 offline with unsent WAL edits (unkeyed beh-ar/M1 width
+            // + M1 kerning pair), commits a disjoint online edit on M (beh-ar
+            // anchor across non-background drawings), triggers real server-side
+            // compaction via `debug-compact` across font-core + glyph/layout
+            // shards, waits for checkpoints to advance past M's pre-compact
+            // writes, then brings O2 back online to replay its offline WAL
+            // against the compacted room before Phase 5's freshPage opens from
+            // compacted checkpoints.
+            {
+                const o2Page = windows[2].page;
+                const compactGlyph = 'beh-ar';
+                const compactAnchorName = 'fuzz.compact';
+                const compactKernPair = 'l:o';
+                const beforeBehWidth = Number(
+                    (snapshot.glyphs[compactGlyph] as any)?.M1?.width ?? 0
+                );
+                const beforeKernVal =
+                    snapshot.kerning.M1?.[compactKernPair] ?? 0;
+                const nextKernVal = beforeKernVal === -43 ? -53 : -43;
+                record(
+                    `server-side compaction (FG-1): O2 offline WAL edits (${compactGlyph}/M1 width ${beforeBehWidth} -> ${beforeBehWidth + 5}, ${compactKernPair}/M1 ${nextKernVal}) + M pre-compact anchor + debug-compact`
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+                const behDocId = await mainPage.evaluate((glyphName) => {
+                    return (
+                        (
+                            window as any
+                        ).patchSyncEngine?.glyphDocumentIdForName?.(
+                            glyphName
+                        ) ?? null
+                    );
+                }, compactGlyph);
+                expect(
+                    behDocId,
+                    `server-side compaction (FG-1): resolved glyph document id for ${compactGlyph}`
+                ).toBeTruthy();
+
+                await ownerSecondContext.setOffline(true);
+                try {
+                    const o2Committed = await o2Page.evaluate(
+                        ({ glyphName, nextWidth }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !drawing) {
+                                return false;
+                            }
+                            bridge.beginTransaction(
+                                'Fuzz pre-compact offline width',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                drawing.width = nextWidth;
+                            } finally {
+                                bridge.endTransaction();
+                                bridge._cloudHold?.flushAll?.();
+                            }
+                            return true;
+                        },
+                        {
+                            glyphName: compactGlyph,
+                            nextWidth: beforeBehWidth + 5
+                        }
+                    );
+                    expect(
+                        o2Committed,
+                        `server-side compaction (FG-1): O2 committed offline ${compactGlyph}/M1 width edit`
+                    ).toBe(true);
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'kern',
+                            master: 'M1',
+                            pair: compactKernPair,
+                            value: nextKernVal
+                        },
+                        { awaitCloud: false }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) > 0
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'server-side compaction (FG-1): O2 offline edits persisted to IndexedDB WAL'
+                            }
+                        )
+                        .toBe(true);
+
+                    // M commits a disjoint online edit on beh-ar (adding an
+                    // interpolation-compatible anchor across all non-background
+                    // drawings), ensuring both font-core and beh-ar have dirty
+                    // rows immediately prior to debug-compact.
+                    const mainCommitted = await mainPage.evaluate(
+                        ({ glyphName, anchorName }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const glyph =
+                                w.currentFontModel?.findGlyph?.(glyphName);
+                            if (!bridge || !glyph) {
+                                return false;
+                            }
+                            bridge.beginTransaction(
+                                'Fuzz pre-compact anchor add',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                for (const d of glyph.drawings ?? []) {
+                                    if (d.isBackground) {
+                                        continue;
+                                    }
+                                    const existing = (d.anchors ?? []).find(
+                                        (a: any) => a.name === anchorName
+                                    );
+                                    if (existing) {
+                                        existing.x = 115;
+                                        existing.y = 225;
+                                    } else {
+                                        d.addAnchor(115, 225, anchorName);
+                                    }
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            return true;
+                        },
+                        {
+                            glyphName: compactGlyph,
+                            anchorName: compactAnchorName
+                        }
+                    );
+                    expect(
+                        mainCommitted,
+                        `server-side compaction (FG-1): M committed pre-compact ${compactAnchorName} anchor on ${compactGlyph}`
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(mainPage, 120000);
+
+                    const preCompactCounters = await readRoomCounters(
+                        mainPage,
+                        ['font-core', behDocId as string],
+                        cachedMainRoomSession
+                    );
+                    const targetCoreLogId =
+                        preCompactCounters['font-core']?.lastLogId ?? 0;
+                    const targetBehLogId =
+                        preCompactCounters[behDocId as string]?.lastLogId ?? 0;
+                    expect(
+                        targetCoreLogId,
+                        'server-side compaction (FG-1): font-core has committed pre-compact writes'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        targetBehLogId,
+                        `server-side compaction (FG-1): ${compactGlyph} shard has committed pre-compact writes`
+                    ).toBeGreaterThan(0);
+
+                    const compacted = await requestDebugRoomControl(
+                        mainPage,
+                        assetId,
+                        { action: 'debug-compact' }
+                    );
+                    expect(
+                        compacted.status,
+                        `server-side compaction (FG-1): debug-compact status (${JSON.stringify(compacted.payload)})`
+                    ).toBe(200);
+                    expect(
+                        compacted.payload.ok,
+                        `server-side compaction (FG-1): debug-compact ok (${JSON.stringify(compacted.payload)})`
+                    ).toBe(true);
+                    expect(
+                        compacted.payload.distinctWorkerTokens,
+                        `server-side compaction (FG-1): distinct worker tokens (${JSON.stringify(compacted.payload)})`
+                    ).toBe(true);
+
+                    // `debug-compact` runs `_requestExternalCompaction` via
+                    // `ctx.waitUntil`; poll both font-core and beh-ar shards
+                    // until their checkpoints advance past M's pre-compact log
+                    // IDs (re-triggering `debug-compact` once if an earlier
+                    // background alarm compaction was in flight).
+                    let compactPollAttempts = 0;
+                    let retriggeredCompact = false;
+                    await expect
+                        .poll(
+                            async () => {
+                                compactPollAttempts += 1;
+                                const counters = await readRoomCounters(
+                                    mainPage,
+                                    ['font-core', behDocId as string],
+                                    cachedMainRoomSession
+                                );
+                                const coreCkpt =
+                                    counters['font-core']
+                                        ?.lastCheckpointLogId ?? 0;
+                                const behCkpt =
+                                    counters[behDocId as string]
+                                        ?.lastCheckpointLogId ?? 0;
+                                const done =
+                                    coreCkpt >= targetCoreLogId &&
+                                    behCkpt >= targetBehLogId;
+                                if (
+                                    !done &&
+                                    !retriggeredCompact &&
+                                    compactPollAttempts >= 4
+                                ) {
+                                    retriggeredCompact = true;
+                                    await requestDebugRoomControl(
+                                        mainPage,
+                                        assetId,
+                                        { action: 'debug-compact' }
+                                    ).catch(() => {});
+                                }
+                                return {
+                                    coreCompacted: coreCkpt >= targetCoreLogId,
+                                    behCompacted: behCkpt >= targetBehLogId
+                                };
+                            },
+                            {
+                                timeout: 60000,
+                                intervals: [100, 200, 400, 800],
+                                message:
+                                    'server-side compaction (FG-1): font-core and beh-ar checkpoints advanced past pre-compact log IDs'
+                            }
+                        )
+                        .toEqual({
+                            coreCompacted: true,
+                            behCompacted: true
+                        });
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+
+                await o2Page.waitForFunction(
+                    () =>
+                        (window as any).cloudPlugin?.connectionStatus ===
+                        'connected',
+                    null,
+                    { timeout: 90000 }
+                );
+                await waitForCloudLiveIdle(o2Page, 120000);
+                snapshot = await checkAll(
+                    'after server-side compaction + O2 offline WAL catch-up',
+                    { convergeTimeout: 180000 }
+                );
+                expect(
+                    Number(
+                        (snapshot.glyphs[compactGlyph] as any)?.M1?.width ?? NaN
+                    ),
+                    `server-side compaction (FG-1): O2 offline ${compactGlyph}/M1 width edit survived compaction`
+                ).toBe(beforeBehWidth + 5);
+                expect(
+                    snapshot.kerning.M1?.[compactKernPair],
+                    `server-side compaction (FG-1): O2 offline ${compactKernPair}/M1 kerning edit survived compaction`
+                ).toBe(nextKernVal);
+                const compactAnchor = (
+                    ((snapshot.glyphs[compactGlyph] as any)?.M1?.anchors ??
+                        []) as Array<[string, number, number]>
+                ).find((a) => a[0] === compactAnchorName);
+                expect(
+                    compactAnchor,
+                    `server-side compaction (FG-1): M pre-compact ${compactAnchorName} anchor survived compaction`
+                ).toEqual([compactAnchorName, 115, 225]);
                 step++;
             }
 
