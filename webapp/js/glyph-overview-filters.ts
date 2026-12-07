@@ -66,7 +66,7 @@ import {
     classifyEncodedGlyph,
     createBuiltinFilterDescriptors
 } from './glyph-filter-builtins';
-import { runHostPythonAsync } from './skills/host-python';
+import { pyProxyToJs, runHostPythonAsync } from './skills/host-python';
 
 /** Drag data type of a user filter being moved between folders. */
 const USER_FILTER_DRAG_TYPE = 'application/x-counterpunch-user-filter';
@@ -1393,7 +1393,7 @@ export class GlyphOverviewFilterManager {
             return 0;
         }
         const existingKeywords = new Set(this.plugins.map((p) => p.keyword));
-        const pluginsResult = (await runHostPythonAsync(`
+        const pluginsResult = await runHostPythonAsync(`
             import sys
             from importlib.metadata import entry_points
 
@@ -1425,12 +1425,7 @@ export class GlyphOverviewFilterManager {
                     traceback.print_exc()
 
             discovered_plugins
-        `)) as {
-            toJs?: (options: {
-                dict_converter: typeof Object.fromEntries;
-            }) => unknown[];
-            destroy?: () => void;
-        } | null;
+        `);
 
         interface RawDiscoveredFilterPlugin {
             path: string;
@@ -1447,16 +1442,10 @@ export class GlyphOverviewFilterManager {
                 destroy?: () => void;
             } | null;
         }
-        let rawPlugins: RawDiscoveredFilterPlugin[] = [];
-        try {
-            if (pluginsResult && pluginsResult.toJs) {
-                rawPlugins = pluginsResult.toJs({
-                    dict_converter: Object.fromEntries
-                }) as RawDiscoveredFilterPlugin[];
-            }
-        } finally {
-            pluginsResult?.destroy?.();
-        }
+        const rawPlugins = pyProxyToJs<RawDiscoveredFilterPlugin[]>(
+            pluginsResult,
+            { fallback: [] }
+        );
 
         let added = 0;
         for (const rawPlugin of rawPlugins) {
@@ -3394,10 +3383,10 @@ export class GlyphOverviewFilterManager {
             pyodide.globals.set('__glyph_filter_instance', plugin.instance);
         }
 
-        let raw: unknown;
         try {
-            raw = this.runFilterPython(FILTER_CLASSIFY_BATCH);
-            const converted = this.toJsObject(raw);
+            const converted = this.toJsObject(
+                this.runFilterPython(FILTER_CLASSIFY_BATCH)
+            );
             for (const [glyphName, classification] of Object.entries(
                 converted
             )) {
@@ -3408,15 +3397,15 @@ export class GlyphOverviewFilterManager {
                 );
             }
         } finally {
-            this.destroyPyProxy(raw);
-            this.deleteFilterGlobal(pyodide, '__glyph_filter_glyphs');
-            this.deleteFilterGlobal(pyodide, '__glyph_filter_use_candidate');
-            this.deleteFilterGlobal(pyodide, '__glyph_filter_is_user');
-            if (plugin.isUserFilter) {
-                this.deleteFilterGlobal(pyodide, '__glyph_filter_namespace');
-            } else {
-                this.deleteFilterGlobal(pyodide, '__glyph_filter_instance');
-            }
+            this.deleteFilterGlobal(
+                pyodide,
+                '__glyph_filter_glyphs',
+                '__glyph_filter_use_candidate',
+                '__glyph_filter_is_user',
+                plugin.isUserFilter
+                    ? '__glyph_filter_namespace'
+                    : '__glyph_filter_instance'
+            );
         }
     }
 
@@ -3483,46 +3472,31 @@ export class GlyphOverviewFilterManager {
     }
 
     private toJsObject(value: unknown): Record<string, unknown> {
-        if (!value || typeof value !== 'object') {
-            return {};
-        }
-        const proxy = value as {
-            toJs?: (options: {
-                dict_converter: typeof Object.fromEntries;
-                create_pyproxies?: boolean;
-            }) => unknown;
-        };
-        const converted = proxy.toJs
-            ? proxy.toJs({
-                  dict_converter: Object.fromEntries,
-                  create_pyproxies: false
-              })
-            : value;
-        if (converted instanceof Map) {
-            return Object.fromEntries(converted);
-        }
-        if (converted && typeof converted === 'object') {
-            return converted as Record<string, unknown>;
-        }
-        return {};
+        const converted = pyProxyToJs<unknown>(value, {
+            createPyProxies: false,
+            passThrough: true
+        });
+        return converted && typeof converted === 'object'
+            ? (converted as Record<string, unknown>)
+            : {};
     }
 
-    private destroyPyProxy(value: unknown): void {
-        const proxy = value as { destroy?: () => void };
-        proxy?.destroy?.();
-    }
-
-    private deleteFilterGlobal(pyodide: FilterPyodide, key: string): void {
+    private deleteFilterGlobal(
+        pyodide: FilterPyodide,
+        ...keys: string[]
+    ): void {
         if (!pyodide.globals.delete) {
             return;
         }
-        if (pyodide.globals.has && !pyodide.globals.has(key)) {
-            return;
-        }
-        try {
-            pyodide.globals.delete(key);
-        } catch {
-            // Pyodide's globals proxy raises KeyError when a key is absent.
+        for (const key of keys) {
+            if (pyodide.globals.has && !pyodide.globals.has(key)) {
+                continue;
+            }
+            try {
+                pyodide.globals.delete(key);
+            } catch {
+                // Pyodide's globals proxy raises KeyError when a key is absent.
+            }
         }
     }
 
@@ -3548,12 +3522,13 @@ export class GlyphOverviewFilterManager {
                 );
             }
         } finally {
-            this.deleteFilterGlobal(pyodide, '__glyph_filter_namespace');
-            if (plugin.isUserFilter) {
-                this.deleteFilterGlobal(pyodide, '__glyph_filter_source');
-            } else {
-                this.deleteFilterGlobal(pyodide, '__glyph_filter_instance');
-            }
+            this.deleteFilterGlobal(
+                pyodide,
+                '__glyph_filter_namespace',
+                plugin.isUserFilter
+                    ? '__glyph_filter_source'
+                    : '__glyph_filter_instance'
+            );
         }
         plugin.hasCandidateFunction = hasCandidate === true;
         plugin.sourceLoaded = true;
@@ -4202,18 +4177,23 @@ export class GlyphOverviewFilterManager {
         return status.unresolvedPlugins.length === 0;
     }
 
+    private async listFilterStoreEntries(
+        folder: string
+    ): Promise<Array<[string, { is_dir: boolean }]>> {
+        const adapter = this.filterStore();
+        if (!(await adapter.fileExists(folder))) {
+            return [];
+        }
+        return Object.entries(await adapter.scanDirectory(folder));
+    }
+
     /**
      * Names (without `.py`) of the filter files directly in `folder`.
      */
     async listFilterNamesInFolder(
         folder: string = this.USER_FILTERS_PATH
     ): Promise<string[]> {
-        const adapter = this.filterStore();
-        if (!(await adapter.fileExists(folder))) {
-            return [];
-        }
-        const entries = await adapter.scanDirectory(folder);
-        return Object.entries(entries)
+        return (await this.listFilterStoreEntries(folder))
             .filter(
                 ([name, info]) =>
                     !info.is_dir && name.toLowerCase().endsWith('.py')
@@ -4340,12 +4320,7 @@ export class GlyphOverviewFilterManager {
 
     /** Names of the folders directly in `folder`. */
     private async listFolderNamesIn(folder: string): Promise<string[]> {
-        const adapter = this.filterStore();
-        if (!(await adapter.fileExists(folder))) {
-            return [];
-        }
-        const entries = await adapter.scanDirectory(folder);
-        return Object.entries(entries)
+        return (await this.listFilterStoreEntries(folder))
             .filter(([, info]) => info.is_dir)
             .map(([name]) => name);
     }

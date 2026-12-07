@@ -343,25 +343,17 @@ class HistoryViewController {
             this.syncEditingContext();
         });
 
-        window.addEventListener('glyphStackChanged', () => {
-            this.syncEditingContext();
-        });
-
-        window.addEventListener('glyphChanged', () => {
-            this.syncEditingContext();
-        });
-
-        window.addEventListener('editorModeChanged', () => {
-            this.syncEditingContext();
-        });
-
-        window.addEventListener('featureHistoryContextChanged', () => {
-            this.syncEditingContext();
-        });
-
-        window.addEventListener('viewFocused', () => {
-            this.syncEditingContext();
-        });
+        for (const eventName of [
+            'glyphStackChanged',
+            'glyphChanged',
+            'editorModeChanged',
+            'featureHistoryContextChanged',
+            'viewFocused'
+        ]) {
+            window.addEventListener(eventName, () => {
+                this.syncEditingContext();
+            });
+        }
     }
 
     private connectToBridge(): void {

@@ -38,6 +38,9 @@ import {
     nudgeTourDrawingGuides,
     syncTourDrawingGuides
 } from './tour-drawing';
+import { delay as wait, waitForCondition } from './tour-utils';
+
+export { wait };
 
 const console = new Logger('Tour');
 
@@ -708,6 +711,21 @@ function bindSlideInteraction(slide: TourSlide): void {
         };
     };
 
+    const blockEvent = (event: Event) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    };
+    const isClientPointInCutout = (
+        cutout: TourCutout | undefined,
+        event: MouseEvent
+    ): boolean => {
+        const hitRect = cutout ? hitRectForCutout(cutout) : null;
+        return (
+            !!hitRect &&
+            clientPointInRect(event.clientX, event.clientY, hitRect)
+        );
+    };
+
     const lockPointer = (event: Event) => {
         if (!isSlideActive() || !(event instanceof MouseEvent)) {
             return;
@@ -717,8 +735,7 @@ function bindSlideInteraction(slide: TourSlide): void {
         }
         if (event.type === 'contextmenu') {
             // Context menus can delete, decompose or switch glyphs.
-            event.preventDefault();
-            event.stopImmediatePropagation();
+            blockEvent(event);
             return;
         }
         const interactiveHoles = resolvedCutouts(slide.cutouts).filter(
@@ -729,8 +746,7 @@ function bindSlideInteraction(slide: TourSlide): void {
         );
         const hasClientPoint = event.clientX !== 0 || event.clientY !== 0;
         if (hasClientPoint && interactiveHoles.length > 0 && !inHole) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
+            blockEvent(event);
             return;
         }
         const required = slide.requireTool;
@@ -739,8 +755,7 @@ function bindSlideInteraction(slide: TourSlide): void {
                 return;
             }
             if (!isRequiredToolActive(required)) {
-                event.preventDefault();
-                event.stopImmediatePropagation();
+                blockEvent(event);
                 if (shouldFlashRequiredTool(event)) {
                     flashRequiredTourTool(required);
                 }
@@ -774,10 +789,6 @@ function bindSlideInteraction(slide: TourSlide): void {
         let snappedPress: { x: number; y: number } | null = null;
         /** Presses replayed on the mark; they pass the gate untouched. */
         const replayed = new WeakSet<Event>();
-        const block = (event: Event) => {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-        };
         const dispatchAt = (
             type: 'mousemove' | 'mousedown' | 'mouseup',
             point: { x: number; y: number },
@@ -814,7 +825,7 @@ function bindSlideInteraction(slide: TourSlide): void {
                 snappedPress = null;
             }
             if (event.button !== 0) {
-                block(event);
+                blockEvent(event);
                 return;
             }
             if (slide.requireTool && !isRequiredToolActive(slide.requireTool)) {
@@ -826,7 +837,7 @@ function bindSlideInteraction(slide: TourSlide): void {
                 y: event.clientY
             });
             if (!target) {
-                block(event);
+                blockEvent(event);
                 nudgeTourDrawingGuides();
                 return;
             }
@@ -834,7 +845,7 @@ function bindSlideInteraction(slide: TourSlide): void {
             if (gate === 'grab') {
                 return;
             }
-            block(event);
+            blockEvent(event);
             snappedPress = target;
             dispatchAt('mousemove', target, event);
             dispatchAt('mousedown', target, event);
@@ -842,14 +853,14 @@ function bindSlideInteraction(slide: TourSlide): void {
         const onMove = (event: MouseEvent) => {
             // A drag would pull handles out of new nodes or move them.
             if (snappedPress && !replayed.has(event)) {
-                block(event);
+                blockEvent(event);
             }
         };
         const onUp = (event: MouseEvent) => {
             if (!snappedPress || replayed.has(event)) {
                 return;
             }
-            block(event);
+            blockEvent(event);
             const point = snappedPress;
             snappedPress = null;
             dispatchAt('mouseup', point, event);
@@ -988,15 +999,8 @@ function bindSlideInteraction(slide: TourSlide): void {
                 if (!isCurrentSlide()) {
                     return;
                 }
-                const hitRect = letterCutout
-                    ? hitRectForCutout(letterCutout)
-                    : null;
-                if (
-                    !hitRect ||
-                    !clientPointInRect(event.clientX, event.clientY, hitRect)
-                ) {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
+                if (!isClientPointInCutout(letterCutout, event)) {
+                    blockEvent(event);
                     return;
                 }
                 if (advanced || slide.advanceWhenComponentDepth !== undefined) {
@@ -1043,13 +1047,7 @@ function bindSlideInteraction(slide: TourSlide): void {
             if (!isSlideActive()) {
                 return;
             }
-            const hitRect = letterCutout
-                ? hitRectForCutout(letterCutout)
-                : null;
-            if (
-                !hitRect ||
-                !clientPointInRect(event.clientX, event.clientY, hitRect)
-            ) {
+            if (!isClientPointInCutout(letterCutout, event)) {
                 origin = null;
                 moved = false;
                 return;
@@ -1918,24 +1916,4 @@ export function hideTourSpotlight(): void {
         host.hitDrawing = null;
         host.tooltip = null;
     }, FADE_MS);
-}
-
-async function waitForCondition(
-    condition: () => boolean,
-    timeoutMs: number
-): Promise<boolean> {
-    const started = Date.now();
-    while (!condition()) {
-        if (Date.now() - started >= timeoutMs) {
-            return false;
-        }
-        await wait(50);
-    }
-    return true;
-}
-
-export function wait(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-        window.setTimeout(resolve, ms);
-    });
 }

@@ -279,10 +279,6 @@ export class QaCorpusIndex {
         return this.table;
     }
 
-    isMarkAnchorName(name: string): boolean {
-        return this.markAnchorNames.has(name);
-    }
-
     async ensureReady(): Promise<void> {
         if (this.isReady()) {
             return;

@@ -935,14 +935,6 @@ class AIAssistant {
         this.session.activePromptContext = context;
     }
 
-    get lastKnownScriptRevision(): string | null {
-        return this.session.lastKnownDocumentRevision;
-    }
-
-    get scriptStateInvalidated(): boolean {
-        return this.session.documentStateInvalidated;
-    }
-
     canUseAssistant() {
         return this.subscription?.canUseAssistant === true;
     }

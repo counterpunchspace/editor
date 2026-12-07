@@ -555,14 +555,6 @@ export class AssistantChatView {
         return this.session;
     }
 
-    /** Show another session, e.g. a fork, in the same root. */
-    setSession(session: AssistantChatSession): void {
-        this.unsubscribe();
-        this.session = session;
-        this.subscribe();
-        this.render();
-    }
-
     /** Rebuild the whole transcript from the session. */
     render(): void {
         this.turns = new WeakMap();

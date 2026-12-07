@@ -330,10 +330,6 @@ export class StackPreviewAnimator {
         }
     }
 
-    getTiltAngleRadians(): number {
-        return (this.currentTiltAngle * Math.PI) / 180;
-    }
-
     isInputBlocked(): boolean {
         return this.isAnimating;
     }

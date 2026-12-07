@@ -138,24 +138,6 @@ class SettingsFolderService {
         return true;
     }
 
-    async clearFolder(): Promise<void> {
-        await this.adapter.clearDirectory();
-        this.startInHandles.clear();
-        this.dispatchAccessChanged({
-            hasSettingsFolderAccess: false,
-            source: 'detach'
-        });
-        console.log('Settings Folder cleared');
-    }
-
-    async ensureSubdirectories(): Promise<void> {
-        if (!this.adapter.hasDirectory()) {
-            throw new Error('Choose a Settings Folder first.');
-        }
-        await ensureSettingsFolderSubdirectories(this.adapter);
-        await this.refreshStartInCache();
-    }
-
     /**
      * Resolve a cached startIn handle without awaiting filesystem I/O.
      * Awaits before show*FilePicker consume user activation and cause

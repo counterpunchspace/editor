@@ -516,16 +516,7 @@ export class TextRunEditor {
         markUserTextBufferWritten();
         this.syncTextBufferToStateManager();
 
-        // Save to localStorage
-        try {
-            localStorage.setItem('glyphCanvasTextBuffer', this.textBuffer);
-        } catch (e) {
-            console.warn(
-                '[TextRun]',
-                'Failed to save text buffer to localStorage:',
-                e
-            );
-        }
+        this.persistTextBufferToLocalStorage();
 
         // Save to font object via Python
         this.saveTextBufferToFont();
@@ -808,7 +799,7 @@ export class TextRunEditor {
         return closestPos;
     }
 
-    moveCursorToBufferEdge(position: number, withSelection: boolean) {
+    private applyCursorMove(position: number, withSelection: boolean) {
         if (withSelection) {
             this.extendSelectionTo(position);
         } else {
@@ -819,17 +810,16 @@ export class TextRunEditor {
         }
     }
 
+    moveCursorToBufferEdge(position: number, withSelection: boolean) {
+        this.applyCursorMove(position, withSelection);
+    }
+
     moveCursorToLineEdge(edge: 'start' | 'end', withSelection: boolean) {
         const line = this.getLineRangeAt(this.cursorPosition);
-        const position = edge === 'start' ? line.start : line.end;
-        if (withSelection) {
-            this.extendSelectionTo(position);
-        } else {
-            this.clearSelection();
-            this.cursorPosition = position;
-            this.updateCursorVisualPosition();
-            this.call('cursormoved');
-        }
+        this.applyCursorMove(
+            edge === 'start' ? line.start : line.end,
+            withSelection
+        );
     }
 
     moveCursorVertically(direction: -1 | 1, withSelection: boolean) {
@@ -843,82 +833,57 @@ export class TextRunEditor {
             this.cursorX,
             lineBaselineY(nextIndex, this.getUsedLineHeight())
         );
-        if (withSelection) {
-            this.extendSelectionTo(target);
-        } else {
-            this.clearSelection();
-            this.cursorPosition = target;
+        this.applyCursorMove(target, withSelection);
+    }
+
+    private moveCursorLogical(direction: 'backward' | 'forward') {
+        const backward = direction === 'backward';
+        const token = backward
+            ? this.findExplicitGlyphTokenForBackspace(this.cursorPosition)
+            : this.findExplicitGlyphTokenForDelete(this.cursorPosition);
+        if (token) {
+            this.cursorPosition = backward ? token.start : token.end;
+            console.log(
+                '[TextRun]',
+                `Moved to ${backward ? 'start' : 'end'} of explicit glyph token:`,
+                token
+            );
             this.updateCursorVisualPosition();
-            this.call('cursormoved');
+            return;
+        }
+
+        const escapedSlash = backward
+            ? this.findEscapedSlashForBackspace(this.cursorPosition)
+            : this.findEscapedSlashForDelete(this.cursorPosition);
+        if (escapedSlash) {
+            this.cursorPosition = backward
+                ? escapedSlash.start
+                : escapedSlash.end;
+            this.updateCursorVisualPosition();
+            return;
+        }
+
+        if (
+            backward
+                ? this.cursorPosition > 0
+                : this.cursorPosition < this.textBuffer.length
+        ) {
+            this.cursorPosition += backward ? -1 : 1;
+            console.log(
+                '[TextRun]',
+                'Moved to logical position:',
+                this.cursorPosition
+            );
+            this.updateCursorVisualPosition();
         }
     }
 
     moveCursorLogicalBackward() {
-        const token = this.findExplicitGlyphTokenForBackspace(
-            this.cursorPosition
-        );
-        if (token) {
-            this.cursorPosition = token.start;
-            console.log(
-                '[TextRun]',
-                'Moved to start of explicit glyph token:',
-                token
-            );
-            this.updateCursorVisualPosition();
-            return;
-        }
-
-        const escapedSlash = this.findEscapedSlashForBackspace(
-            this.cursorPosition
-        );
-        if (escapedSlash) {
-            this.cursorPosition = escapedSlash.start;
-            this.updateCursorVisualPosition();
-            return;
-        }
-
-        if (this.cursorPosition > 0) {
-            this.cursorPosition--;
-            console.log(
-                '[TextRun]',
-                'Moved to logical position:',
-                this.cursorPosition
-            );
-            this.updateCursorVisualPosition();
-        }
+        this.moveCursorLogical('backward');
     }
 
     moveCursorLogicalForward() {
-        const token = this.findExplicitGlyphTokenForDelete(this.cursorPosition);
-        if (token) {
-            this.cursorPosition = token.end;
-            console.log(
-                '[TextRun]',
-                'Moved to end of explicit glyph token:',
-                token
-            );
-            this.updateCursorVisualPosition();
-            return;
-        }
-
-        const escapedSlash = this.findEscapedSlashForDelete(
-            this.cursorPosition
-        );
-        if (escapedSlash) {
-            this.cursorPosition = escapedSlash.end;
-            this.updateCursorVisualPosition();
-            return;
-        }
-
-        if (this.cursorPosition < this.textBuffer.length) {
-            this.cursorPosition++;
-            console.log(
-                '[TextRun]',
-                'Moved to logical position:',
-                this.cursorPosition
-            );
-            this.updateCursorVisualPosition();
-        }
+        this.moveCursorLogical('forward');
     }
 
     isPositionRTL(pos: number) {
@@ -2334,10 +2299,7 @@ export class TextRunEditor {
         }
     }
 
-    // Helper to save text buffer and trigger recompilation
-    saveTextBuffer() {
-        this.syncTextBufferToStateManager();
-
+    private persistTextBufferToLocalStorage() {
         try {
             localStorage.setItem('glyphCanvasTextBuffer', this.textBuffer);
         } catch (e) {
@@ -2347,6 +2309,12 @@ export class TextRunEditor {
                 e
             );
         }
+    }
+
+    // Helper to save text buffer and trigger recompilation
+    saveTextBuffer() {
+        this.syncTextBufferToStateManager();
+        this.persistTextBufferToLocalStorage();
 
         // Debounce save to font object via Python (not time-critical;
         // localStorage already captures the text buffer immediately)
@@ -2922,8 +2890,9 @@ export class TextRunEditor {
         );
     }
 
-    findEscapedSlashForBackspace(
-        cursorPosition: number
+    private findEscapedSlashAt(
+        cursorPosition: number,
+        inclusiveEnd: boolean
     ): { start: number; end: number } | null {
         const text = this.textBuffer || '';
         for (let i = 0; i < text.length - 1; i++) {
@@ -2932,28 +2901,27 @@ export class TextRunEditor {
             }
             const start = i;
             const end = i + 2;
-            if (cursorPosition > start && cursorPosition <= end) {
+            if (
+                inclusiveEnd
+                    ? cursorPosition > start && cursorPosition <= end
+                    : cursorPosition >= start && cursorPosition < end
+            ) {
                 return { start, end };
             }
         }
         return null;
     }
 
+    findEscapedSlashForBackspace(
+        cursorPosition: number
+    ): { start: number; end: number } | null {
+        return this.findEscapedSlashAt(cursorPosition, true);
+    }
+
     findEscapedSlashForDelete(
         cursorPosition: number
     ): { start: number; end: number } | null {
-        const text = this.textBuffer || '';
-        for (let i = 0; i < text.length - 1; i++) {
-            if (!this.isEscapedSlashAt(text, i)) {
-                continue;
-            }
-            const start = i;
-            const end = i + 2;
-            if (cursorPosition >= start && cursorPosition < end) {
-                return { start, end };
-            }
-        }
-        return null;
+        return this.findEscapedSlashAt(cursorPosition, false);
     }
 
     parseExplicitGlyphTokens(
@@ -3041,11 +3009,7 @@ export class TextRunEditor {
                 continue;
             }
 
-            const glyphKnown =
-                typeof fontModel._hasKnownGlyphName === 'function'
-                    ? fontModel._hasKnownGlyphName(name)
-                    : Boolean(fontModel.findGlyph(name));
-            if (!glyphKnown) {
+            if (!this.hasKnownGlyphName(fontModel, name)) {
                 i = start + 1;
                 continue;
             }
@@ -3068,6 +3032,12 @@ export class TextRunEditor {
         return tokens;
     }
 
+    private hasKnownGlyphName(fontModel: any, name: string): boolean {
+        return typeof fontModel._hasKnownGlyphName === 'function'
+            ? fontModel._hasKnownGlyphName(name)
+            : Boolean(fontModel.findGlyph(name));
+    }
+
     shouldPreserveAppendedTokenBoundary(
         token: ExplicitGlyphToken,
         fontModel: any
@@ -3084,11 +3054,7 @@ export class TextRunEditor {
         }
 
         // The token itself must still resolve to a glyph (resident or unhydrated sparse catalog).
-        const tokenKnown =
-            typeof fontModel._hasKnownGlyphName === 'function'
-                ? fontModel._hasKnownGlyphName(token.name)
-                : Boolean(fontModel.findGlyph(token.name));
-        if (!tokenKnown) {
+        if (!this.hasKnownGlyphName(fontModel, token.name)) {
             return false;
         }
 
@@ -3102,37 +3068,38 @@ export class TextRunEditor {
         return nextChar !== '/';
     }
 
-    findExplicitGlyphTokenForBackspace(
-        cursorPosition: number
+    private findExplicitGlyphTokenAt(
+        position: number,
+        inclusiveEnd: boolean
     ): ExplicitGlyphToken | null {
         for (const token of this.explicitGlyphTokens) {
-            if (cursorPosition > token.start && cursorPosition <= token.end) {
+            if (
+                inclusiveEnd
+                    ? position > token.start && position <= token.end
+                    : position >= token.start && position < token.end
+            ) {
                 return token;
             }
         }
         return null;
+    }
+
+    findExplicitGlyphTokenForBackspace(
+        cursorPosition: number
+    ): ExplicitGlyphToken | null {
+        return this.findExplicitGlyphTokenAt(cursorPosition, true);
     }
 
     findExplicitGlyphTokenForDelete(
         cursorPosition: number
     ): ExplicitGlyphToken | null {
-        for (const token of this.explicitGlyphTokens) {
-            if (cursorPosition >= token.start && cursorPosition < token.end) {
-                return token;
-            }
-        }
-        return null;
+        return this.findExplicitGlyphTokenAt(cursorPosition, false);
     }
 
     findExplicitGlyphTokenByCluster(
         cluster: number
     ): ExplicitGlyphToken | null {
-        for (const token of this.explicitGlyphTokens) {
-            if (cluster >= token.start && cluster < token.end) {
-                return token;
-            }
-        }
-        return null;
+        return this.findExplicitGlyphTokenAt(cluster, false);
     }
 
     getCurrentVariationLocationSnapshot(): import('../locations').UserspaceLocation {
@@ -3708,6 +3675,28 @@ export class TextRunEditor {
         return { glyphs: allGlyphs, bidiRuns: allBidiRuns };
     }
 
+    private shapeTextWithHarfBuzz(
+        hbFont: any,
+        text: string,
+        features: any,
+        direction?: string
+    ): ShapedGlyph[] {
+        const buffer = this.hb.createBuffer();
+        buffer.addText(text);
+        if (direction) {
+            buffer.setDirection(direction);
+        }
+        buffer.guessSegmentProperties();
+        if (features) {
+            this.hb.shape(hbFont, buffer, features);
+        } else {
+            this.hb.shape(hbFont, buffer);
+        }
+        const glyphs = buffer.json() as ShapedGlyph[];
+        buffer.destroy();
+        return glyphs;
+    }
+
     shapeDisplaySliceSimple(
         hbFont: any,
         displayStart: number,
@@ -3721,17 +3710,11 @@ export class TextRunEditor {
             return [];
         }
 
-        const buffer = this.hb.createBuffer();
-        buffer.addText(displayText);
-        buffer.guessSegmentProperties();
-        const features = this.featuresManager.getHarfBuzzFeatures();
-        if (features) {
-            this.hb.shape(hbFont, buffer, features);
-        } else {
-            this.hb.shape(hbFont, buffer);
-        }
-        const glyphs = buffer.json() as ShapedGlyph[];
-        buffer.destroy();
+        const glyphs = this.shapeTextWithHarfBuzz(
+            hbFont,
+            displayText,
+            this.featuresManager.getHarfBuzzFeatures()
+        );
         for (const glyph of glyphs) {
             glyph.cl = this.mapDisplayStartToRaw(
                 (glyph.cl || 0) + displayStart
@@ -3791,17 +3774,12 @@ export class TextRunEditor {
         const features = this.featuresManager.getHarfBuzzFeatures();
         const shapedRuns: any[] = [];
         for (const run of runs) {
-            const buffer = this.hb.createBuffer();
-            buffer.addText(run.text);
-            buffer.setDirection(run.direction);
-            buffer.guessSegmentProperties();
-            if (features) {
-                this.hb.shape(hbFont, buffer, features);
-            } else {
-                this.hb.shape(hbFont, buffer);
-            }
-            const glyphs = buffer.json();
-            buffer.destroy();
+            const glyphs = this.shapeTextWithHarfBuzz(
+                hbFont,
+                run.text,
+                features,
+                run.direction
+            );
             for (const glyph of glyphs) {
                 glyph.cl = (glyph.cl || 0) + run.displayStart;
             }

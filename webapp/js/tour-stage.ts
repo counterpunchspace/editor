@@ -5,7 +5,7 @@
  */
 
 import { Logger } from './logger';
-import { viewAnimationDelayMs } from './tour-utils';
+import { viewAnimationDelayMs, waitForCondition } from './tour-utils';
 import {
     selectTourStationByName,
     TOUR_EDIERESIS_LETTER,
@@ -50,20 +50,6 @@ type SnapshotDrawing = {
     shapes?: unknown[];
     toJSON?: () => { shapes?: unknown[] };
 };
-
-async function waitFor(
-    condition: () => boolean,
-    timeoutMs: number
-): Promise<boolean> {
-    const started = Date.now();
-    while (!condition()) {
-        if (Date.now() - started >= timeoutMs) {
-            return false;
-        }
-        await wait(50);
-    }
-    return true;
-}
 
 export async function maximizeEditorView(): Promise<void> {
     window.focusView?.('view-editor');
@@ -186,7 +172,7 @@ async function openTourLetter(
         return false;
     }
     await canvas.textRunEditor.selectGlyphByIndex(index);
-    return waitFor(
+    return waitForCondition(
         () =>
             getTourEditRootGlyphName() === glyphName &&
             !!canvas.outlineEditor?.drawingData,
@@ -268,7 +254,7 @@ async function restoreEdieresisStage(
             return;
         }
         await editor?.enterComponentEditing(index);
-        await waitFor(
+        await waitForCondition(
             () => getTourComponentDepth() === depth + 1,
             EDIT_MODE_TIMEOUT_MS
         );

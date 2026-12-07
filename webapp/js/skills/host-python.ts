@@ -29,6 +29,40 @@ export function runHostPythonAsync(code: string): Promise<unknown> {
     return run.call(pyodide, code);
 }
 
+/**
+ * Convert a Pyodide PyProxy to a plain JS value (mapping Python dicts via
+ * `Object.fromEntries`) and always destroy the outer proxy.
+ */
+export function pyProxyToJs<T>(
+    value: unknown,
+    options?: {
+        createPyProxies?: boolean;
+        fallback?: T;
+        passThrough?: boolean;
+    }
+): T {
+    const proxy = value as {
+        toJs?: (opts: Record<string, unknown>) => unknown;
+        destroy?: () => void;
+    } | null;
+    try {
+        const raw =
+            typeof proxy?.toJs === 'function'
+                ? proxy.toJs({
+                      dict_converter: Object.fromEntries,
+                      ...(options?.createPyProxies !== undefined
+                          ? { create_pyproxies: options.createPyProxies }
+                          : {})
+                  })
+                : options?.passThrough
+                  ? value
+                  : options?.fallback;
+        return (raw instanceof Map ? Object.fromEntries(raw) : raw) as T;
+    } finally {
+        proxy?.destroy?.();
+    }
+}
+
 export async function waitForPyodide(
     timeoutMs = 30_000,
     timeoutMessage = 'Timed out waiting for Python.'

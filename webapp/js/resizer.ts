@@ -62,22 +62,6 @@ class ResizableViews {
     }
 
     /**
-     * Get the minimum height for a view based on its type
-     */
-    getMinHeight(view: Element): number {
-        if (view.classList.contains('view-editor')) {
-            return ResizableViews.PRIMARY_MIN_HEIGHT;
-        }
-        if (
-            view.classList.contains('view-fontinfo') ||
-            view.classList.contains('view-overview')
-        ) {
-            return ResizableViews.FONTINFO_MIN_HEIGHT;
-        }
-        return ResizableViews.SECONDARY_MIN_HEIGHT;
-    }
-
-    /**
      * Update collapsed state classes based on current view dimensions
      * @param options.allowFocusShift - when false, skip focus reassignment (safe for startup)
      */

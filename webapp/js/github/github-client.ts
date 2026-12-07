@@ -684,20 +684,6 @@ export class GitHubClient {
         return requireString(value.object, 'sha', 'the branch');
     }
 
-    /** Resolve any ref (branch, tag, or commit SHA) to its full commit SHA. */
-    async getCommitSha(ref: string): Promise<string> {
-        const response = await this.request(
-            'GET',
-            this.repoPath(`/commits/${encodePath(ref)}`),
-            { accept: 'application/vnd.github.sha' }
-        );
-        const sha = (await response.text()).trim();
-        if (!sha) {
-            throw new Error(`GitHub returned no commit SHA for ${ref}.`);
-        }
-        return sha;
-    }
-
     async createBranch(branch: string, fromSha: string): Promise<void> {
         await this.request('POST', this.repoPath('/git/refs'), {
             body: { ref: `refs/heads/${branch}`, sha: fromSha }

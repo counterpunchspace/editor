@@ -194,11 +194,6 @@ export class NativeAdapter implements FileSystemAdapter {
         this.storageKey = storageKey;
     }
 
-    /** The persisted IndexedDB key for this adapter's directory handle. */
-    getHandleStorageKey(): string {
-        return this.storageKey;
-    }
-
     /** The currently selected directory handle, if any. */
     getDirectoryHandle(): FileSystemDirectoryHandle | null {
         return this.directoryHandle;

@@ -206,11 +206,6 @@ class GlyphOverview extends GlyphOverviewView {
     private propertyPanelUpdateRafId: number | null = null;
     private selectionUiFlushPending = false;
     private dragSelection: DragSelectionState = { kind: 'idle' };
-
-    /** Current marquee drag-selection lifecycle state. */
-    get dragSelectionState(): DragSelectionState {
-        return this.dragSelection;
-    }
     private tileContextMenu: TippyInstance | null = null;
     private contextMenuRequest = 0;
     private listenerAbortController = new AbortController();
@@ -361,32 +356,24 @@ class GlyphOverview extends GlyphOverviewView {
             () => this.refreshCcmpTiles(),
             { signal }
         );
+        const repaintAllOutlines = () => {
+            if (!this.outlinePaintAllowed) {
+                return;
+            }
+            this.markViewportFullRepaint();
+            this.scheduleViewportPaint();
+            void this.renderGlyphOutlines(this.currentLocation, {
+                invalidateSharedOutlines: true
+            });
+        };
         window.addEventListener(
             'placeholderOutlinesReady',
-            () => {
-                if (!this.outlinePaintAllowed) {
-                    return;
-                }
-                this.markViewportFullRepaint();
-                this.scheduleViewportPaint();
-                void this.renderGlyphOutlines(this.currentLocation, {
-                    invalidateSharedOutlines: true
-                });
-            },
+            repaintAllOutlines,
             { signal }
         );
         window.addEventListener(
             PATH_FILL_OPACITY_CHANGED_EVENT,
-            () => {
-                if (!this.outlinePaintAllowed) {
-                    return;
-                }
-                this.markViewportFullRepaint();
-                this.scheduleViewportPaint();
-                void this.renderGlyphOutlines(this.currentLocation, {
-                    invalidateSharedOutlines: true
-                });
-            },
+            repaintAllOutlines,
             { signal }
         );
 

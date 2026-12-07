@@ -17,7 +17,8 @@ import {
     getFontStations,
     getSelectedGlyphOutlineFontRect,
     getStationDisplayName,
-    viewAnimationDelayMs
+    viewAnimationDelayMs,
+    waitForCondition
 } from './tour-utils';
 import {
     fitTourLetterIntoView,
@@ -676,15 +677,30 @@ function extraBoldDrawingCutout(id: string, rootSelector?: string): TourCutout {
     };
 }
 
-function toolCutout(id: string, selector: string): TourCutout {
+function elementCutout(
+    id: string,
+    selector: string,
+    options: {
+        padding: number;
+        radius: number;
+        interactive?: boolean;
+        hitPadding?: number;
+    }
+): TourCutout {
     return {
         id,
+        ...options,
+        resolve: () => getElementCutout(selector)
+    };
+}
+
+function toolCutout(id: string, selector: string): TourCutout {
+    return elementCutout(id, selector, {
         padding: 14,
         hitPadding: 0,
         radius: 10,
-        interactive: true,
-        resolve: () => getElementCutout(selector)
-    };
+        interactive: true
+    });
 }
 
 function drawAreaCutout(): TourCutout {
@@ -720,14 +736,12 @@ function componentCutout(id: string, reference: string): TourCutout {
 }
 
 function breadcrumbCutout(id: string, selector: string): TourCutout {
-    return {
-        id,
+    return elementCutout(id, selector, {
         padding: 10,
         hitPadding: 0,
         radius: 8,
-        interactive: true,
-        resolve: () => getElementCutout(selector)
-    };
+        interactive: true
+    });
 }
 
 async function prepareEdieresisSlide(): Promise<void> {
@@ -735,14 +749,12 @@ async function prepareEdieresisSlide(): Promise<void> {
 }
 
 async function prepareBreadcrumbSlide(minChips = 2): Promise<void> {
-    const started = Date.now();
-    while (Date.now() - started < 8000) {
-        const chips = document.querySelectorAll(TOUR_BREADCRUMB_BASE_SELECTOR);
-        if (chips.length >= minChips) {
-            break;
-        }
-        await delay(50);
-    }
+    await waitForCondition(
+        () =>
+            document.querySelectorAll(TOUR_BREADCRUMB_BASE_SELECTOR).length >=
+            minChips,
+        8000
+    );
     await delay(50);
 }
 
@@ -771,12 +783,7 @@ function unionCutoutRects(
 }
 
 function panelCutout(id: string, selector: string, padding = 8): TourCutout {
-    return {
-        id,
-        padding,
-        radius: 8,
-        resolve: () => getElementCutout(selector)
-    };
+    return elementCutout(id, selector, { padding, radius: 8 });
 }
 
 function getBuiltInFiltersCutout(): TourCutoutRect | null {
@@ -797,25 +804,26 @@ function getUserFiltersCutout(): TourCutoutRect | null {
     ]);
 }
 
-async function prepareOverviewFiltersSlide(): Promise<void> {
-    await waitForElement('#overview-filters .editor-section-title');
-    const target = document.querySelector('#overview-filters');
+async function prepareScrollTargetSlide(
+    waitSelector: string,
+    scrollSelector: string = waitSelector
+): Promise<void> {
+    await waitForElement(waitSelector);
+    const target = document.querySelector(scrollSelector);
     if (target instanceof HTMLElement) {
         scrollTourTargetIntoView(target);
     }
     await delay(50);
 }
 
-async function prepareUserFiltersSlide(): Promise<void> {
-    await waitForElement('#overview-filters .glyph-filter-user-header');
-    const target = document.querySelector(
-        '#overview-filters .glyph-filter-user-header'
+const prepareOverviewFiltersSlide = () =>
+    prepareScrollTargetSlide(
+        '#overview-filters .editor-section-title',
+        '#overview-filters'
     );
-    if (target instanceof HTMLElement) {
-        scrollTourTargetIntoView(target);
-    }
-    await delay(50);
-}
+
+const prepareUserFiltersSlide = () =>
+    prepareScrollTargetSlide('#overview-filters .glyph-filter-user-header');
 
 function prepareEnterEditModeSlide(): void {
     frozenEnterEditLetterRect = null;
@@ -881,13 +889,11 @@ function userFiltersCutout(): TourCutout {
 
 /** A dialog the user works in, on top of the dimmed app. */
 function dialogCutout(id: string, selector: string): TourCutout {
-    return {
-        id,
+    return elementCutout(id, selector, {
         padding: 6,
         radius: 10,
-        interactive: true,
-        resolve: () => getElementCutout(selector)
-    };
+        interactive: true
+    });
 }
 
 function signUpSlide(
@@ -920,6 +926,84 @@ function signUpSlide(
 }
 
 const EDIT_L_STATION: TourStage = { kind: 'edit-l', layer: 'master' };
+
+const TOOL_CUTOUT_SPECS = {
+    select: ['v', 'select-tool', TOUR_SELECT_TOOL_SELECTOR],
+    pen: ['p', 'draw-tool', TOUR_DRAW_TOOL_SELECTOR],
+    convert: ['c', 'convert-tool', TOUR_CONVERT_TOOL_SELECTOR]
+} as const;
+
+function drawingGuideSlide(
+    id: string,
+    title: string,
+    body: string,
+    targetCutoutId: string,
+    placement: TourTooltip['placement'],
+    tool: keyof typeof TOOL_CUTOUT_SPECS,
+    drawingGuides: TourDrawingGuides,
+    advanceWhen: TourAdvanceWhen,
+    prepare: () => void = prepareBackgroundGuideSlide,
+    areaCutout: TourCutout = drawAreaCutout()
+): TourSlide {
+    const [key, toolCutoutId, toolSelector] = TOOL_CUTOUT_SPECS[tool];
+    return {
+        id,
+        stage: EDIT_L_STATION,
+        tooltip: { title, body, targetCutoutId, placement },
+        allowedKeys: [key],
+        requireTool: tool,
+        drawingGuides,
+        advanceWhen,
+        advanceDelayMs: 500,
+        prepare,
+        cutouts: [areaCutout, toolCutout(toolCutoutId, toolSelector)]
+    };
+}
+
+function panelShortcutSlide(
+    id: string,
+    title: string,
+    body: string,
+    cutoutId: string,
+    selector: string,
+    placement: TourTooltip['placement'],
+    key: string,
+    viewId: string,
+    padding?: number
+): TourSlide {
+    return {
+        id,
+        stage: { kind: 'panels' },
+        tooltip: { title, body, targetCutoutId: cutoutId, placement },
+        allowedViewShortcutKeys: [key],
+        consumeViewShortcut: true,
+        advanceOnViewFocused: viewId,
+        advanceDelayMs: 500,
+        cutouts: [panelCutout(cutoutId, selector, padding)]
+    };
+}
+
+function focusPanelSlide(
+    id: string,
+    title: string,
+    body: string,
+    viewId: string,
+    cutoutId: string
+): TourSlide {
+    return {
+        id,
+        stage: { kind: 'panels' },
+        tooltip: {
+            title,
+            body,
+            targetCutoutId: cutoutId,
+            continueLabel: 'Continue',
+            placement: 'top'
+        },
+        prepare: () => prepareFocusView(viewId),
+        cutouts: [panelCutout(cutoutId, `#${viewId}`, 6)]
+    };
+}
 
 export const TOUR_SLIDES: Record<string, TourSlide> = {
     'text-mode': {
@@ -1104,29 +1188,21 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
             toolCutout('select-tool', TOUR_SELECT_TOOL_SELECTOR)
         ]
     },
-    'select-contour': {
-        id: 'select-contour',
-        stage: EDIT_L_STATION,
-        tooltip: {
-            title: 'Select Contour',
-            body: tourBody(
-                'You can select a specific contour by double-clicking on any of the line or curve segments.',
-                'Double-click on the gray spot to select the contour.'
-            ),
-            targetCutoutId: 'letter-l',
-            placement: 'right'
-        },
-        allowedKeys: ['v'],
-        requireTool: 'select',
-        drawingGuides: 'contour-stem',
-        advanceWhen: 'contour-selected',
-        advanceDelayMs: 500,
-        prepare: prepareBackgroundGuideSlide,
-        cutouts: [
-            letterLCutout(true),
-            toolCutout('select-tool', TOUR_SELECT_TOOL_SELECTOR)
-        ]
-    },
+    'select-contour': drawingGuideSlide(
+        'select-contour',
+        'Select Contour',
+        tourBody(
+            'You can select a specific contour by double-clicking on any of the line or curve segments.',
+            'Double-click on the gray spot to select the contour.'
+        ),
+        'letter-l',
+        'right',
+        'select',
+        'contour-stem',
+        'contour-selected',
+        prepareBackgroundGuideSlide,
+        letterLCutout(true)
+    ),
     'delete-objects': {
         id: 'delete-objects',
         stage: { kind: 'edit-l', layer: 'master', selectContour: true },
@@ -1148,98 +1224,60 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
             toolCutout('select-tool', TOUR_SELECT_TOOL_SELECTOR)
         ]
     },
-    'draw-tool': {
-        id: 'draw-tool',
-        stage: EDIT_L_STATION,
-        tooltip: {
-            title: 'Draw Tool',
-            body: tourBody(
-                'The Draw tool (shortcut `p`) places nodes one by one to build a contour.',
-                'Select the Draw tool and click the gray mark. After each node, the next mark appears. Close the shape by returning to the first node — a red crosshair appears when you hover it.'
-            ),
-            targetCutoutId: 'draw-area',
-            placement: 'right'
-        },
-        allowedKeys: ['p'],
-        requireTool: 'pen',
-        drawingGuides: 'lss04-oncurves',
-        advanceWhen: 'closed-path',
-        advanceDelayMs: 500,
-        prepare: prepareDrawToolSlide,
-        cutouts: [
-            drawAreaCutout(),
-            toolCutout('draw-tool', TOUR_DRAW_TOOL_SELECTOR)
-        ]
-    },
-    'convert-tool': {
-        id: 'convert-tool',
-        stage: EDIT_L_STATION,
-        tooltip: {
-            title: 'Convert Tool',
-            body: tourBody(
-                'The Convert tool (shortcut `c`) turns a straight segment into a curve.',
-                'Select the Convert tool and click the gray mark on each of the two segments that should be curves.'
-            ),
-            targetCutoutId: 'convert-tool',
-            placement: 'bottom'
-        },
-        allowedKeys: ['c'],
-        requireTool: 'convert',
-        drawingGuides: 'lss04-segments',
-        advanceWhen: 'segments-converted',
-        advanceDelayMs: 500,
-        prepare: prepareBackgroundGuideSlide,
-        cutouts: [
-            drawAreaCutout(),
-            toolCutout('convert-tool', TOUR_CONVERT_TOOL_SELECTOR)
-        ]
-    },
-    'smooth-curve-toggle': {
-        id: 'smooth-curve-toggle',
-        stage: EDIT_L_STATION,
-        tooltip: {
-            title: 'Smooth Curve Toggle',
-            body: tourBody(
-                'Double-clicking an on-curve node with the **Select** tool toggles **smooth** connections so the handles stay in a line.',
-                'Select the Select tool, then double-click the two gray-marked nodes.'
-            ),
-            targetCutoutId: 'select-tool',
-            placement: 'bottom'
-        },
-        allowedKeys: ['v'],
-        drawingGuides: 'lss04-smooth',
-        advanceWhen: 'nodes-smoothed',
-        advanceDelayMs: 500,
-        requireTool: 'select',
-        prepare: prepareBackgroundGuideSlide,
-        cutouts: [
-            drawAreaCutout(),
-            toolCutout('select-tool', TOUR_SELECT_TOOL_SELECTOR)
-        ]
-    },
-    'place-handles': {
-        id: 'place-handles',
-        stage: EDIT_L_STATION,
-        tooltip: {
-            title: 'Curve Handles',
-            body: tourBody(
-                'Off-curve handles shape the curve between on-curve nodes.',
-                'Drag the handle along the arrow onto the gray marks, then do the same with the second handle.'
-            ),
-            targetCutoutId: 'select-tool',
-            placement: 'bottom'
-        },
-        allowedKeys: ['v'],
-        requireTool: 'select',
-        drawingGuides: 'lss04-handles',
-        advanceWhen: 'handles-placed',
-        advanceDelayMs: 500,
-        prepare: prepareHandlesSlide,
-        cutouts: [
-            drawAreaCutout(),
-            toolCutout('select-tool', TOUR_SELECT_TOOL_SELECTOR)
-        ]
-    },
+    'draw-tool': drawingGuideSlide(
+        'draw-tool',
+        'Draw Tool',
+        tourBody(
+            'The Draw tool (shortcut `p`) places nodes one by one to build a contour.',
+            'Select the Draw tool and click the gray mark. After each node, the next mark appears. Close the shape by returning to the first node — a red crosshair appears when you hover it.'
+        ),
+        'draw-area',
+        'right',
+        'pen',
+        'lss04-oncurves',
+        'closed-path',
+        prepareDrawToolSlide
+    ),
+    'convert-tool': drawingGuideSlide(
+        'convert-tool',
+        'Convert Tool',
+        tourBody(
+            'The Convert tool (shortcut `c`) turns a straight segment into a curve.',
+            'Select the Convert tool and click the gray mark on each of the two segments that should be curves.'
+        ),
+        'convert-tool',
+        'bottom',
+        'convert',
+        'lss04-segments',
+        'segments-converted'
+    ),
+    'smooth-curve-toggle': drawingGuideSlide(
+        'smooth-curve-toggle',
+        'Smooth Curve Toggle',
+        tourBody(
+            'Double-clicking an on-curve node with the **Select** tool toggles **smooth** connections so the handles stay in a line.',
+            'Select the Select tool, then double-click the two gray-marked nodes.'
+        ),
+        'select-tool',
+        'bottom',
+        'select',
+        'lss04-smooth',
+        'nodes-smoothed'
+    ),
+    'place-handles': drawingGuideSlide(
+        'place-handles',
+        'Curve Handles',
+        tourBody(
+            'Off-curve handles shape the curve between on-curve nodes.',
+            'Drag the handle along the arrow onto the gray marks, then do the same with the second handle.'
+        ),
+        'select-tool',
+        'bottom',
+        'select',
+        'lss04-handles',
+        'handles-placed',
+        prepareHandlesSlide
+    ),
     'component-glyphs': {
         id: 'component-glyphs',
         stage: EDIT_L_STATION,
@@ -1362,24 +1400,19 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         advanceDelayMs: 1000,
         cutouts: [toolCutout('text-tool', TOUR_TEXT_TOOL_SELECTOR)]
     },
-    'glyph-overview-panel': {
-        id: 'glyph-overview-panel',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Glyph Overview Panel',
-            body: tourBody(
-                'The **Glyph Overview** panel contains all glyphs with glyph filters. You can click on the collapsed panel to open it, but it also opens with the `Cmd/Ctrl+Shift+O` keyboard shortcut.',
-                'Press `Cmd/Ctrl+Shift+O` to open it.'
-            ),
-            targetCutoutId: 'overview-title',
-            placement: 'left'
-        },
-        allowedViewShortcutKeys: ['o'],
-        consumeViewShortcut: true,
-        advanceOnViewFocused: 'view-overview',
-        advanceDelayMs: 500,
-        cutouts: [panelCutout('overview-title', '#view-overview')]
-    },
+    'glyph-overview-panel': panelShortcutSlide(
+        'glyph-overview-panel',
+        'Glyph Overview Panel',
+        tourBody(
+            'The **Glyph Overview** panel contains all glyphs with glyph filters. You can click on the collapsed panel to open it, but it also opens with the `Cmd/Ctrl+Shift+O` keyboard shortcut.',
+            'Press `Cmd/Ctrl+Shift+O` to open it.'
+        ),
+        'overview-title',
+        '#view-overview',
+        'left',
+        'o',
+        'view-overview'
+    ),
     'enlarge-panel-keyboard': {
         id: 'enlarge-panel-keyboard',
         stage: { kind: 'panels', focus: 'view-overview' },
@@ -1587,24 +1620,19 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         prepare: prepareUserFiltersSlide,
         cutouts: [userFiltersCutout()]
     },
-    'font-info-panel': {
-        id: 'font-info-panel',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Font Info Panel',
-            body: tourBody(
-                'The **Font Info** panel contains the OpenType features, names, stations and axes and other metadata that are important for a font.',
-                'Press `Cmd/Ctrl+Shift+I` to open it.'
-            ),
-            targetCutoutId: 'fontinfo-title',
-            placement: 'right'
-        },
-        allowedViewShortcutKeys: ['i'],
-        consumeViewShortcut: true,
-        advanceOnViewFocused: 'view-fontinfo',
-        advanceDelayMs: 500,
-        cutouts: [panelCutout('fontinfo-title', '#view-fontinfo')]
-    },
+    'font-info-panel': panelShortcutSlide(
+        'font-info-panel',
+        'Font Info Panel',
+        tourBody(
+            'The **Font Info** panel contains the OpenType features, names, stations and axes and other metadata that are important for a font.',
+            'Press `Cmd/Ctrl+Shift+I` to open it.'
+        ),
+        'fontinfo-title',
+        '#view-fontinfo',
+        'right',
+        'i',
+        'view-fontinfo'
+    ),
     'font-info-sections': {
         id: 'font-info-sections',
         stage: { kind: 'panels', focus: 'view-fontinfo' },
@@ -1647,24 +1675,20 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
             )
         ]
     },
-    'auxiliary-panels': {
-        id: 'auxiliary-panels',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Auxiliary Panels',
-            body: tourBody(
-                'The lower line of panels is not always used for creating a font, but may be important in certain cases.',
-                'Press `Cmd/Ctrl+Shift+A` to open the assistant.'
-            ),
-            targetCutoutId: 'bottom-row',
-            placement: 'top'
-        },
-        allowedViewShortcutKeys: ['a'],
-        consumeViewShortcut: true,
-        advanceOnViewFocused: 'view-assistant',
-        advanceDelayMs: 500,
-        cutouts: [panelCutout('bottom-row', '.bottom-row', 4)]
-    },
+    'auxiliary-panels': panelShortcutSlide(
+        'auxiliary-panels',
+        'Auxiliary Panels',
+        tourBody(
+            'The lower line of panels is not always used for creating a font, but may be important in certain cases.',
+            'Press `Cmd/Ctrl+Shift+A` to open the assistant.'
+        ),
+        'bottom-row',
+        '.bottom-row',
+        'top',
+        'a',
+        'view-assistant',
+        4
+    ),
     'assistant': {
         id: 'assistant',
         stage: ASSISTANT_PANEL,
@@ -1769,45 +1793,27 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         },
         cutouts: [panelCutout('assistant-edit', '#assistant-edit-toggle', 6)]
     },
-    'script-editor': {
-        id: 'script-editor',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Script Editor',
-            body: 'The **Script Editor** is used to manually edit reusable Python scripts or glyph filters (which are also Python scripts).',
-            targetCutoutId: 'scripts-panel',
-            continueLabel: 'Continue',
-            placement: 'top'
-        },
-        prepare: () => prepareFocusView('view-scripts'),
-        cutouts: [panelCutout('scripts-panel', '#view-scripts', 6)]
-    },
-    'konsole': {
-        id: 'konsole',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'Konsole',
-            body: 'The **Konsole** panel is a Python terminal used for quick font introspection or command execution. It’s also used for outputting `print()` commands from Python scripts.',
-            targetCutoutId: 'konsole-panel',
-            continueLabel: 'Continue',
-            placement: 'top'
-        },
-        prepare: () => prepareFocusView('view-console'),
-        cutouts: [panelCutout('konsole-panel', '#view-console', 6)]
-    },
-    'history': {
-        id: 'history',
-        stage: { kind: 'panels' },
-        tooltip: {
-            title: 'History',
-            body: 'The **History** panel contains a timeline of all edits. You can undo them with `Cmd/Ctrl+Z`. Each edit has a context, called **undo surface**, and you can undo edits only from within the same undo surface. Example: Edits to a drawing can only be undone when you’re back in the same drawing.',
-            targetCutoutId: 'history-panel',
-            continueLabel: 'Continue',
-            placement: 'top'
-        },
-        prepare: () => prepareFocusView('view-history'),
-        cutouts: [panelCutout('history-panel', '#view-history', 6)]
-    },
+    'script-editor': focusPanelSlide(
+        'script-editor',
+        'Script Editor',
+        'The **Script Editor** is used to manually edit reusable Python scripts or glyph filters (which are also Python scripts).',
+        'view-scripts',
+        'scripts-panel'
+    ),
+    'konsole': focusPanelSlide(
+        'konsole',
+        'Konsole',
+        'The **Konsole** panel is a Python terminal used for quick font introspection or command execution. It’s also used for outputting `print()` commands from Python scripts.',
+        'view-console',
+        'konsole-panel'
+    ),
+    'history': focusPanelSlide(
+        'history',
+        'History',
+        'The **History** panel contains a timeline of all edits. You can undo them with `Cmd/Ctrl+Z`. Each edit has a context, called **undo surface**, and you can undo edits only from within the same undo surface. Example: Edits to a drawing can only be undone when you’re back in the same drawing.',
+        'view-history',
+        'history-panel'
+    ),
     'find-help': {
         id: 'find-help',
         stage: { kind: 'panels' },

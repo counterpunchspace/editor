@@ -163,13 +163,6 @@ class TabLifecycleManager {
         }
     }
 
-    releaseWakeLock() {
-        if (this.wakeLock) {
-            this.wakeLock.release();
-            this.wakeLock = null;
-        }
-    }
-
     setupVisibilityHandler() {
         document.addEventListener('visibilitychange', () => {
             if (document.hidden) {

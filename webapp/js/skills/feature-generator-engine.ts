@@ -241,10 +241,6 @@ class FeatureGeneratorEngine {
         return this.ready;
     }
 
-    getGenerators(): readonly FeatureGeneratorInfo[] {
-        return this.generators;
-    }
-
     buildDerivedOperations(
         operations: readonly TransactionBufferedOperation[],
         context: { label: string | null; intents?: Record<string, unknown> }

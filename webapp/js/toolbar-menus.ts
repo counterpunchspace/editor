@@ -564,8 +564,14 @@ function createToolbarMenu(
         appendTo: () => document.body,
         zIndex: 10001,
         onShow: (currentInstance) => {
-            currentItems = itemFactory();
-            currentInstance.setContent(createMenuHtml(currentItems));
+            const renderMenuContent = () => {
+                currentItems = itemFactory();
+                currentInstance.setContent(createMenuHtml(currentItems));
+                window.requestAnimationFrame(() =>
+                    bindToolbarMenuKeyboardNav(currentInstance)
+                );
+            };
+            renderMenuContent();
             // Bind delegated click handling once on the tippy popper. Attaching
             // per-item listeners on every show stacked handlers on reused nodes
             // and queued duplicate alerts (e.g. Replace Path(s) In-Place errors).
@@ -601,19 +607,11 @@ function createToolbarMenu(
                     void item.action?.();
                 });
             }
-            window.requestAnimationFrame(() =>
-                bindToolbarMenuKeyboardNav(currentInstance)
-            );
             if (refresh) {
                 void refresh().then(() => {
-                    if (!currentInstance.state.isVisible) {
-                        return;
+                    if (currentInstance.state.isVisible) {
+                        renderMenuContent();
                     }
-                    currentItems = itemFactory();
-                    currentInstance.setContent(createMenuHtml(currentItems));
-                    window.requestAnimationFrame(() =>
-                        bindToolbarMenuKeyboardNav(currentInstance)
-                    );
                 });
             }
         }
@@ -657,6 +655,12 @@ function setupPrivacyPolicyModal(): void {
     });
 }
 
+function consumeShortcut(event: KeyboardEvent): void {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+}
+
 function installGlobalShortcuts(): void {
     document.addEventListener(
         'keydown',
@@ -665,9 +669,7 @@ function installGlobalShortcuts(): void {
                 return;
             }
             if (!isTourKeyEventAllowed(event)) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 return;
             }
 
@@ -679,9 +681,7 @@ function installGlobalShortcuts(): void {
 
             const key = event.key.toLowerCase();
             if (!event.shiftKey && key === 'o') {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 goToLauncher();
                 return;
             }
@@ -691,9 +691,7 @@ function installGlobalShortcuts(): void {
                 key === 'g' &&
                 window.fontManager?.currentFont
             ) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 void window.addGlyphsDialog?.open();
                 return;
             }
@@ -705,25 +703,19 @@ function installGlobalShortcuts(): void {
                 (window.glyphOverviewInstance?.getSelectedGlyphNames?.()
                     .length || 0) > 0
             ) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 window.renameGlyphsDialog?.open();
                 return;
             }
 
             if (event.shiftKey && key === 's') {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 void window.saveFontAs?.();
                 return;
             }
 
             if (key === 'e' && window.fontManager?.currentFont) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeShortcut(event);
                 void (event.shiftKey
                     ? exportBinaryFontAs()
                     : exportBinaryFont());

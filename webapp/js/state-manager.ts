@@ -572,22 +572,6 @@ export class StateManager {
     }
 
     /**
-     * Export state and history as pretty JSON
-     */
-    exportJSON(): string {
-        return JSON.stringify(this.getStateSnapshot(), null, 2);
-    }
-
-    /**
-     * Export state and history with source-mapped stacks
-     * Use this for error reporting
-     */
-    async exportJSONMapped(): Promise<string> {
-        const snapshot = await this.getStateSnapshotMapped();
-        return JSON.stringify(snapshot, null, 2);
-    }
-
-    /**
      * Get direct access to state (for reading, not mutation)
      */
     getState(): Record<string, any> {

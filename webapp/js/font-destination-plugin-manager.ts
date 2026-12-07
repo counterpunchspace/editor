@@ -3,7 +3,7 @@ import { settingsFolder, SETTINGS_FOLDER_PATHS } from './settings-folder';
 import { postBinaryFontExportMessage } from './binary-font-export-message';
 import { Logger } from './logger';
 import { resolveWebsiteURL } from './website-url';
-import { runHostPythonAsync } from './skills/host-python';
+import { pyProxyToJs, runHostPythonAsync } from './skills/host-python';
 import { characterSetPluginManager } from './character-set-plugin-manager';
 
 const console = new Logger('FontDestinationPlugins');
@@ -77,11 +77,6 @@ type PyodideFileSystem = {
     mkdirTree: (path: string) => void;
     writeFile: (path: string, contents: Uint8Array) => void;
     unlink?: (path: string) => void;
-};
-
-type PyodideProxy = {
-    toJs?: (options?: { dict_converter: typeof Object.fromEntries }) => unknown;
-    destroy?: () => void;
 };
 
 type PyodideRuntime = {
@@ -652,7 +647,7 @@ export class FontDestinationPluginManager {
             return;
         }
 
-        const result = (await runHostPythonAsync(`
+        const result = await runHostPythonAsync(`
 import importlib
 import re
 from importlib.metadata import entry_points
@@ -679,24 +674,18 @@ for entry in entries:
         print(f"[FontDestinationPlugins] {message}")
         errors.append(message)
 {"destinations": destinations, "errors": errors}
-`)) as PyodideProxy;
-        try {
-            const values = result?.toJs
-                ? result.toJs({ dict_converter: Object.fromEntries })
-                : result;
-            const discovery = this.parseEntryPointDiscoveryResult(values);
-            this.diagnostics.push(...discovery.errors);
-            this.installedDestinations = discovery.destinations.length
-                ? discovery.destinations.flatMap((value, index) =>
-                      this.parseInstalledDestination(
-                          value,
-                          `Installed Font Destination metadata ${index + 1}`
-                      )
+`);
+        const values = pyProxyToJs<unknown>(result, { passThrough: true });
+        const discovery = this.parseEntryPointDiscoveryResult(values);
+        this.diagnostics.push(...discovery.errors);
+        this.installedDestinations = discovery.destinations.length
+            ? discovery.destinations.flatMap((value, index) =>
+                  this.parseInstalledDestination(
+                      value,
+                      `Installed Font Destination metadata ${index + 1}`
                   )
-                : [];
-        } finally {
-            result?.destroy?.();
-        }
+              )
+            : [];
     }
 
     /** Open a same-origin bridge that forwards later exports to the destination frame. */

@@ -689,10 +689,6 @@ export class GlyphOverviewView {
         return this.currentSizeStep;
     }
 
-    public getCurrentLocation(): Record<string, number> {
-        return { ...this.currentLocation };
-    }
-
     /** Glyph names currently shown, after group, filter and search. */
     public getVisibleGlyphNames(): string[] {
         return this.visibleGlyphIds.map(
@@ -723,10 +719,6 @@ export class GlyphOverviewView {
         }
         this.activeGroup = group;
         this.applySearchFilter();
-    }
-
-    public getActiveGroup(): string | null {
-        return this.activeGroup;
     }
 
     /**
@@ -982,6 +974,23 @@ export class GlyphOverviewView {
 
             const totalRows = Math.ceil(total / columns);
             const baseTop = OVERVIEW_TILE_PADDING_PX + topSpacerGap;
+            const isTilePaintable = (
+                tile: GlyphTile | undefined
+            ): tile is GlyphTile =>
+                Boolean(
+                    tile &&
+                    tile.cachedData &&
+                    !tile.element.classList.contains('glyph-tile-unhydrated') &&
+                    !tile.element.classList.contains('glyph-tile-ccmp-shell')
+                );
+            const tileGridCoords = (index: number) => {
+                const row = Math.floor(index / columns);
+                const col = index - row * columns;
+                return {
+                    x: OVERVIEW_TILE_PADDING_PX + col * colStep,
+                    y: baseTop + row * rowHeight - alignedScrollTop
+                };
+            };
             const paintTileRange = (
                 startRow: number,
                 endRow: number,
@@ -992,20 +1001,10 @@ export class GlyphOverviewView {
                 for (let index = startIndex; index < endIndex; index++) {
                     const glyphId = this.visibleGlyphIds[index];
                     const tile = this.tiles.get(glyphId);
-                    if (
-                        !tile ||
-                        !tile.cachedData ||
-                        tile.element.classList.contains(
-                            'glyph-tile-unhydrated'
-                        ) ||
-                        tile.element.classList.contains('glyph-tile-ccmp-shell')
-                    ) {
+                    if (!isTilePaintable(tile)) {
                         continue;
                     }
-                    const row = Math.floor(index / columns);
-                    const col = index - row * columns;
-                    const x = OVERVIEW_TILE_PADDING_PX + col * colStep;
-                    const y = baseTop + row * rowHeight - alignedScrollTop;
+                    const { x, y } = tileGridCoords(index);
                     if (
                         options?.cullVertical &&
                         (y + tileHeight < 0 || y > viewHeight)
@@ -1110,10 +1109,7 @@ export class GlyphOverviewView {
                             continue;
                         }
                         const tile = this.tiles.get(glyphId);
-                        const row = Math.floor(index / columns);
-                        const col = index - row * columns;
-                        const x = OVERVIEW_TILE_PADDING_PX + col * colStep;
-                        const y = baseTop + row * rowHeight - alignedScrollTop;
+                        const { x, y } = tileGridCoords(index);
                         ctx.setTransform(1, 0, 0, 1, 0, 0);
                         ctx.clearRect(
                             Math.floor(x * dpr),
@@ -1121,16 +1117,7 @@ export class GlyphOverviewView {
                             Math.ceil(filledWidth * dpr) + 1,
                             Math.ceil(tileHeight * dpr) + 1
                         );
-                        if (
-                            tile &&
-                            tile.cachedData &&
-                            !tile.element.classList.contains(
-                                'glyph-tile-unhydrated'
-                            ) &&
-                            !tile.element.classList.contains(
-                                'glyph-tile-ccmp-shell'
-                            )
-                        ) {
+                        if (isTilePaintable(tile)) {
                             this.paintViewportTileAt(
                                 ctx,
                                 tile,

@@ -17,6 +17,20 @@ export function delay(ms: number): Promise<void> {
     });
 }
 
+export async function waitForCondition(
+    condition: () => boolean,
+    timeoutMs: number
+): Promise<boolean> {
+    const started = Date.now();
+    while (!condition()) {
+        if (Date.now() - started >= timeoutMs) {
+            return false;
+        }
+        await delay(50);
+    }
+    return true;
+}
+
 export function viewAnimationDelayMs(): number {
     const animation = window.VIEW_SETTINGS?.animation;
     if (animation?.enabled && typeof animation.duration === 'number') {
@@ -51,6 +65,26 @@ export function getFontStations(): Array<{
     return fontModel?.stations || [];
 }
 
+export function fontRectToScreenBounds(
+    rect: TourFontRect,
+    viewport: {
+        fontToScreenCoordinates(x: number, y: number): { x: number; y: number };
+    }
+) {
+    const corners = [
+        viewport.fontToScreenCoordinates(rect.minX, rect.minY),
+        viewport.fontToScreenCoordinates(rect.maxX, rect.minY),
+        viewport.fontToScreenCoordinates(rect.minX, rect.maxY),
+        viewport.fontToScreenCoordinates(rect.maxX, rect.maxY)
+    ];
+    return {
+        left: Math.min(...corners.map((point) => point.x)),
+        top: Math.min(...corners.map((point) => point.y)),
+        right: Math.max(...corners.map((point) => point.x)),
+        bottom: Math.max(...corners.map((point) => point.y))
+    };
+}
+
 export function fontRectToCutout(rect: TourFontRect): TourCutoutRect | null {
     const canvas = window.glyphCanvas;
     const viewport = canvas?.viewportManager;
@@ -58,22 +92,11 @@ export function fontRectToCutout(rect: TourFontRect): TourCutoutRect | null {
     if (!canvas || !viewport || !canvasEl) {
         return null;
     }
-    const corners = [
-        viewport.fontToScreenCoordinates(rect.minX, rect.minY),
-        viewport.fontToScreenCoordinates(rect.maxX, rect.minY),
-        viewport.fontToScreenCoordinates(rect.minX, rect.maxY),
-        viewport.fontToScreenCoordinates(rect.maxX, rect.maxY)
-    ];
+    const { left, top, right, bottom } = fontRectToScreenBounds(rect, viewport);
     const canvasRect = canvasEl.getBoundingClientRect();
-    const left = canvasRect.left + Math.min(...corners.map((point) => point.x));
-    const top = canvasRect.top + Math.min(...corners.map((point) => point.y));
-    const right =
-        canvasRect.left + Math.max(...corners.map((point) => point.x));
-    const bottom =
-        canvasRect.top + Math.max(...corners.map((point) => point.y));
     return {
-        left,
-        top,
+        left: canvasRect.left + left,
+        top: canvasRect.top + top,
         width: Math.max(8, right - left),
         height: Math.max(8, bottom - top)
     };

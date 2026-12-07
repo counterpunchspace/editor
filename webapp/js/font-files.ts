@@ -471,9 +471,11 @@ function parseFileUri(uri: string): { pluginId: string; path: string } | null {
     };
 }
 
-function queuePostOpenUiRefresh(
+function onceFontReadyForPath(
     fontPath: string,
-    options: { reloadLinkedWindows: boolean }
+    timeoutMs: number,
+    onReady: () => void | Promise<void>,
+    onTimeout?: () => void
 ): void {
     let settled = false;
 
@@ -486,14 +488,28 @@ function queuePostOpenUiRefresh(
         window.clearTimeout(timeoutId);
     };
 
-    const onFontReady = async (event: Event) => {
+    const onFontReady = (event: Event) => {
         const detail = (event as CustomEvent<{ path?: string }>).detail;
         if (detail?.path !== fontPath) {
             return;
         }
-
         finish();
+        void onReady();
+    };
 
+    const timeoutId = window.setTimeout(() => {
+        finish();
+        onTimeout?.();
+    }, timeoutMs);
+
+    window.addEventListener('fontReady', onFontReady);
+}
+
+function queuePostOpenUiRefresh(
+    fontPath: string,
+    options: { reloadLinkedWindows: boolean }
+): void {
+    onceFontReadyForPath(fontPath, 15000, async () => {
         try {
             const glyphCanvas = window.glyphCanvas;
             if (glyphCanvas) {
@@ -514,13 +530,7 @@ function queuePostOpenUiRefresh(
         } catch (error) {
             console.warn('Post-open UI refresh failed', error);
         }
-    };
-
-    const timeoutId = window.setTimeout(() => {
-        finish();
-    }, 15000);
-
-    window.addEventListener('fontReady', onFontReady);
+    });
 }
 
 function hideLoadingOverlayForUrlOpen(): void {
@@ -565,34 +575,30 @@ async function openMemoryUrlFont(fontPath: string): Promise<void> {
 
 function waitForUrlOpenFontReady(fontPath: string): Promise<void> {
     return new Promise((resolve) => {
-        let settled = false;
-
-        const finish = () => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            window.removeEventListener('fontReady', onFontReady);
-            clearTimeout(timeoutId);
-            resolve();
-        };
-
-        const onFontReady = (event: Event) => {
-            const detail = (event as CustomEvent<{ path?: string }>).detail;
-            if (detail?.path !== fontPath) {
-                return;
-            }
-
-            hideLoadingOverlayForUrlOpen();
-            finish();
-        };
-
-        const timeoutId = window.setTimeout(() => {
-            finish();
-        }, 12000);
-
-        window.addEventListener('fontReady', onFontReady);
+        onceFontReadyForPath(
+            fontPath,
+            12000,
+            () => {
+                hideLoadingOverlayForUrlOpen();
+                resolve();
+            },
+            resolve
+        );
     });
+}
+
+function finishHandledOpenPath(
+    sourcePluginId: string,
+    path: string,
+    openSpan: ReturnType<typeof timelineSpanStart>
+): void {
+    const normalizedPath =
+        sourcePluginId === 'cloud' && path.startsWith('cloud://')
+            ? path.slice('cloud://'.length)
+            : path;
+    const fileUri = createFileUri(sourcePluginId, normalizedPath);
+    syncEditorFileState(fileUri, 'file_opened');
+    timelineSpanEnd(openSpan);
 }
 
 async function openFont(
@@ -623,12 +629,7 @@ async function openFont(
             shouldHandleOpenPathEarly &&
             (await sourcePlugin.handleOpenPath(path))
         ) {
-            const normalizedPath = path.startsWith('cloud://')
-                ? path.slice('cloud://'.length)
-                : path;
-            const fileUri = createFileUri(sourcePluginId, normalizedPath);
-            syncEditorFileState(fileUri, 'file_opened');
-            timelineSpanEnd(openSpan);
+            finishHandledOpenPath(sourcePluginId, path, openSpan);
             return;
         }
 
@@ -793,13 +794,7 @@ async function openFont(
         await pythonReady;
 
         if (await sourcePlugin.handleOpenPath(path)) {
-            const normalizedPath =
-                sourcePluginId === 'cloud' && path.startsWith('cloud://')
-                    ? path.slice('cloud://'.length)
-                    : path;
-            const fileUri = createFileUri(sourcePluginId, normalizedPath);
-            syncEditorFileState(fileUri, 'file_opened');
-            timelineSpanEnd(openSpan);
+            finishHandledOpenPath(sourcePluginId, path, openSpan);
             return;
         }
 

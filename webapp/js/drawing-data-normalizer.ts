@@ -114,16 +114,6 @@ export class DrawingDataNormalizer {
     }
 
     /**
-     * Check if drawing data is from an exact drawing (not interpolated)
-     *
-     * @param {Object} normalizedData - Normalized drawing data
-     * @returns {boolean} True if this is an exact drawing
-     */
-    static isExactDrawing(normalizedData: any) {
-        return normalizedData && !normalizedData.isInterpolated;
-    }
-
-    /**
      * Restore exact drawing via Rust
      */
     static async restoreExactDrawing(outlineEditor: OutlineEditor) {

@@ -21,7 +21,7 @@
  */
 
 import { Logger } from './logger';
-import { runHostPythonAsync } from './skills/host-python';
+import { pyProxyToJs, runHostPythonAsync } from './skills/host-python';
 import {
     getEnabledCanvasPluginIds,
     setEnabledCanvasPluginIds
@@ -143,7 +143,7 @@ export class CanvasPluginManager {
             this.destroyPluginInstances(previousPlugins);
 
             // Use importlib.metadata to discover plugins via entry points
-            const pluginsResult = (await runHostPythonAsync(`
+            const pluginsResult = await runHostPythonAsync(`
                 import sys
                 from importlib.metadata import entry_points
 
@@ -172,24 +172,12 @@ export class CanvasPluginManager {
                         traceback.print_exc()
                 
                 discovered_plugins
-            `)) as {
-                toJs?: (options: {
-                    dict_converter: typeof Object.fromEntries;
-                }) => unknown[];
-                destroy?: () => void;
-            } | null;
+            `);
 
             // Convert PyProxy to JavaScript array and destroy outer proxy
-            let discoveredPlugins: any[] = [];
-            try {
-                if (pluginsResult && pluginsResult.toJs) {
-                    discoveredPlugins = pluginsResult.toJs({
-                        dict_converter: Object.fromEntries
-                    });
-                }
-            } finally {
-                pluginsResult?.destroy?.();
-            }
+            const discoveredPlugins = pyProxyToJs<any[]>(pluginsResult, {
+                fallback: []
+            });
 
             if (generation !== this.discoveryGeneration) {
                 this.destroyPluginInstances(discoveredPlugins);
@@ -201,22 +189,11 @@ export class CanvasPluginManager {
             for (const plugin of this.plugins) {
                 try {
                     const instance = plugin.instance;
-                    if (instance && instance.get_ui_elements) {
-                        const elementsResult = instance.get_ui_elements();
-                        try {
-                            if (elementsResult && elementsResult.toJs) {
-                                plugin.ui_elements = elementsResult.toJs({
-                                    dict_converter: Object.fromEntries
-                                });
-                            } else {
-                                plugin.ui_elements = [];
-                            }
-                        } finally {
-                            elementsResult?.destroy?.();
-                        }
-                    } else {
-                        plugin.ui_elements = [];
-                    }
+                    plugin.ui_elements = instance?.get_ui_elements
+                        ? pyProxyToJs<any[]>(instance.get_ui_elements(), {
+                              fallback: []
+                          })
+                        : [];
                 } catch (error) {
                     console.error(
                         `Error getting UI elements for ${plugin.name}:`,

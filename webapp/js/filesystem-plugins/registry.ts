@@ -58,10 +58,6 @@ class FilesystemPluginRegistry {
         }
         return this.plugins.get(this.defaultPluginId) || null;
     }
-
-    getDefaultId(): string | null {
-        return this.defaultPluginId;
-    }
 }
 
 export const pluginRegistry = new FilesystemPluginRegistry();

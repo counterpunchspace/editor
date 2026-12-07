@@ -15,6 +15,7 @@ import {
 import {
     delay,
     fontRectToCutout,
+    fontRectToScreenBounds,
     getSelectedGlyphWorldOrigin
 } from './tour-utils';
 
@@ -222,16 +223,7 @@ export async function panTourLetterFullyIntoView(
     if (!frame || frame.width <= 0 || frame.height <= 0) {
         return;
     }
-    const corners = [
-        viewport.fontToScreenCoordinates(rect.minX, rect.minY),
-        viewport.fontToScreenCoordinates(rect.maxX, rect.minY),
-        viewport.fontToScreenCoordinates(rect.minX, rect.maxY),
-        viewport.fontToScreenCoordinates(rect.maxX, rect.maxY)
-    ];
-    const left = Math.min(...corners.map((point) => point.x));
-    const right = Math.max(...corners.map((point) => point.x));
-    const top = Math.min(...corners.map((point) => point.y));
-    const bottom = Math.max(...corners.map((point) => point.y));
+    const { left, right, top, bottom } = fontRectToScreenBounds(rect, viewport);
     const frameRight = viewportFrameRight(frame);
     const frameBottom = viewportFrameBottom(frame);
     let deltaX = 0;

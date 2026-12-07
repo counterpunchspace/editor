@@ -151,15 +151,6 @@ export class GitHubPlugin extends FilesystemPlugin {
         return this.loading;
     }
 
-    /** Remember a save plan (e.g. chosen in Save As) for the next save. */
-    setSessionSavePlan(
-        spec: GitHubRepositorySpec,
-        ref: GitHubRef | null,
-        plan: GitHubSavePlan
-    ): void {
-        this.sessionPlans.set(sessionPlanKey(spec, ref), plan);
-    }
-
     /** Clear any remembered save plan so the next save asks again. */
     clearSessionSavePlan(
         spec?: GitHubRepositorySpec,
