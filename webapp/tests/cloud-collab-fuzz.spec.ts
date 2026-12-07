@@ -15521,6 +15521,568 @@ test.describe('cloud collaboration fuzz', () => {
                             })
                             .catch(() => {});
                     }
+                    // FG-1 (Cycle 90): read-only refused linked-window packet
+                    // whose glyph shard is evicted/unloaded on main (I) before
+                    // read-only is lifted -> _replayRefusedLinkedPackets
+                    // prepends to _heldUntilLoaded, triggers
+                    // _requestHydrationForHeldGlyph -> ensureSparseHydration ->
+                    // drainDeltasHeldUntilLoaded(), and _relayedToCloud
+                    // prevents double-relaying to bridge.relayPeerPacketToCloud.
+                    const roGlyph = `${FUZZ_NEW_GLYPH_PREFIX}ro_unloaded`;
+                    record(
+                        `linked read-only unloaded replay (FG-1): M adds ${roGlyph}, I & L2 hydrate, I enters read-only, L2 commits +9, I evicts ${roGlyph} while read-only, lifts read-only -> prepends to _heldUntilLoaded, auto-hydrates, drains once without double-relay`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'glyph-add',
+                        master: 'M1',
+                        name: roGlyph
+                    });
+                    await waitForCloudLiveIdle(mainPage, 60000);
+                    const roDocId: string | null = await mainPage.evaluate(
+                        (name) =>
+                            (
+                                window as any
+                            ).patchSyncEngine?.glyphDocumentIdForName?.(name) ??
+                            null,
+                        roGlyph
+                    );
+                    expect(
+                        roDocId,
+                        `linked read-only unloaded replay (FG-1): M resolved glyph docId for ${roGlyph}`
+                    ).toBeTruthy();
+                    const roRawId = (roDocId as string).replace(/^glyph:/, '');
+                    await expect
+                        .poll(
+                            () =>
+                                iPage.evaluate(
+                                    (rawId) =>
+                                        (window as any).patchSyncEngine
+                                            ?.listLiveCatalogGlyphIds?.()
+                                            ?.includes(rawId) === true,
+                                    roRawId
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message: `linked read-only unloaded replay (FG-1): I catalog observed ${roGlyph}`
+                            }
+                        )
+                        .toBe(true);
+                    await iPage.evaluate(async (name) => {
+                        const w = window as any;
+                        if (
+                            typeof w.fontManager?.ensureSparseHydration ===
+                            'function'
+                        ) {
+                            await w.fontManager.ensureSparseHydration({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        } else {
+                            await w.cloudPlugin?.ensureSparseHydration?.({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        }
+                    }, roGlyph);
+                    await expect
+                        .poll(
+                            async () => {
+                                const [iResident, l2Catalog] =
+                                    await Promise.all([
+                                        iPage.evaluate((docId) => {
+                                            const w = window as any;
+                                            return (
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true
+                                            );
+                                        }, roDocId as string),
+                                        l2Page.evaluate(
+                                            (rawId) =>
+                                                (window as any).patchSyncEngine
+                                                    ?.listLiveCatalogGlyphIds?.()
+                                                    ?.includes(rawId) === true,
+                                            roRawId
+                                        )
+                                    ]);
+                                return { iResident, l2Catalog };
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message: `linked read-only unloaded replay (FG-1): I hydrated ${roGlyph} and L2 catalog observed it`
+                            }
+                        )
+                        .toEqual({ iResident: true, l2Catalog: true });
+                    await l2Page.evaluate(async (name) => {
+                        const w = window as any;
+                        if (
+                            typeof w.fontManager?.ensureSparseHydration ===
+                            'function'
+                        ) {
+                            await w.fontManager.ensureSparseHydration({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        } else {
+                            await w.windowSync?.requestHydration?.({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        }
+                    }, roGlyph);
+                    await expect
+                        .poll(
+                            async () => {
+                                const [iState, l2State] = await Promise.all([
+                                    iPage.evaluate((docId) => {
+                                        const w = window as any;
+                                        const cp = w.cloudPlugin;
+                                        return {
+                                            resident:
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            residentClosure:
+                                                cp?._residentClosureState
+                                                    ?.kind ?? 'idle',
+                                            overviewHydration:
+                                                cp?._overviewHydrationState
+                                                    ?.kind ?? 'idle',
+                                            missingHydration:
+                                                w.windowSync
+                                                    ?.missingGlyphHydrationState
+                                                    ?.kind ?? 'idle'
+                                        };
+                                    }, roDocId as string),
+                                    l2Page.evaluate((docId) => {
+                                        const w = window as any;
+                                        return {
+                                            resident:
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            missingHydration:
+                                                w.windowSync
+                                                    ?.missingGlyphHydrationState
+                                                    ?.kind ?? 'idle'
+                                        };
+                                    }, roDocId as string)
+                                ]);
+                                return { iState, l2State };
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message: `linked read-only unloaded replay (FG-1): I and L2 both hydrated ${roGlyph} and idle`
+                            }
+                        )
+                        .toEqual({
+                            iState: {
+                                resident: true,
+                                residentClosure: 'idle',
+                                overviewHydration: 'idle',
+                                missingHydration: 'idle'
+                            },
+                            l2State: {
+                                resident: true,
+                                missingHydration: 'idle'
+                            }
+                        });
+                    const roWidthBefore: number | null = await l2Page.evaluate(
+                        (name) =>
+                            (window as any).currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1')?.width ?? null,
+                        roGlyph
+                    );
+                    expect(
+                        typeof roWidthBefore,
+                        `linked read-only unloaded replay (FG-1): resolved ${roGlyph}/M1 width on L2`
+                    ).toBe('number');
+                    try {
+                        const roInstrument = await iPage.evaluate(
+                            ({ name, docId, rawId }) => {
+                                const w = window as any;
+                                const held = w.windowSync?._heldUntilLoaded;
+                                const bridge = w.patchSyncEngine;
+                                if (
+                                    !held ||
+                                    typeof held.prepend !== 'function' ||
+                                    !bridge ||
+                                    typeof bridge.relayPeerPacketToCloud !==
+                                        'function'
+                                ) {
+                                    return {
+                                        wrappedPrepend: false,
+                                        wrappedRelay: false,
+                                        isReadOnly: false
+                                    };
+                                }
+                                const origPrepend = held.prepend.bind(held);
+                                w.__fuzzOrigHeldPrepend = origPrepend;
+                                w.__fuzzHeldPrependCount = 0;
+                                held.prepend = (
+                                    documentId: string,
+                                    items: unknown[]
+                                ) => {
+                                    if (documentId === docId) {
+                                        w.__fuzzHeldPrependCount += 1;
+                                    }
+                                    return origPrepend(documentId, items);
+                                };
+                                const origRelay =
+                                    bridge.relayPeerPacketToCloud.bind(bridge);
+                                w.__fuzzOrigRelayPeerPacketToCloud = origRelay;
+                                w.__fuzzRoRelayCount = 0;
+                                bridge.relayPeerPacketToCloud = (
+                                    update: Uint8Array,
+                                    collaborationMessage: unknown,
+                                    documentId: string | undefined,
+                                    burstKey: string | null | undefined,
+                                    dependsOn?: string[]
+                                ) => {
+                                    if (documentId === docId) {
+                                        w.__fuzzRoRelayCount += 1;
+                                    }
+                                    return origRelay(
+                                        update,
+                                        collaborationMessage,
+                                        documentId,
+                                        burstKey,
+                                        dependsOn
+                                    );
+                                };
+                                // Prevent I's glyph overview rAF tile-hydration from
+                                // re-hydrating `roGlyph` while I is read-only right
+                                // after we unload `roDocId`; once read-only is lifted
+                                // and `_heldUntilLoaded.prepend` fires
+                                // (`__fuzzHeldPrependCount >= 1`), pass through
+                                // unmodified so `_requestHydrationForHeldGlyph` runs.
+                                const fm = w.fontManager;
+                                if (
+                                    fm &&
+                                    typeof fm.ensureSparseHydration ===
+                                        'function'
+                                ) {
+                                    const origEnsure =
+                                        fm.ensureSparseHydration.bind(fm);
+                                    w.__fuzzOrigRoEnsureSparseHydration =
+                                        origEnsure;
+                                    fm.ensureSparseHydration = (input: {
+                                        glyphNames?: string[];
+                                        glyphIds?: string[];
+                                        [key: string]: unknown;
+                                    }) => {
+                                        if (
+                                            w.patchSyncEngine?.isReadOnly?.() ===
+                                                true ||
+                                            (w.__fuzzHeldPrependCount ?? 0) ===
+                                                0
+                                        ) {
+                                            const hasNames = Array.isArray(
+                                                input?.glyphNames
+                                            );
+                                            const hasIds = Array.isArray(
+                                                input?.glyphIds
+                                            );
+                                            if (hasNames || hasIds) {
+                                                const nextInput = { ...input };
+                                                let remaining = 0;
+                                                if (hasNames) {
+                                                    const filteredNames =
+                                                        input.glyphNames!.filter(
+                                                            (g: string) =>
+                                                                g !== name
+                                                        );
+                                                    nextInput.glyphNames =
+                                                        filteredNames;
+                                                    remaining +=
+                                                        filteredNames.length;
+                                                }
+                                                if (hasIds) {
+                                                    const filteredIds =
+                                                        input.glyphIds!.filter(
+                                                            (id: string) =>
+                                                                id !== rawId
+                                                        );
+                                                    nextInput.glyphIds =
+                                                        filteredIds;
+                                                    remaining +=
+                                                        filteredIds.length;
+                                                }
+                                                if (remaining === 0) {
+                                                    return Promise.resolve([]);
+                                                }
+                                                return origEnsure(nextInput);
+                                            }
+                                        }
+                                        return origEnsure(input);
+                                    };
+                                }
+                                bridge.setReadOnly?.('fuzz-read-only-unloaded');
+                                return {
+                                    wrappedPrepend: true,
+                                    wrappedRelay: true,
+                                    isReadOnly: bridge.isReadOnly?.() === true
+                                };
+                            },
+                            {
+                                name: roGlyph,
+                                docId: roDocId as string,
+                                rawId: roRawId
+                            }
+                        );
+                        expect(
+                            roInstrument,
+                            'linked read-only unloaded replay (FG-1): instrumented I prepend & relayPeerPacketToCloud and enabled read-only'
+                        ).toEqual({
+                            wrappedPrepend: true,
+                            wrappedRelay: true,
+                            isReadOnly: true
+                        });
+                        const l2EditOk = await l2Page.evaluate((name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.(name);
+                            const m1 = glyph?.findDrawingById?.('M1');
+                            if (!bridge || !m1) {
+                                return false;
+                            }
+                            bridge.beginTransaction(
+                                'FG-1 read-only-unloaded +9',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                m1.width = (m1.width ?? 0) + 9;
+                            } finally {
+                                bridge.endTransaction();
+                                bridge._cloudHold?.flushAll?.();
+                            }
+                            return true;
+                        }, roGlyph);
+                        expect(
+                            l2EditOk,
+                            `linked read-only unloaded replay (FG-1): L2 committed +9 width edit on ${roGlyph}/M1`
+                        ).toBe(true);
+                        await expect
+                            .poll(
+                                () =>
+                                    iPage.evaluate((docId) => {
+                                        const w = window as any;
+                                        return {
+                                            refused:
+                                                (w.windowSync?.refusedWhileReadOnlyCount?.(
+                                                    docId
+                                                ) ?? 0) > 0,
+                                            relayCount:
+                                                w.__fuzzRoRelayCount ?? 0
+                                        };
+                                    }, roDocId as string),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `linked read-only unloaded replay (FG-1): I queued refused linked packet for ${roGlyph} and relayed it once to cloud`
+                                }
+                            )
+                            .toEqual({ refused: true, relayCount: 1 });
+                        await waitForCloudLiveIdle(iPage, 60000);
+                        const unloadedWhileRo = await iPage.evaluate(
+                            ({ docId, rawId }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const liveIds: string[] =
+                                    bridge?.listLiveGlyphDocumentIds?.() ?? [];
+                                const keepIds = liveIds
+                                    .map((d: string) =>
+                                        d.replace(/^glyph:/, '')
+                                    )
+                                    .filter((id: string) => id !== rawId);
+                                bridge?.beginSparseWorkingSet?.(keepIds);
+                                bridge?.unloadCleanGlyphDocuments?.(keepIds, {
+                                    ignorePeers: true
+                                });
+                                return {
+                                    resident:
+                                        bridge?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    refusedCount:
+                                        w.windowSync?.refusedWhileReadOnlyCount?.(
+                                            docId
+                                        ) ?? 0,
+                                    isReadOnly: bridge?.isReadOnly?.() === true
+                                };
+                            },
+                            { docId: roDocId as string, rawId: roRawId }
+                        );
+                        expect(
+                            unloadedWhileRo.isReadOnly,
+                            'linked read-only unloaded replay (FG-1): I remained read-only during eviction'
+                        ).toBe(true);
+                        expect(
+                            unloadedWhileRo.resident,
+                            `linked read-only unloaded replay (FG-1): ${roGlyph} unloaded on I while read-only`
+                        ).toBe(false);
+                        expect(
+                            unloadedWhileRo.refusedCount,
+                            `linked read-only unloaded replay (FG-1): refused linked packet still held on I after unloading ${roGlyph}`
+                        ).toBeGreaterThan(0);
+                        await iPage.evaluate(() => {
+                            (window as any).patchSyncEngine?.setReadOnly?.(
+                                null
+                            );
+                        });
+                        await expect
+                            .poll(
+                                async () => {
+                                    const [iState, l2State] = await Promise.all(
+                                        [
+                                            iPage.evaluate(
+                                                ({ name, docId }) => {
+                                                    const w = window as any;
+                                                    return {
+                                                        prependTriggered:
+                                                            (w.__fuzzHeldPrependCount ??
+                                                                0) >= 1,
+                                                        resident:
+                                                            w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                                docId
+                                                            ) === true,
+                                                        refusedQueueLen:
+                                                            w.windowSync?.refusedWhileReadOnlyCount?.(
+                                                                docId
+                                                            ) ?? -1,
+                                                        heldQueueLen:
+                                                            w.windowSync?.heldUntilLoadedCount?.(
+                                                                docId
+                                                            ) ?? -1,
+                                                        missingHydration:
+                                                            w.windowSync
+                                                                ?.missingGlyphHydrationState
+                                                                ?.kind ??
+                                                            'idle',
+                                                        brokenCount:
+                                                            w.patchSyncEngine
+                                                                ?.brokenDocuments
+                                                                ?.size ?? 0,
+                                                        relayCount:
+                                                            w.__fuzzRoRelayCount ??
+                                                            -1,
+                                                        width:
+                                                            w.currentFontModel
+                                                                ?.findGlyph?.(
+                                                                    name
+                                                                )
+                                                                ?.findDrawingById?.(
+                                                                    'M1'
+                                                                )?.width ?? null
+                                                    };
+                                                },
+                                                {
+                                                    name: roGlyph,
+                                                    docId: roDocId as string
+                                                }
+                                            ),
+                                            l2Page.evaluate((name) => {
+                                                const w = window as any;
+                                                return {
+                                                    width:
+                                                        w.currentFontModel
+                                                            ?.findGlyph?.(name)
+                                                            ?.findDrawingById?.(
+                                                                'M1'
+                                                            )?.width ?? null
+                                                };
+                                            }, roGlyph)
+                                        ]
+                                    );
+                                    return { iState, l2State };
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `linked read-only unloaded replay (FG-1): lifting read-only on I prepended to _heldUntilLoaded, auto-hydrated ${roGlyph}, drained cleanly without double-relay, and converged to +9 width`
+                                }
+                            )
+                            .toEqual({
+                                iState: {
+                                    prependTriggered: true,
+                                    resident: true,
+                                    refusedQueueLen: 0,
+                                    heldQueueLen: 0,
+                                    missingHydration: 'idle',
+                                    brokenCount: 0,
+                                    relayCount: 1,
+                                    width: (roWidthBefore as number) + 9
+                                },
+                                l2State: {
+                                    width: (roWidthBefore as number) + 9
+                                }
+                            });
+                        await waitForCloudLiveIdle(iPage, 60000);
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        (name) =>
+                                            (window as any).currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null,
+                                        roGlyph
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `linked read-only unloaded replay (FG-1): L2 +9 edit on ${roGlyph} propagated to M`
+                                }
+                            )
+                            .toBe((roWidthBefore as number) + 9);
+                    } finally {
+                        await iPage
+                            .evaluate(() => {
+                                const w = window as any;
+                                const held = w.windowSync?._heldUntilLoaded;
+                                if (
+                                    held &&
+                                    typeof w.__fuzzOrigHeldPrepend ===
+                                        'function'
+                                ) {
+                                    held.prepend = w.__fuzzOrigHeldPrepend;
+                                }
+                                const bridge = w.patchSyncEngine;
+                                if (
+                                    bridge &&
+                                    typeof w.__fuzzOrigRelayPeerPacketToCloud ===
+                                        'function'
+                                ) {
+                                    bridge.relayPeerPacketToCloud =
+                                        w.__fuzzOrigRelayPeerPacketToCloud;
+                                }
+                                if (
+                                    w.fontManager &&
+                                    typeof w.__fuzzOrigRoEnsureSparseHydration ===
+                                        'function'
+                                ) {
+                                    w.fontManager.ensureSparseHydration =
+                                        w.__fuzzOrigRoEnsureSparseHydration;
+                                }
+                                bridge?.setReadOnly?.(null);
+                                delete w.__fuzzOrigHeldPrepend;
+                                delete w.__fuzzOrigRelayPeerPacketToCloud;
+                                delete w.__fuzzOrigRoEnsureSparseHydration;
+                                delete w.__fuzzHeldPrependCount;
+                                delete w.__fuzzRoRelayCount;
+                            })
+                            .catch(() => {});
+                    }
                 } finally {
                     await iPage
                         .unroute('**/room/*/pack*', linkedPack503Handler)
@@ -15566,6 +16128,11 @@ test.describe('cloud collaboration fuzz', () => {
                     kind: 'glyph-delete',
                     master: 'M1',
                     name: `${FUZZ_NEW_GLYPH_PREFIX}held_delta`
+                });
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-delete',
+                    master: 'M1',
+                    name: `${FUZZ_NEW_GLYPH_PREFIX}ro_unloaded`
                 });
                 await waitForCloudLiveIdle(mainPage, 60000);
                 snapshot = await checkAll(
