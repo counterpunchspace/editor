@@ -6731,7 +6731,7 @@ type MasterKerning = (
 
 /// The kerning bucket ids font-core's layout names, `base..base + count`.
 /// After a rebase the worker can still hold the old buckets; only these count.
-fn layout_kerning_range<T: ReadTxn>(txn: &T) -> Option<std::ops::Range<u32>> {
+pub(crate) fn layout_kerning_range<T: ReadTxn>(txn: &T) -> Option<std::ops::Range<u32>> {
     let layout = txn.get_map("layout")?;
     let number = |key: &str| -> Option<u32> {
         match layout.get(txn, key)? {

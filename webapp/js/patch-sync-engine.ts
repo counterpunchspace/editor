@@ -15232,10 +15232,88 @@ export class PatchSyncEngine {
                 )
             )
         ];
+        const layout = this.roomLayout;
+        const mastersOperation =
+            layout !== null
+                ? normalizedOperations.find(
+                      (operation) =>
+                          operation.path.length === 1 &&
+                          operation.path[0] === 'masters'
+                  )
+                : undefined;
+        const prevStationIds = mastersOperation
+            ? new Set(this._stationIds())
+            : null;
+        const nextStationsList =
+            mastersOperation && Array.isArray(mastersOperation.newValue)
+                ? (mastersOperation.newValue as unknown[])
+                : null;
+        const nextStationIds = nextStationsList
+            ? new Set(
+                  nextStationsList
+                      .map((station) => (station as { id?: unknown })?.id)
+                      .filter((id): id is string => typeof id === 'string')
+              )
+            : null;
+        const removedStationIds =
+            prevStationIds && nextStationIds
+                ? [...prevStationIds].filter((id) => !nextStationIds.has(id))
+                : [];
+        if (
+            mastersOperation &&
+            removedStationIds.length > 0 &&
+            Array.isArray(mastersOperation.oldValue)
+        ) {
+            // Hydrate removed stations' kerning from Layout 2 kerning shards
+            // into the history entry's oldValue/replayOldValue so Undo restores
+            // their kerning via _layoutSetPath (Rust remove_masters_yjs reads
+            // old_masters from font-core, which omits kerning in Layout 2).
+            const kerningByStation = this._readAllKerningPairsByStation();
+            const removedSet = new Set(removedStationIds);
+            const enrichedOldMasters = (
+                mastersOperation.oldValue as unknown[]
+            ).map((station) => {
+                if (
+                    !station ||
+                    typeof station !== 'object' ||
+                    Array.isArray(station)
+                ) {
+                    return station;
+                }
+                const record = station as Record<string, unknown>;
+                const id = typeof record.id === 'string' ? record.id : '';
+                if (!id || !removedSet.has(id)) {
+                    return station;
+                }
+                const entry = kerningByStation.get(id);
+                if (!entry) {
+                    return station;
+                }
+                return {
+                    ...record,
+                    kerning: entry.l,
+                    kerning_rtl: entry.r
+                };
+            });
+            mastersOperation.oldValue = enrichedOldMasters;
+            const mastersEntry = changeLogEntries.find(
+                (entry) => entry.path === 'masters'
+            );
+            if (mastersEntry) {
+                mastersEntry.oldValue = enrichedOldMasters;
+                if (mastersEntry.op === 'set') {
+                    mastersEntry.replayOldValue =
+                        cloneHistoryValue(enrichedOldMasters);
+                }
+            }
+        }
+        const layoutKerningDocIds =
+            layout && mastersOperation ? kerningRoomIds(layout) : [];
         const allTouchedDocIds = [
             ...new Set([
                 ...packetsToApply.map((packet) => packet.documentId),
-                ...postApplyDocIds
+                ...postApplyDocIds,
+                ...layoutKerningDocIds
             ])
         ];
         for (const documentId of allTouchedDocIds) {
@@ -15263,6 +15341,25 @@ export class PatchSyncEngine {
                     ),
                     this._brokenScope
                 );
+            }
+            if (
+                layout &&
+                mastersOperation &&
+                prevStationIds &&
+                nextStationsList
+            ) {
+                // Mirror _layoutSetPath's Layout 2 station-list kerning sync:
+                // write copied/new station kerning into kerning:* shards and
+                // delete removed stations' kerning so shards stay coherent.
+                for (const stationId of removedStationIds) {
+                    this._deleteStationKerning(stationId);
+                }
+                for (const station of nextStationsList) {
+                    const id = (station as { id?: unknown } | null)?.id;
+                    if (typeof id === 'string' && !prevStationIds.has(id)) {
+                        this._writeStationKerningFromValue(station);
+                    }
+                }
             }
             for (const documentId of postApplyDocIds) {
                 const targetDoc = this._requireDocForId(documentId);

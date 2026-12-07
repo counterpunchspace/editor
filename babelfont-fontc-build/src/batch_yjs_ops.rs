@@ -2492,12 +2492,58 @@ fn finish_batch_store(
     encode_batch_outcome(edits, shard_clones.as_deref(), &metadata)
 }
 
+/// Under Room Layout 2 (`layout` root map present on `font-core`), kerning lives
+/// strictly in `kerning:<bucket>` shards and must never be written into
+/// `font-core`'s `masters` array. Strip `kerning` and `kerning_rtl` from station
+/// records before writing them to `font-core` (matching JS `_withoutKerning`).
+fn masters_for_core_storage(masters: &JsonValue, is_layout_2: bool) -> JsonValue {
+    if !is_layout_2 {
+        return masters.clone();
+    }
+    let Some(items) = masters.as_array() else {
+        return masters.clone();
+    };
+    JsonValue::Array(
+        items
+            .iter()
+            .map(|station| {
+                let Some(obj) = station.as_object() else {
+                    return station.clone();
+                };
+                let mut stripped = obj.clone();
+                stripped.remove("kerning");
+                stripped.remove("kerning_rtl");
+                JsonValue::Object(stripped)
+            })
+            .collect(),
+    )
+}
+
+fn write_masters_for_axis_copy(
+    txn: &mut yrs::TransactionMut,
+    font_map: &yrs::MapRef,
+    masters: &JsonValue,
+) -> Result<(), JsValue> {
+    let is_layout_2 = crate::layout_kerning_range(txn).is_some();
+    let core_masters = masters_for_core_storage(masters, is_layout_2);
+    write_keyed_list_value(
+        txn,
+        font_map,
+        "masters",
+        &core_masters,
+        "id",
+        KeptEntries::Fields(&["location"]),
+    )
+}
+
 fn sync_masters_list(
     txn: &mut yrs::TransactionMut,
     font_map: &yrs::MapRef,
     next_masters_json: &JsonValue,
 ) -> Result<(), JsValue> {
-    let JsonValue::Array(items) = next_masters_json else {
+    let is_layout_2 = crate::layout_kerning_range(txn).is_some();
+    let core_masters = masters_for_core_storage(next_masters_json, is_layout_2);
+    let JsonValue::Array(items) = &core_masters else {
         return Err(JsValue::from_str(
             "Refusing to write stations: they are not a list",
         ));
@@ -3440,14 +3486,7 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
                 "tag",
                 KeptEntries::Untouched,
             )?;
-            write_keyed_list_value(
-                txn,
-                font_map,
-                "masters",
-                &plan.masters,
-                "id",
-                KeptEntries::Fields(&["location"]),
-            )?;
+            write_masters_for_axis_copy(txn, font_map, &plan.masters)?;
             if let Some(instances) = plan.instances.as_ref() {
                 write_keyed_list_value(
                     txn,
@@ -6504,6 +6543,106 @@ mod tests {
                 json!({ "com.example.tag": "kept" }),
                 "concurrent disjoint format_specific edit must not be wiped by write_drawing_geometry"
             );
+        }
+    }
+
+    #[test]
+    fn m86_layout2_core_masters_strip_kerning_while_layout1_keeps_kerning() {
+        // Layout 2 doc: `layout` root map with kerningBuckets > 0.
+        let layout2_doc = Doc::with_client_id(1);
+        {
+            let layout_map = layout2_doc.get_or_insert_map("layout");
+            let font_map = layout2_doc.get_or_insert_map("font");
+            let mut txn = layout2_doc.transact_mut();
+            layout_map.insert(&mut txn, "version", 2i64);
+            layout_map.insert(&mut txn, "kerningBuckets", 2i64);
+            layout_map.insert(&mut txn, "catalogBuckets", 2i64);
+            sync_masters_list(
+                &mut txn,
+                &font_map,
+                &json!([
+                    {
+                        "id": "M1",
+                        "name": { "dflt": "Regular" },
+                        "location": { "wght": 400 },
+                        "kerning": { "A:V": -50 },
+                        "kerning_rtl": { "beh-ar:alef-ar": -20 }
+                    }
+                ]),
+            )
+            .unwrap();
+        }
+        {
+            let font_map = layout2_doc.get_or_insert_map("font");
+            let mut txn = layout2_doc.transact_mut();
+            write_masters_for_axis_copy(
+                &mut txn,
+                &font_map,
+                &json!([
+                    {
+                        "id": "M1",
+                        "name": { "dflt": "Regular" },
+                        "location": { "wght": 400, "slnt": 0 },
+                        "kerning": { "A:V": -50 },
+                        "kerning_rtl": { "beh-ar:alef-ar": -20 }
+                    },
+                    {
+                        "id": "M1_copy",
+                        "name": { "dflt": "Slanted" },
+                        "location": { "wght": 400, "slnt": -12 },
+                        "kerning": { "A:V": -50 },
+                        "kerning_rtl": { "beh-ar:alef-ar": -20 }
+                    }
+                ]),
+            )
+            .unwrap();
+        }
+        {
+            let font_map = layout2_doc.get_or_insert_map("font");
+            let txn = layout2_doc.transact();
+            let masters =
+                crate::yrs_value_to_json(font_map.get(&txn, "masters").unwrap(), &txn).unwrap();
+            let arr = masters.as_array().unwrap();
+            assert_eq!(arr.len(), 2);
+            for station in arr {
+                assert!(
+                    station.get("kerning").is_none(),
+                    "Layout 2 font-core station must not store kerning: {station}"
+                );
+                assert!(
+                    station.get("kerning_rtl").is_none(),
+                    "Layout 2 font-core station must not store kerning_rtl: {station}"
+                );
+            }
+        }
+
+        // Layout 1 doc (no `layout` root map): kerning stays in font-core masters.
+        let layout1_doc = Doc::with_client_id(2);
+        {
+            let font_map = layout1_doc.get_or_insert_map("font");
+            let mut txn = layout1_doc.transact_mut();
+            write_masters_for_axis_copy(
+                &mut txn,
+                &font_map,
+                &json!([
+                    {
+                        "id": "M1",
+                        "name": { "dflt": "Regular" },
+                        "location": { "wght": 400, "slnt": 0 },
+                        "kerning": { "A:V": -50 },
+                        "kerning_rtl": { "beh-ar:alef-ar": -20 }
+                    }
+                ]),
+            )
+            .unwrap();
+        }
+        {
+            let font_map = layout1_doc.get_or_insert_map("font");
+            let txn = layout1_doc.transact();
+            let masters =
+                crate::yrs_value_to_json(font_map.get(&txn, "masters").unwrap(), &txn).unwrap();
+            assert_eq!(masters[0]["kerning"]["A:V"], json!(-50));
+            assert_eq!(masters[0]["kerning_rtl"]["beh-ar:alef-ar"], json!(-20));
         }
     }
 }
