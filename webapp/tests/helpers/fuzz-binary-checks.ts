@@ -91,6 +91,7 @@ export type RawFacts = {
         designer: string | null;
         version: [number, number];
         vendor: string | null;
+        panose?: number[] | null;
         upm?: number | null;
         instances: Array<{ name: string; location: Location }>;
     };
@@ -2565,6 +2566,7 @@ export async function collectBinaryFacts(
                     designer: null,
                     version: [0, 0] as [number, number],
                     vendor: null,
+                    panose: null,
                     upm: null,
                     instances: []
                 },
@@ -3700,6 +3702,11 @@ export async function collectBinaryFacts(
                 designer: font.names?.designer?.dflt ?? null,
                 version: (plain(font.version) ?? [0, 0]) as [number, number],
                 vendor: font.custom_ot_values?.os2_vendor_id ?? null,
+                panose: Array.isArray(font.custom_ot_values?.os2_panose)
+                    ? font.custom_ot_values.os2_panose.map((n: unknown) =>
+                          Number(n)
+                      )
+                    : null,
                 upm:
                     typeof font.upm === 'number' && Number.isFinite(font.upm)
                         ? font.upm
@@ -5943,6 +5950,7 @@ export type Os2Facts = {
     xHeight: number;
     capHeight: number;
     vendor: string;
+    panose: number[];
 };
 
 export function parseOs2(base64: string | null): Os2Facts | null {
@@ -5958,7 +5966,8 @@ export function parseOs2(base64: string | null): Os2Facts | null {
             view.getUint8(59),
             view.getUint8(60),
             view.getUint8(61)
-        )
+        ),
+        panose: Array.from({ length: 10 }, (_, i) => view.getUint8(32 + i))
     };
 }
 
@@ -6743,7 +6752,18 @@ export function compareBinaryWithModel(
             `vendor “${os2.vendor}” in OS/2, model “${model.vendor}”`
         );
     }
-    digest.names = `${designer}|${binary.names['5']}|${os2?.vendor}|${revision}`;
+    if (Array.isArray(model.panose) && os2) {
+        if (
+            model.panose.length !== 10 ||
+            os2.panose.length !== 10 ||
+            model.panose.some((byte, i) => os2.panose[i] !== byte)
+        ) {
+            problems.push(
+                `panose [${os2.panose.join(',')}] in OS/2, model [${model.panose.join(',')}]`
+            );
+        }
+    }
+    digest.names = `${designer}|${binary.names['5']}|${os2?.vendor}|${revision}|${os2 ? os2.panose.join(',') : ''}`;
 
     // Axes: fvar axis order, min/default/max, hidden flag, and avar segment maps.
     if (binary.tables.fvar) {

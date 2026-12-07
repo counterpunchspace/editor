@@ -16679,6 +16679,10 @@ test.describe('cloud collaboration fuzz', () => {
                 mgr.commitRootFontFieldValue('note', 'fuzz-temp-note');
                 mgr.commitInstanceFieldValue(0, 'linked_style', 'Regular');
                 mgr.commitCustomOTValue('os2_us_weight_class', 500);
+                mgr.commitCustomOTValue(
+                    'os2_panose',
+                    [2, 0, 6, 3, 0, 0, 0, 0, 0, 0]
+                );
                 await w.patchSyncEngine.waitForPendingCloudCommits?.();
             });
             snapshot = await checkAll('font-info optional fields set');
@@ -16690,6 +16694,91 @@ test.describe('cloud collaboration fuzz', () => {
                 (snapshot.font as any).info?.custom_ot_values
                     ?.os2_us_weight_class
             ).toBe(500);
+            expect(
+                (snapshot.font as any).info?.custom_ot_values?.os2_panose
+            ).toEqual([2, 0, 6, 3, 0, 0, 0, 0, 0, 0]);
+
+            // FG-1 (CC-1): concurrent os2_panose writes from M and offline O2
+            // must resolve via atomic LWW to an exact 10-byte array matching
+            // one writer (never merging into 11+ elements) and compile into
+            // OS/2.panose across all 5 windows.
+            {
+                const o2Page = windows[2].page;
+                const panoseO2 = [2, 0, 5, 3, 2, 0, 0, 2, 0, 4];
+                const panoseM = [2, 0, 7, 4, 3, 1, 0, 2, 0, 3];
+                record(
+                    'font-info (FG-1): concurrent os2_panose writes from M and offline O2'
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await o2Page.evaluate((panose) => {
+                        const w = window as any;
+                        w.fontInfoManager.commitCustomOTValue(
+                            'os2_panose',
+                            panose
+                        );
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                    }, panoseO2);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) > 0
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'font-info (FG-1): O2 offline os2_panose edit persisted to IndexedDB WAL'
+                            }
+                        )
+                        .toBe(true);
+                    await mainPage.evaluate(async (panose) => {
+                        const w = window as any;
+                        w.fontInfoManager.commitCustomOTValue(
+                            'os2_panose',
+                            panose
+                        );
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    }, panoseM);
+                    await waitForCloudLiveIdle(mainPage, 120000);
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                await o2Page.waitForFunction(
+                    () =>
+                        (window as any).cloudPlugin?.connectionStatus ===
+                        'connected',
+                    null,
+                    { timeout: 90000 }
+                );
+                await waitForCloudLiveIdle(o2Page, 120000);
+                snapshot = await checkAll('concurrent os2_panose');
+                const convergedPanose = (snapshot.font as any).info
+                    ?.custom_ot_values?.os2_panose;
+                expect(
+                    Array.isArray(convergedPanose) &&
+                        convergedPanose.length === 10,
+                    `font-info (FG-1): os2_panose stayed exact length 10 (got ${JSON.stringify(convergedPanose)})`
+                ).toBe(true);
+                expect(
+                    [panoseM, panoseO2],
+                    `font-info (FG-1): os2_panose converged to one of the two writers (got ${JSON.stringify(convergedPanose)})`
+                ).toContainEqual(convergedPanose);
+            }
             await mainPage.evaluate(async () => {
                 const w = window as any;
                 const mgr = w.fontInfoManager;
