@@ -55,9 +55,10 @@ There is **NO per-cycle item quota** (never invent filler to hit a target number
    - **Smoke policy:** Run `--no-build --steps 1` smoke **only** when Rust/WASM or fuzz-harness boot changed; on TS-only changes, skip the 5-minute smoke and go straight into Wave 1 after `--build-only` + Jest.
    - Run **4 × 375-step fuzzing with adaptive concurrency**: check `sysctl vm.swapusage` first. If swap used `< 4 GB`, run **Wave 1** (2-way parallel, staggered +20s, `--no-build --steps 375 --seed <N1>` & `<N2>`) then **Wave 2** (`<N3>` & `<N4>`, ~16m/wave); if swap used `≥ 4 GB`, run **solo** (`1` seed at a time, ~15.6m each) to avoid swap thrashing and 30m room-token expiry. *(Keep local dev-server sidecars off during fuzzing to preserve RAM.)*
    - Once Wave 1’s 2 seeds are stepping cleanly, pipeline Cycle `N+1`’s 4 fresh read-only auditors + `fix-ledger` triage in the background.
-6. **Diagnose & Fix Until 4/4 × 375 Green (Failing-Seed-First, Never Re-Run Already-Green Seeds):**
+6. **Diagnose & Fix Until 4/4 × 375 Green (Parallel Slot-Filling, Never Re-Run Already-Green Seeds):**
    - Fix all failures surfaced in a wave before re-running.
-   - After any fix, **re-verify the failing seed first** (~15m) to confirm the fix, then run **only the remaining unrun seeds** in the cycle (e.g. if seed 1 already passed and seed 2 failed, run seed 2 first, then seeds 3+4 in one wave — **never re-run seeds that already passed in the same cycle**, since the remaining seeds + next cycle’s fresh seeds already exercise the fix and skipping redundant re-runs saves an entire ~18m wave per bug-catching cycle).
+   - After any fix, **always keep parallel slots filled from the remaining failed/unrun seed stack** whenever swap `< 4 GB` allows 2-wide concurrency — **never run a failed seed solo when unrun seeds remain** (e.g. if seed 1 already passed and seed 2 failed, launch seed 2 + seed 3 together in parallel, and as soon as either finishes and passes, immediately launch seed 4 in the freed slot). This detects bugs in the next seed ASAP and avoids wasting a 16-minute wave.
+   - **Never re-run seeds that already passed in the same cycle**, since the remaining seeds + next cycle’s fresh seeds already exercise the fix.
 7. **Scoreboard, Chart & Rollover:** Once 4/4 × 375 pass, print the updated **Refinement Cycle Scoreboard** (listing **at least the last 10 cycles in full**), update the interactive cycle-history line chart (`cycle-history-chart.html`), retire the Cycle `N` workers and triagers, and immediately dispatch Cycle `N+1`.
 
 ---
