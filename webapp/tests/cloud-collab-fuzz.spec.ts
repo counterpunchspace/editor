@@ -15099,6 +15099,334 @@ test.describe('cloud collaboration fuzz', () => {
                         master: 'M1'
                     });
                     await waitForCloudLiveIdle(iPage, 60000);
+                    // FG-1 (Cycle 89): asymmetric sparse residency on I vs L2
+                    // exercising WindowSync._heldUntilLoaded ->
+                    // _requestHydrationForHeldGlyph -> missingGlyphHydration ->
+                    // drainDeltasHeldUntilLoaded() in arrival order.
+                    const heldDeltaGlyph = `${FUZZ_NEW_GLYPH_PREFIX}held_delta`;
+                    record(
+                        `linked held-until-loaded (FG-1): M adds ${heldDeltaGlyph}, I hydrates while L2 stays evicted, I commits +4/+3 burst -> L2 holds deltas, auto-hydrates, and drains cleanly`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'glyph-add',
+                        master: 'M1',
+                        name: heldDeltaGlyph
+                    });
+                    await waitForCloudLiveIdle(mainPage, 60000);
+                    let heldDeltaDocId: string | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                heldDeltaDocId = await iPage.evaluate(
+                                    (name) =>
+                                        (
+                                            window as any
+                                        ).patchSyncEngine?.glyphDocumentIdForName?.(
+                                            name
+                                        ) ?? null,
+                                    heldDeltaGlyph
+                                );
+                                return heldDeltaDocId;
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message: `linked held-until-loaded (FG-1): I catalog observed ${heldDeltaGlyph}`
+                            }
+                        )
+                        .toBeTruthy();
+                    await iPage.evaluate(async (name) => {
+                        const w = window as any;
+                        if (
+                            typeof w.fontManager?.ensureSparseHydration ===
+                            'function'
+                        ) {
+                            await w.fontManager.ensureSparseHydration({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        } else {
+                            await w.cloudPlugin?.ensureSparseHydration?.({
+                                glyphNames: [name],
+                                purpose: 'ui'
+                            });
+                        }
+                    }, heldDeltaGlyph);
+                    await expect
+                        .poll(
+                            async () => {
+                                const [iState, l2Hydration] = await Promise.all(
+                                    [
+                                        iPage.evaluate((docId) => {
+                                            const w = window as any;
+                                            const cp = w.cloudPlugin;
+                                            return {
+                                                resident:
+                                                    w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                        docId
+                                                    ) === true,
+                                                residentClosure:
+                                                    cp?._residentClosureState
+                                                        ?.kind ?? 'idle',
+                                                overviewHydration:
+                                                    cp?._overviewHydrationState
+                                                        ?.kind ?? 'idle'
+                                            };
+                                        }, heldDeltaDocId as string),
+                                        l2Page.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?.missingGlyphHydrationState
+                                                    ?.kind ?? 'idle'
+                                        )
+                                    ]
+                                );
+                                return { iState, l2Hydration };
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 200],
+                                message: `linked held-until-loaded (FG-1): I hydrated ${heldDeltaGlyph} and L2 hydration idle before asymmetric L2 unload`
+                            }
+                        )
+                        .toEqual({
+                            iState: {
+                                resident: true,
+                                residentClosure: 'idle',
+                                overviewHydration: 'idle'
+                            },
+                            l2Hydration: 'idle'
+                        });
+                    const heldDeltaSetup = await Promise.all([
+                        iPage.evaluate(
+                            ({ name, docId }) => {
+                                const w = window as any;
+                                return {
+                                    iResident:
+                                        w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    widthBefore:
+                                        w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null
+                                };
+                            },
+                            {
+                                name: heldDeltaGlyph,
+                                docId: heldDeltaDocId as string
+                            }
+                        ),
+                        l2Page.evaluate((docId) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const keepNames = [
+                                '.notdef',
+                                'l',
+                                'n',
+                                'm',
+                                'a',
+                                'beh-ar'
+                            ];
+                            const keepIds = keepNames
+                                .map((n) =>
+                                    bridge
+                                        ?.glyphDocumentIdForName?.(n)
+                                        ?.replace(/^glyph:/, '')
+                                )
+                                .filter(Boolean);
+                            bridge?.unloadCleanGlyphDocuments?.(keepIds, {
+                                ignorePeers: true
+                            });
+                            return {
+                                l2Resident:
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        docId
+                                    ) === true
+                            };
+                        }, heldDeltaDocId as string)
+                    ]);
+                    const heldDeltaWidthBefore = heldDeltaSetup[0].widthBefore;
+                    expect(
+                        heldDeltaSetup[0].iResident,
+                        `linked held-until-loaded (FG-1): ${heldDeltaGlyph} resident on I`
+                    ).toBe(true);
+                    expect(
+                        typeof heldDeltaWidthBefore,
+                        `linked held-until-loaded (FG-1): resolved ${heldDeltaGlyph}/M1 width on I`
+                    ).toBe('number');
+                    expect(
+                        heldDeltaSetup[1].l2Resident,
+                        `linked held-until-loaded (FG-1): ${heldDeltaGlyph} unloaded on L2 while resident on I`
+                    ).toBe(false);
+                    try {
+                        const wrappedHold = await l2Page.evaluate((docId) => {
+                            const w = window as any;
+                            const held = w.windowSync?._heldUntilLoaded;
+                            if (!held || typeof held.hold !== 'function') {
+                                return false;
+                            }
+                            const origHold = held.hold.bind(held);
+                            w.__fuzzOrigHeldHold = origHold;
+                            w.__fuzzHeldDeltaCount = 0;
+                            held.hold = (documentId: string, item: unknown) => {
+                                if (documentId === docId) {
+                                    w.__fuzzHeldDeltaCount += 1;
+                                }
+                                return origHold(documentId, item);
+                            };
+                            return true;
+                        }, heldDeltaDocId as string);
+                        expect(
+                            wrappedHold,
+                            'linked held-until-loaded (FG-1): instrumented L2 WindowSync._heldUntilLoaded.hold'
+                        ).toBe(true);
+                        const burstOk = await iPage.evaluate((name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.(name);
+                            const m1 = glyph?.findDrawingById?.('M1');
+                            if (!bridge || !m1) {
+                                return false;
+                            }
+                            const runWidthStep = (
+                                label: string,
+                                dw: number
+                            ) => {
+                                bridge.beginTransaction(label, null, {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                });
+                                try {
+                                    m1.width = (m1.width ?? 0) + dw;
+                                } finally {
+                                    bridge.endTransaction();
+                                    bridge._cloudHold?.flushAll?.();
+                                }
+                            };
+                            runWidthStep('FG-1 held-until-loaded +4', 4);
+                            runWidthStep('FG-1 held-until-loaded +3', 3);
+                            return true;
+                        }, heldDeltaGlyph);
+                        expect(
+                            burstOk,
+                            `linked held-until-loaded (FG-1): I committed +4/+3 burst on ${heldDeltaGlyph}/M1`
+                        ).toBe(true);
+                        await expect
+                            .poll(
+                                async () => {
+                                    const [iState, l2State] = await Promise.all(
+                                        [
+                                            iPage.evaluate((name) => {
+                                                const w = window as any;
+                                                return {
+                                                    width:
+                                                        w.currentFontModel
+                                                            ?.findGlyph?.(name)
+                                                            ?.findDrawingById?.(
+                                                                'M1'
+                                                            )?.width ?? null
+                                                };
+                                            }, heldDeltaGlyph),
+                                            l2Page.evaluate(
+                                                ({ name, docId }) => {
+                                                    const w = window as any;
+                                                    return {
+                                                        heldTriggered:
+                                                            (w.__fuzzHeldDeltaCount ??
+                                                                0) >= 1,
+                                                        resident:
+                                                            w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                                docId
+                                                            ) === true,
+                                                        heldQueueLen:
+                                                            w.windowSync?.heldUntilLoadedCount?.(
+                                                                docId
+                                                            ) ?? -1,
+                                                        missingHydration:
+                                                            w.windowSync
+                                                                ?.missingGlyphHydrationState
+                                                                ?.kind ??
+                                                            'idle',
+                                                        brokenCount:
+                                                            w.patchSyncEngine
+                                                                ?.brokenDocuments
+                                                                ?.size ?? 0,
+                                                        width:
+                                                            w.currentFontModel
+                                                                ?.findGlyph?.(
+                                                                    name
+                                                                )
+                                                                ?.findDrawingById?.(
+                                                                    'M1'
+                                                                )?.width ?? null
+                                                    };
+                                                },
+                                                {
+                                                    name: heldDeltaGlyph,
+                                                    docId: heldDeltaDocId as string
+                                                }
+                                            )
+                                        ]
+                                    );
+                                    return { iState, l2State };
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `linked held-until-loaded (FG-1): L2 held delta(s), auto-hydrated ${heldDeltaGlyph}, drained _heldUntilLoaded, and converged to +7 width`
+                                }
+                            )
+                            .toEqual({
+                                iState: {
+                                    width: (heldDeltaWidthBefore as number) + 7
+                                },
+                                l2State: {
+                                    heldTriggered: true,
+                                    resident: true,
+                                    heldQueueLen: 0,
+                                    missingHydration: 'idle',
+                                    brokenCount: 0,
+                                    width: (heldDeltaWidthBefore as number) + 7
+                                }
+                            });
+                        await waitForCloudLiveIdle(iPage, 60000);
+                        await expect
+                            .poll(
+                                () =>
+                                    mainPage.evaluate(
+                                        (name) =>
+                                            (window as any).currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null,
+                                        heldDeltaGlyph
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `linked held-until-loaded (FG-1): I +7 edit on ${heldDeltaGlyph} propagated to M`
+                                }
+                            )
+                            .toBe((heldDeltaWidthBefore as number) + 7);
+                    } finally {
+                        await l2Page
+                            .evaluate(() => {
+                                const w = window as any;
+                                const held = w.windowSync?._heldUntilLoaded;
+                                if (
+                                    held &&
+                                    typeof w.__fuzzOrigHeldHold === 'function'
+                                ) {
+                                    held.hold = w.__fuzzOrigHeldHold;
+                                }
+                                delete w.__fuzzOrigHeldHold;
+                                delete w.__fuzzHeldDeltaCount;
+                            })
+                            .catch(() => {});
+                    }
                 } finally {
                     await iPage
                         .unroute('**/room/*/pack*', linkedPack503Handler)
@@ -15140,6 +15468,12 @@ test.describe('cloud collaboration fuzz', () => {
                     await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
                     await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
                 }
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-delete',
+                    master: 'M1',
+                    name: `${FUZZ_NEW_GLYPH_PREFIX}held_delta`
+                });
+                await waitForCloudLiveIdle(mainPage, 60000);
                 snapshot = await checkAll(
                     'after FG-2 linked sparse eviction & hydration',
                     { convergeTimeout: 180000 }
