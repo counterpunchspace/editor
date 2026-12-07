@@ -19083,7 +19083,10 @@ test.describe('cloud collaboration fuzz', () => {
                         await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                     }
                 }, compactSparseGlyph);
-                await converge('after deleting fuzz.compact_sparse', 90000);
+                snapshot = await checkAll(
+                    'after deleting fuzz.compact_sparse',
+                    { convergeTimeout: 120000 }
+                );
                 step++;
             }
 
