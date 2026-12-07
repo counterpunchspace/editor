@@ -420,30 +420,36 @@ class GlyphOverview extends GlyphOverviewView {
         );
     }
 
+    private isEditableEventTarget(target: EventTarget | null): boolean {
+        const el = target as HTMLElement | null;
+        return Boolean(
+            el &&
+            (el.tagName === 'INPUT' ||
+                el.tagName === 'TEXTAREA' ||
+                el.isContentEditable)
+        );
+    }
+
     private initKeyboardShortcuts(): void {
         // Listen for keyboard shortcut (Cmd+F; Cmd+Shift+F is Rename Glyphs)
         document.addEventListener(
             'keydown',
             (e) => {
+                if (!this.isViewActive()) {
+                    return;
+                }
                 if (
                     (e.metaKey || e.ctrlKey) &&
                     !e.shiftKey &&
-                    e.key.toLowerCase() === 'f' &&
-                    this.isViewActive()
+                    e.key.toLowerCase() === 'f'
                 ) {
                     e.preventDefault();
                     if (this.searchInput) {
                         this.searchInput.focus();
                         this.searchInput.select();
                     }
-                } else if (e.key === 'Escape' && this.isViewActive()) {
-                    const target = e.target as HTMLElement | null;
-                    if (
-                        target &&
-                        (target.tagName === 'INPUT' ||
-                            target.tagName === 'TEXTAREA' ||
-                            target.isContentEditable)
-                    ) {
+                } else if (e.key === 'Escape') {
+                    if (this.isEditableEventTarget(e.target)) {
                         return;
                     }
                     // Clear all glyph and group selections
@@ -455,24 +461,11 @@ class GlyphOverview extends GlyphOverviewView {
                     if (window.glyphOverviewFilterManager) {
                         window.glyphOverviewFilterManager.clearGroupSelection();
                     }
-                } else if (
-                    (e.metaKey || e.ctrlKey) &&
-                    e.key === 'Enter' &&
-                    this.isViewActive()
-                ) {
+                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                     e.preventDefault();
                     this.insertSelectedGlyphTokens();
-                } else if (
-                    (e.key === 'Backspace' || e.key === 'Delete') &&
-                    this.isViewActive()
-                ) {
-                    const target = e.target as HTMLElement | null;
-                    if (
-                        target &&
-                        (target.tagName === 'INPUT' ||
-                            target.tagName === 'TEXTAREA' ||
-                            target.isContentEditable)
-                    ) {
+                } else if (e.key === 'Backspace' || e.key === 'Delete') {
+                    if (this.isEditableEventTarget(e.target)) {
                         return;
                     }
                     if (this.typeaheadBuffer.length > 0) {
@@ -491,21 +484,13 @@ class GlyphOverview extends GlyphOverviewView {
                     (e.metaKey || e.ctrlKey) &&
                     !e.shiftKey &&
                     !e.altKey &&
-                    e.key.toLowerCase() === 'd' &&
-                    this.isViewActive()
+                    e.key.toLowerCase() === 'd'
                 ) {
-                    const target = e.target as HTMLElement | null;
-                    if (
-                        target &&
-                        (target.tagName === 'INPUT' ||
-                            target.tagName === 'TEXTAREA' ||
-                            target.isContentEditable)
-                    ) {
+                    if (this.isEditableEventTarget(e.target)) {
                         return;
                     }
-                    const selectedNames = this.getSelectedGlyphNames();
                     if (
-                        selectedNames.length > 0 &&
+                        this.getSelectedGlyphNames().length > 0 &&
                         window.fontManager?.currentFont
                     ) {
                         e.preventDefault();
@@ -519,22 +504,14 @@ class GlyphOverview extends GlyphOverviewView {
                         'ArrowRight'
                     ].includes(e.key)
                 ) {
-                    const target = e.target as HTMLElement | null;
-                    if (
-                        target &&
-                        (target.tagName === 'INPUT' ||
-                            target.tagName === 'TEXTAREA' ||
-                            target.isContentEditable)
-                    ) {
+                    if (this.isEditableEventTarget(e.target)) {
                         return;
                     }
                     // Handle arrow key navigation for glyph selection
-                    if (this.isViewActive()) {
-                        e.preventDefault();
-                        this.clearTypeaheadBuffer();
-                        this.handleArrowKeyNavigation(e.key, e.shiftKey);
-                    }
-                } else if (this.isViewActive()) {
+                    e.preventDefault();
+                    this.clearTypeaheadBuffer();
+                    this.handleArrowKeyNavigation(e.key, e.shiftKey);
+                } else {
                     this.handleTypeaheadKeydown(e);
                 }
             },
@@ -547,15 +524,11 @@ class GlyphOverview extends GlyphOverviewView {
      * One key → Unicode codepoint; rapid keys within 1s → glyph-name prefix.
      */
     private handleTypeaheadKeydown(event: KeyboardEvent): void {
-        if (event.metaKey || event.ctrlKey || event.altKey) {
-            return;
-        }
-        const target = event.target as HTMLElement | null;
         if (
-            target &&
-            (target.tagName === 'INPUT' ||
-                target.tagName === 'TEXTAREA' ||
-                target.isContentEditable)
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey ||
+            this.isEditableEventTarget(event.target)
         ) {
             return;
         }
@@ -1331,36 +1304,52 @@ class GlyphOverview extends GlyphOverviewView {
         selectedCount = 0
     ): string {
         const canMutate = canAct && !hasUnhydrated;
-        const disabledClass = canMutate
-            ? ''
-            : ' disabled plugin-menu-item-disabled';
-        const disabledAttr = canMutate ? '' : ' aria-disabled="true"';
-        const hasSelectedCodepoints =
-            this.getSelectedGlyphUnicodeText().length > 0;
-        const insertAsUnicodeItem = hasSelectedCodepoints
-            ? `
-                <div class="plugin-menu-item" data-action="insert-as-unicode">
-                    <span class="material-symbols-outlined">text_fields</span>
-                    <span>Insert as Unicode</span>
-                    ${keyboardShortcutHtml(
-                        'Alt + Double-click',
-                        'plugin-menu-shortcut'
-                    )}
-                </div>`
-            : '';
+        const actionMenuItem = (
+            action: string,
+            icon: string,
+            label: string,
+            shortcut?: string,
+            disabled = false
+        ) => {
+            const disabledClass = disabled
+                ? ' disabled plugin-menu-item-disabled'
+                : '';
+            const disabledAttr = disabled ? ' aria-disabled="true"' : '';
+            const shortcutHtml = shortcut
+                ? keyboardShortcutHtml(shortcut, 'plugin-menu-shortcut')
+                : '';
+            return `
+                <div class="plugin-menu-item${disabledClass}" data-action="${action}"${disabledAttr}>
+                    <span class="material-symbols-outlined">${icon}</span>
+                    <span>${label}</span>
+                    ${shortcutHtml}
+                </div>`;
+        };
         const isLocalSparse =
             window.fontManager?.isLocalSparseFont?.() === true;
-        const hydrateItem = canHydrate
-            ? `
-                <div class="plugin-menu-item" data-action="hydrate-glyphs">
-                    <span class="material-symbols-outlined">${isLocalSparse ? 'download' : 'cloud_download'}</span>
-                    <span>${isLocalSparse ? 'Load Glyph(s)' : 'Download Glyph(s)'}</span>
-                </div>`
-            : '';
         return `
             <div class="plugin-menu">
-                ${hydrateItem}
-                ${insertAsUnicodeItem}
+                ${
+                    canHydrate
+                        ? actionMenuItem(
+                              'hydrate-glyphs',
+                              isLocalSparse ? 'download' : 'cloud_download',
+                              isLocalSparse
+                                  ? 'Load Glyph(s)'
+                                  : 'Download Glyph(s)'
+                          )
+                        : ''
+                }
+                ${
+                    this.getSelectedGlyphUnicodeText().length > 0
+                        ? actionMenuItem(
+                              'insert-as-unicode',
+                              'text_fields',
+                              'Insert as Unicode',
+                              'Alt + Double-click'
+                          )
+                        : ''
+                }
                 ${conversionMenuItem(
                     'convert-to-ccmp',
                     'ccmp',
@@ -1377,21 +1366,27 @@ class GlyphOverview extends GlyphOverviewView {
                     canMutate,
                     selectedCount
                 )}
-                <div class="plugin-menu-item${disabledClass}" data-action="duplicate-glyphs"${disabledAttr}>
-                    <span class="material-symbols-outlined">content_copy</span>
-                    <span>Duplicate Glyph(s)</span>
-                    ${keyboardShortcutHtml('⌘D', 'plugin-menu-shortcut')}
-                </div>
-                <div class="plugin-menu-item${disabledClass}" data-action="rename-glyphs"${disabledAttr}>
-                    <span class="material-symbols-outlined">edit</span>
-                    <span>Rename Glyph(s)…</span>
-                    ${keyboardShortcutHtml(`⌘${MENU_SHIFT_SYMBOL}F`, 'plugin-menu-shortcut')}
-                </div>
-                <div class="plugin-menu-item${disabledClass}" data-action="delete-glyphs"${disabledAttr}>
-                    <span class="material-symbols-outlined">delete</span>
-                    <span>Delete Glyph(s)</span>
-                    ${keyboardShortcutHtml('⌫', 'plugin-menu-shortcut')}
-                </div>
+                ${actionMenuItem(
+                    'duplicate-glyphs',
+                    'content_copy',
+                    'Duplicate Glyph(s)',
+                    '⌘D',
+                    !canMutate
+                )}
+                ${actionMenuItem(
+                    'rename-glyphs',
+                    'edit',
+                    'Rename Glyph(s)…',
+                    `⌘${MENU_SHIFT_SYMBOL}F`,
+                    !canMutate
+                )}
+                ${actionMenuItem(
+                    'delete-glyphs',
+                    'delete',
+                    'Delete Glyph(s)',
+                    '⌫',
+                    !canMutate
+                )}
             </div>
         `;
     }

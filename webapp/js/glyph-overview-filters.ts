@@ -244,7 +244,6 @@ interface FilterExecutionResult {
     results: FilterResult[];
     groups: Record<string, GroupDefinition>;
     status: string;
-    delta?: { add?: Array<string | FilterResult>; remove?: string[] };
 }
 
 /**
@@ -2910,100 +2909,6 @@ export class GlyphOverviewFilterManager {
 
             await this.rebuildFilterCache(plugin);
             this.applyCachedFilterResults(plugin);
-            return;
-
-            const dataVersion = this.getCurrentDataVersion();
-            if (this.canUseCachedFilterResults(plugin, dataVersion)) {
-                console.log(
-                    `Using cached results for filter: ${plugin.display_name}`
-                );
-                this.applyCachedFilterResults(plugin);
-                return;
-            }
-
-            const fontSnapshotJson = this.getCurrentFontSnapshotJson();
-            if (!fontSnapshotJson) {
-                this.scheduleRefreshRetry();
-                return;
-            }
-
-            const execResult = await this.executeFilter(
-                plugin,
-                fontSnapshotJson,
-                changeBatch
-            );
-            if (execResult.status === 'not_needed') {
-                return;
-            }
-            if (execResult.status === 'incremental') {
-                this.mergeFilterGroups(plugin, execResult.groups);
-                this.applyFilterDelta(plugin, execResult.delta);
-                this.applyCachedFilterResults(plugin);
-                return;
-            }
-            let results = execResult.results;
-            const groups = execResult.groups;
-            const status = execResult.status || 'ok';
-            plugin.groups = groups;
-
-            if (status === 'no_filter_function') {
-                plugin.glyphCount = 0;
-                plugin.hasError = false;
-                plugin.hasNoFilterFunction = true;
-                this.updatePluginCount(plugin);
-                if (this.glyphOverview) {
-                    const message = plugin.isUserFilter
-                        ? 'No classify_glyph(glyph) function found in the filter file.'
-                        : 'Plugin has no classify_glyph(glyph) function.';
-                    this.glyphOverview.showFilterNotice(
-                        plugin.display_name,
-                        message,
-                        'warning'
-                    );
-                }
-                return;
-            }
-
-            // Process results (consolidate duplicates, normalize groups, resolve colors)
-            const {
-                results: processedResults,
-                usedGroupKeywords,
-                augmentedGroups
-            } = this.processFilterResults(results, groups);
-            results = processedResults;
-
-            // Store results and augmented groups (includes auto-generated color groups)
-            plugin.lastResults = results;
-            plugin.groups = augmentedGroups;
-            plugin.glyphCount = results.length;
-            plugin.hasError = false;
-            plugin.hasNoFilterFunction = false;
-            plugin.cachedDataVersion = dataVersion ?? undefined;
-            plugin.cachedContextVersion = this.sharedPluginContextVersion;
-
-            // Update count in sidebar
-            this.updatePluginCount(plugin);
-
-            // Update group legend (uses augmentedGroups via plugin.groups)
-            this.updateGroupLegend(plugin, usedGroupKeywords);
-
-            console.log(`Filter returned ${results.length} glyphs`);
-
-            // Apply to overview
-            if (this.glyphOverview) {
-                // Check for no results
-                if (results.length === 0) {
-                    this.glyphOverview.showFilterNotice(
-                        plugin.display_name,
-                        'Filter executed successfully but returned no results.',
-                        'info'
-                    );
-                } else {
-                    this.glyphOverview.setActiveFilter(results);
-                    // Update selected glyph groups highlighting for current selection
-                    this.glyphOverview.updateSelectedGlyphGroups();
-                }
-            }
         } catch (error) {
             console.error(
                 `Error running filter ${plugin.display_name}:`,
@@ -3072,19 +2977,6 @@ export class GlyphOverviewFilterManager {
         return window.currentFontModel ? 'main-thread' : null;
     }
 
-    /**
-     * Legacy group-cache helper retained for sidebar rendering compatibility.
-     */
-    private mergeFilterGroups(
-        plugin: GlyphFilterPlugin,
-        groups: Record<string, GroupDefinition> | undefined
-    ): void {
-        if (!groups || Object.keys(groups).length === 0) {
-            return;
-        }
-        plugin.groups = { ...(plugin.groups || {}), ...groups };
-    }
-
     private applyCachedFilterResults(plugin: GlyphFilterPlugin): void {
         if (!Array.isArray(plugin.lastResults)) {
             this.materializePluginResults(plugin);
@@ -3107,36 +2999,6 @@ export class GlyphOverviewFilterManager {
         if (this.isActive(plugin)) {
             this.applyActiveFilterResults();
         }
-    }
-
-    /** Apply idempotent glyph-name additions/removals to a complete result cache. */
-    private applyFilterDelta(
-        plugin: GlyphFilterPlugin,
-        delta:
-            | { add?: Array<string | FilterResult>; remove?: string[] }
-            | undefined
-    ): void {
-        const results = new Map(
-            (plugin.lastResults || []).map((result) => [
-                result.glyph_name,
-                result
-            ])
-        );
-        // Removals apply before additions so one glyph can be replaced with
-        // updated group membership in a single delta.
-        for (const glyphName of delta?.remove || []) {
-            results.delete(glyphName);
-        }
-        for (const addition of delta?.add || []) {
-            const result =
-                typeof addition === 'string'
-                    ? { glyph_name: addition }
-                    : addition;
-            results.set(result.glyph_name, result);
-        }
-        plugin.lastResults = [...results.values()];
-        plugin.cachedDataVersion = this.getCurrentDataVersion() ?? undefined;
-        plugin.cachedContextVersion = this.sharedPluginContextVersion;
     }
 
     private scheduleRefreshRetry(delayMs: number = 200): void {
@@ -4124,8 +3986,8 @@ export class GlyphOverviewFilterManager {
             return;
         }
 
-        // Run all built-in plugins to update counts
-        for (const plugin of this.plugins) {
+        // Run all built-in plugins and user filters to update counts
+        for (const plugin of this.getAllLoadedPlugins()) {
             if (generation !== this.openGeneration) {
                 return;
             }
@@ -4134,22 +3996,6 @@ export class GlyphOverviewFilterManager {
             }
             await this.runPluginForCount(
                 plugin,
-                snapshotJson,
-                FULL_FILTER_REBUILD_BATCH,
-                generation
-            );
-        }
-
-        // Run all user filters to update counts
-        for (const filter of this.userFilters) {
-            if (generation !== this.openGeneration) {
-                return;
-            }
-            if (this.isActive(filter)) {
-                continue;
-            }
-            await this.runPluginForCount(
-                filter,
                 snapshotJson,
                 FULL_FILTER_REBUILD_BATCH,
                 generation
@@ -4210,24 +4056,6 @@ export class GlyphOverviewFilterManager {
                 })
             ])) as FilterExecutionResult;
             if (generation !== this.openGeneration) {
-                return;
-            }
-            if (execResult.status === 'not_needed') {
-                return;
-            }
-            if (execResult.status === 'incremental') {
-                this.mergeFilterGroups(plugin, execResult.groups);
-                this.applyFilterDelta(plugin, execResult.delta);
-                const { results: processedResults, augmentedGroups } =
-                    this.processFilterResults(
-                        plugin.lastResults || [],
-                        plugin.groups || {}
-                    );
-                plugin.lastResults = processedResults;
-                plugin.groups = augmentedGroups;
-                plugin.glyphCount = processedResults.length;
-                plugin.hasError = false;
-                this.updatePluginCount(plugin);
                 return;
             }
             if (!this.isActive(plugin)) {
@@ -4549,30 +4377,11 @@ export class GlyphOverviewFilterManager {
         input.type = 'text';
         input.className = 'glyph-filter-rename-input';
         input.placeholder = 'Folder name';
-        input.addEventListener('click', (e) => e.stopPropagation());
         row.appendChild(input);
         container.prepend(row);
-        input.focus();
 
-        const name = await new Promise<string | null>((resolve) => {
-            let done = false;
-            const finish = (value: string | null) => {
-                if (done) return;
-                done = true;
-                row.remove();
-                resolve(value);
-            };
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    finish(input.value);
-                } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    finish(null);
-                }
-            });
-            input.addEventListener('blur', () => finish(input.value));
+        const name = await this.promptInlineNameInput(input, () => {
+            row.remove();
         });
         if (name === null || !name.trim()) {
             this.renderSidebar();
@@ -4587,6 +4396,80 @@ export class GlyphOverviewFilterManager {
             alert(error instanceof Error ? error.message : String(error));
             this.renderSidebar();
         }
+    }
+
+    private promptInlineNameInput(
+        input: HTMLInputElement,
+        cleanup: () => void,
+        options: { select?: boolean; stopEscapePropagation?: boolean } = {}
+    ): Promise<string | null> {
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.focus();
+        if (options.select) {
+            input.select();
+        }
+        return new Promise<string | null>((resolve) => {
+            let done = false;
+            const finish = (value: string | null) => {
+                if (done) return;
+                done = true;
+                cleanup();
+                resolve(value);
+            };
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    finish(input.value);
+                } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    if (options.stopEscapePropagation !== false) {
+                        e.stopPropagation();
+                    }
+                    finish(null);
+                }
+            });
+            input.addEventListener('blur', () => finish(input.value));
+        });
+    }
+
+    private removeActiveFiltersMatching(
+        predicate: (plugin: GlyphFilterPlugin) => boolean
+    ): void {
+        if (!this.activeFilters.some(predicate)) {
+            return;
+        }
+        const remaining = this.activeFilters.filter((p) => !predicate(p));
+        if (remaining.length === 0) {
+            this.clearActiveFilter();
+        } else {
+            this.activeFilters = remaining;
+            this.updateActiveItemClasses();
+            this.saveActiveState();
+            this.applyCachedFilterResults(this.activeFilter!);
+        }
+    }
+
+    private dispatchUserFilterMoved(
+        fromPath: string,
+        toPath: string,
+        fileName: string
+    ): void {
+        const relative = (path: string) =>
+            path.slice(this.USER_FILTERS_PATH.length + 1).split('/');
+        dispatchManagedFileChanged({
+            pluginId: SETTINGS_FOLDER_SOURCE_ID,
+            source: 'glyph-filter-editor',
+            paths: [fromPath, toPath],
+            records: [
+                {
+                    type: 'moved',
+                    changedHandle: { name: fileName },
+                    relativePathMovedFrom: relative(fromPath),
+                    relativePathComponents: relative(toPath)
+                }
+            ],
+            internalWrite: true
+        });
     }
 
     /** Create `<parentFolder>/<name>` and refresh the sidebar. */
@@ -4673,19 +4556,7 @@ export class GlyphOverviewFilterManager {
             for (const file of filters) {
                 filterChatRegistry.remove(file.path);
             }
-            if (this.activeFilters.some((p) => inside(p.filePath))) {
-                const remaining = this.activeFilters.filter(
-                    (p) => !inside(p.filePath)
-                );
-                if (remaining.length === 0) {
-                    this.clearActiveFilter();
-                } else {
-                    this.activeFilters = remaining;
-                    this.updateActiveItemClasses();
-                    this.saveActiveState();
-                    this.applyCachedFilterResults(this.activeFilter!);
-                }
-            }
+            this.removeActiveFiltersMatching((p) => inside(p.filePath));
             await this.discoverUserFilters(true);
         } catch (error) {
             console.error('Error deleting filter folder:', error);
@@ -4764,22 +4635,7 @@ export class GlyphOverviewFilterManager {
         filterChatRegistry.rename(filePath, targetPath);
 
         // Same refresh as a rename: an active filter stays active.
-        const relative = (path: string) =>
-            path.slice(this.USER_FILTERS_PATH.length + 1).split('/');
-        dispatchManagedFileChanged({
-            pluginId: SETTINGS_FOLDER_SOURCE_ID,
-            source: 'glyph-filter-editor',
-            paths: [filePath, targetPath],
-            records: [
-                {
-                    type: 'moved',
-                    changedHandle: { name: fileName },
-                    relativePathMovedFrom: relative(filePath),
-                    relativePathComponents: relative(targetPath)
-                }
-            ],
-            internalWrite: true
-        });
+        this.dispatchUserFilterMoved(filePath, targetPath, fileName);
         return targetPath;
     }
 
@@ -4908,126 +4764,73 @@ export class GlyphOverviewFilterManager {
         // Replace label with input
         labelElement.style.display = 'none';
         labelElement.parentNode!.insertBefore(input, labelElement.nextSibling);
-        input.focus();
-        input.select();
 
-        // Prevent click from propagating
-        input.addEventListener('click', (e) => e.stopPropagation());
+        const submitted = await this.promptInlineNameInput(
+            input,
+            () => {
+                if (input.parentNode) {
+                    input.remove();
+                }
+                labelElement.style.display = '';
+            },
+            { select: true, stopEscapePropagation: false }
+        );
+        if (submitted === null) {
+            return;
+        }
 
-        // Flag to prevent multiple completions
-        let isCompleting = false;
+        let newName = submitted.trim();
+        if (!newName || normalizeFilterName(newName) === displayName) {
+            return;
+        }
 
-        // Handle rename completion
-        const completeRename = async () => {
-            if (isCompleting) return;
-            isCompleting = true;
-
-            let newName = input.value.trim();
-
-            // Remove input, restore label (check if still in DOM)
-            if (input.parentNode) {
-                input.remove();
-            }
-            labelElement.style.display = '';
-
-            if (!newName || normalizeFilterName(newName) === displayName) {
+        try {
+            const folder = filePath.slice(0, filePath.lastIndexOf('/'));
+            const nameError = validateFilterName(
+                newName,
+                await this.listFilterNamesInFolder(folder),
+                displayName
+            );
+            if (nameError) {
+                alert(nameError);
                 return;
             }
-
+            newName = `${normalizeFilterName(newName)}.py`;
+            const targetPath = `${folder}/${newName}`;
+            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, targetPath);
             try {
-                const folder = filePath.slice(0, filePath.lastIndexOf('/'));
-                const nameError = validateFilterName(
-                    newName,
-                    await this.listFilterNamesInFolder(folder),
-                    displayName
-                );
-                if (nameError) {
-                    alert(nameError);
-                    return;
-                }
-                newName = `${normalizeFilterName(newName)}.py`;
-                const targetPath = `${folder}/${newName}`;
-                markManagedFileInternalWrite(
+                await adapter.renameItem(filePath, newName, false);
+            } catch (renameError) {
+                cancelManagedFileInternalWrite(
                     SETTINGS_FOLDER_SOURCE_ID,
                     filePath
                 );
-                markManagedFileInternalWrite(
+                cancelManagedFileInternalWrite(
                     SETTINGS_FOLDER_SOURCE_ID,
                     targetPath
                 );
-                try {
-                    await adapter.renameItem(filePath, newName, false);
-                } catch (renameError) {
-                    cancelManagedFileInternalWrite(
-                        SETTINGS_FOLDER_SOURCE_ID,
-                        filePath
-                    );
-                    cancelManagedFileInternalWrite(
-                        SETTINGS_FOLDER_SOURCE_ID,
-                        targetPath
-                    );
-                    throw renameError;
-                }
-                filterChatRegistry.rename(filePath, targetPath);
-                console.log(
-                    '[GlyphOverviewFilters] Renamed:',
-                    filePath,
-                    '->',
-                    newName
-                );
-
-                // Refresh directly via managed-file event so OPFS and browsers
-                // without FileSystemObserver stay in sync while suppressing
-                // duplicate FileSystemObserver echoes.
-                const relative = (path: string) =>
-                    path.slice(this.USER_FILTERS_PATH.length + 1).split('/');
-                dispatchManagedFileChanged({
-                    pluginId: SETTINGS_FOLDER_SOURCE_ID,
-                    source: 'glyph-filter-editor',
-                    paths: [filePath, targetPath],
-                    records: [
-                        {
-                            type: 'moved',
-                            changedHandle: { name: newName },
-                            relativePathMovedFrom: relative(filePath),
-                            relativePathComponents: relative(targetPath)
-                        }
-                    ],
-                    internalWrite: true
-                });
-            } catch (error: any) {
-                console.error(
-                    '[GlyphOverviewFilters] Error renaming filter:',
-                    error
-                );
-                alert(`Error renaming filter: ${error.message}`);
+                throw renameError;
             }
-        };
+            filterChatRegistry.rename(filePath, targetPath);
+            console.log(
+                '[GlyphOverviewFilters] Renamed:',
+                filePath,
+                '->',
+                newName
+            );
 
-        // Handle cancel
-        const cancelRename = () => {
-            if (isCompleting) return;
-            isCompleting = true;
-
-            if (input.parentNode) {
-                input.remove();
-            }
-            labelElement.style.display = '';
-        };
-
-        // Enter to confirm, Escape to cancel
-        input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                completeRename();
-            } else if (e.key === 'Escape') {
-                e.preventDefault();
-                cancelRename();
-            }
-        });
-
-        // Blur to confirm
-        input.addEventListener('blur', completeRename);
+            // Refresh directly via managed-file event so OPFS and browsers
+            // without FileSystemObserver stay in sync while suppressing
+            // duplicate FileSystemObserver echoes.
+            this.dispatchUserFilterMoved(filePath, targetPath, newName);
+        } catch (error: any) {
+            console.error(
+                '[GlyphOverviewFilters] Error renaming filter:',
+                error
+            );
+            alert(`Error renaming filter: ${error.message}`);
+        }
     }
 
     /**
@@ -5063,19 +4866,7 @@ export class GlyphOverviewFilterManager {
             filterChatRegistry.remove(filePath);
 
             // Drop a deleted filter from the selection
-            if (this.isActive(plugin)) {
-                const remaining = this.activeFilters.filter(
-                    (p) => p !== plugin
-                );
-                if (remaining.length === 0) {
-                    this.clearActiveFilter();
-                } else {
-                    this.activeFilters = remaining;
-                    this.updateActiveItemClasses();
-                    this.saveActiveState();
-                    this.applyCachedFilterResults(this.activeFilter!);
-                }
-            }
+            this.removeActiveFiltersMatching((p) => p === plugin);
 
             // Refresh directly so OPFS and browsers without FileSystemObserver
             // remove the deleted filter immediately; internal-write suppresses

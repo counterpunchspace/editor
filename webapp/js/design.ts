@@ -4,6 +4,33 @@ import { Logger } from './logger';
 
 const console = new Logger('Design');
 
+function parseRgbaOrHex(
+    colorString: string
+): { r: number; g: number; b: number; a: number } | null {
+    const rgbaMatch = colorString.match(
+        /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/
+    );
+    if (rgbaMatch) {
+        return {
+            r: parseInt(rgbaMatch[1]),
+            g: parseInt(rgbaMatch[2]),
+            b: parseInt(rgbaMatch[3]),
+            a: rgbaMatch[4] !== undefined ? parseFloat(rgbaMatch[4]) : 1
+        };
+    }
+    const hexMatch = colorString.match(/^#([0-9a-fA-F]{6})$/);
+    if (hexMatch) {
+        const hex = hexMatch[1];
+        return {
+            r: parseInt(hex.substr(0, 2), 16),
+            g: parseInt(hex.substr(2, 2), 16),
+            b: parseInt(hex.substr(4, 2), 16),
+            a: 1
+        };
+    }
+    return null;
+}
+
 /**
  * Adjusts a color's hue and lightness
  * @param {string} colorString - Color in rgba(), rgb(), or hex format
@@ -16,28 +43,14 @@ export function adjustColorHueAndLightness(
     hueDegrees: number,
     lightnessPercent: number
 ): string {
-    let r, g, b, a;
-
-    // Parse the color string
-    const rgbaMatch = colorString.match(
-        /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/
-    );
-    const hexMatch = colorString.match(/^#([0-9a-fA-F]{6})$/);
-
-    if (rgbaMatch) {
-        r = parseInt(rgbaMatch[1]) / 255;
-        g = parseInt(rgbaMatch[2]) / 255;
-        b = parseInt(rgbaMatch[3]) / 255;
-        a = rgbaMatch[4] !== undefined ? parseFloat(rgbaMatch[4]) : 1;
-    } else if (hexMatch) {
-        const hex = hexMatch[1];
-        r = parseInt(hex.substr(0, 2), 16) / 255;
-        g = parseInt(hex.substr(2, 2), 16) / 255;
-        b = parseInt(hex.substr(4, 2), 16) / 255;
-        a = 1;
-    } else {
+    const parsed = parseRgbaOrHex(colorString);
+    if (!parsed) {
         return colorString; // Can't parse, return original
     }
+    const r = parsed.r / 255;
+    const g = parsed.g / 255;
+    const b = parsed.b / 255;
+    const a = parsed.a;
 
     // Convert RGB to HSL
     const max = Math.max(r, g, b);
@@ -101,28 +114,11 @@ export function adjustColorHueAndLightness(
  * @returns {string} Desaturated color in rgba() format
  */
 export function desaturateColor(colorString: string): string {
-    let r, g, b, a;
-
-    // Parse the color string
-    const rgbaMatch = colorString.match(
-        /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/
-    );
-    const hexMatch = colorString.match(/^#([0-9a-fA-F]{6})$/);
-
-    if (rgbaMatch) {
-        r = parseInt(rgbaMatch[1]);
-        g = parseInt(rgbaMatch[2]);
-        b = parseInt(rgbaMatch[3]);
-        a = rgbaMatch[4] !== undefined ? parseFloat(rgbaMatch[4]) : 1;
-    } else if (hexMatch) {
-        const hex = hexMatch[1];
-        r = parseInt(hex.substr(0, 2), 16);
-        g = parseInt(hex.substr(2, 2), 16);
-        b = parseInt(hex.substr(4, 2), 16);
-        a = 1;
-    } else {
+    const parsed = parseRgbaOrHex(colorString);
+    if (!parsed) {
         return colorString; // Can't parse, return original
     }
+    const { r, g, b, a } = parsed;
 
     // Convert to grayscale using luminance formula
     const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);

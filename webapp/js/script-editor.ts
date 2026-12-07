@@ -251,11 +251,25 @@ import {
         console.log('[ScriptEditor]', 'File path updated to:', newPath);
     }
 
-    /**
-     * Whether a Settings Folder is selected (Plugins/Filters/Scripts gate).
-     */
-    function hasSettingsFolderAccess(): boolean {
-        return isSettingsFolderReadySync();
+    function decodeFileData(data: Uint8Array | string): string {
+        return data instanceof Uint8Array
+            ? new TextDecoder().decode(data)
+            : data;
+    }
+
+    function dispatchFileChanged(
+        pluginId: string | null,
+        filePath: string | null
+    ): void {
+        window.dispatchEvent(
+            new CustomEvent('scriptEditorFileChanged', {
+                detail: { pluginId, filePath }
+            })
+        );
+    }
+
+    function persistTimestamp(mtime: number): void {
+        localStorage.setItem(SCRIPT_TIMESTAMP_STORAGE_KEY, mtime.toString());
     }
 
     /**
@@ -474,15 +488,25 @@ import {
             }
         });
 
-        editor.commands.addCommand({
-            name: 'fontSaveShortcutPassthrough',
-            bindKey: { win: 'Ctrl-S', mac: 'Command-S' },
-            exec: function () {
-                return false;
-            },
-            readOnly: true,
-            passEvent: true
-        });
+        const addPassthroughCommand = (
+            name: string,
+            win: string,
+            mac: string
+        ) => {
+            editor.commands.addCommand({
+                name,
+                bindKey: { win, mac },
+                exec: () => false,
+                readOnly: true,
+                passEvent: true
+            });
+        };
+
+        addPassthroughCommand(
+            'fontSaveShortcutPassthrough',
+            'Ctrl-S',
+            'Command-S'
+        );
 
         // Font history owns Cmd+Z / Cmd+Shift+Z; Ace text undo is Cmd+Alt+Z.
         editor.commands.addCommand({
@@ -500,24 +524,16 @@ import {
             exec: 'redo',
             readOnly: true
         });
-        editor.commands.addCommand({
-            name: 'fontHistoryUndoPassthrough',
-            bindKey: { win: 'Ctrl-Z', mac: 'Command-Z' },
-            exec: function () {
-                return false;
-            },
-            readOnly: true,
-            passEvent: true
-        });
-        editor.commands.addCommand({
-            name: 'fontHistoryRedoPassthrough',
-            bindKey: { win: 'Ctrl-Shift-Z', mac: 'Command-Shift-Z' },
-            exec: function () {
-                return false;
-            },
-            readOnly: true,
-            passEvent: true
-        });
+        addPassthroughCommand(
+            'fontHistoryUndoPassthrough',
+            'Ctrl-Z',
+            'Command-Z'
+        );
+        addPassthroughCommand(
+            'fontHistoryRedoPassthrough',
+            'Ctrl-Shift-Z',
+            'Command-Shift-Z'
+        );
 
         // Remove default Cmd+K binding to prevent conflicts with global shortcut
         editor.commands.removeCommand('gotoline');
@@ -525,28 +541,17 @@ import {
         // Add passthrough commands for global view shortcuts
         // Read shortcuts from VIEW_SETTINGS to avoid redundancy
         if (window.VIEW_SETTINGS && window.VIEW_SETTINGS.shortcuts) {
+            const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+            const modifierKey = isMac ? 'Command' : 'Ctrl';
             Object.entries(window.VIEW_SETTINGS.shortcuts).forEach(
                 ([viewId, config]: [string, any]) => {
-                    const isMac =
-                        navigator.platform.toUpperCase().indexOf('MAC') >= 0;
-                    const modifierKey = isMac ? 'Command' : 'Ctrl';
                     const shiftKey = config.modifiers.shift ? 'Shift-' : '';
                     const key = config.key.toUpperCase();
-
-                    editor.commands.addCommand({
-                        name: `global_${viewId}`,
-                        bindKey: {
-                            win: `Ctrl-${shiftKey}${key}`,
-                            mac: `${modifierKey}-${shiftKey}${key}`
-                        },
-                        exec: function () {
-                            // Do nothing - let the global handler deal with it
-                            // The global handler will intercept this in capture phase
-                            return false;
-                        },
-                        readOnly: true,
-                        passEvent: true // This tells Ace to pass the event through
-                    });
+                    addPassthroughCommand(
+                        `global_${viewId}`,
+                        `Ctrl-${shiftKey}${key}`,
+                        `${modifierKey}-${shiftKey}${key}`
+                    );
                 }
             );
         }
@@ -556,8 +561,8 @@ import {
 
         // Reload button click handler
         if (reloadButton) {
-            reloadButton.addEventListener('click', async () => {
-                await handleReloadExternalChanges();
+            reloadButton.addEventListener('click', () => {
+                void reloadFileFromDisk();
             });
         }
 
@@ -782,9 +787,7 @@ import {
      * Generate file menu HTML based on Settings Folder access
      */
     function getFileMenuHtml() {
-        const hasSettingsFolder = hasSettingsFolderAccess();
-        const supportsOpen = hasSettingsFolder;
-        const supportsSaveAs = hasSettingsFolder;
+        const hasSettingsFolder = isSettingsFolderReadySync();
         const canSave =
             hasSettingsFolder &&
             currentFilePath !== null &&
@@ -792,101 +795,62 @@ import {
         const settingsFolderTitle =
             'Select a Settings Folder to enable saving scripts';
 
-        // File path display
-        let pathDisplay = 'Untitled';
-        if (currentFilePath) {
-            pathDisplay = currentFilePath;
-            if (currentPluginId) {
-                pathDisplay = `${currentPluginId}://${currentFilePath}`;
-            }
-        }
+        const pathDisplay = currentFilePath
+            ? currentPluginId
+                ? `${currentPluginId}://${currentFilePath}`
+                : currentFilePath
+            : 'Untitled';
 
         const modifiedIndicator = isModified
             ? '<span class="script-modified-indicator">●</span>'
             : '';
 
-        let html = `<div class="script-file-menu">`;
-
-        // File path header
-        html += `<div class="script-file-menu-path">${modifiedIndicator}${escapeHtml(pathDisplay)}</div>`;
-
-        if (!hasSettingsFolder) {
-            html += getFolderSetupCalloutHtml();
-        }
-
-        // New
-        html += `
-            <div class="script-file-menu-item" data-action="new">
-                <span class="material-symbols-outlined">note_add</span>
-                <span>New</span>
+        const renderMenuItem = (
+            icon: string,
+            label: string,
+            action: string,
+            disabledTitle?: string
+        ) => {
+            const attrs = disabledTitle
+                ? `class="script-file-menu-item disabled" title="${disabledTitle}"`
+                : `class="script-file-menu-item" data-action="${action}"`;
+            return `
+            <div ${attrs}>
+                <span class="material-symbols-outlined">${icon}</span>
+                <span>${label}</span>
             </div>
         `;
+        };
 
-        // Open (requires Settings Folder)
-        if (supportsOpen) {
-            html += `
-                <div class="script-file-menu-item" data-action="open">
-                    <span class="material-symbols-outlined">folder_open</span>
-                    <span>Open...</span>
-                </div>
-            `;
-        } else {
-            html += `
-                <div class="script-file-menu-item disabled" title="${settingsFolderTitle}">
-                    <span class="material-symbols-outlined">folder_open</span>
-                    <span>Open...</span>
-                </div>
-            `;
-        }
+        const saveDisabledTitle = canSave
+            ? undefined
+            : !hasSettingsFolder
+              ? settingsFolderTitle
+              : 'No file path - use Save As or open a file first';
 
-        // Save (requires Settings Folder + existing path)
-        if (canSave) {
-            html += `
-                <div class="script-file-menu-item" data-action="save">
-                    <span class="material-symbols-outlined">save</span>
-                    <span>Save</span>
-                </div>
-            `;
-        } else {
-            const saveTitle = !hasSettingsFolder
-                ? settingsFolderTitle
-                : 'No file path - use Save As or open a file first';
-            html += `
-                <div class="script-file-menu-item disabled" title="${saveTitle}">
-                    <span class="material-symbols-outlined">save</span>
-                    <span>Save</span>
-                </div>
-            `;
-        }
-
-        // Save As (requires Settings Folder)
-        if (supportsSaveAs) {
-            html += `
-                <div class="script-file-menu-item" data-action="save-as">
-                    <span class="material-symbols-outlined">save_as</span>
-                    <span>Save As...</span>
-                </div>
-            `;
-        } else {
-            html += `
-                <div class="script-file-menu-item disabled" title="${settingsFolderTitle}">
-                    <span class="material-symbols-outlined">save_as</span>
-                    <span>Save As...</span>
-                </div>
-            `;
-        }
-
-        if (canSave && isModified) {
-            html += `
-                <div class="script-file-menu-item" data-action="revert-saved">
-                    <span class="material-symbols-outlined">undo</span>
-                    <span>Revert to Saved</span>
-                </div>
-            `;
-        }
-
-        html += `</div>`;
-        return html;
+        return [
+            '<div class="script-file-menu">',
+            `<div class="script-file-menu-path">${modifiedIndicator}${escapeHtml(pathDisplay)}</div>`,
+            !hasSettingsFolder ? getFolderSetupCalloutHtml() : '',
+            renderMenuItem('note_add', 'New', 'new'),
+            renderMenuItem(
+                'folder_open',
+                'Open...',
+                'open',
+                hasSettingsFolder ? undefined : settingsFolderTitle
+            ),
+            renderMenuItem('save', 'Save', 'save', saveDisabledTitle),
+            renderMenuItem(
+                'save_as',
+                'Save As...',
+                'save-as',
+                hasSettingsFolder ? undefined : settingsFolderTitle
+            ),
+            canSave && isModified
+                ? renderMenuItem('undo', 'Revert to Saved', 'revert-saved')
+                : '',
+            '</div>'
+        ].join('');
     }
 
     /**
@@ -1002,22 +966,33 @@ import {
         ];
     }
 
-    /**
-     * Synchronously start the open picker (must run inside the user gesture).
-     */
-    function beginOpenFilePicker(): Promise<string | null> | null {
-        if (!settingsFolder.hasFolder()) {
-            alert('Select a Settings Folder to enable saving scripts');
-            return null;
-        }
-        const startFolder = currentFilePath
+    function resolvePickerStartFolder(): string | undefined {
+        const folder = currentFilePath
             ? currentFilePath.substring(0, currentFilePath.lastIndexOf('/'))
             : documentKind === 'glyph-filter'
               ? SETTINGS_FOLDER_PATHS.filters
               : SETTINGS_FOLDER_PATHS.scripts;
+        return folder || undefined;
+    }
+
+    function requireSettingsFolderForPicker(): boolean {
+        if (!settingsFolder.hasFolder()) {
+            alert('Select a Settings Folder to enable saving scripts');
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Synchronously start the open picker (must run inside the user gesture).
+     */
+    function beginOpenFilePicker(): Promise<string | null> | null {
+        if (!requireSettingsFolderForPicker()) {
+            return null;
+        }
         return settingsFolder.showOpenFilePicker({
             types: buildScriptPickerTypes(),
-            startIn: startFolder || undefined
+            startIn: resolvePickerStartFolder()
         });
     }
 
@@ -1040,31 +1015,16 @@ import {
      * Synchronously start the Save As picker (must run inside the user gesture).
      */
     function beginSaveAsFilePicker(): Promise<string | null> | null {
-        if (!settingsFolder.hasFolder()) {
-            alert('Select a Settings Folder to enable saving scripts');
+        if (!requireSettingsFolderForPicker()) {
             return null;
         }
-
-        let suggestedName: string;
-        let startFolder: string | undefined;
-        if (currentFilePath) {
-            suggestedName = currentFilePath.split('/').pop() || 'script.py';
-            startFolder = currentFilePath.substring(
-                0,
-                currentFilePath.lastIndexOf('/')
-            );
-        } else {
-            suggestedName = suggestFileNameFromScriptHeader(editor.getValue());
-            startFolder =
-                documentKind === 'glyph-filter'
-                    ? SETTINGS_FOLDER_PATHS.filters
-                    : SETTINGS_FOLDER_PATHS.scripts;
-        }
-
+        const suggestedName = currentFilePath
+            ? currentFilePath.split('/').pop() || 'script.py'
+            : suggestFileNameFromScriptHeader(editor.getValue());
         return settingsFolder.showSaveFilePicker({
             suggestedName,
             types: buildScriptPickerTypes(),
-            startIn: startFolder || undefined
+            startIn: resolvePickerStartFolder()
         });
     }
 
@@ -1168,11 +1128,7 @@ import {
         console.log('[ScriptEditor]', 'New file created');
 
         // Dispatch event for file change
-        window.dispatchEvent(
-            new CustomEvent('scriptEditorFileChanged', {
-                detail: { pluginId: null, filePath: null }
-            })
-        );
+        dispatchFileChanged(null, null);
     }
 
     async function confirmProceedWithOpen(): Promise<boolean> {
@@ -1268,11 +1224,7 @@ import {
                 const fileInfo = await getFileInfo(adapter, savedPath);
                 if (fileInfo && savedSession === fileSessionId) {
                     lastModifiedTime = fileInfo.lastModified;
-                    // Save timestamp to localStorage
-                    localStorage.setItem(
-                        SCRIPT_TIMESTAMP_STORAGE_KEY,
-                        fileInfo.lastModified.toString()
-                    );
+                    persistTimestamp(fileInfo.lastModified);
                     console.log(
                         '[ScriptEditor]',
                         'Updated mtime after save:',
@@ -1284,14 +1236,7 @@ import {
             console.log('[ScriptEditor]', 'File saved:', currentFilePath);
 
             // Dispatch event for file change (path may have changed via Save As)
-            window.dispatchEvent(
-                new CustomEvent('scriptEditorFileChanged', {
-                    detail: {
-                        pluginId: currentPluginId,
-                        filePath: currentFilePath
-                    }
-                })
-            );
+            dispatchFileChanged(currentPluginId, currentFilePath);
 
             dispatchManagedFileChanged({
                 pluginId: currentPluginId,
@@ -1366,16 +1311,7 @@ import {
                 throw new Error('Select a Settings Folder to open this script');
             }
 
-            const data = await adapter.readFile(path);
-
-            // Convert Uint8Array to string
-            let content: string;
-            if (data instanceof Uint8Array) {
-                const decoder = new TextDecoder();
-                content = decoder.decode(data);
-            } else {
-                content = data as string;
-            }
+            const content = decodeFileData(await adapter.readFile(path));
 
             // Update editor
             editor.setValue(content, -1);
@@ -1402,20 +1338,13 @@ import {
             // Save file timestamp
             const fileInfo = await getFileInfo(adapter, path);
             if (fileInfo) {
-                localStorage.setItem(
-                    SCRIPT_TIMESTAMP_STORAGE_KEY,
-                    fileInfo.lastModified.toString()
-                );
+                persistTimestamp(fileInfo.lastModified);
             }
 
             console.log('[ScriptEditor]', 'File opened:', path);
 
             // Dispatch event for file change
-            window.dispatchEvent(
-                new CustomEvent('scriptEditorFileChanged', {
-                    detail: { pluginId: sourceId, filePath: path }
-                })
-            );
+            dispatchFileChanged(sourceId, path);
 
             // Focus the scripts view
             const scriptView = document.getElementById('view-scripts');
@@ -1790,14 +1719,7 @@ import {
                 return;
             }
 
-            // Convert Uint8Array to string
-            let content: string;
-            if (data instanceof Uint8Array) {
-                const decoder = new TextDecoder();
-                content = decoder.decode(data);
-            } else {
-                content = data as string;
-            }
+            const content = decodeFileData(data);
 
             // Save cursor position
             const cursorPosition = editor.getCursorPosition();
@@ -1825,10 +1747,7 @@ import {
             const fileInfo = await getFileInfo(adapter, targetPath);
             if (fileInfo && session === fileSessionId) {
                 lastModifiedTime = fileInfo.lastModified;
-                localStorage.setItem(
-                    SCRIPT_TIMESTAMP_STORAGE_KEY,
-                    fileInfo.lastModified.toString()
-                );
+                persistTimestamp(fileInfo.lastModified);
             }
         } catch (error: any) {
             console.error('[ScriptEditor]', 'Error reloading file:', error);
@@ -1836,13 +1755,6 @@ import {
                 'Failed to reload file: ' + (error?.message || String(error))
             );
         }
-    }
-
-    /**
-     * Handle reload button click
-     */
-    async function handleReloadExternalChanges(): Promise<void> {
-        await reloadFileFromDisk();
     }
 
     // Expose the Script Editor API once, before init. Ace is never assigned to
@@ -1904,13 +1816,6 @@ import {
         }
     };
 
-    // Initialize when DOM is ready
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
-
     // API Documentation modal handlers
     function initAPIDocsModal() {
         const apiDocsBtn = document.getElementById('script-api-docs-btn');
@@ -1923,10 +1828,13 @@ import {
         });
     }
 
-    // Initialize API docs modal
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initAPIDocsModal);
-    } else {
+    const bootstrap = () => {
+        void init();
         initAPIDocsModal();
+    };
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', bootstrap);
+    } else {
+        bootstrap();
     }
 })();

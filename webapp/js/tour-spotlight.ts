@@ -674,13 +674,42 @@ function setHitPassthrough(active: boolean): void {
 function bindSlideInteraction(slide: TourSlide): void {
     unbindSlideInteraction();
     const host = getHost();
-    const cleanups: Array<() => void> = [];
+    const controller = new AbortController();
+    const { signal } = controller;
+    let advanceOnCleanup: (() => void) | null = null;
+
+    const isCurrentSlide = () => host.visible && host.slide === slide;
+    const isSlideActive = () => isCurrentSlide() && !host.advancing;
+    const addListener = (
+        target: EventTarget,
+        type: string,
+        listener: EventListener,
+        capture = false
+    ) => {
+        target.addEventListener(type, listener, { capture, signal });
+    };
+    const bindOnceAdvance = (
+        predicate: (event?: Event) => boolean,
+        defaultDelayMs: number,
+        options: { allowWhileAdvancing?: boolean } = {}
+    ) => {
+        let advanced = false;
+        return (event?: Event) => {
+            const active = options.allowWhileAdvancing
+                ? isCurrentSlide()
+                : isSlideActive();
+            if (advanced || !active || !predicate(event)) {
+                return;
+            }
+            advanced = true;
+            void finishWithReaction(undefined, {
+                afterApplyMs: slide.advanceDelayMs ?? defaultDelayMs
+            });
+        };
+    };
 
     const lockPointer = (event: Event) => {
-        if (!host.visible || host.slide !== slide || host.advancing) {
-            return;
-        }
-        if (!(event instanceof MouseEvent)) {
+        if (!isSlideActive() || !(event instanceof MouseEvent)) {
             return;
         }
         if (isTourChromeEvent(event)) {
@@ -725,25 +754,18 @@ function bindSlideInteraction(slide: TourSlide): void {
     const endPassthrough = () => {
         setHitPassthrough(false);
     };
-    document.addEventListener('pointerdown', lockPointer, true);
-    document.addEventListener('mousedown', lockPointer, true);
-    document.addEventListener('click', lockPointer, true);
-    document.addEventListener('dblclick', lockPointer, true);
-    document.addEventListener('contextmenu', lockPointer, true);
-    window.addEventListener('pointerup', endPassthrough, true);
-    window.addEventListener('pointercancel', endPassthrough, true);
-    window.addEventListener('mouseup', endPassthrough, true);
-    cleanups.push(() => {
-        document.removeEventListener('pointerdown', lockPointer, true);
-        document.removeEventListener('mousedown', lockPointer, true);
-        document.removeEventListener('click', lockPointer, true);
-        document.removeEventListener('dblclick', lockPointer, true);
-        document.removeEventListener('contextmenu', lockPointer, true);
-        window.removeEventListener('pointerup', endPassthrough, true);
-        window.removeEventListener('pointercancel', endPassthrough, true);
-        window.removeEventListener('mouseup', endPassthrough, true);
-        setHitPassthrough(false);
-    });
+    for (const type of [
+        'pointerdown',
+        'mousedown',
+        'click',
+        'dblclick',
+        'contextmenu'
+    ]) {
+        addListener(document, type, lockPointer, true);
+    }
+    for (const type of ['pointerup', 'pointercancel', 'mouseup']) {
+        addListener(window, type, endPassthrough, true);
+    }
 
     const gate = getTourGuideGate(slide.drawingGuides);
     if (gate && slide.drawingGuides) {
@@ -779,9 +801,7 @@ function bindSlideInteraction(slide: TourSlide): void {
         };
         const isLiveCanvasEvent = (event: MouseEvent) =>
             !replayed.has(event) &&
-            host.visible &&
-            host.slide === slide &&
-            !host.advancing &&
+            isSlideActive() &&
             !!window.glyphCanvas?.canvas &&
             event.target === window.glyphCanvas.canvas;
         const onDown = (event: MouseEvent) => {
@@ -834,24 +854,16 @@ function bindSlideInteraction(slide: TourSlide): void {
             snappedPress = null;
             dispatchAt('mouseup', point, event);
         };
-        window.addEventListener('mousedown', onDown, true);
-        window.addEventListener('mousemove', onMove, true);
-        window.addEventListener('mouseup', onUp, true);
-        cleanups.push(() => {
-            window.removeEventListener('mousedown', onDown, true);
-            window.removeEventListener('mousemove', onMove, true);
-            window.removeEventListener('mouseup', onUp, true);
-        });
+        addListener(window, 'mousedown', onDown as EventListener, true);
+        addListener(window, 'mousemove', onMove as EventListener, true);
+        addListener(window, 'mouseup', onUp as EventListener, true);
     }
 
     const selector = slide.advanceOnClick;
     if (selector) {
         let ignoreClick = false;
         const handler = (event: Event) => {
-            if (!host.visible || host.slide !== slide || host.advancing) {
-                return;
-            }
-            if (ignoreClick) {
+            if (!isSlideActive() || ignoreClick) {
                 return;
             }
             const button = resolveAdvanceClickTarget(event, selector);
@@ -896,54 +908,52 @@ function bindSlideInteraction(slide: TourSlide): void {
                 }
             );
         };
-        document.addEventListener('click', handler, true);
-        cleanups.push(() => {
-            document.removeEventListener('click', handler, true);
-        });
+        addListener(document, 'click', handler, true);
     }
 
     if (slide.axisClamp) {
         const clamp = slide.axisClamp;
         let ceilingLatched = false;
-        const handler = (event: Event) => {
-            if (!host.visible || host.slide !== slide) {
-                return;
-            }
-            const slider = event.target;
-            if (!(slider instanceof HTMLInputElement)) {
-                return;
-            }
-            if (!slider.matches(clamp.selector)) {
-                return;
-            }
-            let value = parseFloat(slider.value);
-            if (!Number.isFinite(value)) {
-                return;
-            }
-            if (value <= clamp.latchMaxWhenAtOrBelow) {
-                ceilingLatched = true;
-            }
-            if (value < clamp.min) {
-                value = clamp.min;
-            }
-            if (ceilingLatched && value > clamp.max) {
-                value = clamp.max;
-            }
-            if (slider.value !== String(value)) {
-                slider.value = String(value);
-            }
-        };
-        document.addEventListener('input', handler, true);
-        cleanups.push(() => {
-            document.removeEventListener('input', handler, true);
-        });
+        addListener(
+            document,
+            'input',
+            (event) => {
+                if (!isCurrentSlide()) {
+                    return;
+                }
+                const slider = event.target;
+                if (
+                    !(slider instanceof HTMLInputElement) ||
+                    !slider.matches(clamp.selector)
+                ) {
+                    return;
+                }
+                let value = parseFloat(slider.value);
+                if (!Number.isFinite(value)) {
+                    return;
+                }
+                if (value <= clamp.latchMaxWhenAtOrBelow) {
+                    ceilingLatched = true;
+                }
+                if (value < clamp.min) {
+                    value = clamp.min;
+                }
+                if (ceilingLatched && value > clamp.max) {
+                    value = clamp.max;
+                }
+                if (slider.value !== String(value)) {
+                    slider.value = String(value);
+                }
+            },
+            true
+        );
     }
 
     if (slide.advanceOnSlider) {
         const config = slide.advanceOnSlider;
         let advanced = false;
         const maybeAdvance = (event: Event) => {
-            if (advanced || !host.visible || host.slide !== slide) {
+            if (advanced || !isCurrentSlide()) {
                 return;
             }
             const eventTarget = event.target;
@@ -962,12 +972,8 @@ function bindSlideInteraction(slide: TourSlide): void {
                 });
             }
         };
-        document.addEventListener('change', maybeAdvance, false);
-        document.addEventListener('pointerup', maybeAdvance, false);
-        cleanups.push(() => {
-            document.removeEventListener('change', maybeAdvance, false);
-            document.removeEventListener('pointerup', maybeAdvance, false);
-        });
+        addListener(document, 'change', maybeAdvance);
+        addListener(document, 'pointerup', maybeAdvance);
     }
 
     if (slide.advanceOnGlyphDoubleClick) {
@@ -975,53 +981,55 @@ function bindSlideInteraction(slide: TourSlide): void {
             (cutout) => cutout.id === slide.tooltip.targetCutoutId
         );
         let advanced = false;
-        const handler = (event: MouseEvent) => {
-            if (!host.visible || host.slide !== slide) {
-                return;
-            }
-            const hitRect = letterCutout
-                ? hitRectForCutout(letterCutout)
-                : null;
-            if (
-                !hitRect ||
-                !clientPointInRect(event.clientX, event.clientY, hitRect)
-            ) {
-                event.preventDefault();
-                event.stopImmediatePropagation();
-                return;
-            }
-            if (advanced || slide.advanceWhenComponentDepth !== undefined) {
-                // Component slides advance when the nesting depth changes.
-                return;
-            }
-            advanced = true;
-            void (async () => {
-                const expected = slide.expectEditGlyph;
-                if (expected) {
-                    host.pendingAdvance = true;
-                    const opened = await waitForCondition(
-                        () => getTourEditRootGlyphName() === expected,
-                        DOUBLE_CLICK_EDIT_TIMEOUT_MS
-                    );
-                    host.pendingAdvance = false;
-                    if (!opened) {
-                        // Missed the glyph: stay on this slide.
-                        advanced = false;
-                        return;
-                    }
-                }
-                if (!host.visible || host.slide !== slide) {
+        addListener(
+            document,
+            'dblclick',
+            ((event: MouseEvent) => {
+                if (!isCurrentSlide()) {
                     return;
                 }
-                void finishWithReaction(undefined, {
-                    afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
-                });
-            })();
-        };
-        document.addEventListener('dblclick', handler, true);
-        cleanups.push(() => {
-            document.removeEventListener('dblclick', handler, true);
-        });
+                const hitRect = letterCutout
+                    ? hitRectForCutout(letterCutout)
+                    : null;
+                if (
+                    !hitRect ||
+                    !clientPointInRect(event.clientX, event.clientY, hitRect)
+                ) {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    return;
+                }
+                if (advanced || slide.advanceWhenComponentDepth !== undefined) {
+                    // Component slides advance when the nesting depth changes.
+                    return;
+                }
+                advanced = true;
+                void (async () => {
+                    const expected = slide.expectEditGlyph;
+                    if (expected) {
+                        host.pendingAdvance = true;
+                        const opened = await waitForCondition(
+                            () => getTourEditRootGlyphName() === expected,
+                            DOUBLE_CLICK_EDIT_TIMEOUT_MS
+                        );
+                        host.pendingAdvance = false;
+                        if (!opened) {
+                            // Missed the glyph: stay on this slide.
+                            advanced = false;
+                            return;
+                        }
+                    }
+                    if (!isCurrentSlide()) {
+                        return;
+                    }
+                    void finishWithReaction(undefined, {
+                        afterApplyMs:
+                            slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
+                    });
+                })();
+            }) as EventListener,
+            true
+        );
     }
 
     if (slide.advanceOnNodeDrag) {
@@ -1032,7 +1040,7 @@ function bindSlideInteraction(slide: TourSlide): void {
         let moved = false;
         let advanced = false;
         const onPointerDown = (event: MouseEvent) => {
-            if (!host.visible || host.slide !== slide || host.advancing) {
+            if (!isSlideActive()) {
                 return;
             }
             const hitRect = letterCutout
@@ -1075,105 +1083,65 @@ function bindSlideInteraction(slide: TourSlide): void {
                 afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
             });
         };
-        document.addEventListener('mousedown', onPointerDown, true);
-        document.addEventListener('mousemove', onPointerMove, true);
-        document.addEventListener('mouseup', onPointerUp, true);
-        cleanups.push(() => {
-            document.removeEventListener('mousedown', onPointerDown, true);
-            document.removeEventListener('mousemove', onPointerMove, true);
-            document.removeEventListener('mouseup', onPointerUp, true);
-        });
+        addListener(
+            document,
+            'mousedown',
+            onPointerDown as EventListener,
+            true
+        );
+        addListener(
+            document,
+            'mousemove',
+            onPointerMove as EventListener,
+            true
+        );
+        addListener(document, 'mouseup', onPointerUp, true);
     }
 
     if (slide.advanceWhen) {
         const goal = slide.advanceWhen;
-        let advanced = false;
-        const maybeAdvance = () => {
-            if (
-                advanced ||
-                !host.visible ||
-                host.slide !== slide ||
-                host.advancing
-            ) {
-                return;
-            }
-            if (!isTourDrawingGoalMet(goal)) {
-                return;
-            }
-            advanced = true;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-            });
-        };
-        const onPointerUp = () => {
-            window.requestAnimationFrame(() => {
-                maybeAdvance();
-            });
-        };
-        document.addEventListener('mouseup', onPointerUp, true);
-        document.addEventListener('keyup', maybeAdvance, true);
-        document.addEventListener('dblclick', maybeAdvance, true);
+        const maybeAdvance = bindOnceAdvance(
+            () => isTourDrawingGoalMet(goal),
+            TOUR_AFTER_SLIDER_MS
+        );
+        addListener(
+            document,
+            'mouseup',
+            () => {
+                window.requestAnimationFrame(() => maybeAdvance());
+            },
+            true
+        );
+        addListener(document, 'keyup', maybeAdvance, true);
+        addListener(document, 'dblclick', maybeAdvance, true);
         // The outline can update after mouseup; goals ignore drags in progress.
-        window.addEventListener('glyphCanvasRendered', maybeAdvance);
-        cleanups.push(() => {
-            document.removeEventListener('mouseup', onPointerUp, true);
-            document.removeEventListener('keyup', maybeAdvance, true);
-            document.removeEventListener('dblclick', maybeAdvance, true);
-            window.removeEventListener('glyphCanvasRendered', maybeAdvance);
-        });
+        addListener(window, 'glyphCanvasRendered', maybeAdvance);
         maybeAdvance();
     }
 
     if (slide.advanceWhenComponentDepth !== undefined) {
         const targetDepth = slide.advanceWhenComponentDepth;
-        let advanced = false;
-        const maybeAdvance = () => {
-            if (
-                advanced ||
-                !host.visible ||
-                host.slide !== slide ||
-                host.advancing
-            ) {
-                return;
-            }
-            if (getTourComponentDepth() !== targetDepth) {
-                return;
-            }
-            advanced = true;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-            });
-        };
-        window.addEventListener('glyphStackChanged', maybeAdvance);
-        cleanups.push(() => {
-            window.removeEventListener('glyphStackChanged', maybeAdvance);
-        });
+        addListener(
+            window,
+            'glyphStackChanged',
+            bindOnceAdvance(
+                () => getTourComponentDepth() === targetDepth,
+                TOUR_AFTER_SLIDER_MS
+            )
+        );
     }
 
     if (slide.advanceOnEditModeExit) {
-        let advanced = false;
-        const maybeAdvance = (event: Event) => {
-            if (
-                advanced ||
-                !host.visible ||
-                host.slide !== slide ||
-                host.advancing
-            ) {
-                return;
-            }
-            const detail = (event as CustomEvent<{ mode?: string }>).detail;
-            if (detail?.mode !== 'text') {
-                return;
-            }
-            advanced = true;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
-            });
-        };
-        window.addEventListener('editorModeChanged', maybeAdvance);
-        cleanups.push(() => {
-            window.removeEventListener('editorModeChanged', maybeAdvance);
-        });
+        addListener(
+            window,
+            'editorModeChanged',
+            bindOnceAdvance(
+                (event) =>
+                    (event as CustomEvent<{ mode?: string }>)?.detail?.mode ===
+                    'text',
+                TOUR_AFTER_APPLY_MS
+            )
+        );
     }
 
     const bindViewAdvance = (
@@ -1184,32 +1152,17 @@ function bindSlideInteraction(slide: TourSlide): void {
         if (!viewId) {
             return;
         }
-        let advanced = false;
-        const maybeAdvance = (event: Event) => {
-            if (
-                advanced ||
-                !host.visible ||
-                host.slide !== slide ||
-                host.advancing
-            ) {
-                return;
-            }
-            const detail = (event as CustomEvent<{ viewId?: string }>).detail;
-            if (detail?.viewId !== viewId) {
-                return;
-            }
-            if (collapsedOnly && !isTourViewCollapsed(viewId)) {
-                return;
-            }
-            advanced = true;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-            });
-        };
-        window.addEventListener(type, maybeAdvance);
-        cleanups.push(() => {
-            window.removeEventListener(type, maybeAdvance);
-        });
+        addListener(
+            window,
+            type,
+            bindOnceAdvance(
+                (event) =>
+                    (event as CustomEvent<{ viewId?: string }>)?.detail
+                        ?.viewId === viewId &&
+                    (!collapsedOnly || isTourViewCollapsed(viewId)),
+                TOUR_AFTER_SLIDER_MS
+            )
+        );
     };
     bindViewAdvance('viewFocused', slide.advanceOnViewFocused);
     bindViewAdvance('viewResized', slide.advanceOnViewResized);
@@ -1217,31 +1170,27 @@ function bindSlideInteraction(slide: TourSlide): void {
 
     if (slide.advanceOn) {
         let settled = false;
-        const isCurrent = () =>
-            !settled && host.visible && host.slide === slide && !host.advancing;
-        cleanups.push(
-            slide.advanceOn({
-                advance: () => {
-                    if (!isCurrent()) return;
-                    settled = true;
-                    void finishWithReaction(undefined, {
-                        afterApplyMs:
-                            slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-                    });
-                },
-                skip: () => {
-                    if (!isCurrent()) return;
-                    settled = true;
-                    host.navigation?.onSkip?.();
-                }
-            })
-        );
+        const isCurrent = () => !settled && isSlideActive();
+        advanceOnCleanup = slide.advanceOn({
+            advance: () => {
+                if (!isCurrent()) return;
+                settled = true;
+                void finishWithReaction(undefined, {
+                    afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
+                });
+            },
+            skip: () => {
+                if (!isCurrent()) return;
+                settled = true;
+                host.navigation?.onSkip?.();
+            }
+        });
     }
 
     host.slideUnbind = () => {
-        for (const cleanup of cleanups) {
-            cleanup();
-        }
+        controller.abort();
+        setHitPassthrough(false);
+        advanceOnCleanup?.();
     };
 }
 
