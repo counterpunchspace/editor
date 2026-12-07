@@ -5638,7 +5638,15 @@ export function compareContours(
             droppedModel.push(contour);
         }
     }
-    const left = actual.filter(drawn);
+    const left: ContourSummary[] = [];
+    const droppedActual: ContourSummary[] = [];
+    for (const contour of actual) {
+        if (drawn(contour)) {
+            left.push(contour);
+        } else {
+            droppedActual.push(contour);
+        }
+    }
     const matches = (contour: ContourSummary, candidate: ContourSummary) =>
         Math.abs(candidate.minX - contour.minX) <= BOUNDS_TOLERANCE &&
         Math.abs(candidate.minY - contour.minY) <= BOUNDS_TOLERANCE &&
@@ -5647,14 +5655,33 @@ export function compareContours(
         Math.abs(candidate.area - -contour.area) <= contourTolerance(contour);
     const unmatched = [...left];
     const missingProblems: string[] = [];
+    let matchedDroppedActual = 0;
     for (const contour of wanted) {
         const index = unmatched.findIndex((candidate) =>
             matches(contour, candidate)
         );
         if (index < 0) {
-            missingProblems.push(
-                `no contour like model [${Math.round(contour.minX)} ${Math.round(contour.minY)} ${Math.round(contour.maxX)} ${Math.round(contour.maxY)}] area ${Math.round(contour.area)}`
-            );
+            // Mirror of FH-167b: a sub-unit thin model sliver (e.g. an
+            // interpolated station contour with min(dx, dy) <= BOUNDS_TOLERANCE
+            // and small non-zero float area) can round to zero-area collinear
+            // integer FUnits in glyf/gvar. Match it back to the corresponding
+            // dropped binary contour so truly missing contours still fail (FH-190b).
+            const dx = contour.maxX - contour.minX;
+            const dy = contour.maxY - contour.minY;
+            const droppedIdx =
+                Math.min(dx, dy) <= BOUNDS_TOLERANCE
+                    ? droppedActual.findIndex((dropped) =>
+                          matches(contour, dropped)
+                      )
+                    : -1;
+            if (droppedIdx >= 0) {
+                droppedActual.splice(droppedIdx, 1);
+                matchedDroppedActual += 1;
+            } else {
+                missingProblems.push(
+                    `no contour like model [${Math.round(contour.minX)} ${Math.round(contour.minY)} ${Math.round(contour.maxX)} ${Math.round(contour.maxY)}] area ${Math.round(contour.area)}`
+                );
+            }
         } else {
             unmatched.splice(index, 1);
         }
@@ -5681,10 +5708,11 @@ export function compareContours(
             }
         }
     }
+    const effectiveWantedCount = wanted.length - matchedDroppedActual;
     const effectiveLeftCount = left.length - matchedDropped;
-    if (wanted.length !== effectiveLeftCount) {
+    if (effectiveWantedCount !== effectiveLeftCount) {
         problems.push(
-            `${effectiveLeftCount} contours, model has ${wanted.length}`
+            `${effectiveLeftCount} contours, model has ${effectiveWantedCount}`
         );
     }
     problems.push(...missingProblems);
