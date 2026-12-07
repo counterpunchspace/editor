@@ -10600,7 +10600,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         ) ?? null;
                                     return (
                                         st?.kind === 'socket' &&
-                                        st.adapter?.isSynced?.() === true
+                                        st.adapter?.isTransportSynced?.() ===
+                                            true
                                     );
                                 }, liveDelDocId as string),
                             {
