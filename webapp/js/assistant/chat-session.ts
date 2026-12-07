@@ -586,7 +586,9 @@ export class AssistantChatSession {
                             call: record
                         };
                         if (
-                            record.name === 'replace_python_document_in_editor'
+                            record.name ===
+                                'replace_python_document_in_editor' ||
+                            record.name === 'replace_python_text_in_editor'
                         ) {
                             try {
                                 record.previousContent =

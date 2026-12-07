@@ -292,6 +292,22 @@ class AuthManager {
                 if (epoch !== this.authCheckEpoch) {
                     return this.user;
                 }
+                if (response.status >= 500) {
+                    console.warn(
+                        '[Auth] Auth check returned transient server error:',
+                        response.status,
+                        errorData
+                    );
+                    this.lastAuthCheckUnreachable = true;
+                    this.authChecked = true;
+                    if (this.user) {
+                        return this.user;
+                    }
+                    this.subscription = null;
+                    this.credits = null;
+                    this.onAuthStateChanged(false, null, null);
+                    return null;
+                }
                 console.log('[Auth] Authentication failed:', errorData);
                 if (response.status === 401 && hasLocalSessionArtifacts) {
                     this.clearLocalSessionToken();

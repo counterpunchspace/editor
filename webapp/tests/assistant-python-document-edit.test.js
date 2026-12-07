@@ -229,4 +229,111 @@ describe('Python document edits', () => {
             'Assistant edit reverted, not saved.'
         );
     });
+
+    test('reverting replace_python_document_in_editor works when content is empty', () => {
+        session.markDocumentRead(target.getDocumentState().revision);
+        const before = editor.getValue();
+        target.replaceContent('', target.getDocumentState().revision);
+        const meta = createToolCallDetailsElement(
+            session,
+            'replace_python_document_in_editor',
+            { content: '' },
+            `Edited /Filters/Test.py (glyph-filter)\nRevision: ${target.getDocumentState().revision}\nModified, not saved`,
+            '1 ms',
+            before
+        );
+
+        meta.querySelector('[aria-label="Revert this Assistant edit"]').click();
+
+        expect(editor.getValue()).toBe(before);
+        expect(meta.textContent).toContain(
+            'Assistant edit reverted, not saved.'
+        );
+    });
+
+    test('reverting replace_python_text_in_editor restores previousContent even when new_text duplicates existing code or is empty', async () => {
+        const initial = 'if a:\n    return True\nif b:\n    return False\n';
+        target.replaceContent(initial, target.getDocumentState().revision);
+        const initialRev = target.getDocumentState().revision;
+        session.markDocumentRead(initialRev);
+
+        let round = 0;
+        const host = {
+            streamRound: async () => {
+                round += 1;
+                if (round === 1) {
+                    return {
+                        text: '',
+                        done: false,
+                        toolCalls: [
+                            {
+                                id: 'call-dup',
+                                function: {
+                                    name: 'replace_python_text_in_editor',
+                                    arguments: JSON.stringify({
+                                        old_text: 'return False',
+                                        new_text: 'return True',
+                                        expected_revision: initialRev
+                                    })
+                                }
+                            }
+                        ]
+                    };
+                }
+                return { text: 'Updated.', done: true, toolCalls: null };
+            },
+            executeToolCall: async (toolCall) => {
+                const args = JSON.parse(toolCall.function.arguments);
+                const state = target.replaceExactText(
+                    args.old_text,
+                    args.new_text,
+                    args.expected_revision
+                );
+                session.markDocumentRead(state.revision);
+                return `Edited /Filters/Test.py (glyph-filter)\nRevision: ${state.revision}\nModified, not saved`;
+            }
+        };
+
+        const runSession = new AssistantChatSession({
+            profile: {
+                ...profile,
+                tools: [
+                    {
+                        type: 'function',
+                        function: {
+                            name: 'replace_python_text_in_editor',
+                            description: '',
+                            parameters: { type: 'object', properties: {} }
+                        }
+                    }
+                ]
+            },
+            host,
+            target,
+            allowEdits: true
+        });
+        await runSession.send('Change branch b to return True');
+
+        const turn = runSession.transcript.find(
+            (entry) => entry.kind === 'assistant'
+        );
+        const call = turn.items[0].call;
+        expect(call.previousContent).toBe(initial);
+
+        const meta = createToolCallDetailsElement(
+            runSession,
+            call.name,
+            call.args,
+            call.result,
+            '1 ms',
+            call.previousContent
+        );
+
+        meta.querySelector('[aria-label="Revert this Assistant edit"]').click();
+
+        expect(editor.getValue()).toBe(initial);
+        expect(meta.textContent).toContain(
+            'Assistant edit reverted, not saved.'
+        );
+    });
 });

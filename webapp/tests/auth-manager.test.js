@@ -150,6 +150,66 @@ describe('AuthManager.ensureCloudSession with an unreachable website', () => {
         await authManager.ensureCloudSession();
         expect(signIn).toHaveBeenCalledTimes(1);
     });
+
+    it('preserves a signed-in user and marks unreachable when /api/auth/me returns 503', async () => {
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            json: async () => ({
+                user: { email: 'bootstrap@counterpunch.test' },
+                subscription: { isAdvanced: true },
+                credits: { amountCents: 500 }
+            })
+        });
+        require('../js/auth-manager');
+        const authManager = window.authManager;
+        await authManager.checkAuthStatus();
+        expect(authManager.isAuthenticated()).toBe(true);
+
+        const authEvents = [];
+        const onAuthChanged = (event) => authEvents.push(event.detail);
+        window.addEventListener('authStateChanged', onAuthChanged);
+        try {
+            global.fetch = jest.fn().mockResolvedValue({
+                ok: false,
+                status: 503,
+                json: async () => ({ error: 'service unavailable' })
+            });
+
+            const user = await authManager.checkAuthStatus();
+
+            expect(user?.email).toBe('bootstrap@counterpunch.test');
+            expect(authManager.isAuthenticated()).toBe(true);
+            expect(authManager.subscription).toEqual({
+                isAdvanced: true,
+                canUseAssistant: undefined
+            });
+            expect(authManager.credits).toEqual({ amountCents: 500 });
+            expect(authManager.lastAuthCheckUnreachable).toBe(true);
+            expect(authEvents).toEqual([]);
+        } finally {
+            window.removeEventListener('authStateChanged', onAuthChanged);
+        }
+    });
+
+    it('does not prompt to sign in on cold-load 503 from /api/auth/me', async () => {
+        document.cookie = 'editor_session=valid-token; Path=/';
+        global.fetch = jest.fn().mockResolvedValue({
+            ok: false,
+            status: 503,
+            json: async () => ({ error: 'service unavailable' })
+        });
+        require('../js/auth-manager');
+        const authManager = window.authManager;
+        const signIn = jest
+            .spyOn(authManager, 'signIn')
+            .mockResolvedValue(null);
+
+        await expect(authManager.ensureCloudSession()).resolves.toBeNull();
+        expect(authManager.lastAuthCheckUnreachable).toBe(true);
+        expect(signIn).not.toHaveBeenCalled();
+        document.cookie = 'editor_session=; Max-Age=0; Path=/';
+    });
 });
 
 describe('AuthManager local cloud session', () => {

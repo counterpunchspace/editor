@@ -144,11 +144,20 @@ async function githubState(): Promise<GitHubState> {
             repositories: []
         };
     }
-    const [availability, repositories] = await Promise.all([
-        github.saveAvailability(),
-        github.repositoriesForSave()
-    ]);
-    return { ...availability, repositories };
+    try {
+        const [availability, repositories] = await Promise.all([
+            github.saveAvailability(),
+            github.repositoriesForSave()
+        ]);
+        return { ...availability, repositories };
+    } catch (error) {
+        console.warn('GitHub save check failed', error);
+        return {
+            available: false,
+            note: 'GitHub isn’t available right now',
+            repositories: []
+        };
+    }
 }
 
 /** The current font's repository and folder, when it came from GitHub. */
@@ -660,11 +669,24 @@ export async function showSaveAsDialog(
     update();
     nameInput.select();
 
-    void Promise.all([cloudPromise, githubPromise]).then(
-        ([cloudState, githubResult]) => {
+    void Promise.allSettled([cloudPromise, githubPromise]).then(
+        ([cloudResult, githubResult]) => {
             if (isClosed) return;
-            cloud = cloudState;
-            github = githubResult;
+            cloud =
+                cloudResult.status === 'fulfilled'
+                    ? cloudResult.value
+                    : {
+                          available: false,
+                          note: CLOUD_UNREACHABLE_NOTE
+                      };
+            github =
+                githubResult.status === 'fulfilled'
+                    ? githubResult.value
+                    : {
+                          available: false,
+                          note: 'GitHub isn’t available right now',
+                          repositories: []
+                      };
             if (!options.destination && !userChoseDestination && !isSaving) {
                 dest = defaultDestination(cloud, github);
             }

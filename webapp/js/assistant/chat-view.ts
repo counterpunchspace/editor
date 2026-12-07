@@ -181,7 +181,13 @@ export function createToolCallDetailsElement(
 
     const edit = pythonEditTexts(toolName, args, previousContent);
     if (edit && !toolResult.startsWith('Error:')) {
-        addPythonDocumentToolActions(session, metaEl, edit, toolResult);
+        addPythonDocumentToolActions(
+            session,
+            metaEl,
+            edit,
+            toolResult,
+            previousContent
+        );
     }
     return metaEl;
 }
@@ -190,7 +196,8 @@ function addPythonDocumentToolActions(
     session: AssistantChatSession,
     metaEl: HTMLElement,
     args: PythonEditTexts,
-    toolResult: string
+    toolResult: string,
+    previousContent?: string
 ): void {
     const revision = toolResult.match(/^Revision: (.+)$/m)?.[1];
     const target = session.target;
@@ -235,11 +242,14 @@ function addPythonDocumentToolActions(
             return;
         }
         try {
-            const restored = target.replaceExactText(
-                args.new_text,
-                args.old_text,
-                revision
-            );
+            const restored =
+                typeof previousContent === 'string'
+                    ? target.replaceContent(previousContent, revision)
+                    : target.replaceExactText(
+                          args.new_text,
+                          args.old_text,
+                          revision
+                      );
             session.markDocumentRead(restored.revision);
             revertButton.disabled = true;
             status.textContent = 'Assistant edit reverted, not saved.';
