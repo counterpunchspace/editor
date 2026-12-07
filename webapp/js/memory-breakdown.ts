@@ -152,23 +152,41 @@ export function formatMemoryBytes(bytes: number): string {
     return `${Math.round(bytes)} B`;
 }
 
+function makeRow(
+    id: string,
+    label: string,
+    bytes: number,
+    method: MemoryMethod,
+    inSum: boolean,
+    note?: string
+): MemoryRow {
+    return note === undefined
+        ? { id, label, bytes, method, inSum }
+        : { id, label, bytes, method, inSum, note };
+}
+
+function sumInSum(rows: MemoryRow[]): number {
+    return rows.reduce((sum, row) => (row.inSum ? sum + row.bytes : sum), 0);
+}
+
 export function domainMeasuredBytes(domain: MemoryDomain): number {
-    return domain.rows.reduce(
-        (sum, row) => (row.inSum ? sum + row.bytes : sum),
-        0
-    );
+    return sumInSum(domain.rows);
 }
 
 function isV8Domain(domain: MemoryDomain): boolean {
     return domain.id === 'main-js' || domain.id === 'worker-js';
 }
 
-export function breakdownMeasuredBytes(breakdown: MemoryBreakdown): number {
-    return breakdown.domains.reduce(
+function sumV8Domains(domains: MemoryDomain[]): number {
+    return domains.reduce(
         (sum, domain) =>
             isV8Domain(domain) ? sum + domainMeasuredBytes(domain) : sum,
         0
     );
+}
+
+export function breakdownMeasuredBytes(breakdown: MemoryBreakdown): number {
+    return sumV8Domains(breakdown.domains);
 }
 
 export function breakdownUsedBytes(breakdown: MemoryBreakdown): number | null {
@@ -200,40 +218,20 @@ export function readBrowserHeapSnapshot(): BrowserHeapSnapshot {
     return { usedBytes, limitBytes };
 }
 
-function getMainHeapUsedBytes(): number | null {
-    return readBrowserHeapSnapshot().usedBytes;
-}
-
 function getLinearMemoryBytes(value: unknown): number {
-    if (!value || typeof value !== 'object') {
-        return 0;
-    }
+    if (!value || typeof value !== 'object') return 0;
     const record = value as Record<string, unknown>;
     const heap = record.HEAP8 ?? record.HEAPU8;
     if (heap && typeof heap === 'object' && 'buffer' in heap) {
-        const buffer = (heap as { buffer?: ArrayBuffer }).buffer;
-        return buffer?.byteLength ?? 0;
+        return (heap as { buffer?: ArrayBuffer }).buffer?.byteLength ?? 0;
     }
     if (record.memory instanceof WebAssembly.Memory) {
         return record.memory.buffer.byteLength;
     }
     const nestedModule = record._module ?? record.asm;
-    if (nestedModule && nestedModule !== value) {
-        return getLinearMemoryBytes(nestedModule);
-    }
-    return 0;
-}
-
-function getPyodideLinearMemoryBytes(): number {
-    return getLinearMemoryBytes(window.pyodide);
-}
-
-function getHarfBuzzLinearMemoryBytes(): number {
-    return getLinearMemoryBytes(getHarfBuzzRawModule());
-}
-
-function estimateRowBytes(value: unknown): number {
-    return estimateJsValueBytes(value, new WeakSet());
+    return nestedModule && nestedModule !== value
+        ? getLinearMemoryBytes(nestedModule)
+        : 0;
 }
 
 function estimateYjsStoreBytes(store: unknown): number {
@@ -265,9 +263,9 @@ function estimateYjsStoreBytes(store: unknown): number {
             if (typeof content.str === 'string') {
                 bytes += jsStringHeapBytes(content.str);
             } else if (Array.isArray(content.arr)) {
-                bytes += estimateRowBytes(content.arr);
+                bytes += estimateJsValueBytes(content.arr);
             } else if (content.content) {
-                bytes += estimateRowBytes(content.content);
+                bytes += estimateJsValueBytes(content.content);
             }
         }
     }
@@ -275,114 +273,122 @@ function estimateYjsStoreBytes(store: unknown): number {
 }
 
 function collectMainJsDomain(): MemoryDomain {
-    const fontManager = window.fontManager;
-    const bridge = window.patchSyncEngine;
-    const fontSnapshot = fontManager?.getMemoryInspectionSnapshot?.();
-    const bridgeSnapshot = bridge?.getMemoryInspectionSnapshot?.();
+    const fontSnapshot = window.fontManager?.getMemoryInspectionSnapshot?.();
+    const bridgeSnapshot =
+        window.patchSyncEngine?.getMemoryInspectionSnapshot?.();
     const rows: MemoryRow[] = [];
 
     if (fontSnapshot) {
         for (const font of fontSnapshot.fonts) {
-            rows.push({
-                id: `babelfont-json:${font.id}`,
-                label: `babelfont JSON string (${font.name})`,
-                bytes: jsStringHeapBytes(font.babelfontJson),
-                method: 'exact',
-                inSum: true,
-                note: 'UTF-16 string copy'
-            });
-            rows.push({
-                id: `font-json:${font.id}`,
-                label: `Font JSON graph (${font.name})`,
-                bytes: estimateRowBytes(font.babelfontData),
-                method: 'est.',
-                inSum: true,
-                note: 'shared with the Yjs bridge'
-            });
+            rows.push(
+                makeRow(
+                    `babelfont-json:${font.id}`,
+                    `babelfont JSON string (${font.name})`,
+                    jsStringHeapBytes(font.babelfontJson),
+                    'exact',
+                    true,
+                    'UTF-16 string copy'
+                ),
+                makeRow(
+                    `font-json:${font.id}`,
+                    `Font JSON graph (${font.name})`,
+                    estimateJsValueBytes(font.babelfontData),
+                    'est.',
+                    true,
+                    'shared with the Yjs bridge'
+                )
+            );
         }
 
-        rows.push({
-            id: 'editing-font',
-            label: 'Compiled editing TTF',
-            bytes: fontSnapshot.editingFontBytes,
-            method: 'exact',
-            inSum: true,
-            note:
+        rows.push(
+            makeRow(
+                'editing-font',
+                'Compiled editing TTF',
+                fontSnapshot.editingFontBytes,
+                'exact',
+                true,
                 fontSnapshot.editingFontBytes === 0
                     ? 'empty'
                     : 'may be external to V8 heap'
-        });
-        rows.push({
-            id: 'glyph-order-cache',
-            label: 'Glyph order cache',
-            bytes: estimateRowBytes(fontSnapshot.glyphOrderCache),
-            method: 'est.',
-            inSum: true
-        });
+            ),
+            makeRow(
+                'glyph-order-cache',
+                'Glyph order cache',
+                estimateJsValueBytes(fontSnapshot.glyphOrderCache),
+                'est.',
+                true
+            )
+        );
     }
 
     if (bridgeSnapshot) {
         if (!fontSnapshot) {
-            rows.push({
-                id: 'bridge-font-json',
-                label: 'Bridge font JSON graph',
-                bytes: estimateRowBytes(bridgeSnapshot.fontJson),
-                method: 'est.',
-                inSum: true
-            });
+            rows.push(
+                makeRow(
+                    'bridge-font-json',
+                    'Bridge font JSON graph',
+                    estimateJsValueBytes(bridgeSnapshot.fontJson),
+                    'est.',
+                    true
+                )
+            );
         }
-        rows.push({
-            id: 'ydoc',
-            label: 'Y.Doc store',
-            bytes: estimateYjsStoreBytes(bridgeSnapshot.yDocStore),
-            method: 'est.',
-            inSum: true,
-            note: liveMemoryNote(bridgeSnapshot)
-        });
-        rows.push({
-            id: 'change-log',
-            label: 'Change log',
-            bytes: estimateRowBytes(bridgeSnapshot.changeLog),
-            method: 'est.',
-            inSum: true,
-            note: `${bridgeSnapshot.changeLog.length} entries`
-        });
-        rows.push({
-            id: 'collaboration-log',
-            label: 'Collaboration log',
-            bytes: estimateRowBytes(bridgeSnapshot.collaborationLog),
-            method: 'est.',
-            inSum: true,
-            note: `${bridgeSnapshot.collaborationLog.length} messages`
-        });
+        rows.push(
+            makeRow(
+                'ydoc',
+                'Y.Doc store',
+                estimateYjsStoreBytes(bridgeSnapshot.yDocStore),
+                'est.',
+                true,
+                liveMemoryNote(bridgeSnapshot)
+            ),
+            makeRow(
+                'change-log',
+                'Change log',
+                estimateJsValueBytes(bridgeSnapshot.changeLog),
+                'est.',
+                true,
+                `${bridgeSnapshot.changeLog.length} entries`
+            ),
+            makeRow(
+                'collaboration-log',
+                'Collaboration log',
+                estimateJsValueBytes(bridgeSnapshot.collaborationLog),
+                'est.',
+                true,
+                `${bridgeSnapshot.collaborationLog.length} messages`
+            )
+        );
     }
 
     const assistant = window.aiAssistant;
     if (assistant) {
-        const assistantBytes =
-            estimateRowBytes(assistant.messages) +
-            estimateRowBytes(assistant.conversationMessages);
-        rows.push({
-            id: 'assistant-conversation',
-            label: 'Assistant conversation',
-            bytes: assistantBytes,
-            method: 'est.',
-            inSum: true,
-            note: `${assistant.messages.length} visible / ${assistant.conversationMessages.length} model messages`
-        });
+        rows.push(
+            makeRow(
+                'assistant-conversation',
+                'Assistant conversation',
+                estimateJsValueBytes(assistant.messages) +
+                    estimateJsValueBytes(assistant.conversationMessages),
+                'est.',
+                true,
+                `${assistant.messages.length} visible / ${assistant.conversationMessages.length} model messages`
+            )
+        );
     }
 
     const outlineCache =
         window.glyphCanvas?.textRunEditor?.explicitGlyphOutlineCache;
     if (outlineCache) {
-        rows.push({
-            id: 'explicit-outline-cache',
-            label: 'Text-run outline cache',
-            bytes: estimateRowBytes(outlineCache),
-            method: 'est.',
-            inSum: true,
-            note: `${outlineCache.size} cached outlines`
-        });
+        rows.push(
+            makeRow(
+                'explicit-outline-cache',
+                'Text-run outline cache',
+                estimateJsValueBytes(outlineCache),
+                'est.',
+                true,
+                `${outlineCache.size} cached outlines`
+            )
+        );
     }
 
     const overviewSnapshot =
@@ -395,42 +401,48 @@ function collectMainJsDomain(): MemoryDomain {
                 sum + estimateJsValueBytes(value, outlineSeen),
             0
         );
-        rows.push({
-            id: 'overview-tile-outlines',
-            label: 'Glyph overview outline JSON',
-            bytes: cachedOutlineBytes,
-            method: 'est.',
-            inSum: true,
-            note: `${cachedOutlines.length} tiles · kept for resize`
-        });
+        rows.push(
+            makeRow(
+                'overview-tile-outlines',
+                'Glyph overview outline JSON',
+                cachedOutlineBytes,
+                'est.',
+                true,
+                `${cachedOutlines.length} tiles · kept for resize`
+            )
+        );
     }
 
     const pythonSnapshot =
         window.pythonExecutionHistoryContext?.beforeFontDataJson;
-    rows.push({
-        id: 'python-before-snapshot',
-        label: 'Python before-snapshot',
-        bytes: jsStringHeapBytes(pythonSnapshot),
-        method: 'exact',
-        inSum: true,
-        note: pythonSnapshot ? 'live during script commit' : 'empty'
-    });
+    rows.push(
+        makeRow(
+            'python-before-snapshot',
+            'Python before-snapshot',
+            jsStringHeapBytes(pythonSnapshot),
+            'exact',
+            true,
+            pythonSnapshot ? 'live during script commit' : 'empty'
+        )
+    );
 
     if (rows.length === 0) {
-        rows.push({
-            id: 'main-empty',
-            label: 'No open font',
-            bytes: 0,
-            method: 'exact',
-            inSum: false,
-            note: 'open a font to measure caches'
-        });
+        rows.push(
+            makeRow(
+                'main-empty',
+                'No open font',
+                0,
+                'exact',
+                false,
+                'open a font to measure caches'
+            )
+        );
     }
 
     return {
         id: 'main-js',
         label: 'Main JS',
-        usedBytes: getMainHeapUsedBytes(),
+        usedBytes: readBrowserHeapSnapshot().usedBytes,
         usedLabel: 'Used heap',
         rows
     };
@@ -441,14 +453,7 @@ function mapWorkerStats(stats: {
     cachedBabelfontJsonChars: number;
     rust: {
         linearMemoryBytes: number;
-        items: Array<{
-            id: string;
-            label: string;
-            bytes: number;
-            method: MemoryMethod;
-            inSum: boolean;
-            note?: string;
-        }>;
+        items: MemoryRow[];
     } | null;
     error?: string;
 }): MemoryDomain[] {
@@ -458,32 +463,22 @@ function mapWorkerStats(stats: {
         usedBytes: stats.workerUsedBytes,
         usedLabel: 'Used heap',
         rows: [
-            {
-                id: 'worker-cached-json',
-                label: 'cachedBabelfontJson',
-                bytes:
-                    stats.cachedBabelfontJsonChars > 0
-                        ? 24 + stats.cachedBabelfontJsonChars * 2
-                        : 0,
-                method: 'exact',
-                inSum: true,
-                note:
-                    stats.cachedBabelfontJsonChars === 0
-                        ? 'empty on incremental path'
-                        : 'legacy full-JSON cache'
-            }
+            makeRow(
+                'worker-cached-json',
+                'cachedBabelfontJson',
+                stats.cachedBabelfontJsonChars > 0
+                    ? 24 + stats.cachedBabelfontJsonChars * 2
+                    : 0,
+                'exact',
+                true,
+                stats.cachedBabelfontJsonChars === 0
+                    ? 'empty on incremental path'
+                    : 'legacy full-JSON cache'
+            )
         ]
     };
 
-    const rustItems = (stats.rust?.items ?? []).map((item) => ({
-        id: item.id,
-        label: item.label,
-        bytes: item.bytes,
-        method: item.method,
-        inSum: item.inSum,
-        note: item.note
-    }));
-
+    const rustItems = (stats.rust?.items ?? []).map((item) => ({ ...item }));
     const workerWasm: MemoryDomain = {
         id: 'worker-wasm',
         label: 'Worker WASM / Rust',
@@ -493,14 +488,14 @@ function mapWorkerStats(stats: {
             rustItems.length > 0
                 ? rustItems
                 : [
-                      {
-                          id: 'wasm-unavailable',
-                          label: 'Rust caches',
-                          bytes: 0,
-                          method: 'est.',
-                          inSum: false,
-                          note: stats.error || 'worker WASM not initialized'
-                      }
+                      makeRow(
+                          'wasm-unavailable',
+                          'Rust caches',
+                          0,
+                          'est.',
+                          false,
+                          stats.error || 'worker WASM not initialized'
+                      )
                   ],
         error: stats.error
     };
@@ -511,27 +506,24 @@ function mapWorkerStats(stats: {
 function collectDomRows(): MemoryRow[] {
     const overviewSnapshot =
         window.glyphOverviewInstance?.getMemoryInspectionSnapshot?.();
-    if (!overviewSnapshot) {
-        return [
-            {
-                id: 'overview-tiles',
-                label: 'Glyph overview tiles',
-                bytes: 0,
-                method: 'exact',
-                inSum: true,
-                note: 'no overview'
-            }
-        ];
-    }
     return [
-        {
-            id: 'overview-tiles',
-            label: 'Glyph overview tiles',
-            bytes: overviewSnapshot.canvasBytes,
-            method: 'exact',
-            inSum: true,
-            note: `${overviewSnapshot.paintedCount} painted of ${overviewSnapshot.tileCount} · width × height × 4`
-        }
+        overviewSnapshot
+            ? makeRow(
+                  'overview-tiles',
+                  'Glyph overview tiles',
+                  overviewSnapshot.canvasBytes,
+                  'exact',
+                  true,
+                  `${overviewSnapshot.paintedCount} painted of ${overviewSnapshot.tileCount} · width × height × 4`
+              )
+            : makeRow(
+                  'overview-tiles',
+                  'Glyph overview tiles',
+                  0,
+                  'exact',
+                  true,
+                  'no overview'
+              )
     ];
 }
 
@@ -545,38 +537,33 @@ function finishBreakdown(
         domains,
         otherRows,
         domRows,
-        accountedBytes: domains.reduce(
-            (sum, domain) =>
-                isV8Domain(domain) ? sum + domainMeasuredBytes(domain) : sum,
-            0
-        ),
+        accountedBytes: sumV8Domains(domains),
         browserUsedBytes: heap.usedBytes,
         browserLimitBytes: heap.limitBytes
     };
 }
 
 function collectOtherRows(): MemoryRow[] {
-    const harfbuzzBytes = getHarfBuzzLinearMemoryBytes();
+    const harfbuzzBytes = getLinearMemoryBytes(getHarfBuzzRawModule());
     return [
-        {
-            id: 'pyodide',
-            label: 'Pyodide linear memory',
-            bytes: getPyodideLinearMemoryBytes(),
-            method: 'exact',
-            inSum: false,
-            note: 'not part of Used JS heap'
-        },
-        {
-            id: 'harfbuzz',
-            label: 'HarfBuzz linear memory',
-            bytes: harfbuzzBytes,
-            method: 'exact',
-            inSum: false,
-            note:
-                harfbuzzBytes === 0
-                    ? 'not initialized or not exposed'
-                    : 'main-thread shaping WASM'
-        }
+        makeRow(
+            'pyodide',
+            'Pyodide linear memory',
+            getLinearMemoryBytes(window.pyodide),
+            'exact',
+            false,
+            'not part of Used JS heap'
+        ),
+        makeRow(
+            'harfbuzz',
+            'HarfBuzz linear memory',
+            harfbuzzBytes,
+            'exact',
+            false,
+            harfbuzzBytes === 0
+                ? 'not initialized or not exposed'
+                : 'main-thread shaping WASM'
+        )
     ];
 }
 
@@ -593,14 +580,14 @@ function makePlaceholderWorkerDomains(
             usedBytes: null,
             usedLabel: 'Used heap',
             rows: [
-                {
-                    id: `worker-js-${suffix}`,
-                    label: 'Worker JS caches',
-                    bytes: 0,
-                    method: 'exact',
-                    inSum: false,
+                makeRow(
+                    `worker-js-${suffix}`,
+                    'Worker JS caches',
+                    0,
+                    'exact',
+                    false,
                     note
-                }
+                )
             ],
             ...errorField
         },
@@ -610,14 +597,14 @@ function makePlaceholderWorkerDomains(
             usedBytes: null,
             usedLabel: 'Linear memory',
             rows: [
-                {
-                    id: `worker-wasm-${suffix}`,
-                    label: 'Rust caches',
-                    bytes: 0,
-                    method: 'est.',
-                    inSum: false,
+                makeRow(
+                    `worker-wasm-${suffix}`,
+                    'Rust caches',
+                    0,
+                    'est.',
+                    false,
                     note
-                }
+                )
             ],
             ...errorField
         }
@@ -767,18 +754,23 @@ function renderMemoryTable(
         </section>`;
 }
 
+function renderFooterRow(
+    label: string,
+    sizeCellHtml: string,
+    note: string
+): string {
+    return `<tr><td>${escapeHtml(label)}</td>${sizeCellHtml}<td></td><td class="memory-breakdown-note">${escapeHtml(note)}</td></tr>`;
+}
+
 export function renderMemoryBreakdown(breakdown: MemoryBreakdown): string {
     const measured = breakdownMeasuredBytes(breakdown);
     const usedBytes = breakdownUsedBytes(breakdown);
     const coverage = breakdownCoveragePercent(breakdown);
-    const usedText = usedBytes == null ? 'n/a' : formatMemoryBytes(usedBytes);
     const coverageText =
         coverage == null ? 'n/a' : `${Math.min(coverage, 999).toFixed(0)}%`;
 
     const v8Domains = breakdown.domains.filter(isV8Domain);
-    const wasmDomains = breakdown.domains.filter(
-        (domain) => !isV8Domain(domain)
-    );
+    const wasmDomains = breakdown.domains.filter((d) => !isV8Domain(d));
     const v8Body = v8Domains
         .map((domain) => renderSectionRows(domain.label, domain.rows))
         .join('');
@@ -788,66 +780,47 @@ export function renderMemoryBreakdown(breakdown: MemoryBreakdown): string {
         ),
         renderSectionRows('Other (not in Used)', breakdown.otherRows)
     ].join('');
-    const domBytes = breakdown.domRows.reduce(
-        (sum, row) => (row.inSum ? sum + row.bytes : sum),
-        0
-    );
     const domBody = renderSectionRows('Overview', breakdown.domRows);
 
-    const v8Footer = `
-                <tr>
-                    <td>Accounted in table</td>
-                    ${renderSizeCell(measured)}
-                    <td></td>
-                    <td class="memory-breakdown-note">V8 cache rows only</td>
-                </tr>
-                <tr>
-                    <td>Browser used</td>
-                    ${
-                        usedBytes == null
-                            ? `<td class="memory-breakdown-num">${escapeHtml(usedText)}</td>`
-                            : renderSizeCell(usedBytes)
-                    }
-                    <td></td>
-                    <td class="memory-breakdown-note">${escapeHtml(
-                        usedBytes == null
-                            ? 'not available in this browser'
-                            : breakdown.browserLimitBytes == null
-                              ? 'same as Preferences Used'
-                              : `${formatMemoryBytes(usedBytes)} used of ${formatMemoryBytes(breakdown.browserLimitBytes)}`
-                    )}</td>
-                </tr>
-                <tr>
-                    <td>Table / browser used</td>
-                    <td class="memory-breakdown-num">${escapeHtml(coverageText)}</td>
-                    <td></td>
-                    <td class="memory-breakdown-note">Worker JS is a separate V8 isolate</td>
-                </tr>`;
+    const browserUsedNote =
+        usedBytes == null
+            ? 'not available in this browser'
+            : breakdown.browserLimitBytes == null
+              ? 'same as Preferences Used'
+              : `${formatMemoryBytes(usedBytes)} used of ${formatMemoryBytes(breakdown.browserLimitBytes)}`;
+    const v8Footer = [
+        renderFooterRow(
+            'Accounted in table',
+            renderSizeCell(measured),
+            'V8 cache rows only'
+        ),
+        renderFooterRow(
+            'Browser used',
+            usedBytes == null
+                ? '<td class="memory-breakdown-num">n/a</td>'
+                : renderSizeCell(usedBytes),
+            browserUsedNote
+        ),
+        renderFooterRow(
+            'Table / browser used',
+            `<td class="memory-breakdown-num">${escapeHtml(coverageText)}</td>`,
+            'Worker JS is a separate V8 isolate'
+        )
+    ].join('');
 
-    const wasmFooter = `
-                <tr>
-                    <td>WASM / other</td>
-                    ${renderSizeCell(
-                        wasmDomains.reduce(
-                            (sum, domain) => sum + domainMeasuredBytes(domain),
-                            0
-                        ) +
-                            breakdown.otherRows.reduce(
-                                (sum, row) => sum + row.bytes,
-                                0
-                            )
-                    )}
-                    <td></td>
-                    <td class="memory-breakdown-note">not part of the V8 heap</td>
-                </tr>`;
-
-    const domFooter = `
-                <tr>
-                    <td>DOM / renderer</td>
-                    ${renderSizeCell(domBytes)}
-                    <td></td>
-                    <td class="memory-breakdown-note">canvas backing stores, not V8</td>
-                </tr>`;
+    const wasmBytes =
+        wasmDomains.reduce((sum, d) => sum + domainMeasuredBytes(d), 0) +
+        breakdown.otherRows.reduce((sum, r) => sum + r.bytes, 0);
+    const wasmFooter = renderFooterRow(
+        'WASM / other',
+        renderSizeCell(wasmBytes),
+        'not part of the V8 heap'
+    );
+    const domFooter = renderFooterRow(
+        'DOM / renderer',
+        renderSizeCell(sumInSum(breakdown.domRows)),
+        'canvas backing stores, not V8'
+    );
 
     return [
         renderMemoryTable('V8 heap', v8Body, v8Footer),

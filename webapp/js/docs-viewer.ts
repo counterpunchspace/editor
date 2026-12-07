@@ -152,9 +152,7 @@ export class DocsViewer {
     }
 
     restorePersistedOpen(): void {
-        if (!this.readSavedOpen()) {
-            return;
-        }
+        if (!isDocsOpen()) return;
         if (!this.isOpen()) {
             this.setColumnOpen(true, { animate: false, persist: false });
         }
@@ -169,20 +167,23 @@ export class DocsViewer {
         this.applyThemedImages();
     }
 
-    async open(id?: string, heading?: string): Promise<void> {
-        await this.ensureManifest();
-        const targetId =
+    private resolvePageId(id?: string): string | undefined {
+        return (
             id ||
             this.readLastPageId() ||
             this.manifest?.defaultId ||
-            this.pages.keys().next().value;
+            this.pages.keys().next().value
+        );
+    }
+
+    async open(id?: string, heading?: string): Promise<void> {
+        await this.ensureManifest();
+        const targetId = this.resolvePageId(id);
         if (!targetId) {
             console.error('Documentation manifest has no pages');
             return;
         }
-        if (!this.isOpen()) {
-            this.setColumnOpen(true);
-        }
+        if (!this.isOpen()) this.setColumnOpen(true);
         window.focusView?.('view-docs');
         await this.showPage(targetId, heading);
         // showPage / layout work can race the focusView lock; ensure Docs ends
@@ -259,13 +260,15 @@ export class DocsViewer {
 
         if (animate) {
             const transition = [
-                `flex ${duration}ms ${easing}`,
-                `margin ${duration}ms ${easing}`,
-                `width ${duration}ms ${easing}`,
-                `border-width ${duration}ms ${easing}`,
-                `padding ${duration}ms ${easing}`,
-                `opacity ${duration}ms ${easing}`
-            ].join(', ');
+                'flex',
+                'margin',
+                'width',
+                'border-width',
+                'padding',
+                'opacity'
+            ]
+                .map((prop) => `${prop} ${duration}ms ${easing}`)
+                .join(', ');
             for (const element of animated) {
                 element.style.transition = transition;
             }
@@ -301,26 +304,14 @@ export class DocsViewer {
     }
 
     private persistLayout(): void {
-        if (window.resizableViews) {
-            window.resizableViews.saveLayout();
-            return;
-        }
-        saveWindowUiFromDom();
-    }
-
-    private readSavedOpen(): boolean {
-        return isDocsOpen();
+        if (window.resizableViews) window.resizableViews.saveLayout();
+        else saveWindowUiFromDom();
     }
 
     private async loadPersistedPage(): Promise<void> {
         await this.ensureManifest();
-        const targetId =
-            this.readLastPageId() ||
-            this.manifest?.defaultId ||
-            this.pages.keys().next().value;
-        if (!targetId) {
-            return;
-        }
+        const targetId = this.resolvePageId();
+        if (!targetId) return;
         await this.showPage(targetId);
         this.scrollCurrentTocIntoView();
     }
@@ -331,10 +322,7 @@ export class DocsViewer {
 
     private readLastPageId(): string | null {
         const stored = getDocsPageId();
-        if (stored && this.pages.has(stored)) {
-            return stored;
-        }
-        return null;
+        return stored && this.pages.has(stored) ? stored : null;
     }
 
     private async ensureManifest(): Promise<void> {
@@ -451,7 +439,7 @@ export class DocsViewer {
         }
         this.articleEl.innerHTML = this.renderMarkdown(markdown, page.path);
 
-        this.rewriteMedia(page.path);
+        this.rewriteMedia();
         this.highlightCodeBlocks();
         if (heading) {
             const prefixed = docsHeadingId(heading);
@@ -557,10 +545,9 @@ export class DocsViewer {
             highlighter = ace.require(
                 'ace/ext/static_highlight'
             ) as AceStaticHighlight;
-            const themePath =
-                document.documentElement.getAttribute('data-theme') === 'light'
-                    ? 'ace/theme/tomorrow'
-                    : 'ace/theme/tomorrow_night';
+            const themePath = isLightAppTheme()
+                ? 'ace/theme/tomorrow'
+                : 'ace/theme/tomorrow_night';
             theme = ace.require(themePath) as AceHighlightTheme;
             PythonMode = (
                 ace.require('ace/mode/python') as {
@@ -610,7 +597,7 @@ export class DocsViewer {
         style.textContent = css;
     }
 
-    private rewriteMedia(relativePath: string): void {
+    private rewriteMedia(): void {
         this.articleEl.querySelectorAll('img').forEach((img) => {
             const resolved = img.getAttribute('src');
             if (resolved) {
@@ -625,7 +612,6 @@ export class DocsViewer {
                 }
                 img.classList.add('docs-image-missing');
             });
-            void relativePath;
         });
         this.applyThemedImages();
     }

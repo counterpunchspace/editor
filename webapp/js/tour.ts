@@ -120,39 +120,28 @@ function isAutomatedSession(): boolean {
     return !!window.isTestMode?.();
 }
 
-export function hasSkippedTour(): boolean {
+function readTourFlag(key: string): boolean {
     try {
-        return localStorage.getItem(SKIPPED_STORAGE_KEY) === 'true';
+        return localStorage.getItem(key) === 'true';
     } catch {
         return false;
     }
 }
 
-export function hasStartedTour(): boolean {
+function setTourFlags(...keys: string[]): void {
     try {
-        return localStorage.getItem(STARTED_STORAGE_KEY) === 'true';
+        for (const key of keys) localStorage.setItem(key, 'true');
     } catch {
-        return false;
+        // Ignore localStorage access failures.
     }
 }
 
-export function hasDismissedTourLaunchButton(): boolean {
-    try {
-        return (
-            localStorage.getItem(LAUNCH_BUTTON_DISMISSED_STORAGE_KEY) === 'true'
-        );
-    } catch {
-        return false;
-    }
-}
-
-export function hasCompletedTour(): boolean {
-    try {
-        return localStorage.getItem(COMPLETED_STORAGE_KEY) === 'true';
-    } catch {
-        return false;
-    }
-}
+export const hasSkippedTour = (): boolean => readTourFlag(SKIPPED_STORAGE_KEY);
+export const hasStartedTour = (): boolean => readTourFlag(STARTED_STORAGE_KEY);
+export const hasDismissedTourLaunchButton = (): boolean =>
+    readTourFlag(LAUNCH_BUTTON_DISMISSED_STORAGE_KEY);
+export const hasCompletedTour = (): boolean =>
+    readTourFlag(COMPLETED_STORAGE_KEY);
 
 function shouldAutoOfferIntro(): boolean {
     return (
@@ -165,20 +154,12 @@ function shouldAutoOfferIntro(): boolean {
 }
 
 export function skipTour(): void {
-    try {
-        localStorage.setItem(SKIPPED_STORAGE_KEY, 'true');
-    } catch {
-        // Ignore localStorage access failures.
-    }
+    setTourFlags(SKIPPED_STORAGE_KEY);
     updateTourLaunchButton();
 }
 
 export function dismissTourLaunchButton(): void {
-    try {
-        localStorage.setItem(LAUNCH_BUTTON_DISMISSED_STORAGE_KEY, 'true');
-    } catch {
-        // Ignore localStorage access failures.
-    }
+    setTourFlags(LAUNCH_BUTTON_DISMISSED_STORAGE_KEY);
     updateTourLaunchButton();
 }
 
@@ -278,11 +259,7 @@ async function openFustatForTour(): Promise<boolean> {
 }
 
 function markTourStarted(): void {
-    try {
-        localStorage.setItem(STARTED_STORAGE_KEY, 'true');
-    } catch {
-        // Ignore localStorage access failures.
-    }
+    setTourFlags(STARTED_STORAGE_KEY);
     updateTourLaunchButton();
 }
 
@@ -301,12 +278,10 @@ function endTourSession(): void {
 
 export function completeTour(): void {
     if (!getHost().fromLink) {
-        try {
-            localStorage.setItem(COMPLETED_STORAGE_KEY, 'true');
-            localStorage.setItem(LAUNCH_BUTTON_DISMISSED_STORAGE_KEY, 'true');
-        } catch {
-            // Ignore localStorage access failures.
-        }
+        setTourFlags(
+            COMPLETED_STORAGE_KEY,
+            LAUNCH_BUTTON_DISMISSED_STORAGE_KEY
+        );
     }
     trackEditorEvent('Tour completed');
     endTourSession();
@@ -674,28 +649,19 @@ function ensureTourLaunchButton(): HTMLElement | null {
     chip.id = 'tour-launch-chip';
     chip.className = 'toolbar-tour-launch';
     chip.hidden = true;
+    chip.innerHTML = `<button type="button" class="toolbar-tour-launch-btn" title="${TOUR_LAUNCH_BUTTON_LABEL}">${TOUR_LAUNCH_BUTTON_LABEL}</button><button type="button" class="toolbar-tour-launch-dismiss" aria-label="Dismiss Take a Tour"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>`;
+    chip.querySelector('.toolbar-tour-launch-btn')?.addEventListener(
+        'click',
+        () => openTourIntro()
+    );
+    chip.querySelector('.toolbar-tour-launch-dismiss')?.addEventListener(
+        'click',
+        (event) => {
+            event.stopPropagation();
+            dismissTourLaunchButton();
+        }
+    );
 
-    const startBtn = document.createElement('button');
-    startBtn.type = 'button';
-    startBtn.className = 'toolbar-tour-launch-btn';
-    startBtn.textContent = TOUR_LAUNCH_BUTTON_LABEL;
-    startBtn.title = TOUR_LAUNCH_BUTTON_LABEL;
-    startBtn.addEventListener('click', () => {
-        openTourIntro();
-    });
-
-    const dismissBtn = document.createElement('button');
-    dismissBtn.type = 'button';
-    dismissBtn.className = 'toolbar-tour-launch-dismiss';
-    dismissBtn.setAttribute('aria-label', 'Dismiss Take a Tour');
-    dismissBtn.innerHTML =
-        '<span class="material-symbols-outlined" aria-hidden="true">close</span>';
-    dismissBtn.addEventListener('click', (event) => {
-        event.stopPropagation();
-        dismissTourLaunchButton();
-    });
-
-    chip.append(startBtn, dismissBtn);
     toolbarRight.insertBefore(chip, settingsBtn);
     host.launchChip = chip;
     return chip;

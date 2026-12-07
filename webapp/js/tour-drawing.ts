@@ -81,20 +81,8 @@ type DrawingSession = {
     handleQueue: HandleMove[] | null;
 };
 
-let session: DrawingSession = {
-    drawArea: null,
-    template: null,
-    handleRest: null,
-    handleTarget: null,
-    handleDragStarted: false,
-    completedHandleKeys: new Set(),
-    handleQueue: null
-};
-
-let guidesRoot: SVGSVGElement | null = null;
-
-export function resetTourDrawingSession(): void {
-    session = {
+function createEmptySession(): DrawingSession {
+    return {
         drawArea: null,
         template: null,
         handleRest: null,
@@ -103,6 +91,14 @@ export function resetTourDrawingSession(): void {
         completedHandleKeys: new Set(),
         handleQueue: null
     };
+}
+
+let session: DrawingSession = createEmptySession();
+
+let guidesRoot: SVGSVGElement | null = null;
+
+export function resetTourDrawingSession(): void {
+    session = createEmptySession();
 }
 
 /** Forget which curve handles were placed, so the handle step starts over. */
@@ -467,6 +463,10 @@ function getForegroundPath(): TourPath | null {
     return null;
 }
 
+function pointDistance(a: FontPoint, b: FontPoint): number {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
 function midpoint(a: FontPoint, b: FontPoint): FontPoint {
     return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
@@ -476,52 +476,47 @@ function samePoint(a: FontPoint, b: FontPoint, slop = 0.5): boolean {
 }
 
 function nearestOnCurve(path: TourPath, target: FontPoint): OnCurveNode | null {
-    if (path.onCurves.length === 0) {
-        return null;
-    }
+    if (path.onCurves.length === 0) return null;
     return [...path.onCurves].sort(
-        (a, b) =>
-            Math.hypot(a.x - target.x, a.y - target.y) -
-            Math.hypot(b.x - target.x, b.y - target.y)
+        (a, b) => pointDistance(a, target) - pointDistance(b, target)
     )[0];
+}
+
+function onCurveIndexPairs(path: TourPath): Array<[number, number]> {
+    const onIdx: number[] = [];
+    for (let i = 0; i < path.vertices.length; i++) {
+        if (!path.vertices[i].offCurve) onIdx.push(i);
+    }
+    const pairCount = path.closed
+        ? onIdx.length
+        : Math.max(0, onIdx.length - 1);
+    const pairs: Array<[number, number]> = [];
+    for (let pair = 0; pair < pairCount; pair++) {
+        pairs.push([onIdx[pair], onIdx[(pair + 1) % onIdx.length]]);
+    }
+    return pairs;
 }
 
 function getCurveSegments(path: TourPath): CurveSegment[] {
     const verts = path.vertices;
     const count = verts.length;
-    const onIdx: number[] = [];
-    for (let i = 0; i < count; i++) {
-        if (!verts[i].offCurve) {
-            onIdx.push(i);
-        }
-    }
-    const pairCount = path.closed
-        ? onIdx.length
-        : Math.max(0, onIdx.length - 1);
     const segments: CurveSegment[] = [];
-    for (let pair = 0; pair < pairCount; pair++) {
-        const startIndex = onIdx[pair];
-        const endIndex = onIdx[(pair + 1) % onIdx.length];
+    for (const [startIndex, endIndex] of onCurveIndexPairs(path)) {
         const offs: FontPoint[] = [];
         let cursor = (startIndex + 1) % count;
         while (cursor !== endIndex) {
-            if (verts[cursor].offCurve) {
-                offs.push(verts[cursor]);
-            }
+            if (verts[cursor].offCurve) offs.push(verts[cursor]);
             cursor = (cursor + 1) % count;
-            if (cursor === startIndex) {
-                break;
-            }
+            if (cursor === startIndex) break;
         }
-        if (offs.length < 2) {
-            continue;
+        if (offs.length >= 2) {
+            segments.push({
+                start: verts[startIndex],
+                end: verts[endIndex],
+                off1: offs[0],
+                off2: offs[offs.length - 1]
+            });
         }
-        segments.push({
-            start: verts[startIndex],
-            end: verts[endIndex],
-            off1: offs[0],
-            off2: offs[offs.length - 1]
-        });
     }
     return segments;
 }
@@ -576,23 +571,11 @@ function matchingDrawnSegment(segment: {
             }
             const candidate = drawn[index];
             const forward =
-                Math.hypot(
-                    template.start.x - candidate.start.x,
-                    template.start.y - candidate.start.y
-                ) +
-                Math.hypot(
-                    template.end.x - candidate.end.x,
-                    template.end.y - candidate.end.y
-                );
+                pointDistance(template.start, candidate.start) +
+                pointDistance(template.end, candidate.end);
             const backward =
-                Math.hypot(
-                    template.start.x - candidate.end.x,
-                    template.start.y - candidate.end.y
-                ) +
-                Math.hypot(
-                    template.end.x - candidate.start.x,
-                    template.end.y - candidate.start.y
-                );
+                pointDistance(template.start, candidate.end) +
+                pointDistance(template.end, candidate.start);
             if (forward < bestDist) {
                 bestDist = forward;
                 bestIndex = index;
@@ -632,13 +615,9 @@ function handleTargetKey(point: FontPoint): string {
 }
 
 function handleMoveDistance(move: HandleMove): number {
-    if (!move.current) {
-        return Number.POSITIVE_INFINITY;
-    }
-    return Math.hypot(
-        move.current.x - move.target.x,
-        move.current.y - move.target.y
-    );
+    return move.current
+        ? pointDistance(move.current, move.target)
+        : Number.POSITIVE_INFINITY;
 }
 
 function liveHandleCurrent(move: HandleMove): FontPoint | null {
@@ -787,52 +766,25 @@ function handleGuide(): HandleGuide | null {
 }
 
 function handleIsPlaced(move: HandleMove): boolean {
-    if (!move.current) {
-        return false;
-    }
+    if (!move.current) return false;
     const currentClient = fontPointToClient(move.current);
     const targetClient = fontPointToClient(move.target);
     if (!currentClient || !targetClient) {
-        return (
-            Math.hypot(
-                move.current.x - move.target.x,
-                move.current.y - move.target.y
-            ) <= ON_CURVE_MATCH_UNITS
-        );
+        return pointDistance(move.current, move.target) <= ON_CURVE_MATCH_UNITS;
     }
-    return (
-        Math.hypot(
-            currentClient.x - targetClient.x,
-            currentClient.y - targetClient.y
-        ) <= HANDLE_DROP_CLIENT_PX
-    );
+    return pointDistance(currentClient, targetClient) <= HANDLE_DROP_CLIENT_PX;
 }
 
 function getStemMidpoint(): FontPoint | null {
     const path = getForegroundPath() || session.template;
-    if (!path || path.onCurves.length < 2) {
-        return null;
-    }
-    const verts = path.vertices;
-    const onIdx: number[] = [];
-    for (let i = 0; i < verts.length; i++) {
-        if (!verts[i].offCurve) {
-            onIdx.push(i);
-        }
-    }
-    const pairCount = path.closed
-        ? onIdx.length
-        : Math.max(0, onIdx.length - 1);
+    if (!path || path.onCurves.length < 2) return null;
     let best: { a: FontPoint; b: FontPoint; length: number } | null = null;
-    for (let pair = 0; pair < pairCount; pair++) {
-        const a = verts[onIdx[pair]];
-        const b = verts[onIdx[(pair + 1) % onIdx.length]];
+    for (const [startIndex, endIndex] of onCurveIndexPairs(path)) {
+        const a = path.vertices[startIndex];
+        const b = path.vertices[endIndex];
         const dx = Math.abs(a.x - b.x);
         const dy = Math.abs(a.y - b.y);
-        if (dy < 80 || dx > dy * 0.35) {
-            continue;
-        }
-        if (!best || dy > best.length) {
+        if (dy >= 80 && dx <= dy * 0.35 && (!best || dy > best.length)) {
             best = { a, b, length: dy };
         }
     }
@@ -968,10 +920,7 @@ export function findTourGuideGateTarget(
         if (!pointClient) {
             continue;
         }
-        const distance = Math.hypot(
-            pointClient.x - client.x,
-            pointClient.y - client.y
-        );
+        const distance = pointDistance(pointClient, client);
         if (distance <= bestDistance) {
             best = pointClient;
             bestDistance = distance;
@@ -998,14 +947,26 @@ export function nudgeTourDrawingGuides(): void {
     }, GUIDE_NUDGE_MS);
 }
 
-function ensureGuidesRoot(parent: HTMLElement): SVGSVGElement {
-    if (guidesRoot && guidesRoot.parentElement === parent) {
-        return guidesRoot;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl<K extends keyof SVGElementTagNameMap>(
+    tag: K,
+    attrs: Record<string, string | number> = {}
+): SVGElementTagNameMap[K] {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [key, value] of Object.entries(attrs)) {
+        el.setAttribute(key, String(value));
     }
+    return el;
+}
+
+function ensureGuidesRoot(parent: HTMLElement): SVGSVGElement {
+    if (guidesRoot && guidesRoot.parentElement === parent) return guidesRoot;
     guidesRoot?.remove();
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.classList.add('tour-drawing-guides');
-    svg.setAttribute('aria-hidden', 'true');
+    const svg = svgEl('svg', {
+        'class': 'tour-drawing-guides',
+        'aria-hidden': 'true'
+    });
     parent.append(svg);
     guidesRoot = svg;
     return svg;
@@ -1027,7 +988,6 @@ export function syncTourDrawingGuides(
     svg.setAttribute('height', String(height));
     svg.setAttribute('preserveAspectRatio', 'none');
     svg.replaceChildren();
-    const ns = 'http://www.w3.org/2000/svg';
     const guide = kind === 'lss04-handles' ? handleGuide() : null;
     const points = guide ? [guide.target] : getGuidePoints(kind);
     if (guide?.origin) {
@@ -1035,22 +995,19 @@ export function syncTourDrawingGuides(
     }
     for (const point of points) {
         const client = fontPointToClient(point);
-        if (!client) {
-            continue;
-        }
+        if (!client) continue;
         const svgPoint = clientToSvg(svg, client);
-        const group = document.createElementNS(ns, 'g');
+        const group = svgEl('g');
         for (let ring = GUIDE_RING_COUNT - 1; ring >= 0; ring -= 1) {
-            const circle = document.createElementNS(ns, 'circle');
-            circle.classList.add('tour-guide-ring');
-            circle.setAttribute('cx', String(svgPoint.x));
-            circle.setAttribute('cy', String(svgPoint.y));
-            circle.setAttribute('r', String(GUIDE_RING_STEP_PX * (ring + 1)));
-            circle.setAttribute(
-                'opacity',
-                String(GUIDE_RING_OPACITY[ring] ?? 1)
+            group.append(
+                svgEl('circle', {
+                    class: 'tour-guide-ring',
+                    cx: svgPoint.x,
+                    cy: svgPoint.y,
+                    r: GUIDE_RING_STEP_PX * (ring + 1),
+                    opacity: GUIDE_RING_OPACITY[ring] ?? 1
+                })
             );
-            group.append(circle);
         }
         svg.append(group);
     }
@@ -1064,15 +1021,11 @@ function appendGuideArrow(
 ): void {
     const fromClient = fontPointToClient(from);
     const toClient = fontPointToClient(to);
-    if (!fromClient || !toClient) {
-        return;
-    }
+    if (!fromClient || !toClient) return;
     const start = clientToSvg(svg, fromClient);
     const end = clientToSvg(svg, toClient);
-    const length = Math.hypot(end.x - start.x, end.y - start.y);
-    if (length <= GUIDE_ARROW_END_GAP_PX + GUIDE_ARROW_START_GAP_PX) {
-        return;
-    }
+    const length = pointDistance(end, start);
+    if (length <= GUIDE_ARROW_END_GAP_PX + GUIDE_ARROW_START_GAP_PX) return;
     const ux = (end.x - start.x) / length;
     const uy = (end.y - start.y) / length;
     const tail = {
@@ -1086,13 +1039,12 @@ function appendGuideArrow(
     const head = GUIDE_ARROW_HEAD_PX;
     const wing = (side: 1 | -1) =>
         `${tip.x - ux * head - side * uy * head * 0.6},${tip.y - uy * head + side * ux * head * 0.6}`;
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.classList.add('tour-guide-arrow');
-    path.setAttribute(
-        'd',
-        `M${tail.x},${tail.y} L${tip.x},${tip.y} M${wing(1)} L${tip.x},${tip.y} L${wing(-1)}`
+    svg.append(
+        svgEl('path', {
+            class: 'tour-guide-arrow',
+            d: `M${tail.x},${tail.y} L${tip.x},${tip.y} M${wing(1)} L${tip.x},${tip.y} L${wing(-1)}`
+        })
     );
-    svg.append(path);
 }
 
 function isContourSelected(): boolean {
@@ -1172,8 +1124,7 @@ export function isTourDrawingGoalMet(kind: TourAdvanceWhen): boolean {
             const nearest = nearestOnCurve(path, target);
             return (
                 !!nearest?.smooth &&
-                Math.hypot(nearest.x - target.x, nearest.y - target.y) <=
-                    ON_CURVE_MATCH_UNITS
+                pointDistance(nearest, target) <= ON_CURVE_MATCH_UNITS
             );
         });
     }

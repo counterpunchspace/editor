@@ -9,6 +9,7 @@ import { EDIT_BURST_EVENT, type EditBurstEventDetail } from './edit-burst';
 import { Logger } from './logger';
 import tippy, { type Instance as TippyInstance } from 'tippy.js';
 import { getTheme } from './tippy-utils';
+import { escapeHtml } from './ui/escape-html';
 import {
     isHistoryUnreachableEnabled,
     setHistoryUnreachableEnabled
@@ -87,23 +88,15 @@ class HistoryViewController {
 
         this.initialized = true;
         this.rootEl = rootEl;
-        this.showUnreachable = this.readShowUnreachablePref();
+        this.showUnreachable = isHistoryUnreachableEnabled();
         window.getHistoryUndoContext = () => this.getUndoContext();
         this.bindTitleBarToggle();
         this.renderShell();
         this.bindWindowEvents();
         this.connectToBridge();
         this.attachTextRunListener();
-        this.syncEditingContext();
+        this.scheduleRender();
         this.render();
-    }
-
-    private readShowUnreachablePref(): boolean {
-        return isHistoryUnreachableEnabled();
-    }
-
-    private writeShowUnreachablePref(value: boolean): void {
-        setHistoryUnreachableEnabled(value);
     }
 
     private bindTitleBarToggle(): void {
@@ -122,7 +115,7 @@ class HistoryViewController {
 
     private setShowUnreachable(value: boolean): void {
         this.showUnreachable = value;
-        this.writeShowUnreachablePref(value);
+        setHistoryUnreachableEnabled(value);
         this.syncToggleButton();
         // Toggle must refresh immediately (tests + UX); cancel any pending rAF.
         if (this.pendingRenderHandle !== null) {
@@ -253,20 +246,45 @@ class HistoryViewController {
         return true;
     }
 
+    private burstIndicatorMeta(finalized: boolean): {
+        icon: string;
+        state: 'finalized' | 'active';
+        label: string;
+    } {
+        return finalized
+            ? {
+                  icon: 'check',
+                  state: 'finalized',
+                  label: 'Final; a cloud font has sent it'
+              }
+            : {
+                  icon: 'edit',
+                  state: 'active',
+                  label: 'Still being edited; the cloud gets it when you pause'
+              };
+    }
+
+    private renderBurstIndicatorHtml(
+        finalized: boolean,
+        ariaLabel?: string
+    ): string {
+        const meta = this.burstIndicatorMeta(finalized);
+        return `<span class="history-burst-indicator material-symbols-outlined${finalized ? '' : ' is-flashing'}" data-burst-state="${meta.state}" title="${meta.label}" aria-label="${ariaLabel ?? meta.label}">${meta.icon}</span>`;
+    }
+
     private applyBurstIndicatorState(
         icon: HTMLElement,
         finalized: boolean
     ): void {
-        icon.textContent = finalized ? 'check' : 'edit';
-        icon.dataset.burstState = finalized ? 'finalized' : 'active';
+        const meta = this.burstIndicatorMeta(finalized);
+        icon.textContent = meta.icon;
+        icon.dataset.burstState = meta.state;
         if (finalized) {
             icon.classList.remove('is-flashing');
             this.burstFlashAnimations.get(icon)?.cancel();
         }
-        icon.title = finalized
-            ? 'Final; a cloud font has sent it'
-            : 'Still being edited; the cloud gets it when you pause';
-        icon.setAttribute('aria-label', icon.title);
+        icon.title = meta.label;
+        icon.setAttribute('aria-label', meta.label);
     }
 
     /** A short pulse that restarts at every tick. */
@@ -299,21 +317,14 @@ class HistoryViewController {
     >();
 
     private burstIndicatorHtml(item: HistoryDisplayItem): string {
-        if (!(window.isDevelopment?.() ?? false)) {
-            return '';
-        }
+        if (!(window.isDevelopment?.() ?? false)) return '';
         let phase: 'active' | 'finalized' | null = null;
         for (const historyItemId of item.historyItemIds) {
             phase = this.burstPhases.get(historyItemId) ?? phase;
         }
-        if (!phase) {
-            return '';
-        }
-        const finalized = phase === 'finalized';
-        const label = finalized
-            ? 'Final; a cloud font has sent it'
-            : 'Still being edited; the cloud gets it when you pause';
-        return `<span class="history-burst-indicator material-symbols-outlined${finalized ? '' : ' is-flashing'}" data-burst-state="${finalized ? 'finalized' : 'active'}" title="${label}" aria-label="${label}">${finalized ? 'check' : 'edit'}</span>`;
+        return phase
+            ? this.renderBurstIndicatorHtml(phase === 'finalized')
+            : '';
     }
 
     private createPendingBurstRow(burstId: string): HTMLElement {
@@ -321,16 +332,7 @@ class HistoryViewController {
         row.className =
             'history-entry history-entry-flat history-entry-pending';
         row.dataset.burstId = burstId;
-        row.innerHTML = `
-            <div class="history-entry-main">
-                <div class="history-entry-title-row">
-                    <div class="history-entry-summary">Editing…</div>
-                    <div class="history-entry-trailing">
-                        <span class="history-burst-indicator material-symbols-outlined is-flashing" data-burst-state="active" title="Still being edited; the cloud gets it when you pause" aria-label="Still being edited">edit</span>
-                    </div>
-                </div>
-            </div>
-        `;
+        row.innerHTML = `<div class="history-entry-main"><div class="history-entry-title-row"><div class="history-entry-summary">Editing…</div><div class="history-entry-trailing">${this.renderBurstIndicatorHtml(false, 'Still being edited')}</div></div></div>`;
         return row;
     }
 
@@ -340,7 +342,7 @@ class HistoryViewController {
         window.addEventListener('fontModelReady', () => {
             this.connectToBridge();
             this.attachTextRunListener();
-            this.syncEditingContext();
+            this.scheduleRender();
         });
 
         for (const eventName of [
@@ -350,9 +352,7 @@ class HistoryViewController {
             'featureHistoryContextChanged',
             'viewFocused'
         ]) {
-            window.addEventListener(eventName, () => {
-                this.syncEditingContext();
-            });
+            window.addEventListener(eventName, () => this.scheduleRender());
         }
     }
 
@@ -391,13 +391,7 @@ class HistoryViewController {
         }
 
         this.attachedTextRunEditor = textRunEditor;
-        textRunEditor.on('glyphselected', () => {
-            this.syncEditingContext();
-        });
-    }
-
-    private syncEditingContext(): void {
-        this.scheduleRender();
+        textRunEditor.on('glyphselected', () => this.scheduleRender());
     }
 
     private render(): void {
@@ -594,7 +588,7 @@ class HistoryViewController {
             count === 1
                 ? '1 hidden · other undo surface'
                 : `${count} hidden · other undo surface`;
-        marker.innerHTML = `<span class="history-hidden-run-dots">· · ·</span><span class="history-hidden-run-label">${this.escapeHtml(label)}</span>`;
+        marker.innerHTML = `<span class="history-hidden-run-dots">· · ·</span><span class="history-hidden-run-label">${escapeHtml(label)}</span>`;
         marker.title = 'Show edits outside this undo surface';
         marker.addEventListener('click', () => {
             this.revealHiddenRunIndex = firstHiddenIndex;
@@ -608,13 +602,9 @@ class HistoryViewController {
         isReachable: boolean
     ): HTMLElement {
         const row = document.createElement('div');
-        row.className = [
-            'history-entry',
-            'history-entry-flat',
-            isReachable ? '' : 'history-entry-cmdz-unreachable'
-        ]
-            .filter(Boolean)
-            .join(' ');
+        row.className = isReachable
+            ? 'history-entry history-entry-flat'
+            : 'history-entry history-entry-flat history-entry-cmdz-unreachable';
         if (!isReachable) {
             row.title =
                 'Outside this undo surface — switch to its origin undo surface to undo or redo';
@@ -629,7 +619,7 @@ class HistoryViewController {
         row.innerHTML = `
             <div class="history-entry-main">
                 <div class="history-entry-title-row">
-                    <div class="history-entry-summary">${this.escapeHtml(item.summary)}</div>
+                    <div class="history-entry-summary">${escapeHtml(item.summary)}</div>
                     <div class="history-entry-trailing">
                         ${this.burstIndicatorHtml(item)}
                         ${
@@ -647,22 +637,20 @@ class HistoryViewController {
                 </div>
                 <div class="history-entry-meta-row">
                     ${actionChip}
-                    <span class="history-origin-label">${this.escapeHtml(originLabel)}</span>
+                    <span class="history-origin-label">${escapeHtml(originLabel)}</span>
                 </div>
                 ${
                     isDev
-                        ? `<div class="history-entry-devmeta">${this.escapeHtml(this.buildDevMeta(item))}</div>`
+                        ? `<div class="history-entry-devmeta">${escapeHtml(this.buildDevMeta(item))}</div>`
                         : ''
                 }
             </div>
         `;
 
-        const infoButton = row.querySelector(
+        const infoButton = row.querySelector<HTMLButtonElement>(
             '[data-role="history-info-button"]'
-        ) as HTMLButtonElement | null;
-        if (infoButton) {
-            this.attachMetadataTooltip(infoButton, item);
-        }
+        );
+        if (infoButton) this.attachMetadataTooltip(infoButton, item);
 
         return row;
     }
@@ -670,13 +658,8 @@ class HistoryViewController {
     private buildActionChip(
         action: CollaborationLogItem['historyAction']
     ): string {
-        if (action === 'undo') {
-            return '<span class="history-action-chip history-action-undo">undo</span>';
-        }
-        if (action === 'redo') {
-            return '<span class="history-action-chip history-action-redo">redo</span>';
-        }
-        return '<span class="history-action-chip history-action-edit">edit</span>';
+        const kind = action === 'undo' || action === 'redo' ? action : 'edit';
+        return `<span class="history-action-chip history-action-${kind}">${kind}</span>`;
     }
 
     private buildOriginLabel(item: HistoryDisplayItem): string {
@@ -782,20 +765,18 @@ class HistoryViewController {
         // Cascade markers are for drawing-origin edits that also refreshed
         // dependents. Font/glyph structural packets often list every touched
         // drawing as a replay target without being a cascade from one origin.
-        if (item.undoScope !== 'layer') {
-            return 0;
-        }
+        if (item.undoScope !== 'layer') return 0;
 
+        const derived =
+            !item.originatingGlyphName || !item.originatingLayerId
+                ? deriveOriginatingDrawingFromPaths(
+                      item.changes.map((change) => change.path)
+                  )
+                : null;
         const originGlyph =
-            item.originatingGlyphName ??
-            deriveOriginatingDrawingFromPaths(
-                item.changes.map((change) => change.path)
-            ).glyphName;
+            item.originatingGlyphName ?? derived?.glyphName ?? null;
         const originDrawing =
-            item.originatingLayerId ??
-            deriveOriginatingDrawingFromPaths(
-                item.changes.map((change) => change.path)
-            ).layerId;
+            item.originatingLayerId ?? derived?.layerId ?? null;
 
         const targets = item.workerReplayTargets ?? [];
         if (!originGlyph || !originDrawing) {
@@ -817,56 +798,39 @@ class HistoryViewController {
             this.formatDuration(item.transactionDurationMs),
             `${item.updateByteLength} B`
         ]
-            .filter((part): part is string => !!part)
+            .filter(Boolean)
             .join(' · ');
     }
 
     private getUndoContext(): HistoryUndoContext {
         // Mirror the focused undo surface (sticky main view across History).
         const context = getUndoRedoContext();
-        switch (context.surface) {
-            case 'feature':
-                return {
-                    scope: 'feature',
-                    glyphName: null,
-                    layerId: null,
-                    historyTargetKey: context.historyTargetKey
-                };
-            case 'overview':
-                return {
-                    scope: 'overview',
-                    glyphName: null,
-                    layerId: null,
-                    historyTargetKey: null
-                };
-            case 'font':
-                return {
-                    scope: 'font',
-                    glyphName: null,
-                    layerId: null,
-                    historyTargetKey: null
-                };
-            case 'automation':
-                return {
-                    scope: 'automation',
-                    glyphName: null,
-                    layerId: null,
-                    historyTargetKey: null
-                };
-            case 'canvas':
-            default:
-                return {
-                    scope: 'layer',
-                    glyphName: context.undoGlyphName ?? null,
-                    layerId: context.undoDrawingId,
-                    historyTargetKey: null
-                };
+        if (
+            context.surface === 'feature' ||
+            context.surface === 'overview' ||
+            context.surface === 'font' ||
+            context.surface === 'automation'
+        ) {
+            return {
+                scope: context.surface,
+                glyphName: null,
+                layerId: null,
+                historyTargetKey:
+                    context.surface === 'feature'
+                        ? context.historyTargetKey
+                        : null
+            };
         }
+        return {
+            scope: 'layer',
+            glyphName: context.undoGlyphName ?? null,
+            layerId: context.undoDrawingId,
+            historyTargetKey: null
+        };
     }
 
     private formatTime(timestamp: number): string {
-        const date = new Date(timestamp);
-        return date.toLocaleTimeString([], {
+        return new Date(timestamp).toLocaleTimeString([], {
             hour: '2-digit',
             minute: '2-digit',
             second: '2-digit'
@@ -876,17 +840,10 @@ class HistoryViewController {
     private formatDuration(
         durationMs: number | null | undefined
     ): string | null {
-        if (durationMs == null || Number.isNaN(durationMs)) {
-            return null;
-        }
-
-        const measuredDurationMs: number = durationMs;
-
-        if (measuredDurationMs >= 1000) {
-            return `${(measuredDurationMs / 1000).toFixed(2)} s`;
-        }
-
-        return `${measuredDurationMs.toFixed(1)} ms`;
+        if (durationMs == null || Number.isNaN(durationMs)) return null;
+        return durationMs >= 1000
+            ? `${(durationMs / 1000).toFixed(2)} s`
+            : `${durationMs.toFixed(1)} ms`;
     }
 
     private destroyMetadataTooltips(): void {
@@ -924,147 +881,104 @@ class HistoryViewController {
     }
 
     private buildMetadataTooltip(item: CollaborationLogItem): string {
-        const summaryRows = [
-            this.buildMetadataRow('Summary', item.summary),
-            this.buildMetadataRow('Label', item.label),
-            this.buildMetadataRow('Direction', item.direction),
-            this.buildMetadataRow('Source', item.source),
-            this.buildMetadataRow('Edit source', item.editSource),
-            this.buildMetadataRow(
-                'Timestamp',
-                this.formatTimestamp(item.timestamp)
-            ),
-            this.buildMetadataRow(
+        const summaryFields: Array<[string, string | null]> = [
+            ['Summary', item.summary],
+            ['Label', item.label],
+            ['Direction', item.direction],
+            ['Source', item.source],
+            ['Edit source', item.editSource],
+            ['Timestamp', this.formatTimestamp(item.timestamp)],
+            [
                 'Transaction duration',
                 this.formatDuration(item.transactionDurationMs)
-            ),
-            this.buildMetadataRow('Window', item.windowRoleLabel),
-            this.buildMetadataRow('History action', item.historyAction),
-            this.buildMetadataRow('Undo scope', item.undoScope),
-            this.buildMetadataRow(
-                'Undo surface affinity',
-                item.undoSurfaceAffinity
-            ),
-            this.buildMetadataRow(
+            ],
+            ['Window', item.windowRoleLabel],
+            ['History action', item.historyAction],
+            ['Undo scope', item.undoScope],
+            ['Undo surface affinity', item.undoSurfaceAffinity],
+            [
                 'Originating drawing',
                 item.originatingGlyphName && item.originatingLayerId
                     ? `${item.originatingGlyphName} / ${item.originatingLayerId}`
                     : null
-            ),
-            this.buildMetadataRow('History item', item.historyItemId),
-            this.buildMetadataRow(
+            ],
+            ['History item', item.historyItemId],
+            [
                 'Prompt calls',
                 item.groupedMessageCount && item.groupedMessageCount > 1
                     ? String(item.groupedMessageCount)
                     : null
-            ),
-            this.buildMetadataRow('Target item', item.targetHistoryItemId),
-            this.buildMetadataRow(
-                'Changed glyphs',
-                this.formatList(item.changedGlyphNames)
-            ),
-            this.buildMetadataRow(
-                'Changed drawings',
-                this.formatList(item.changedLayerIds)
-            ),
-            this.buildMetadataRow(
+            ],
+            ['Target item', item.targetHistoryItemId],
+            ['Changed glyphs', this.formatList(item.changedGlyphNames)],
+            ['Changed drawings', this.formatList(item.changedLayerIds)],
+            [
                 'Replay targets',
-                this.formatReplayTargets(item)
-            ),
-            this.buildMetadataRow('Yjs bytes', String(item.updateByteLength)),
-            this.buildMetadataRow(
-                'Yjs preview',
-                item.updateBase64Preview || '—'
-            )
-        ].join('');
-
-        const changeRows = item.derivedForwardChanges
-            .map(
-                (change, index) => `
-                    <section class="history-metadata-section">
-                        <h4 class="history-metadata-section-title">Forward change ${index + 1}</h4>
-                        <dl class="history-metadata-grid">
-                            ${this.buildMetadataRow('Path', change.path)}
-                            ${this.buildMetadataRow('Operation', change.op)}
-                            ${this.buildMetadataRow('Object type', change.objectType)}
-                            ${this.buildMetadataRow('Old value', this.formatFullValue(change.oldValue))}
-                            ${this.buildMetadataRow('New value', this.formatFullValue(change.newValue))}
-                        </dl>
-                    </section>
-                `
-            )
-            .join('');
+                this.formatReplayTargetList(item.workerReplayTargets)
+            ],
+            ['Yjs bytes', String(item.updateByteLength)],
+            ['Yjs preview', item.updateBase64Preview || '—']
+        ];
 
         const messageRows = item.changes
-            .map(
-                (change, index) => `
-                    <section class="history-metadata-section">
-                        <h4 class="history-metadata-section-title">Message path ${index + 1}</h4>
-                        <dl class="history-metadata-grid">
-                            ${this.buildMetadataRow('Path', change.path)}
-                            ${this.buildMetadataRow('Operation', change.op)}
-                            ${this.buildMetadataRow(
-                                'Replay targets',
-                                this.formatReplayTargetList(
-                                    change.workerReplayTargets
-                                )
-                            )}
-                        </dl>
-                    </section>
-                `
+            .map((change, index) =>
+                this.renderMetadataSection(`Message path ${index + 1}`, [
+                    ['Path', change.path],
+                    ['Operation', change.op],
+                    [
+                        'Replay targets',
+                        this.formatReplayTargetList(change.workerReplayTargets)
+                    ]
+                ])
             )
             .join('');
 
-        return `
-            <div class="history-metadata-tooltip">
-                <section class="history-metadata-section">
-                    <h4 class="history-metadata-section-title">Message</h4>
-                    <dl class="history-metadata-grid">${summaryRows}</dl>
-                </section>
-                ${messageRows}
-                ${changeRows}
-            </div>
-        `;
+        const changeRows = item.derivedForwardChanges
+            .map((change, index) =>
+                this.renderMetadataSection(`Forward change ${index + 1}`, [
+                    ['Path', change.path],
+                    ['Operation', change.op],
+                    ['Object type', change.objectType],
+                    ['Old value', this.formatFullValue(change.oldValue)],
+                    ['New value', this.formatFullValue(change.newValue)]
+                ])
+            )
+            .join('');
+
+        return `<div class="history-metadata-tooltip">${this.renderMetadataSection('Message', summaryFields)}${messageRows}${changeRows}</div>`;
     }
 
-    private buildMetadataRow(label: string, value: string | null): string {
-        return `
-            <div class="history-metadata-row">
-                <dt>${this.escapeHtml(label)}</dt>
-                <dd>${this.escapeHtml(value ?? '—')}</dd>
-            </div>
-        `;
+    private renderMetadataSection(
+        title: string,
+        rows: Array<[string, string | null]>
+    ): string {
+        const body = rows
+            .map(
+                ([label, value]) =>
+                    `<div class="history-metadata-row"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value ?? '—')}</dd></div>`
+            )
+            .join('');
+        return `<section class="history-metadata-section"><h4 class="history-metadata-section-title">${escapeHtml(title)}</h4><dl class="history-metadata-grid">${body}</dl></section>`;
     }
 
     private formatList(values: string[]): string {
         return values.length ? values.join(', ') : '—';
     }
 
-    private formatReplayTargets(item: CollaborationLogItem): string {
-        return this.formatReplayTargetList(item.workerReplayTargets);
-    }
-
     private formatReplayTargetList(
         targets: Array<{ glyphName: string; layerId: string }> | undefined
     ): string {
-        if (!targets?.length) {
-            return '—';
-        }
-
-        return targets
-            .map((target) => `${target.glyphName}/${target.layerId}`)
-            .join(', ');
+        return targets?.length
+            ? targets
+                  .map((target) => `${target.glyphName}/${target.layerId}`)
+                  .join(', ')
+            : '—';
     }
 
     private formatFullValue(value: unknown): string {
-        if (value === undefined) {
-            return '—';
-        }
-        if (typeof value === 'string') {
-            return value;
-        }
-        const json = JSON.stringify(value, null, 2);
-        return json ?? String(value);
+        if (value === undefined) return '—';
+        if (typeof value === 'string') return value;
+        return JSON.stringify(value, null, 2) ?? String(value);
     }
 
     private formatTimestamp(timestamp: number): string {
@@ -1076,15 +990,6 @@ class HistoryViewController {
             minute: '2-digit',
             second: '2-digit'
         });
-    }
-
-    private escapeHtml(value: string): string {
-        return value
-            .replaceAll('&', '&amp;')
-            .replaceAll('<', '&lt;')
-            .replaceAll('>', '&gt;')
-            .replaceAll('"', '&quot;')
-            .replaceAll("'", '&#39;');
     }
 }
 

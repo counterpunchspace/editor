@@ -89,12 +89,9 @@ export function isPreviewReleaseId(
 
 export function parseSwVersions(text: string): SwVersionInfo | null {
     const versionMatch = text.match(VERSION_ASSIGN_RE);
-    if (!versionMatch?.[1]) {
-        return null;
-    }
-    const displayMatch = text.match(DISPLAY_VERSION_ASSIGN_RE);
+    if (!versionMatch?.[1]) return null;
     const tag = versionMatch[1];
-    const displayVersion = displayMatch?.[1] || tag;
+    const displayVersion = text.match(DISPLAY_VERSION_ASSIGN_RE)?.[1] || tag;
     return {
         tag,
         displayVersion,
@@ -114,10 +111,10 @@ export function updateReadiness(state: {
     publishedIsNewer: boolean;
     autoUpdateEnabled?: boolean;
 }): UpdateReadiness {
-    if (state.hasWaitingWorker) {
-        return 'ready';
-    }
-    if (state.autoUpdateEnabled === false && state.publishedIsNewer) {
+    if (
+        state.hasWaitingWorker ||
+        (state.autoUpdateEnabled === false && state.publishedIsNewer)
+    ) {
         return 'ready';
     }
     if (state.hasInstallingWorker || state.publishedIsNewer) {
@@ -144,11 +141,10 @@ export function shouldForceReinstallFromUrl(
     const params = new URLSearchParams(
         search.startsWith('?') ? search.slice(1) : search
     );
-    if (!params.has(UPDATE_QUERY)) {
-        return false;
-    }
-    const value = params.get(UPDATE_QUERY) || '';
-    return !UPDATE_RELOAD_MARKER.test(value);
+    return (
+        params.has(UPDATE_QUERY) &&
+        !UPDATE_RELOAD_MARKER.test(params.get(UPDATE_QUERY) || '')
+    );
 }
 
 export function isAppWindowActive(
@@ -194,31 +190,24 @@ export function pendingUpdateFromSw(info: SwVersionInfo): PendingUpdate {
 }
 
 function getRunningDisplayVersion(): string {
-    if (window.EDITOR_VERSION) {
-        return window.EDITOR_VERSION;
-    }
-    const versionSpan = document.getElementById('app-version');
-    const displayVersion = versionSpan?.dataset.displayVersion;
-    if (displayVersion) {
-        return displayVersion;
-    }
-    return versionSpan?.dataset.version || 'Unknown';
+    if (window.EDITOR_VERSION) return window.EDITOR_VERSION;
+    const versionSpan = el('app-version');
+    return (
+        versionSpan?.dataset.displayVersion ||
+        versionSpan?.dataset.version ||
+        'Unknown'
+    );
 }
 
 function getRunningTag(): string | null {
     const running = window.EDITOR_VERSION;
-    if (running?.startsWith('v')) {
-        return running;
-    }
-    return null;
+    return running?.startsWith('v') ? running : null;
 }
 
 function setPendingUpdate(pending: PendingUpdate): void {
     window.__pendingUpdate = pending;
     document.dispatchEvent(
-        new CustomEvent('counterpunch:update-available', {
-            detail: pending
-        })
+        new CustomEvent('counterpunch:update-available', { detail: pending })
     );
 }
 
@@ -226,123 +215,102 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
+function el<T extends HTMLElement = HTMLElement>(id: string): T | null {
+    return document.getElementById(id) as T | null;
+}
+
 function getUpdateUiElements() {
     return {
-        statusEl: document.getElementById('settings-update-status'),
-        checkBtn: document.getElementById(
-            'settings-check-updates-btn'
-        ) as HTMLButtonElement | null,
-        forceBtn: document.getElementById(
-            'settings-force-update-btn'
-        ) as HTMLButtonElement | null
+        statusEl: el('settings-update-status'),
+        checkBtn: el<HTMLButtonElement>('settings-check-updates-btn'),
+        forceBtn: el<HTMLButtonElement>('settings-force-update-btn')
     };
 }
 
 function setUpdateStatus(text: string): void {
-    const statusEl = document.getElementById('settings-update-status');
-    if (statusEl) {
-        statusEl.textContent = text;
-    }
+    const statusEl = el('settings-update-status');
+    if (statusEl) statusEl.textContent = text;
 }
 
 function setHidden(element: HTMLElement | null, hidden: boolean): void {
-    if (element) {
-        element.hidden = hidden;
-    }
+    if (element) element.hidden = hidden;
 }
 
 function refreshPreferencesVersionUi(): void {
-    const versionEl = document.getElementById('settings-current-version');
-    if (versionEl) {
-        versionEl.textContent = getRunningDisplayVersion();
-    }
+    const versionEl = el('settings-current-version');
+    if (versionEl) versionEl.textContent = getRunningDisplayVersion();
 
-    const autoUpdateToggle = document.getElementById(
+    const autoUpdateToggle = el<HTMLInputElement>(
         'settings-auto-update-toggle'
-    ) as HTMLInputElement | null;
-    if (autoUpdateToggle) {
-        autoUpdateToggle.checked = isAutoUpdateEnabled();
-    }
+    );
+    if (autoUpdateToggle) autoUpdateToggle.checked = isAutoUpdateEnabled();
 
     const pending = getPendingUpdate();
-    const availableRow = document.getElementById('settings-update-available');
-    const availableLabel = document.getElementById(
-        'settings-update-available-label'
-    );
-    const changelogLink = document.getElementById(
-        'settings-changelog-link'
-    ) as HTMLAnchorElement | null;
+    const hasPending = !!pending;
     const { statusEl, checkBtn, forceBtn } = getUpdateUiElements();
-    const updateBtn = document.getElementById(
-        'settings-apply-update-btn'
-    ) as HTMLButtonElement | null;
-    const updateLabel = document.getElementById('settings-apply-update-label');
-    const updateIcon = document.getElementById('settings-apply-update-icon');
+    const updateBtn = el<HTMLButtonElement>('settings-apply-update-btn');
 
-    document
-        .getElementById('settings-version-rows')
-        ?.classList.toggle('has-update', !!pending);
-    setHidden(document.getElementById('settings-update-links'), !pending);
+    el('settings-version-rows')?.classList.toggle('has-update', hasPending);
+    setHidden(el('settings-update-links'), !hasPending);
     setHidden(
-        document.getElementById('settings-up-to-date'),
-        !!pending || !upToDateConfirmed || updateDownloading
+        el('settings-up-to-date'),
+        hasPending || !upToDateConfirmed || updateDownloading
+    );
+    setHidden(el('settings-update-available'), !hasPending);
+    setHidden(checkBtn, hasPending);
+    setHidden(updateBtn, !hasPending);
+    setHidden(
+        forceBtn,
+        hasPending ||
+            updateDownloading ||
+            !shouldShowForceUpdate(pending, forceUpdateOffered)
     );
 
     if (pending) {
-        if (availableLabel) {
-            availableLabel.textContent = pending.version;
-        }
-        if (changelogLink) {
-            changelogLink.href = changelogUrlForUpdate(pending);
-        }
+        const availableLabel = el('settings-update-available-label');
+        if (availableLabel) availableLabel.textContent = pending.version;
+        const changelogLink = el<HTMLAnchorElement>('settings-changelog-link');
+        if (changelogLink) changelogLink.href = changelogUrlForUpdate(pending);
+        const updateLabel = el('settings-apply-update-label');
         if (updateLabel) {
             updateLabel.textContent = applyUpdateInFlight
                 ? 'Updating…'
                 : `Update to ${pending.version}`;
         }
+        const updateIcon = el('settings-apply-update-icon');
         if (updateIcon) {
             updateIcon.textContent = applyUpdateInFlight
                 ? 'progress_activity'
                 : 'download';
             updateIcon.classList.toggle('spinning', applyUpdateInFlight);
         }
-        setHidden(availableRow, false);
-        setHidden(checkBtn, true);
-        setHidden(updateBtn, false);
-        setHidden(forceBtn, true);
-    } else {
-        setHidden(availableRow, true);
-        setHidden(checkBtn, false);
-        setHidden(updateBtn, true);
-        setHidden(
-            forceBtn,
-            updateDownloading ||
-                !shouldShowForceUpdate(pending, forceUpdateOffered)
-        );
-        if (statusEl && updateDownloading) {
-            statusEl.textContent = DOWNLOADING_STATUS;
-        }
+    } else if (statusEl && updateDownloading) {
+        statusEl.textContent = DOWNLOADING_STATUS;
     }
-    if (updateBtn) {
-        updateBtn.disabled = applyUpdateInFlight;
-    }
+    if (updateBtn) updateBtn.disabled = applyUpdateInFlight;
 
-    const settingsBtn = document.getElementById('settings-btn');
+    const settingsBtn = el('settings-btn');
     if (settingsBtn) {
-        settingsBtn.classList.toggle('has-update', !!pending);
+        settingsBtn.classList.toggle('has-update', hasPending);
         settingsBtn.title = pending
             ? `Update available: ${pending.version}`
             : 'Settings';
     }
 }
 
-async function fetchPublishedSwVersion(): Promise<SwVersionInfo | null> {
-    const response = await fetch(`coi-serviceworker.js?t=${Date.now()}`, {
-        cache: 'no-store'
-    });
+async function fetchNoStore(url: string, label: string): Promise<Response> {
+    const response = await fetch(url, { cache: 'no-store' });
     if (!response.ok) {
-        throw new Error(`Could not fetch service worker (${response.status})`);
+        throw new Error(`Could not fetch ${label} (${response.status})`);
     }
+    return response;
+}
+
+async function fetchPublishedSwVersion(): Promise<SwVersionInfo | null> {
+    const response = await fetchNoStore(
+        `coi-serviceworker.js?t=${Date.now()}`,
+        'service worker'
+    );
     return parseSwVersions(await response.text());
 }
 
@@ -426,10 +394,7 @@ function prefersPreviewReleases(): boolean {
 }
 
 async function fetchPublishedGitHubVersion(): Promise<SwVersionInfo | null> {
-    const response = await fetch(GITHUB_RELEASES_URL, { cache: 'no-store' });
-    if (!response.ok) {
-        throw new Error(`Could not fetch GitHub releases (${response.status})`);
-    }
+    const response = await fetchNoStore(GITHUB_RELEASES_URL, 'GitHub releases');
     return pickLatestGitHubRelease(
         (await response.json()) as GitHubRelease[],
         prefersPreviewReleases()
@@ -495,13 +460,12 @@ export function isAutoCheckThrottled(
 }
 
 function shouldSkipScheduledChecks(): boolean {
-    if (typeof window === 'undefined') {
-        return true;
-    }
-    if (window.isTestMode?.() || window.isDevelopment?.()) {
-        return true;
-    }
-    return !navigator.serviceWorker;
+    return (
+        typeof window === 'undefined' ||
+        !!window.isTestMode?.() ||
+        !!window.isDevelopment?.() ||
+        !navigator.serviceWorker
+    );
 }
 
 function isDevBuild(displayVersion: string): boolean {
@@ -607,10 +571,10 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
 }
 
 function runScheduledUpdateCheck(bypassThrottle: boolean): void {
-    if (checkInFlight) {
-        return;
-    }
-    if (!bypassThrottle && isAutoCheckThrottled(lastAutoCheckAt)) {
+    if (
+        checkInFlight ||
+        (!bypassThrottle && isAutoCheckThrottled(lastAutoCheckAt))
+    ) {
         return;
     }
     void checkForUpdates(false);
@@ -659,13 +623,61 @@ function initScheduledUpdateChecks(): void {
     }, AUTO_CHECK_INTERVAL_MS);
 }
 
+function waitForManualWorkerInstall(
+    registration: ServiceWorkerRegistration,
+    timeoutMs: number
+): Promise<ServiceWorker | null> {
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (worker: ServiceWorker | null) => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            resolve(worker);
+        };
+        const timer = window.setTimeout(
+            () => finish(registration.waiting ?? null),
+            timeoutMs
+        );
+        const watch = (worker: ServiceWorker) => {
+            if (worker.state === 'installed') {
+                finish(registration.waiting ?? worker);
+                return;
+            }
+            worker.addEventListener('statechange', () => {
+                if (worker.state === 'installed') {
+                    finish(registration.waiting ?? worker);
+                } else if (
+                    worker.state === 'redundant' &&
+                    !registration.waiting &&
+                    !registration.installing
+                ) {
+                    finish(null);
+                }
+            });
+        };
+        registration.addEventListener(
+            'updatefound',
+            () => {
+                if (registration.installing) watch(registration.installing);
+            },
+            { once: true }
+        );
+        void registration
+            .update()
+            .then(() => {
+                if (registration.waiting) finish(registration.waiting);
+                else if (registration.installing)
+                    watch(registration.installing);
+                else finish(null);
+            })
+            .catch(() => finish(null));
+    });
+}
+
 async function applyPendingUpdate(): Promise<void> {
-    const reload = () => {
-        window.location.reload();
-    };
-    if (applyUpdateInFlight) {
-        return;
-    }
+    if (applyUpdateInFlight) return;
+    const reload = () => window.location.reload();
     const registration = navigator.serviceWorker
         ? await navigator.serviceWorker.getRegistration()
         : undefined;
@@ -682,7 +694,6 @@ async function applyPendingUpdate(): Promise<void> {
         setUpdateStatus(message);
         refreshPreferencesVersionUi();
     };
-
     const activateWorker = (worker: ServiceWorker, timeoutMs: number): void => {
         const previousController = navigator.serviceWorker.controller;
         navigator.serviceWorker.addEventListener('controllerchange', reload, {
@@ -714,76 +725,22 @@ async function applyPendingUpdate(): Promise<void> {
         beginApplyUpdate(DOWNLOADING_STATUS);
         try {
             await allowManualInstallOnce();
-            const installedWorker = await new Promise<ServiceWorker | null>(
-                (resolve) => {
-                    let done = false;
-                    const finish = (worker: ServiceWorker | null) => {
-                        if (done) return;
-                        done = true;
-                        window.clearTimeout(timer);
-                        resolve(worker);
-                    };
-                    const timer = window.setTimeout(
-                        () => finish(registration.waiting ?? null),
-                        APPLY_UPDATE_TIMEOUT_MS * 2
-                    );
-                    const watch = (worker: ServiceWorker) => {
-                        if (worker.state === 'installed') {
-                            finish(registration.waiting ?? worker);
-                            return;
-                        }
-                        worker.addEventListener('statechange', () => {
-                            if (worker.state === 'installed') {
-                                finish(registration.waiting ?? worker);
-                            } else if (
-                                worker.state === 'redundant' &&
-                                !registration.waiting &&
-                                !registration.installing
-                            ) {
-                                finish(null);
-                            }
-                        });
-                    };
-                    const onUpdateFound = () => {
-                        if (registration.installing) {
-                            watch(registration.installing);
-                        }
-                    };
-                    registration.addEventListener(
-                        'updatefound',
-                        onUpdateFound,
-                        { once: true }
-                    );
-                    void registration
-                        .update()
-                        .then(() => {
-                            if (registration.waiting) {
-                                finish(registration.waiting);
-                            } else if (registration.installing) {
-                                watch(registration.installing);
-                            } else {
-                                finish(null);
-                            }
-                        })
-                        .catch(() => finish(null));
-                }
+            const installedWorker = await waitForManualWorkerInstall(
+                registration,
+                APPLY_UPDATE_TIMEOUT_MS * 2
             );
             if (installedWorker) {
                 setUpdateStatus('');
                 activateWorker(installedWorker, APPLY_UPDATE_TIMEOUT_MS);
                 return;
             }
-            failApplyUpdate(
-                'Could not download the update. Try again in a moment.'
-            );
-            return;
         } catch (error) {
             console.warn('Manual update install failed:', errorMessage(error));
-            failApplyUpdate(
-                'Could not download the update. Try again in a moment.'
-            );
-            return;
         }
+        failApplyUpdate(
+            'Could not download the update. Try again in a moment.'
+        );
+        return;
     }
 
     // No waiting worker: another tab already activated the new build and
@@ -856,50 +813,34 @@ export function initPreferencesVersionUi(): void {
     }
     preferencesUiInitialized = true;
 
-    const autoUpdateToggle = document.getElementById(
+    const autoUpdateToggle = el<HTMLInputElement>(
         'settings-auto-update-toggle'
-    ) as HTMLInputElement | null;
+    );
     autoUpdateToggle?.addEventListener('change', () => {
         const enabled = autoUpdateToggle.checked;
         void setAutoUpdateEnabled(enabled).then(() => {
-            if (enabled) {
-                runScheduledUpdateCheck(true);
-            }
+            if (enabled) runScheduledUpdateCheck(true);
         });
     });
 
     window.addEventListener('storage', (event) => {
-        if (event.key !== AUTO_UPDATE_STORAGE_KEY) {
-            return;
-        }
+        if (event.key !== AUTO_UPDATE_STORAGE_KEY) return;
         refreshPreferencesVersionUi();
         void syncAutoUpdatePreferenceToSw();
     });
 
-    document
-        .getElementById('settings-check-updates-btn')
-        ?.addEventListener('click', () => {
-            void checkForUpdates(true);
-        });
-    document
-        .getElementById('settings-apply-update-btn')
-        ?.addEventListener('click', () => {
-            void applyPendingUpdate();
-        });
-    document
-        .getElementById('settings-force-update-btn')
-        ?.addEventListener('click', () => {
-            void forceReinstallFromNetwork();
-        });
-    document
-        .getElementById('settings-update-info-btn')
-        ?.addEventListener('click', showUpdateInfo);
+    const clickBindings: Array<[string, () => void]> = [
+        ['settings-check-updates-btn', () => void checkForUpdates(true)],
+        ['settings-apply-update-btn', () => void applyPendingUpdate()],
+        ['settings-force-update-btn', () => void forceReinstallFromNetwork()],
+        ['settings-update-info-btn', showUpdateInfo]
+    ];
+    for (const [id, handler] of clickBindings) {
+        el(id)?.addEventListener('click', handler);
+    }
 
     document.addEventListener('counterpunch:update-available', () => {
-        const statusEl = document.getElementById('settings-update-status');
-        if (statusEl && getPendingUpdate()) {
-            statusEl.textContent = '';
-        }
+        if (getPendingUpdate()) setUpdateStatus('');
         refreshPreferencesVersionUi();
     });
 }

@@ -328,7 +328,7 @@ function encodePluginToken(value: string): string {
     return /[,;+:%]/.test(value) ? encodeURIComponent(value) : value;
 }
 
-function decodePluginToken(value: string): string {
+function safeDecodeURIComponent(value: string): string {
     try {
         return decodeURIComponent(value);
     } catch {
@@ -338,43 +338,32 @@ function decodePluginToken(value: string): string {
 
 export function encodePlugins(plugins: CanvasPluginRecord[]): string {
     return plugins
-        .map((plugin) => {
-            const parts = [encodePluginToken(plugin.id)];
-            for (const [key, value] of Object.entries(plugin.params)) {
-                parts.push(
-                    `${encodePluginToken(key)}:${encodePluginToken(value)}`
-                );
-            }
-            return parts.join('+');
-        })
+        .map((plugin) =>
+            [
+                encodePluginToken(plugin.id),
+                ...Object.entries(plugin.params).map(
+                    ([key, value]) =>
+                        `${encodePluginToken(key)}:${encodePluginToken(value)}`
+                )
+            ].join('+')
+        )
         .join(',');
 }
 
 export function decodePlugins(raw: string): CanvasPluginRecord[] {
-    if (!raw) {
-        return [];
-    }
+    if (!raw) return [];
     const plugins: CanvasPluginRecord[] = [];
     for (const record of raw.split(',')) {
-        if (!record) {
-            continue;
-        }
+        if (!record) continue;
         const bits = record.split('+');
-        const id = decodePluginToken(bits[0] || '');
-        if (!id) {
-            continue;
-        }
+        const id = safeDecodeURIComponent(bits[0] || '');
+        if (!id) continue;
         const params: Record<string, string> = {};
         for (const bit of bits.slice(1)) {
             const colon = bit.indexOf(':');
-            if (colon <= 0) {
-                continue;
-            }
-            const key = decodePluginToken(bit.slice(0, colon));
-            const value = decodePluginToken(bit.slice(colon + 1));
-            if (key) {
-                params[key] = value;
-            }
+            if (colon <= 0) continue;
+            const key = safeDecodeURIComponent(bit.slice(0, colon));
+            if (key) params[key] = safeDecodeURIComponent(bit.slice(colon + 1));
         }
         plugins.push({ id, params });
     }
@@ -411,107 +400,79 @@ function pluginsFieldRecords(ui: WindowUiState): CanvasPluginRecord[] {
 }
 
 function encodeFilterList(filters: string[]): string {
-    return filters
-        .filter(Boolean)
-        .map((id) => encodeURIComponent(id))
-        .join(',');
+    return filters.filter(Boolean).map(encodeURIComponent).join(',');
 }
 
 function decodeFilterList(raw: string): string[] {
-    if (!raw) {
-        return [];
-    }
-    const ids: string[] = [];
-    for (const token of raw.split(',')) {
-        if (!token) {
-            continue;
-        }
-        try {
-            ids.push(decodeURIComponent(token));
-        } catch {
-            ids.push(token);
-        }
-    }
-    return ids;
+    return raw
+        ? raw.split(',').filter(Boolean).map(safeDecodeURIComponent)
+        : [];
 }
 
+function parseIntTuple(raw: string, length: number): number[] {
+    const parts = raw.split(',').map((part) => {
+        const parsed = Number.parseInt(part, 10);
+        return Number.isFinite(parsed) ? parsed : 0;
+    });
+    while (parts.length < length) parts.push(0);
+    return parts.slice(0, length);
+}
+
+const OPT_IN_BOOL_FLAGS = ['historyUnreachable', 'guides', 'metrics'] as const;
+
 export function encodeWindowUi(ui: WindowUiState): string {
-    const parts = ['v1'];
-    parts.push(ui.docs == null ? 'docs=-' : `docs=${Math.round(ui.docs)}`);
+    const parts = [
+        'v1',
+        ui.docs == null ? 'docs=-' : `docs=${Math.round(ui.docs)}`
+    ];
     if (ui.rows.bottom == null) {
         parts.push('rows=100,-');
     } else {
         const rows = renormalizePercents([ui.rows.top, ui.rows.bottom]);
         parts.push(`rows=${rows[0]},${rows[1]}`);
     }
-    parts.push(
-        `top=${(renormalizePercents([...ui.top]) as [number, number, number]).join(',')}`
-    );
+    parts.push(`top=${renormalizePercents([...ui.top]).join(',')}`);
     const bottom = ui.bottom ?? getRuntime().lastBottom;
-    if (bottom) {
+    if (bottom)
         parts.push(`bottom=${renormalizePercents([...bottom]).join(',')}`);
-    }
-    if (ui.filters.length > 0) {
+    if (ui.filters.length > 0)
         parts.push(`filter=${encodeFilterList(ui.filters)}`);
-    }
     if (
         ui.overviewMode !== DEFAULT_OVERVIEW_MODE ||
         ui.overviewSize !== DEFAULT_OVERVIEW_SIZE
     ) {
         parts.push(`overview=${ui.overviewMode},${ui.overviewSize}`);
     }
-    if (!ui.follow) {
-        parts.push('follow=0');
-    }
-    if (ui.fontinfo && ui.fontinfo !== 'names') {
+    if (!ui.follow) parts.push('follow=0');
+    if (ui.fontinfo && ui.fontinfo !== 'names')
         parts.push(`fontinfo=${ui.fontinfo}`);
+    if (ui.docsPage) parts.push(`docsPage=${ui.docsPage}`);
+    for (const flag of OPT_IN_BOOL_FLAGS) {
+        if (ui[flag]) parts.push(`${flag}=1`);
     }
-    if (ui.docsPage) {
-        parts.push(`docsPage=${ui.docsPage}`);
-    }
-    if (ui.historyUnreachable) {
-        parts.push('historyUnreachable=1');
-    }
-    if (ui.guides) {
-        parts.push('guides=1');
-    }
-    if (ui.metrics) {
-        parts.push('metrics=1');
-    }
-    if (ui.preview !== 'small') {
-        parts.push(`preview=${ui.preview}`);
-    }
+    if (ui.preview !== 'small') parts.push(`preview=${ui.preview}`);
     const pluginRecords = pluginsFieldRecords(ui);
-    if (pluginRecords.length > 0) {
+    if (pluginRecords.length > 0)
         parts.push(`plugins=${encodePlugins(pluginRecords)}`);
-    }
-    if (ui.focus && ui.focus !== DEFAULT_FOCUS_VIEW_ID) {
+    if (ui.focus && ui.focus !== DEFAULT_FOCUS_VIEW_ID)
         parts.push(`focus=${ui.focus}`);
-    }
     return parts.join(';');
 }
 
 function parseWindowUi(raw: string): WindowUiState | null {
-    if (!raw.startsWith('v1;')) {
-        return null;
-    }
+    if (!raw.startsWith('v1;')) return null;
     const fields = new Map<string, string>();
     for (const part of raw.split(';').slice(1)) {
         const eq = part.indexOf('=');
-        if (eq <= 0) {
-            return null;
-        }
+        if (eq <= 0) return null;
         fields.set(part.slice(0, eq), part.slice(eq + 1));
     }
     if (!fields.has('docs') || !fields.has('rows') || !fields.has('top')) {
         return null;
     }
 
-    const extras = extrasDefaults();
-    let docs = parseClosedOrInt(fields.get('docs') || '-');
-    if (docs != null) {
-        docs = clampOpenPercent(docs);
-    }
+    const rawDocs = parseClosedOrInt(fields.get('docs') || '-');
+    const docs = rawDocs == null ? null : clampOpenPercent(rawDocs);
 
     const rowParts = (fields.get('rows') || '').split(',');
     const rowTop = Number.parseInt(rowParts[0] || '100', 10);
@@ -527,37 +488,18 @@ function parseWindowUi(raw: string): WindowUiState | null {
         rows = { top: shares[0], bottom: shares[1] };
     }
 
-    const topParts = (fields.get('top') || '').split(',').map((part) => {
-        const parsed = Number.parseInt(part, 10);
-        return Number.isFinite(parsed) ? parsed : 0;
-    });
-    while (topParts.length < 3) {
-        topParts.push(0);
-    }
-    const top = coerceTopShares(topParts.slice(0, 3));
-
-    let bottom: WindowUiState['bottom'] = null;
-    if (fields.has('bottom')) {
-        const bottomParts = (fields.get('bottom') || '')
-            .split(',')
-            .map((part) => {
-                const parsed = Number.parseInt(part, 10);
-                return Number.isFinite(parsed) ? parsed : 0;
-            });
-        while (bottomParts.length < 4) {
-            bottomParts.push(0);
-        }
-        bottom = coerceBottomShares(bottomParts.slice(0, 4));
-    }
+    const top = coerceTopShares(parseIntTuple(fields.get('top') || '', 3));
+    const bottom = fields.has('bottom')
+        ? coerceBottomShares(parseIntTuple(fields.get('bottom') || '', 4))
+        : null;
 
     const next: WindowUiState = {
-        ...extras,
+        ...extrasDefaults(),
         docs,
         rows,
         top,
         bottom
     };
-
     next.filters = decodeFilterList(fields.get('filter') || '');
 
     const overview = fields.get('overview');
@@ -573,23 +515,14 @@ function parseWindowUi(raw: string): WindowUiState | null {
             : DEFAULT_OVERVIEW_SIZE;
     }
 
-    if (fields.has('follow')) {
-        next.follow = fields.get('follow') === '1';
-    }
+    if (fields.has('follow')) next.follow = fields.get('follow') === '1';
     next.fontinfo = fields.get('fontinfo') || null;
     next.docsPage = fields.get('docsPage') || null;
-    if (fields.has('historyUnreachable')) {
-        next.historyUnreachable = fields.get('historyUnreachable') === '1';
+    for (const flag of OPT_IN_BOOL_FLAGS) {
+        if (fields.has(flag)) next[flag] = fields.get(flag) === '1';
     }
-    if (fields.has('guides')) {
-        next.guides = fields.get('guides') === '1';
-    }
-    if (fields.has('metrics')) {
-        next.metrics = fields.get('metrics') === '1';
-    }
-    if (fields.has('preview')) {
+    if (fields.has('preview'))
         next.preview = parsePreviewArea(fields.get('preview'));
-    }
     if (fields.has('plugins')) {
         const split = splitEncodedPluginRecords(
             decodePlugins(fields.get('plugins') || '')
@@ -597,9 +530,7 @@ function parseWindowUi(raw: string): WindowUiState | null {
         next.plugins = split.enabled;
         next.disabledPlugins = split.disabled;
     }
-    if (fields.has('focus')) {
-        next.focus = fields.get('focus') || null;
-    }
+    if (fields.has('focus')) next.focus = fields.get('focus') || null;
     return next;
 }
 
@@ -760,28 +691,24 @@ export function captureWindowUiFromDom(): WindowUiState {
     return state;
 }
 
-function applyTopRowFlex(views: HTMLElement[], percents: number[]): void {
-    percents.forEach((percent, index) => {
+function docsPercentToPx(percent: number, shell: HTMLElement | null): number {
+    const width = shell?.clientWidth || viewportWidth();
+    return Math.max(DOCS_MIN_PX, Math.round((percent / 100) * width));
+}
+
+function applyRowFlex(
+    views: HTMLElement[],
+    percents: number[],
+    allowCollapse: boolean
+): void {
+    const shares = allowCollapse ? percents : coerceBottomShares(percents);
+    shares.forEach((percent, index) => {
         const view = views[index];
-        if (!view) {
-            return;
-        }
-        if (percent <= 0) {
+        if (!view) return;
+        if (allowCollapse && percent <= 0) {
             view.style.flex = COLLAPSED_FLEX;
             view.classList.add('collapsed-width');
             view.classList.remove('collapsed');
-            return;
-        }
-        view.style.flex = `${percent} 1 0%`;
-        view.classList.remove('collapsed-width', 'collapsed');
-    });
-}
-
-function applyBottomRowFlex(views: HTMLElement[], percents: number[]): void {
-    const shares = coerceBottomShares(percents);
-    shares.forEach((percent, index) => {
-        const view = views[index];
-        if (!view) {
             return;
         }
         view.style.flex = `${percent} 1 0%`;
@@ -804,23 +731,15 @@ export function applyWindowUi(
                 shell.classList.remove('docs-open');
                 docs.setAttribute('aria-hidden', 'true');
             } else {
-                const widthPx = Math.max(
-                    DOCS_MIN_PX,
-                    Math.round(
-                        (ui.docs / 100) * (shell.clientWidth || viewportWidth())
-                    )
-                );
-                docs.style.flex = `0 0 ${widthPx}px`;
+                docs.style.flex = `0 0 ${docsPercentToPx(ui.docs, shell)}px`;
                 shell.classList.add('docs-open');
                 docs.setAttribute('aria-hidden', 'false');
                 rt.lastDocsPercent = ui.docs;
             }
         }
 
-        const topRow = document.querySelector('.top-row') as HTMLElement | null;
-        const bottomRow = document.querySelector(
-            '.bottom-row'
-        ) as HTMLElement | null;
+        const topRow = document.querySelector<HTMLElement>('.top-row');
+        const bottomRow = document.querySelector<HTMLElement>('.bottom-row');
         if (topRow && bottomRow) {
             if (ui.rows.bottom == null) {
                 topRow.style.flex = '1';
@@ -831,21 +750,17 @@ export function applyWindowUi(
             }
         }
 
-        if (topRow) {
-            applyTopRowFlex(getDirectRowViews(topRow), ui.top);
-        }
-
+        if (topRow) applyRowFlex(getDirectRowViews(topRow), ui.top, true);
         if (bottomRow) {
-            applyBottomRowFlex(
+            applyRowFlex(
                 getDirectRowViews(bottomRow),
-                ui.bottom ?? rt.lastBottom ?? DEFAULT_BOTTOM
+                ui.bottom ?? rt.lastBottom ?? DEFAULT_BOTTOM,
+                false
             );
         }
 
         window.resizableViews?.syncCollapsedStatesAfterLayoutRestore();
-        if (shell || topRow) {
-            rt.layoutApplied = true;
-        }
+        if (shell || topRow) rt.layoutApplied = true;
     } finally {
         rt.applying = false;
     }
@@ -867,116 +782,75 @@ function mutate(patch: Partial<WindowUiState>): void {
     scheduleSave();
 }
 
-export function getGlyphFilterIds(): string[] {
-    return [...ensureWindowUiLoaded().filters];
-}
-
-export function setGlyphFilterIds(ids: string[]): void {
+export const getGlyphFilterIds = (): string[] => [
+    ...ensureWindowUiLoaded().filters
+];
+export const setGlyphFilterIds = (ids: string[]): void =>
     mutate({ filters: [...new Set(ids.filter(Boolean))] });
-}
 
-export function getOverviewDisplayMode(): OverviewDisplayMode {
-    return ensureWindowUiLoaded().overviewMode;
-}
-
-export function setOverviewDisplayMode(mode: string): void {
+export const getOverviewDisplayMode = (): OverviewDisplayMode =>
+    ensureWindowUiLoaded().overviewMode;
+export const setOverviewDisplayMode = (mode: string): void =>
     mutate({ overviewMode: parseOverviewDisplayMode(mode) });
-}
 
-export function getOverviewSize(): number {
-    return ensureWindowUiLoaded().overviewSize;
-}
+export const getOverviewSize = (): number =>
+    ensureWindowUiLoaded().overviewSize;
+export const setOverviewSize = (size: number): void =>
+    mutate({
+        overviewSize: Number.isFinite(size)
+            ? Math.min(10, Math.max(0, Math.round(size)))
+            : DEFAULT_OVERVIEW_SIZE
+    });
 
-export function setOverviewSize(size: number): void {
-    const next = Number.isFinite(size)
-        ? Math.min(10, Math.max(0, Math.round(size)))
-        : DEFAULT_OVERVIEW_SIZE;
-    mutate({ overviewSize: next });
-}
-
-export function isOverviewFollowEnabled(): boolean {
-    return ensureWindowUiLoaded().follow;
-}
-
-export function setOverviewFollowEnabled(enabled: boolean): void {
+export const isOverviewFollowEnabled = (): boolean =>
+    ensureWindowUiLoaded().follow;
+export const setOverviewFollowEnabled = (enabled: boolean): void =>
     mutate({ follow: enabled });
-}
 
-export function getFontInfoSection(): string | null {
-    return ensureWindowUiLoaded().fontinfo;
-}
-
-export function setFontInfoSection(section: string): void {
+export const getFontInfoSection = (): string | null =>
+    ensureWindowUiLoaded().fontinfo;
+export const setFontInfoSection = (section: string): void =>
     mutate({ fontinfo: section || null });
-}
 
-export function isHistoryUnreachableEnabled(): boolean {
-    return ensureWindowUiLoaded().historyUnreachable;
-}
-
-export function setHistoryUnreachableEnabled(enabled: boolean): void {
+export const isHistoryUnreachableEnabled = (): boolean =>
+    ensureWindowUiLoaded().historyUnreachable;
+export const setHistoryUnreachableEnabled = (enabled: boolean): void =>
     mutate({ historyUnreachable: enabled });
-}
 
-export function isGuidelinesVisible(): boolean {
-    return ensureWindowUiLoaded().guides;
-}
-
-export function setGuidelinesVisible(visible: boolean): void {
+export const isGuidelinesVisible = (): boolean => ensureWindowUiLoaded().guides;
+export const setGuidelinesVisible = (visible: boolean): void =>
     mutate({ guides: visible });
-}
 
-export function isShowAllMetricsEnabled(): boolean {
-    return ensureWindowUiLoaded().metrics;
-}
-
-export function setShowAllMetricsEnabled(enabled: boolean): void {
+export const isShowAllMetricsEnabled = (): boolean =>
+    ensureWindowUiLoaded().metrics;
+export const setShowAllMetricsEnabled = (enabled: boolean): void =>
     mutate({ metrics: enabled });
-}
 
-export function getPreviewArea(): PreviewArea {
-    return ensureWindowUiLoaded().preview;
-}
-
-export function setPreviewAreaPreference(area: PreviewArea): void {
+export const getPreviewArea = (): PreviewArea => ensureWindowUiLoaded().preview;
+export const setPreviewAreaPreference = (area: PreviewArea): void =>
     mutate({ preview: parsePreviewArea(area) });
-}
 
-export function getFocusViewId(): string | null {
-    return ensureWindowUiLoaded().focus;
-}
-
-export function setFocusViewId(viewId: string | null): void {
+export const getFocusViewId = (): string | null => ensureWindowUiLoaded().focus;
+export const setFocusViewId = (viewId: string | null): void =>
     mutate({ focus: viewId });
-}
 
-export function getDocsPageId(): string | null {
-    return ensureWindowUiLoaded().docsPage;
-}
+export const getDocsPageId = (): string | null =>
+    ensureWindowUiLoaded().docsPage;
+export const setDocsPageId = (id: string): void => mutate({ docsPage: id });
 
-export function setDocsPageId(id: string): void {
-    mutate({ docsPage: id });
-}
-
-export function isDocsOpen(): boolean {
-    return ensureWindowUiLoaded().docs != null;
-}
+export const isDocsOpen = (): boolean => ensureWindowUiLoaded().docs != null;
 
 export function getDocsWidthPx(): number {
     ensureWindowUiLoaded();
     const rt = getRuntime();
     const percent = rt.state.docs ?? rt.lastDocsPercent;
-    if (percent == null) {
-        return DEFAULT_DOCS_PX;
-    }
-    const shell = document.getElementById('app-shell');
-    const width = shell?.clientWidth || viewportWidth();
-    return Math.max(DOCS_MIN_PX, Math.round((percent / 100) * width));
+    return percent == null
+        ? DEFAULT_DOCS_PX
+        : docsPercentToPx(percent, document.getElementById('app-shell'));
 }
 
-export function getEnabledCanvasPluginIds(): string[] {
-    return ensureWindowUiLoaded().plugins.map((plugin) => plugin.id);
-}
+export const getEnabledCanvasPluginIds = (): string[] =>
+    ensureWindowUiLoaded().plugins.map((plugin) => plugin.id);
 
 export function setEnabledCanvasPluginIds(ids: string[]): void {
     ensureWindowUiLoaded();
@@ -1013,14 +887,8 @@ export function getCanvasPluginParam(
     className: string,
     paramId: string
 ): string | null {
-    ensureWindowUiLoaded();
-    const state = getRuntime().state;
-    for (const plugin of state.plugins) {
-        if (plugin.id === className && paramId in plugin.params) {
-            return plugin.params[paramId];
-        }
-    }
-    for (const plugin of state.disabledPlugins) {
+    const state = ensureWindowUiLoaded();
+    for (const plugin of [...state.plugins, ...state.disabledPlugins]) {
         if (plugin.id === className && paramId in plugin.params) {
             return plugin.params[paramId];
         }
