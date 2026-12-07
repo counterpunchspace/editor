@@ -16330,6 +16330,226 @@ test.describe('cloud collaboration fuzz', () => {
                     pendingDeletes: 0,
                     persistFailureKind: 'ok'
                 });
+                // FG-2: WAL IndexedDB `_deleteKeys` failure on ACK ->
+                // `_pendingDeletes` queue -> `recover()` real IDB cleanup.
+                record(
+                    'WAL _deleteKeys fault (FG-2): O2 offline edit persists to IDB, _deleteKeys throws QuotaExceededError on ACK → _pendingDeletes → recover() clears IDB'
+                );
+                let tookOfflineForDelete = false;
+                try {
+                    await ownerSecondContext.setOffline(true);
+                    tookOfflineForDelete = true;
+                    await applyFuzzEdit(
+                        o2Page,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 2 },
+                        { skipOpen: true, awaitCloud: false }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    return (
+                                        (wal?._unpersisted?.size ?? -1) === 0 &&
+                                        (wal?._persistedKeys?.size ?? 0) >= 1
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'WAL _deleteKeys fault (FG-2): O2 offline edit persisted to IndexedDB (_unpersisted === 0 && _persistedKeys >= 1)'
+                            }
+                        )
+                        .toBe(true);
+                    const deleteKeysPatched = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const wal = w.cloudPlugin?._liveSession?._wal;
+                        if (!wal || typeof wal._deleteKeys !== 'function') {
+                            return false;
+                        }
+                        w.__fuzzOrigWalDeleteKeys = wal._deleteKeys.bind(wal);
+                        w.__fuzzWalDeleteErrors = 0;
+                        wal._deleteKeys = async () => {
+                            w.__fuzzWalDeleteErrors += 1;
+                            throw new DOMException(
+                                'Simulated WAL delete quota failure',
+                                'QuotaExceededError'
+                            );
+                        };
+                        return true;
+                    });
+                    expect(
+                        deleteKeysPatched,
+                        'WAL _deleteKeys fault (FG-2): patched O2 WAL _deleteKeys'
+                    ).toBe(true);
+                    await ownerSecondContext.setOffline(false);
+                    tookOfflineForDelete = false;
+                    await waitForCloudLiveIdle(o2Page, 60000);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const wal =
+                                        w.cloudPlugin?._liveSession?._wal;
+                                    return {
+                                        deleteErrors:
+                                            w.__fuzzWalDeleteErrors ?? 0,
+                                        pendingCount: wal?.pendingCount ?? -1,
+                                        pendingDeletes:
+                                            wal?._pendingDeletes?.size ?? 0,
+                                        health: wal?.health ?? null
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'WAL _deleteKeys fault (FG-2): ACK delete failure queued _pendingDeletes and marked WAL unavailable'
+                            }
+                        )
+                        .toMatchObject({
+                            pendingCount: 0,
+                            health: 'unavailable'
+                        });
+                    const deleteFaultState = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const wal = w.cloudPlugin?._liveSession?._wal;
+                        return {
+                            deleteErrors: w.__fuzzWalDeleteErrors ?? 0,
+                            pendingCount: wal?.pendingCount ?? -1,
+                            pendingDeletes: wal?._pendingDeletes?.size ?? 0,
+                            health: wal?.health ?? null
+                        };
+                    });
+                    expect(
+                        deleteFaultState.deleteErrors,
+                        'WAL _deleteKeys fault (FG-2): simulated _deleteKeys QuotaExceededError fired'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        deleteFaultState.pendingCount,
+                        'WAL _deleteKeys fault (FG-2): WAL pendingCount is 0 after ACK'
+                    ).toBe(0);
+                    expect(
+                        deleteFaultState.pendingDeletes,
+                        'WAL _deleteKeys fault (FG-2): WAL queued key in _pendingDeletes'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        deleteFaultState.health,
+                        'WAL _deleteKeys fault (FG-2): WAL health is unavailable while _pendingDeletes is non-empty'
+                    ).toBe('unavailable');
+                    const recoverResult = await o2Page.evaluate(
+                        async (targetAssetId) => {
+                            const w = window as any;
+                            const wal = w.cloudPlugin?._liveSession?._wal;
+                            const orig = w.__fuzzOrigWalDeleteKeys;
+                            if (wal && typeof orig === 'function') {
+                                wal._deleteKeys = orig;
+                            }
+                            delete w.__fuzzOrigWalDeleteKeys;
+                            let recovered = await wal.recover();
+                            if (!recovered && wal.health !== 'ready') {
+                                recovered = await wal.recover();
+                            }
+                            const idbRowCount = await new Promise<number>(
+                                (resolve, reject) => {
+                                    const req = indexedDB.open(
+                                        'counterpunch-cloud-outbox'
+                                    );
+                                    req.onerror = () => reject(req.error);
+                                    req.onsuccess = () => {
+                                        const db = req.result;
+                                        if (
+                                            !db.objectStoreNames.contains(
+                                                'pending-transactions'
+                                            )
+                                        ) {
+                                            db.close();
+                                            resolve(0);
+                                            return;
+                                        }
+                                        const tx = db.transaction(
+                                            'pending-transactions',
+                                            'readonly'
+                                        );
+                                        const store = tx.objectStore(
+                                            'pending-transactions'
+                                        );
+                                        const range = IDBKeyRange.bound(
+                                            `${targetAssetId}:`,
+                                            `${targetAssetId}:\uffff`
+                                        );
+                                        const getAllReq = store.getAll(range);
+                                        getAllReq.onerror = () => {
+                                            db.close();
+                                            reject(getAllReq.error);
+                                        };
+                                        getAllReq.onsuccess = () => {
+                                            const rows =
+                                                (getAllReq.result as Array<{
+                                                    assetId?: string;
+                                                }>) ?? [];
+                                            const count = rows.filter(
+                                                (r) =>
+                                                    r?.assetId === targetAssetId
+                                            ).length;
+                                            db.close();
+                                            resolve(count);
+                                        };
+                                    };
+                                }
+                            );
+                            return {
+                                recovered,
+                                health: wal?.health ?? null,
+                                pendingDeletes:
+                                    wal?._pendingDeletes?.size ?? -1,
+                                idbRowCount
+                            };
+                        },
+                        assetId
+                    );
+                    expect(
+                        recoverResult,
+                        'WAL _deleteKeys fault (FG-2): recover() restored ready health, drained _pendingDeletes, and removed real IndexedDB rows'
+                    ).toEqual({
+                        recovered: true,
+                        health: 'ready',
+                        pendingDeletes: 0,
+                        idbRowCount: 0
+                    });
+                } finally {
+                    if (tookOfflineForDelete) {
+                        await ownerSecondContext
+                            .setOffline(false)
+                            .catch(() => {});
+                    }
+                    await o2Page
+                        .evaluate(async () => {
+                            const w = window as any;
+                            const wal = w.cloudPlugin?._liveSession?._wal;
+                            const orig = w.__fuzzOrigWalDeleteKeys;
+                            if (wal && typeof orig === 'function') {
+                                wal._deleteKeys = orig;
+                            }
+                            delete w.__fuzzOrigWalDeleteKeys;
+                            delete w.__fuzzWalDeleteErrors;
+                            if (
+                                wal &&
+                                wal.health !== 'ready' &&
+                                typeof wal.recover === 'function'
+                            ) {
+                                await wal.recover().catch(() => false);
+                            }
+                        })
+                        .catch(() => {});
+                }
+                snapshot = await checkAll(
+                    'after WAL _deleteKeys pendingDeletes recovery',
+                    { convergeTimeout: 120000 }
+                );
                 // FG-4: also exercise IDB delete failure during `acknowledge()`
                 // (`_pendingDeletes -> unavailable -> recover() -> ready`) and
                 // verify `fontManager.cloudPersistFailureState` stays `'ok'`.
@@ -19749,6 +19969,227 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     step++;
                 }
+            }
+
+            // ── Phase 4d-close (FG-1): linked live outline preview (compile overlay) + abrupt window-closing revert ─
+            {
+                const beforeY = await inviteePage.evaluate(() => {
+                    const node = (window as any).currentFontModel
+                        ?.findGlyph?.('a')
+                        ?.findDrawingById?.('M1')?.paths?.[0]?.nodes?.[0];
+                    return typeof node?.y === 'number' &&
+                        Number.isFinite(node.y)
+                        ? node.y
+                        : null;
+                });
+                expect(
+                    beforeY,
+                    'linked live preview window-closing (FG-1): invitee a/M1 node 0 has valid numeric y'
+                ).not.toBeNull();
+                const baselineY = beforeY as number;
+                const beforeCompiled = await readCompiledOutlines(inviteePage, {
+                    skipFreshCompile: true,
+                    skipSeedHash: true
+                });
+                expect(
+                    beforeCompiled.error,
+                    'linked live preview window-closing (FG-1): baseline editing compile succeeded'
+                ).toBeUndefined();
+                expect(
+                    beforeCompiled.editing,
+                    'linked live preview window-closing (FG-1): baseline editing outlines present'
+                ).not.toBeNull();
+                const beforeEditing = JSON.stringify(beforeCompiled.editing);
+                record(
+                    'linked live preview window-closing (FG-1): L2 streams a/M1 compile preview (+77) to I then closes abruptly'
+                );
+                const reopenL2 = async () => {
+                    const { linked: reopenedL2, errors: reopenedL2Errors } =
+                        await openLinked(inviteePage);
+                    windows[4].page = reopenedL2;
+                    windows[4].errors = reopenedL2Errors;
+                    trafficNames.set(reopenedL2, 'L2');
+                    await expect
+                        .poll(
+                            () =>
+                                reopenedL2.evaluate(
+                                    () =>
+                                        (
+                                            window as any
+                                        ).cloudPlugin?.canMutateCurrentAsset?.() ===
+                                        true
+                                ),
+                            {
+                                timeout: 30000,
+                                message:
+                                    'reopened L2 becomes editable after linked live preview window-closing revert'
+                            }
+                        )
+                        .toBe(true);
+                };
+                let l2Closed = false;
+                try {
+                    const l2Page = windows[4].page;
+                    const sentPreview = await l2Page.evaluate(() => {
+                        const w = window as any;
+                        const glyph = w.currentFontModel?.findGlyph?.('a');
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        if (!drawing) return false;
+                        const cloned = JSON.parse(JSON.stringify(drawing.data));
+                        const pathShape = (cloned?.shapes ?? []).find(
+                            (s: any) =>
+                                Array.isArray(s?.nodes) && s.nodes.length > 0
+                        );
+                        if (!pathShape?.nodes?.[0]) return false;
+                        pathShape.nodes[0].y =
+                            Number(pathShape.nodes[0].y) + 77;
+                        const shifted = {
+                            glyphName: 'a',
+                            layerId: 'M1',
+                            layerData: cloned
+                        };
+                        w.windowSync?.queueLivePreview?.({
+                            overlay: [shifted],
+                            model: [shifted],
+                            compile: {
+                                changeSource: 'outline-drag',
+                                editType: 'outline-only'
+                            }
+                        });
+                        return true;
+                    });
+                    expect(
+                        sentPreview,
+                        'linked live preview window-closing (FG-1): L2 queued live outline preview'
+                    ).toBe(true);
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await inviteePage.evaluate(() => {
+                                    const w = window as any;
+                                    const receiver =
+                                        w.windowSync?._livePreviewReceiver;
+                                    const y =
+                                        w.currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M1')
+                                            ?.paths?.[0]?.nodes?.[0]?.y ?? null;
+                                    return {
+                                        isPreviewing:
+                                            receiver?.isPreviewing === true,
+                                        y
+                                    };
+                                });
+                                if (
+                                    !state.isPreviewing ||
+                                    state.y !== baselineY + 77
+                                ) {
+                                    return {
+                                        ...state,
+                                        editingChanged: false
+                                    };
+                                }
+                                const compiled = await readCompiledOutlines(
+                                    inviteePage,
+                                    {
+                                        skipFreshCompile: true,
+                                        skipSeedHash: true
+                                    }
+                                );
+                                return {
+                                    ...state,
+                                    editingChanged:
+                                        !compiled.error &&
+                                        compiled.editing !== null &&
+                                        JSON.stringify(compiled.editing) !==
+                                            beforeEditing
+                                };
+                            },
+                            {
+                                timeout: 20000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'linked live preview window-closing (FG-1): I entered preview, shifted a/M1 node 0 y by +77, and recompiled editingFont with PREVIEW_OVERLAY'
+                            }
+                        )
+                        .toEqual({
+                            isPreviewing: true,
+                            y: baselineY + 77,
+                            editingChanged: true
+                        });
+                    // Abruptly close L2 WITHOUT calling endLivePreview().
+                    await windows[4].page.close();
+                    l2Closed = true;
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate(() => {
+                                    const w = window as any;
+                                    const receiver =
+                                        w.windowSync?._livePreviewReceiver;
+                                    const y =
+                                        w.currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M1')
+                                            ?.paths?.[0]?.nodes?.[0]?.y ?? null;
+                                    return {
+                                        lifecycleKind:
+                                            receiver?.lifecycleState?.kind ??
+                                            null,
+                                        y
+                                    };
+                                }),
+                            {
+                                timeout: 20000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'linked live preview window-closing (FG-1): I reverted preview receiver to idle and restored a/M1 node 0 y'
+                            }
+                        )
+                        .toEqual({
+                            lifecycleKind: 'idle',
+                            y: baselineY
+                        });
+                    const iDrift = await readModelVsDocuments(inviteePage, [
+                        ['a', 'M1']
+                    ]);
+                    expect(
+                        iDrift[0],
+                        'linked live preview window-closing (FG-1): I a/M1 has zero model-vs-document drift'
+                    ).not.toContain('DRIFTED');
+                    await expect
+                        .poll(
+                            async () => {
+                                const compiled =
+                                    await readCompiledOutlines(inviteePage);
+                                return (
+                                    !compiled.error &&
+                                    compiled.editing !== null &&
+                                    compiled.fresh !== null &&
+                                    JSON.stringify(compiled.editing) ===
+                                        JSON.stringify(compiled.fresh)
+                                );
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [100, 250, 500],
+                                message:
+                                    'linked live preview window-closing (FG-1): I editingFont matches fresh authoritative compile after endFromWindow cleared PREVIEW_OVERLAY'
+                            }
+                        )
+                        .toBe(true);
+                    await reopenL2();
+                    l2Closed = false;
+                } finally {
+                    if (l2Closed || windows[4].page.isClosed()) {
+                        await reopenL2().catch(() => {});
+                    }
+                }
+                snapshot = await checkAll(
+                    'after linked live preview window-closing revert',
+                    { convergeTimeout: 90000 }
+                );
+                step++;
             }
 
             // ── Phase 4d-kerning (FG-4): live kerning preview no-op revert & commit parity ─
