@@ -57,20 +57,23 @@ const MEMBERSHIP_DICT_KEYS = new Set([
     'codepointIndex'
 ]);
 /**
- * Fixed-arity tuple arrays (`(f64, f64)` / `(u16, u16)` / `[u8; 10]` in Babelfont).
+ * Fixed-arity / positional Babelfont arrays (`(f64, f64)` / `(u16, u16)` /
+ * `[u8; 10]` / `Axis.map` / positional `axisRules`).
  * Mutating these in place via `diffYArray` merges concurrent inserts into
- * over-length `Y.Array`s, which corrupts `[x, y]` coordinates or 10-byte PANOSE
- * tuples and causes Rust serde deserialization to fail (falling through
- * `#[serde(untagged)] Shape` to `Shape::FormatSpecific`, or rejecting
- * `CustomOTValues.os2_panose`). Replacing the `Y.Map` key atomically uses LWW so
- * concurrent updates always resolve to a single fixed-arity `Y.Array`.
+ * over-length `Y.Array`s, which corrupts `[x, y]` coordinates, 10-byte PANOSE
+ * tuples, `Axis.map` (`DuplicateMapInput`), or positional `axisRules` indices,
+ * causing Rust serde or `PiecewiseLinearMap` deserialization/compilation to
+ * fail. Replacing the `Y.Map` key atomically uses LWW so concurrent updates
+ * always resolve to a single valid `Y.Array`.
  */
 const ATOMIC_TUPLE_ARRAY_KEYS = new Set([
     'translation',
     'scale',
     'skew',
     'version',
-    'os2_panose'
+    'os2_panose',
+    'map',
+    'axisRules'
 ]);
 
 function updateYMapArrayEntry(
@@ -83,7 +86,11 @@ function updateYMapArrayEntry(
         const current = yArrayToArray(existing);
         if (
             current.length === nextValues.length &&
-            current.every((item, index) => item === nextValues[index])
+            current.every(
+                (item, index) =>
+                    canonicalDiffKey(item) ===
+                    canonicalDiffKey(nextValues[index])
+            )
         ) {
             return;
         }
@@ -3874,7 +3881,11 @@ export function setYPath(
         } else {
             const existing = current.get(idx);
             if (isYArray(existing) && Array.isArray(value)) {
-                diffYArray(existing, value);
+                if (canonicalDiffKey(existing) === canonicalDiffKey(value)) {
+                    return;
+                }
+                current.delete(idx, 1);
+                current.insert(idx, [toYType(value)]);
                 return;
             }
             if (isYMap(existing) && isPlainObject(value)) {

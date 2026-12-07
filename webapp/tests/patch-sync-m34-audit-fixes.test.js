@@ -2,6 +2,7 @@ const Y = require('yjs');
 const { Font } = require('../js/babelfont-model');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
 const {
+    fromYType,
     replaceYMapContents,
     setYPath,
     toYType
@@ -520,6 +521,134 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
             setYPath(fontA, ['custom_ot_values', 'os2_panose'], resolvedA);
         });
         expect(noopUpdates).toHaveLength(0);
+
+        docA.destroy();
+        docB.destroy();
+    });
+
+    test('CC-1 concurrent updates to Axis.map, indexed axes.0.map.1, and axisRules stay valid via atomic LWW', () => {
+        const docA = new Y.Doc();
+        const docB = new Y.Doc();
+        const fontA = docA.getMap('font');
+        const fontB = docB.getMap('font');
+
+        const initialMap = [
+            [100, 100],
+            [400, 400],
+            [900, 900]
+        ];
+        const initialRules = [{ min: 600 }, {}];
+        docA.transact(() => {
+            fontA.set(
+                'axes',
+                toYType([
+                    {
+                        tag: 'wght',
+                        min: 100,
+                        default: 400,
+                        max: 900,
+                        map: initialMap
+                    }
+                ])
+            );
+            fontA.set(
+                'attrs',
+                toYType({
+                    axisRules: initialRules
+                })
+            );
+        });
+        Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+
+        const svA = Y.encodeStateVector(docA);
+        const svB = Y.encodeStateVector(docB);
+
+        const mapA = [
+            [100, 100],
+            [400, 420],
+            [900, 900]
+        ];
+        const mapB = [
+            [100, 100],
+            [400, 450],
+            [900, 900]
+        ];
+        const rulesA = [{ min: 500 }, {}];
+        const rulesB = [{ min: 700 }, {}];
+
+        docA.transact(() => {
+            setYPath(fontA, ['axes', 0, 'map'], mapA);
+            setYPath(fontA, ['attrs', 'axisRules'], rulesA);
+        });
+        docB.transact(() => {
+            replaceYMapContents(fontB.get('axes').get(0), {
+                tag: 'wght',
+                min: 100,
+                default: 400,
+                max: 900,
+                map: mapB
+            });
+            replaceYMapContents(fontB.get('attrs'), {
+                axisRules: rulesB
+            });
+        });
+
+        const deltaA = Y.encodeStateAsUpdate(docA, svB);
+        const deltaB = Y.encodeStateAsUpdate(docB, svA);
+        Y.applyUpdate(docA, deltaB);
+        Y.applyUpdate(docB, deltaA);
+
+        const resolvedMapA = fromYType(fontA.get('axes').get(0).get('map'));
+        const resolvedMapB = fromYType(fontB.get('axes').get(0).get('map'));
+        expect(resolvedMapA).toEqual(resolvedMapB);
+        expect(resolvedMapA).toHaveLength(3);
+        expect([mapA, mapB]).toContainEqual(resolvedMapA);
+
+        const resolvedRulesA = fromYType(fontA.get('attrs').get('axisRules'));
+        const resolvedRulesB = fromYType(fontB.get('attrs').get('axisRules'));
+        expect(resolvedRulesA).toEqual(resolvedRulesB);
+        expect(resolvedRulesA).toHaveLength(2);
+        expect([rulesA, rulesB]).toContainEqual(resolvedRulesA);
+
+        // No-op rewrites of nested atomic arrays must emit zero Yjs updates.
+        const noopUpdates = [];
+        docA.on('update', (u) => noopUpdates.push(u));
+        docA.transact(() => {
+            setYPath(fontA, ['axes', 0, 'map'], resolvedMapA);
+            setYPath(fontA, ['attrs', 'axisRules'], resolvedRulesA);
+        });
+        expect(noopUpdates).toHaveLength(0);
+
+        // Concurrent indexed writes to a nested tuple (`axes.0.map.1`) must also
+        // resolve via atomic replacement, never merging into a 3-element tuple.
+        const svA2 = Y.encodeStateVector(docA);
+        const svB2 = Y.encodeStateVector(docB);
+        docA.transact(() => {
+            setYPath(fontA, ['axes', 0, 'map', 1], [400, 430]);
+        });
+        docB.transact(() => {
+            setYPath(fontB, ['axes', 0, 'map', 1], [400, 460]);
+        });
+        const deltaA2 = Y.encodeStateAsUpdate(docA, svB2);
+        const deltaB2 = Y.encodeStateAsUpdate(docB, svA2);
+        Y.applyUpdate(docA, deltaB2);
+        Y.applyUpdate(docB, deltaA2);
+
+        const tupleA = fromYType(fontA.get('axes').get(0).get('map').get(1));
+        const tupleB = fromYType(fontB.get('axes').get(0).get('map').get(1));
+        expect(tupleA).toEqual(tupleB);
+        expect(tupleA).toHaveLength(2);
+        expect([
+            [400, 430],
+            [400, 460]
+        ]).toContainEqual(tupleA);
+
+        const noopTupleUpdates = [];
+        docA.on('update', (u) => noopTupleUpdates.push(u));
+        docA.transact(() => {
+            setYPath(fontA, ['axes', 0, 'map', 1], tupleA);
+        });
+        expect(noopTupleUpdates).toHaveLength(0);
 
         docA.destroy();
         docB.destroy();

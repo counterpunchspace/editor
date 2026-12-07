@@ -400,13 +400,23 @@ fn merge_json_map_entry(
     write_non_object_json_map_entry(txn, map, key, value)
 }
 
-/// Fixed-arity Babelfont tuple arrays (`(f64, f64)` / `(u16, u16)` / `[u8; 10]`).
+/// Fixed-arity / positional Babelfont arrays (`(f64, f64)` / `(u16, u16)` /
+/// `[u8; 10]` / `Axis.map` / positional `axisRules`).
 /// Mutating these in place via `diff_json_array` merges concurrent inserts into
-/// over-length `Y.Array`s, which breaks tuple/fixed-array deserialization.
-/// Replacing the `Y.Map` key atomically uses LWW so concurrent updates always
-/// converge to a single fixed-arity `Y.Array` (matching `ATOMIC_TUPLE_ARRAY_KEYS`
-/// in `webapp/js/change-bridge-ydoc.ts`).
-const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &["translation", "scale", "skew", "version", "os2_panose"];
+/// over-length `Y.Array`s, which breaks tuple/fixed-array deserialization,
+/// `PiecewiseLinearMap` (`DuplicateMapInput`), or positional `axisRules`
+/// alignment. Replacing the `Y.Map` key atomically uses LWW so concurrent
+/// updates always converge to a single valid `Y.Array` (matching
+/// `ATOMIC_TUPLE_ARRAY_KEYS` in `webapp/js/change-bridge-ydoc.ts`).
+const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &[
+    "translation",
+    "scale",
+    "skew",
+    "version",
+    "os2_panose",
+    "map",
+    "axisRules",
+];
 
 /// Write `items` as `map[key]`. A stored Y.Array is edited in place, never
 /// replaced: a collaborator may be appending to it at the same time (an
@@ -6279,6 +6289,128 @@ mod tests {
         let parsed: babelfont::CustomOTValues = serde_json::from_value(ot_a)
             .expect("merged custom_ot_values must deserialize cleanly into CustomOTValues");
         assert!(parsed.os2_panose.is_some());
+    }
+
+    #[test]
+    fn m82_atomic_axis_map_and_axis_rules_converge_without_duplication() {
+        use yrs::updates::decoder::Decode;
+        let base_doc = Doc::with_client_id(1);
+        {
+            let axis_map = base_doc.get_or_insert_map("axis");
+            let attrs_map = base_doc.get_or_insert_map("attrs");
+            let mut txn = base_doc.transact_mut();
+            replace_json_map_entry(&mut txn, &axis_map, "name", &json!({ "dflt": "Weight" }))
+                .unwrap();
+            replace_json_map_entry(&mut txn, &axis_map, "tag", &json!("wght")).unwrap();
+            replace_json_map_entry(&mut txn, &axis_map, "min", &json!(100.0)).unwrap();
+            replace_json_map_entry(&mut txn, &axis_map, "default", &json!(400.0)).unwrap();
+            replace_json_map_entry(&mut txn, &axis_map, "max", &json!(900.0)).unwrap();
+            replace_json_map_entry(
+                &mut txn,
+                &axis_map,
+                "map",
+                &json!([[100.0, 100.0], [400.0, 400.0], [900.0, 900.0]]),
+            )
+            .unwrap();
+            replace_json_map_entry(
+                &mut txn,
+                &attrs_map,
+                "axisRules",
+                &json!([{ "min": 600 }, {}]),
+            )
+            .unwrap();
+        }
+        let base_state = base_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let doc_a = Doc::with_client_id(10);
+        let doc_b = Doc::with_client_id(20);
+        for doc in [&doc_a, &doc_b] {
+            let mut txn = doc.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&base_state).unwrap());
+        }
+
+        let update_a = {
+            let axis_map = doc_a.get_or_insert_map("axis");
+            let attrs_map = doc_a.get_or_insert_map("attrs");
+            let mut txn = doc_a.transact_mut();
+            replace_json_map_entry(
+                &mut txn,
+                &axis_map,
+                "map",
+                &json!([[100.0, 100.0], [400.0, 420.0], [900.0, 900.0]]),
+            )
+            .unwrap();
+            replace_json_map_entry(
+                &mut txn,
+                &attrs_map,
+                "axisRules",
+                &json!([{ "min": 500 }, {}]),
+            )
+            .unwrap();
+            txn.encode_update_v1()
+        };
+        let update_b = {
+            let axis_map = doc_b.get_or_insert_map("axis");
+            let attrs_map = doc_b.get_or_insert_map("attrs");
+            let mut txn = doc_b.transact_mut();
+            merge_json_map_entry(
+                &mut txn,
+                &axis_map,
+                "map",
+                &json!([[100.0, 100.0], [400.0, 450.0], [900.0, 900.0]]),
+            )
+            .unwrap();
+            merge_json_map_entry(
+                &mut txn,
+                &attrs_map,
+                "axisRules",
+                &json!([{ "min": 700 }, {}]),
+            )
+            .unwrap();
+            txn.encode_update_v1()
+        };
+
+        {
+            let mut txn = doc_a.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_b).unwrap());
+        }
+        {
+            let mut txn = doc_b.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_a).unwrap());
+        }
+
+        let read_map = |doc: &Doc, key: &str| -> JsonValue {
+            let txn = doc.transact();
+            let map = txn.get_map(key).unwrap();
+            crate::yrs_value_to_json(yrs::types::Value::YMap(map), &txn).unwrap()
+        };
+
+        let axis_a = read_map(&doc_a, "axis");
+        let axis_b = read_map(&doc_b, "axis");
+        assert_eq!(axis_a, axis_b, "docs must converge on axis");
+        assert_eq!(
+            axis_a["map"].as_array().unwrap().len(),
+            3,
+            "Axis.map must not duplicate userspace entries"
+        );
+        let parsed_axis: babelfont::Axis = serde_json::from_value(axis_a)
+            .expect("merged axis must deserialize cleanly into babelfont::Axis");
+        parsed_axis
+            .userspace_to_designspace(fontdrasil::coords::UserCoord::new(400.0))
+            .expect(
+                "merged Axis.map must build a valid PiecewiseLinearMap without DuplicateMapInput",
+            );
+
+        let attrs_a = read_map(&doc_a, "attrs");
+        let attrs_b = read_map(&doc_b, "attrs");
+        assert_eq!(attrs_a, attrs_b, "docs must converge on attrs");
+        assert_eq!(
+            attrs_a["axisRules"].as_array().unwrap().len(),
+            2,
+            "positional axisRules must stay length 2"
+        );
     }
 
     #[test]
