@@ -49,6 +49,32 @@ import {
     replaceExactTextInAce
 } from './assistant/python-target';
 
+export function configurePythonAceEditor(
+    aceEditor: {
+        setTheme(theme: string): void;
+        setOptions(options: Record<string, string | number | boolean>): void;
+        session: { setMode(mode: string): void };
+    },
+    isLight = getTheme() === 'light'
+): void {
+    aceEditor.setTheme(
+        isLight ? 'ace/theme/tomorrow' : 'ace/theme/tomorrow_night'
+    );
+    aceEditor.session.setMode('ace/mode/python');
+    window.ace.require('ace/ext/language_tools');
+    aceEditor.setOptions({
+        fontSize: '12px',
+        fontFamily: "'IBM Plex Mono', monospace",
+        showPrintMargin: false,
+        highlightActiveLine: true,
+        enableBasicAutocompletion: true,
+        enableLiveAutocompletion: true,
+        tabSize: 4,
+        useSoftTabs: true,
+        wrap: false
+    });
+}
+
 (function () {
     type ScriptDocumentState = {
         content: string;
@@ -283,6 +309,20 @@ import {
         return pluginRegistry.get(sourceId)?.getAdapter() ?? null;
     }
 
+    async function getReadyAdapterForSource(
+        sourceId: string,
+        requireSettingsFolder = false
+    ): Promise<FileSystemAdapter | null | 'not-ready'> {
+        if (
+            requireSettingsFolder &&
+            sourceId === SETTINGS_FOLDER_SOURCE_ID &&
+            !(await settingsFolder.isReady())
+        ) {
+            return 'not-ready';
+        }
+        return getAdapterForSource(sourceId);
+    }
+
     function migrateLegacyScriptSourceId(
         sourceId: string,
         path: string
@@ -369,10 +409,7 @@ import {
             savedTheme === 'light' ||
             (savedTheme === 'auto' &&
                 !window.matchMedia('(prefers-color-scheme: dark)').matches);
-        editor.setTheme(
-            isLight ? 'ace/theme/tomorrow' : 'ace/theme/tomorrow_night'
-        );
-        editor.session.setMode('ace/mode/python');
+        configurePythonAceEditor(editor, isLight);
         editor.setValue(savedScript, -1); // -1 moves cursor to start
         savedContent = restoredSavedContent ?? savedScript;
 
@@ -383,26 +420,16 @@ import {
         // Set top margin on the container
         container.style.marginTop = '11px';
 
-        // Configure editor options
-        window.ace.require('ace/ext/language_tools');
-        editor.setOptions({
-            fontSize: '12px',
-            fontFamily: "'IBM Plex Mono', monospace",
-            showPrintMargin: false,
-            highlightActiveLine: true,
-            enableBasicAutocompletion: true,
-            enableLiveAutocompletion: true,
-            tabSize: 4,
-            useSoftTabs: true, // Use spaces instead of tabs
-            wrap: false
-        });
-
-        let cursorWidth = '7px';
-        let opacityLevel = '0.5';
+        const cursorWidth = '7px';
+        const applyCursorWidth = (cursor: HTMLElement | null) => {
+            if (cursor && cursor.style.width !== cursorWidth) {
+                cursor.style.width = cursorWidth;
+                cursor.style.borderLeftWidth = cursorWidth;
+            }
+        };
 
         // Force wider cursor by injecting custom style and directly manipulating the cursor
         setTimeout(() => {
-            // Method 1: Add a style tag to override cursor width
             const styleId = 'ace-cursor-width-override';
             if (!document.getElementById(styleId)) {
                 const style = document.createElement('style');
@@ -410,7 +437,6 @@ import {
                 style.textContent = `
                     .ace_cursor {
                         width: ${cursorWidth} !important;
-                        // opacity: ${opacityLevel} !important;
                         top: 2px !important;
                         left: -0px !important;
                     }
@@ -418,26 +444,13 @@ import {
                 document.head.appendChild(style);
             }
 
-            // Method 2: Direct DOM manipulation
-            const cursorDrawing = editor.renderer.$cursorLayer;
-            if (cursorDrawing && cursorDrawing.element) {
-                const cursor =
-                    cursorDrawing.element.querySelector('.ace_cursor');
-                if (cursor) {
-                    cursor.style.width = cursorWidth;
-                    cursor.style.borderLeftWidth = cursorWidth;
-                    // cursor.style.opacity = opacityLevel;
-                }
-            }
-
-            // Method 3: Update on every cursor move
+            applyCursorWidth(
+                editor.renderer.$cursorLayer?.element?.querySelector(
+                    '.ace_cursor'
+                ) ?? null
+            );
             editor.renderer.on('afterRender', () => {
-                const cursor = editor.container.querySelector('.ace_cursor');
-                if (cursor && cursor.style.width !== cursorWidth) {
-                    cursor.style.width = cursorWidth;
-                    cursor.style.borderLeftWidth = cursorWidth;
-                    // cursor.style.opacity = opacityLevel;
-                }
+                applyCursorWidth(editor.container.querySelector('.ace_cursor'));
             });
         }, 100);
 
@@ -1153,22 +1166,18 @@ import {
      * Handle Save file
      */
     async function handleSave() {
-        if (
-            currentPluginId === SETTINGS_FOLDER_SOURCE_ID &&
-            !(await settingsFolder.isReady())
-        ) {
+        const adapter = currentPluginId
+            ? await getReadyAdapterForSource(currentPluginId, true)
+            : null;
+        if (adapter === 'not-ready') {
             alert('Select a Settings Folder to enable saving scripts');
             return false;
         }
-
         if (!currentFilePath || !currentPluginId) {
-            // No path yet - need Save As
-            console.log('[ScriptEditor]', 'No file path, cannot save');
             return false;
         }
 
         try {
-            const adapter = getAdapterForSource(currentPluginId);
             if (!adapter) {
                 throw new Error('Storage source not found: ' + currentPluginId);
             }
@@ -1291,16 +1300,13 @@ import {
             }
 
             const sourceId = migrateLegacyScriptSourceId(pluginId, path);
-            const adapter = getAdapterForSource(sourceId);
-            if (!adapter) {
-                throw new Error('Storage source not found: ' + sourceId);
-            }
-
-            if (
-                sourceId === SETTINGS_FOLDER_SOURCE_ID &&
-                !(await settingsFolder.isReady())
-            ) {
-                throw new Error('Select a Settings Folder to open this script');
+            const adapter = await getReadyAdapterForSource(sourceId, true);
+            if (!adapter || adapter === 'not-ready') {
+                throw new Error(
+                    adapter === 'not-ready'
+                        ? 'Select a Settings Folder to open this script'
+                        : 'Storage source not found: ' + sourceId
+                );
             }
 
             const content = decodeFileData(await adapter.readFile(path));
@@ -1373,6 +1379,12 @@ import {
         return sourceId === SETTINGS_FOLDER_SOURCE_ID || sourceId === 'disk';
     }
 
+    function setRunButtonBusy(label: string): void {
+        runButton!.disabled = true;
+        runButton!.style.opacity = '0.65';
+        runButton!.textContent = label;
+    }
+
     /**
      * Run the Python script
      */
@@ -1395,9 +1407,7 @@ import {
             !window.pyodide &&
             typeof window.ensurePyodideReady === 'function'
         ) {
-            runButton!.disabled = true;
-            runButton!.style.opacity = '0.65';
-            runButton!.textContent = '⏳ Loading Python...';
+            setRunButtonBusy('⏳ Loading Python...');
             try {
                 await window.ensurePyodideReady();
             } catch (error) {
@@ -1406,8 +1416,6 @@ import {
                     'Failed to load Python:',
                     error
                 );
-                runButton!.disabled = false;
-                runButton!.style.opacity = '1';
                 updateRunButtonState();
                 alert('Failed to initialize Python environment');
                 return;
@@ -1426,24 +1434,15 @@ import {
         }
 
         // Disable the run button while executing
-        runButton!.disabled = true;
-        runButton!.style.opacity = '0.65';
-        runButton!.textContent = '⏳ Running...';
+        setRunButtonBusy('⏳ Running...');
 
         try {
-            // Run the Python code in the console terminal
+            window.term?.echo('---');
+            window.term?.echo('🚀 Running script...');
+            await window.pyodide.runPythonAsync(code);
             if (window.term) {
-                // Print a separator in the console
-                window.term.echo('---');
-                window.term.echo('🚀 Running script...');
-
-                // Execute the code
-                await window.pyodide.runPythonAsync(code);
-
                 window.term.echo('✅ Script completed');
             } else {
-                // Fallback: just execute the code
-                await window.pyodide.runPythonAsync(code);
                 console.log('[ScriptEditor]', 'Script executed successfully');
             }
         } catch (error: any) {
@@ -1640,8 +1639,8 @@ import {
 
         const session = fileSessionId;
         try {
-            const adapter = getAdapterForSource(currentPluginId);
-            if (!adapter) {
+            const adapter = await getReadyAdapterForSource(currentPluginId);
+            if (!adapter || adapter === 'not-ready') {
                 return;
             }
 
@@ -1705,8 +1704,8 @@ import {
         const targetPath = currentFilePath;
 
         try {
-            const adapter = getAdapterForSource(currentPluginId);
-            if (!adapter) {
+            const adapter = await getReadyAdapterForSource(currentPluginId);
+            if (!adapter || adapter === 'not-ready') {
                 return;
             }
 

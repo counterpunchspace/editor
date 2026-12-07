@@ -2620,19 +2620,14 @@ export class OutlineEditor {
             return false;
         }
 
-        const bridge = window.patchSyncEngine;
         const label = targetDrawing.is_background
             ? 'Copy to background'
             : 'Copy to foreground';
         if (!this.checkOutlineWriteAllowed(label)) {
             return false;
         }
-        try {
-            bridge?.beginTransaction(label, null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-            try {
+        if (
+            !this.runProtectedBridgeTransaction(label, () => {
                 pathData.forEach((copiedPath) => {
                     const path = targetDrawing.addPath(
                         Boolean(copiedPath.closed)
@@ -2656,16 +2651,52 @@ export class OutlineEditor {
                         added.automaticAlignment = true;
                     }
                 });
-            } finally {
-                bridge?.endTransaction();
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
+            })
+        ) {
             return false;
         }
 
         this.glyphCanvas.render();
         return true;
+    }
+
+    private runProtectedBridgeTransaction(
+        label: string,
+        fn: () => void
+    ): boolean {
+        const bridge = window.patchSyncEngine;
+        try {
+            bridge?.beginTransaction(label, null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+            try {
+                fn();
+            } finally {
+                bridge?.endTransaction();
+            }
+            return true;
+        } catch (error) {
+            reportRefusedEdit(error);
+            return false;
+        }
+    }
+
+    private getActiveDrawingContext(): {
+        drawing: any;
+        glyph: any;
+        linkedDrawings: any[];
+    } | null {
+        const drawing = this.getCurrentDrawingModel();
+        const glyph = this.getCurrentGlyphModel();
+        if (!drawing || !glyph) {
+            return null;
+        }
+        return {
+            drawing,
+            glyph,
+            linkedDrawings: drawing._getLinkedDrawings?.() || []
+        };
     }
 
     private getSelectedShapeIndexes(): number[] {
@@ -2708,11 +2739,9 @@ export class OutlineEditor {
         if (!this.canReorderSelectedShapes()) {
             return false;
         }
-        const currentDrawing = this.getCurrentDrawingModel();
-        const currentGlyph = this.getCurrentGlyphModel();
-        if (!currentDrawing || !currentGlyph) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const { drawing: currentDrawing, linkedDrawings } = ctx;
         const indexes = this.getSelectedShapeIndexes();
         const labels: Record<ShapeZOrderCommand, string> = {
             forward: 'Bring Forward',
@@ -2724,10 +2753,9 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed(label)) {
             return false;
         }
-        const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawing, ...linkedDrawings].map((drawing) => ({
-                glyphName: currentGlyph.name,
+                glyphName: ctx.glyph.name,
                 layerId: String(drawing?.id || '')
             }))
         );
@@ -2789,19 +2817,13 @@ export class OutlineEditor {
     }
 
     setSelectedPathsSubtraction(enabled: boolean): boolean {
-        const currentDrawing = this.getCurrentDrawingModel();
-        const currentGlyph = this.getCurrentGlyphModel();
+        const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
-        if (!currentDrawing || !currentGlyph || drawingData?.isInterpolated) {
-            return false;
-        }
-        const pathShapeIndexes =
-            this.getSelectedPathShapeIndexes(currentDrawing);
-        if (pathShapeIndexes.length === 0) {
-            return false;
-        }
-        const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
-        const drawings = [currentDrawing, ...linkedDrawings];
+        if (!ctx || drawingData?.isInterpolated) return false;
+        const pathShapeIndexes = this.getSelectedPathShapeIndexes(ctx.drawing);
+        if (pathShapeIndexes.length === 0) return false;
+        const currentGlyph = ctx.glyph;
+        const drawings = [ctx.drawing, ...ctx.linkedDrawings];
         const label = enabled ? 'Subtract paths' : 'Clear path subtraction';
         if (!this.checkOutlineWriteAllowed(label)) {
             this.glyphCanvas.updatePropertyPanel();
@@ -2862,24 +2884,19 @@ export class OutlineEditor {
         if (this.pathBooleanInFlight || !this.active) {
             return false;
         }
-        const currentDrawing = this.getCurrentDrawingModel();
-        const currentGlyph = this.getCurrentGlyphModel();
+        const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
-        if (
-            !currentDrawing ||
-            !currentGlyph?.name ||
-            drawingData?.isInterpolated
-        ) {
+        if (!ctx || !ctx.glyph.name || drawingData?.isInterpolated) {
             return false;
         }
+        const currentDrawing = ctx.drawing;
+        const currentGlyph = ctx.glyph;
 
         const pathShapeIndexes = this.getSelectedPathShapeIndexes(
             currentDrawing
         ).sort((a, b) => a - b);
-        if (pathShapeIndexes.length < 2) {
-            return false;
-        }
         if (
+            pathShapeIndexes.length < 2 ||
             pathShapeIndexes.some(
                 (index) =>
                     currentDrawing.shapes?.[index]?.asPath?.().closed === false
@@ -2888,8 +2905,7 @@ export class OutlineEditor {
             return false;
         }
 
-        const linkedDrawings = currentDrawing._getLinkedDrawings?.() || [];
-        const drawings = [currentDrawing, ...linkedDrawings];
+        const drawings = [currentDrawing, ...ctx.linkedDrawings];
         const serialized = drawings.map((drawing) =>
             this.serializeBooleanPaths(drawing, pathShapeIndexes)
         );
@@ -3299,11 +3315,11 @@ export class OutlineEditor {
             return false;
         }
 
-        const activeDrawing = this.getCurrentDrawingModel();
-        const glyph = this.getCurrentGlyphModel();
-        if (!activeDrawing || !glyph?.name) {
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx || !ctx.glyph.name) {
             return false;
         }
+        const { drawing: activeDrawing, linkedDrawings } = ctx;
 
         if (parsed.kind === 'glyphs') {
             return false;
@@ -3330,17 +3346,10 @@ export class OutlineEditor {
         const drawingGuidesBefore = activeDrawing.guides?.length ?? 0;
         const stationGuidesBefore = station?.guides?.length ?? 0;
 
-        const bridge = window.patchSyncEngine;
-        let result;
+        let result: ReturnType<typeof applyPasteFragment> | undefined;
         let activePasteAnchorNames: string[] = [];
-        try {
-            bridge?.beginTransaction('Paste', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-            try {
-                const linkedDrawings =
-                    activeDrawing._getLinkedDrawings?.() || [];
+        if (
+            !this.runProtectedBridgeTransaction('Paste', () => {
                 const verticalMetrics = this.getVerticalMetricsForDrawing(
                     activeDrawing,
                     fontModel
@@ -3365,23 +3374,12 @@ export class OutlineEditor {
                     this.selectedDrawingId = activeDrawing.id;
                     this.rebuildGlyphStackWithNewDrawing(activeDrawing.id);
                 }
-                const structuralDrawingTargets = [
-                    activeDrawing,
-                    ...linkedDrawings
-                ]
-                    .filter((drawingModel: Drawing) => !!drawingModel.id)
-                    .map((drawingModel: Drawing) => ({
-                        glyphName: glyph.name,
-                        layerId: drawingModel.id!
-                    }));
                 this.prepareCommittedStructuralOutlineChange('keyboard', {
-                    layerTargets: structuralDrawingTargets
+                    layerTargets: this.getCurrentGlyphStructuralDrawingTargets()
                 });
-            } finally {
-                bridge?.endTransaction();
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
+            }) ||
+            !result
+        ) {
             return false;
         }
 
@@ -3451,11 +3449,11 @@ export class OutlineEditor {
             return false;
         }
 
-        const activeDrawing = this.getCurrentDrawingModel();
-        const glyph = this.getCurrentGlyphModel();
-        if (!activeDrawing || !glyph?.name) {
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx || !ctx.glyph.name) {
             return false;
         }
+        const { drawing: activeDrawing, glyph } = ctx;
 
         const shapes = activeDrawing.shapes || [];
         const selectedPointKeys = new Set(
@@ -3540,32 +3538,34 @@ export class OutlineEditor {
             return false;
         }
 
-        const bridge = window.patchSyncEngine;
-        let result;
-        try {
-            bridge?.beginTransaction('Replace paths in place', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-            try {
-                result = applyReplaceSelectedPaths({
-                    activeDrawing,
-                    selectedPaths,
-                    selectedAnchorNames,
-                    fragment: parsed.fragment
-                });
-                if (!result.error && activeDrawing.id) {
-                    this.prepareCommittedStructuralOutlineChange('keyboard', {
-                        layerTargets: [
-                            { glyphName: glyph.name, layerId: activeDrawing.id }
-                        ]
+        let result: ReturnType<typeof applyReplaceSelectedPaths> | undefined;
+        if (
+            !this.runProtectedBridgeTransaction(
+                'Replace paths in place',
+                () => {
+                    result = applyReplaceSelectedPaths({
+                        activeDrawing,
+                        selectedPaths,
+                        selectedAnchorNames,
+                        fragment: parsed.fragment
                     });
+                    if (!result.error && activeDrawing.id) {
+                        this.prepareCommittedStructuralOutlineChange(
+                            'keyboard',
+                            {
+                                layerTargets: [
+                                    {
+                                        glyphName: glyph.name,
+                                        layerId: activeDrawing.id
+                                    }
+                                ]
+                            }
+                        );
+                    }
                 }
-            } finally {
-                bridge?.endTransaction();
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
+            ) ||
+            !result
+        ) {
             return false;
         }
 
@@ -7140,25 +7140,23 @@ export class OutlineEditor {
         glyphName: string;
         layerId: string;
     }> {
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        if (!currentGlyphModel?.name || !currentDrawingModel?.id) {
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx || !ctx.glyph.name || !ctx.drawing.id) {
             return [];
         }
 
         const targets = [
             {
-                glyphName: currentGlyphModel.name,
-                layerId: currentDrawingModel.id
+                glyphName: ctx.glyph.name,
+                layerId: ctx.drawing.id
             }
         ];
-        for (const linkedDrawing of currentDrawingModel._getLinkedDrawings?.() ||
-            []) {
+        for (const linkedDrawing of ctx.linkedDrawings) {
             if (!linkedDrawing?.id) {
                 continue;
             }
             targets.push({
-                glyphName: currentGlyphModel.name,
+                glyphName: ctx.glyph.name,
                 layerId: linkedDrawing.id
             });
         }
@@ -14285,17 +14283,21 @@ export class OutlineEditor {
         }
     }
 
+    private cancelGuideDrag(): void {
+        this.isDraggingGuide = false;
+        this._hasMoved = false;
+        this._preDragDesc = null;
+        this._dragType = null;
+        this.resetInteractionState();
+        this.abortActiveDragTransaction();
+    }
+
     _updateDraggedGuide(deltaX: number, deltaY: number): void {
         if (!this.isDraggingGuide || !this.selectedGuideHandle) {
             return;
         }
         if (!this.checkOutlineWriteAllowed('Drag guide')) {
-            this.isDraggingGuide = false;
-            this._hasMoved = false;
-            this._preDragDesc = null;
-            this._dragType = null;
-            this.resetInteractionState();
-            this.abortActiveDragTransaction();
+            this.cancelGuideDrag();
             return;
         }
 
@@ -14319,12 +14321,7 @@ export class OutlineEditor {
                 modelGuide.pos.x += localDeltaX;
                 modelGuide.pos.y += localDeltaY;
             } catch (error) {
-                this.isDraggingGuide = false;
-                this._hasMoved = false;
-                this._preDragDesc = null;
-                this._dragType = null;
-                this.resetInteractionState();
-                this.abortActiveDragTransaction();
+                this.cancelGuideDrag();
                 reportRefusedEdit(error);
                 return;
             }
@@ -14364,12 +14361,7 @@ export class OutlineEditor {
             guide.pos.x += deltaX;
             guide.pos.y += deltaY;
         } catch (error) {
-            this.isDraggingGuide = false;
-            this._hasMoved = false;
-            this._preDragDesc = null;
-            this._dragType = null;
-            this.resetInteractionState();
-            this.abortActiveDragTransaction();
+            this.cancelGuideDrag();
             reportRefusedEdit(error);
         }
     }
@@ -16629,24 +16621,15 @@ export class OutlineEditor {
     private async commitHoveredAddPointPreview(): Promise<Point | null> {
         const preview = this.hoveredAddPointPreview;
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-
-        if (
-            !preview ||
-            !currentDrawingData ||
-            !currentDrawingModel ||
-            !currentGlyphModel
-        ) {
-            return null;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!preview || !currentDrawingData || !ctx) return null;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const activePath = currentDrawingModel.paths?.[preview.pathIndex];
-        if (!activePath) {
-            return null;
-        }
+        if (!activePath) return null;
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const allLinkedPathsSupportInsertion = linkedDrawings.every(
             (linkedDrawing: Drawing) => {
                 const linkedPath = linkedDrawing.paths?.[preview.pathIndex];
@@ -17609,15 +17592,11 @@ export class OutlineEditor {
 
     private decomposeContextMenuComponents(): boolean {
         const target = this.canvasContextMenuTarget;
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (
-            !target?.isComponent ||
-            !currentDrawingModel ||
-            !currentGlyphModel?.name
-        ) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!target?.isComponent || !ctx || !ctx.glyph.name) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const selectedComponentIndices = [
             ...new Set(this.selectedComponents)
@@ -17640,14 +17619,9 @@ export class OutlineEditor {
             return false;
         }
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const drawings = [currentDrawingModel, ...linkedDrawings];
-        const structuralDrawingTargets = drawings
-            .filter((drawing) => !!drawing.id)
-            .map((drawing) => ({
-                glyphName: currentGlyphModel.name,
-                layerId: drawing.id!
-            }));
+        const structuralDrawingTargets =
+            this.getCurrentGlyphStructuralDrawingTargets();
 
         let insertedShapeIndices: number[] = [];
         const label = 'Decompose component';
@@ -17763,18 +17737,15 @@ export class OutlineEditor {
         label: string,
         mutate: (path: any, drawingIndex?: number) => boolean
     ): boolean {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (!currentDrawingModel || !currentGlyphModel) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath) {
-            return false;
-        }
+        if (!activePath) return false;
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const drawingTargets = normalizeWorkerReplayTargets(
             [currentDrawingModel, ...linkedDrawings].map((drawing) => ({
                 glyphName: currentGlyphModel.name,
@@ -18672,23 +18643,18 @@ export class OutlineEditor {
     }
 
     private openClosedPathAtNode(point: Point): boolean {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (!currentDrawingModel || !currentGlyphModel) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const pathIndex = this.getPathIndexForShapeIndex(point.contourIndex);
-        if (pathIndex === null) {
-            return false;
-        }
+        if (pathIndex === null) return false;
 
         const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || !activePath.closed) {
-            return false;
-        }
+        if (!activePath || !activePath.closed) return false;
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const allLinkedPathsSupportOpening = linkedDrawings.every(
             (linkedDrawing: Drawing) => {
                 const linkedPath = linkedDrawing.paths?.[pathIndex];
@@ -18759,23 +18725,18 @@ export class OutlineEditor {
     }
 
     private splitOpenPathAtNode(point: Point): boolean {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (!currentDrawingModel || !currentGlyphModel) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const pathIndex = this.getPathIndexForShapeIndex(point.contourIndex);
-        if (pathIndex === null) {
-            return false;
-        }
+        if (pathIndex === null) return false;
 
         const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || activePath.closed) {
-            return false;
-        }
+        if (!activePath || activePath.closed) return false;
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const structuralDrawingTargets =
             this.getCurrentGlyphStructuralDrawingTargets();
         let splitResult: {
@@ -18845,13 +18806,11 @@ export class OutlineEditor {
             cascadeCoincidentConnections?: boolean;
         }
     ): boolean {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (!currentDrawingModel || !currentGlyphModel) {
-            return false;
-        }
-
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
         let result: {
             shapeIndex: number;
             boundaryNodeIndex: number;
@@ -19007,23 +18966,18 @@ export class OutlineEditor {
         contourIndex: number,
         reuseTransaction: boolean = false
     ): boolean {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
-        if (!currentDrawingModel || !currentGlyphModel) {
-            return false;
-        }
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         const pathIndex = this.getPathIndexForShapeIndex(contourIndex);
-        if (pathIndex === null) {
-            return false;
-        }
+        if (pathIndex === null) return false;
 
         const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || activePath.closed) {
-            return false;
-        }
+        if (!activePath || activePath.closed) return false;
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const structuralDrawingTargets =
             this.getCurrentGlyphStructuralDrawingTargets();
         let changed = false;
@@ -20334,8 +20288,7 @@ export class OutlineEditor {
      * neighbor configurations (line-line, line-curve, curve-curve).
      */
     async deleteSelectedNodes(): Promise<void> {
-        const currentDrawingModel = this.getCurrentDrawingModel();
-        const currentGlyphModel = this.getCurrentGlyphModel();
+        const ctx = this.getActiveDrawingContext();
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const hasPointSelection = this.selectedPoints.length > 0;
         const hasAnchorSelection = this.selectedAnchors.length > 0;
@@ -20343,8 +20296,7 @@ export class OutlineEditor {
         const hasGuideSelection = this.selectedGuideHandle !== null;
 
         if (
-            !currentDrawingModel ||
-            !currentGlyphModel ||
+            !ctx ||
             !currentDrawingData ||
             (!hasPointSelection &&
                 !hasAnchorSelection &&
@@ -20353,6 +20305,9 @@ export class OutlineEditor {
         ) {
             return;
         }
+        const currentDrawingModel = ctx.drawing;
+        const currentGlyphModel = ctx.glyph;
+        const linkedDrawings = ctx.linkedDrawings;
 
         // Group selected points by path/contour
         const pointsByPath = new Map<number, number[]>();
@@ -20362,7 +20317,6 @@ export class OutlineEditor {
             pointsByPath.set(point.contourIndex, indices);
         }
 
-        const linkedDrawings = currentDrawingModel._getLinkedDrawings?.() || [];
         const interpolatingDrawings = (currentGlyphModel.drawings || []).filter(
             (drawing: Drawing) => !!drawing.id
         );

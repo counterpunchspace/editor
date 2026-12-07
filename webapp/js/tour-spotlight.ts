@@ -691,6 +691,26 @@ function bindSlideInteraction(slide: TourSlide): void {
     ) => {
         target.addEventListener(type, listener, { capture, signal });
     };
+    const addListeners = (
+        target: EventTarget,
+        types: readonly string[],
+        listener: EventListener,
+        capture = false
+    ) => {
+        for (const type of types) {
+            addListener(target, type, listener, capture);
+        }
+    };
+    const finishAdvance = (
+        defaultDelayMs: number,
+        applyReaction?: () => boolean | void | Promise<boolean | void>,
+        options?: Omit<FinishReactionOptions, 'afterApplyMs'>
+    ) => {
+        void finishWithReaction(applyReaction, {
+            ...options,
+            afterApplyMs: slide.advanceDelayMs ?? defaultDelayMs
+        });
+    };
     const bindOnceAdvance = (
         predicate: (event?: Event) => boolean,
         defaultDelayMs: number,
@@ -705,9 +725,7 @@ function bindSlideInteraction(slide: TourSlide): void {
                 return;
             }
             advanced = true;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? defaultDelayMs
-            });
+            finishAdvance(defaultDelayMs);
         };
     };
 
@@ -769,18 +787,18 @@ function bindSlideInteraction(slide: TourSlide): void {
     const endPassthrough = () => {
         setHitPassthrough(false);
     };
-    for (const type of [
-        'pointerdown',
-        'mousedown',
-        'click',
-        'dblclick',
-        'contextmenu'
-    ]) {
-        addListener(document, type, lockPointer, true);
-    }
-    for (const type of ['pointerup', 'pointercancel', 'mouseup']) {
-        addListener(window, type, endPassthrough, true);
-    }
+    addListeners(
+        document,
+        ['pointerdown', 'mousedown', 'click', 'dblclick', 'contextmenu'],
+        lockPointer,
+        true
+    );
+    addListeners(
+        window,
+        ['pointerup', 'pointercancel', 'mouseup'],
+        endPassthrough,
+        true
+    );
 
     const gate = getTourGuideGate(slide.drawingGuides);
     if (gate && slide.drawingGuides) {
@@ -878,44 +896,37 @@ function bindSlideInteraction(slide: TourSlide): void {
                 return;
             }
             const button = resolveAdvanceClickTarget(event, selector);
-            if (!button) {
-                return;
-            }
-            if (button instanceof HTMLButtonElement && button.disabled) {
+            if (
+                !button ||
+                (button instanceof HTMLButtonElement && button.disabled)
+            ) {
                 return;
             }
             if (slide.advanceOnClickPassThrough) {
-                void finishWithReaction(
+                finishAdvance(
+                    TOUR_AFTER_APPLY_MS,
                     slide.trackCutoutsWhileAdvancing
                         ? waitUntilDrawingSwitchSettled
                         : undefined,
-                    {
-                        previewTextBeforeApply: false,
-                        afterApplyMs:
-                            slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
-                    }
+                    { previewTextBeforeApply: false }
                 );
                 return;
             }
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            void finishWithReaction(
+            blockEvent(event);
+            finishAdvance(
+                TOUR_AFTER_APPLY_MS,
                 async () => {
                     ignoreClick = true;
                     button.click();
                     ignoreClick = false;
-                    if (
-                        slide.advanceOnClickRequireEnabled &&
-                        !button.classList.contains('enabled')
-                    ) {
-                        return false;
-                    }
-                    return true;
+                    return (
+                        !slide.advanceOnClickRequireEnabled ||
+                        button.classList.contains('enabled')
+                    );
                 },
                 {
                     previewTextBeforeApply:
-                        slide.previewTextBeforeApply !== false,
-                    afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
+                        slide.previewTextBeforeApply !== false
                 }
             );
         };
@@ -962,29 +973,23 @@ function bindSlideInteraction(slide: TourSlide): void {
 
     if (slide.advanceOnSlider) {
         const config = slide.advanceOnSlider;
-        let advanced = false;
-        const maybeAdvance = (event: Event) => {
-            if (advanced || !isCurrentSlide()) {
-                return;
-            }
-            const eventTarget = event.target;
-            if (!(eventTarget instanceof Element)) {
-                return;
-            }
-            const slider = eventTarget.closest(config.selector);
-            if (!(slider instanceof HTMLInputElement)) {
-                return;
-            }
-            const value = parseFloat(slider.value);
-            if (value >= config.min && value <= config.max) {
-                advanced = true;
-                void finishWithReaction(undefined, {
-                    afterApplyMs: TOUR_AFTER_SLIDER_MS
-                });
-            }
-        };
-        addListener(document, 'change', maybeAdvance);
-        addListener(document, 'pointerup', maybeAdvance);
+        const maybeAdvance = bindOnceAdvance(
+            (event) => {
+                const eventTarget = event?.target;
+                if (!(eventTarget instanceof Element)) {
+                    return false;
+                }
+                const slider = eventTarget.closest(config.selector);
+                if (!(slider instanceof HTMLInputElement)) {
+                    return false;
+                }
+                const value = parseFloat(slider.value);
+                return value >= config.min && value <= config.max;
+            },
+            TOUR_AFTER_SLIDER_MS,
+            { allowWhileAdvancing: true }
+        );
+        addListeners(document, ['change', 'pointerup'], maybeAdvance);
     }
 
     if (slide.advanceOnGlyphDoubleClick) {
@@ -1026,10 +1031,7 @@ function bindSlideInteraction(slide: TourSlide): void {
                     if (!isCurrentSlide()) {
                         return;
                     }
-                    void finishWithReaction(undefined, {
-                        afterApplyMs:
-                            slide.advanceDelayMs ?? TOUR_AFTER_APPLY_MS
-                    });
+                    finishAdvance(TOUR_AFTER_APPLY_MS);
                 })();
             }) as EventListener,
             true
@@ -1042,58 +1044,52 @@ function bindSlideInteraction(slide: TourSlide): void {
         );
         let origin: { x: number; y: number } | null = null;
         let moved = false;
-        let advanced = false;
-        const onPointerDown = (event: MouseEvent) => {
-            if (!isSlideActive()) {
-                return;
-            }
-            if (!isClientPointInCutout(letterCutout, event)) {
-                origin = null;
-                moved = false;
-                return;
-            }
-            origin = { x: event.clientX, y: event.clientY };
-            moved = false;
-        };
-        const onPointerMove = (event: MouseEvent) => {
-            if (!origin || advanced) {
-                return;
-            }
-            if (
-                Math.hypot(
-                    event.clientX - origin.x,
-                    event.clientY - origin.y
-                ) >= 6
-            ) {
-                moved = true;
-            }
-        };
-        const onPointerUp = () => {
-            if (advanced || !moved) {
-                origin = null;
-                moved = false;
-                return;
-            }
-            advanced = true;
+        const maybeAdvance = bindOnceAdvance(() => moved, TOUR_AFTER_SLIDER_MS);
+        const reset = () => {
             origin = null;
             moved = false;
-            void finishWithReaction(undefined, {
-                afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-            });
         };
         addListener(
             document,
             'mousedown',
-            onPointerDown as EventListener,
+            ((event: MouseEvent) => {
+                if (!isSlideActive()) {
+                    return;
+                }
+                if (!isClientPointInCutout(letterCutout, event)) {
+                    reset();
+                    return;
+                }
+                origin = { x: event.clientX, y: event.clientY };
+                moved = false;
+            }) as EventListener,
             true
         );
         addListener(
             document,
             'mousemove',
-            onPointerMove as EventListener,
+            ((event: MouseEvent) => {
+                if (
+                    origin &&
+                    Math.hypot(
+                        event.clientX - origin.x,
+                        event.clientY - origin.y
+                    ) >= 6
+                ) {
+                    moved = true;
+                }
+            }) as EventListener,
             true
         );
-        addListener(document, 'mouseup', onPointerUp, true);
+        addListener(
+            document,
+            'mouseup',
+            () => {
+                maybeAdvance();
+                reset();
+            },
+            true
+        );
     }
 
     if (slide.advanceWhen) {
@@ -1110,8 +1106,7 @@ function bindSlideInteraction(slide: TourSlide): void {
             },
             true
         );
-        addListener(document, 'keyup', maybeAdvance, true);
-        addListener(document, 'dblclick', maybeAdvance, true);
+        addListeners(document, ['keyup', 'dblclick'], maybeAdvance, true);
         // The outline can update after mouseup; goals ignore drags in progress.
         addListener(window, 'glyphCanvasRendered', maybeAdvance);
         maybeAdvance();
@@ -1168,17 +1163,18 @@ function bindSlideInteraction(slide: TourSlide): void {
 
     if (slide.advanceOn) {
         let settled = false;
-        const isCurrent = () => !settled && isSlideActive();
+        const triggerAdvance = bindOnceAdvance(
+            () => !settled,
+            TOUR_AFTER_SLIDER_MS
+        );
         advanceOnCleanup = slide.advanceOn({
             advance: () => {
-                if (!isCurrent()) return;
+                if (settled || !isSlideActive()) return;
+                triggerAdvance();
                 settled = true;
-                void finishWithReaction(undefined, {
-                    afterApplyMs: slide.advanceDelayMs ?? TOUR_AFTER_SLIDER_MS
-                });
             },
             skip: () => {
-                if (!isCurrent()) return;
+                if (settled || !isSlideActive()) return;
                 settled = true;
                 host.navigation?.onSkip?.();
             }

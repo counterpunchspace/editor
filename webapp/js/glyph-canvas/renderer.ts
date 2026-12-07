@@ -567,10 +567,11 @@ export class GlyphCanvasRenderer {
                 transform.f
             );
 
+            const isStackPreview =
+                this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview();
+
             // Apply rotation if stack preview mode is active
-            if (
-                this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()
-            ) {
+            if (isStackPreview) {
                 // Apply 30° slant to the left (horizontal skew)
                 const slantAngle = this.getStackPreviewSlantAngleRadians();
                 this.ctx.transform(1, 0, Math.tan(slantAngle), 1, 0, 0);
@@ -580,51 +581,31 @@ export class GlyphCanvasRenderer {
                 this.getFeatureChangeOutlineFadeAlpha() *
                 this.glyphCanvas.previewChromeOpacity;
 
-            // Check if stack preview mode is active
-            if (
-                this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview()
-            ) {
+            this.drawSelection();
+            if (isStackPreview) {
                 // In stack preview mode, render other glyphs normally but replace selected glyph with stack preview
-                this.drawSelection();
                 this.drawShapedGlyphsWithStackPreview();
-                if (editOverlayFade > 0) {
-                    this.ctx.save();
-                    this.ctx.globalAlpha *= editOverlayFade;
-                    this.drawBackgroundEditingTint();
-                    this.drawEditingMetricsUnderlay();
-                    this.drawCanvasPluginsBelow();
-                    this.drawCanvasPluginsAbove();
-                    this.ctx.restore();
-                }
             } else {
-                // Normal rendering
-                this.drawSelection();
-
-                // Draw shaped glyphs
                 this.drawShapedGlyphs();
                 this.drawTextModeKerningOverlay();
-
-                if (editOverlayFade > 0) {
-                    this.ctx.save();
-                    this.ctx.globalAlpha *= editOverlayFade;
-                    this.drawBackgroundEditingTint();
-                    this.drawEditingMetricsUnderlay();
-                    this.drawCanvasPluginsBelow();
-                    this.drawOutlineEditor();
-                    this.drawSnapVisualization();
-                    this.drawCanvasPluginsAbove();
-                    this.ctx.restore();
-                }
             }
 
-            if (editOverlayFade > 0) {
-                this.ctx.save();
-                this.ctx.globalAlpha *= editOverlayFade;
+            this.withEditOverlayFade(editOverlayFade, () => {
+                this.drawBackgroundEditingTint();
+                this.drawEditingMetricsUnderlay();
+                this.drawCanvasPluginsBelow();
+                if (!isStackPreview) {
+                    this.drawOutlineEditor();
+                    this.drawSnapVisualization();
+                }
+                this.drawCanvasPluginsAbove();
+            });
+
+            this.withEditOverlayFade(editOverlayFade, () => {
                 this.drawMeasurementIntersections();
                 this.drawGlyphTooltip();
                 this.drawStackPreviewHoverLabel();
-                this.ctx.restore();
-            }
+            });
 
             // Draw text mode measurement tool
             this.drawTextModeMeasurements();
@@ -643,6 +624,36 @@ export class GlyphCanvasRenderer {
             this._frameContentFrame = undefined;
             this._frameThemePalette = null;
         }
+    }
+
+    private withEditOverlayFade(alpha: number, draw: () => void): void {
+        if (alpha <= 0) {
+            return;
+        }
+        this.ctx.save();
+        this.ctx.globalAlpha *= alpha;
+        draw();
+        this.ctx.restore();
+    }
+
+    private getSelectedGlyphWorldPosition(): {
+        index: number;
+        glyph: any;
+        x: number;
+        y: number;
+    } | null {
+        const index = this.textRunEditor.selectedGlyphIndex;
+        if (index < 0 || index >= this.textRunEditor.shapedGlyphs.length) {
+            return null;
+        }
+        const glyph = this.textRunEditor.shapedGlyphs[index];
+        const layout = this.textRunEditor._getGlyphPosition(index);
+        return {
+            index,
+            glyph,
+            x: layout.xPosition + (glyph.dx || 0),
+            y: layout.yOffset
+        };
     }
 
     private getStackPreviewEasedProgress(): number {
@@ -1044,18 +1055,14 @@ export class GlyphCanvasRenderer {
                             this.ctx.save();
                             this.ctx.globalAlpha *= alpha;
                             this.ctx.fillStyle = color;
-                            if (useExplicitOutline && explicitOutline?.shapes) {
-                                this.drawCachedExplicitGlyphOutline(
-                                    explicitOutline,
-                                    x,
-                                    y
-                                );
-                            } else if (glyphData && !isVisuallyEmpty) {
-                                this.ctx.save();
-                                this.ctx.translate(x, y);
-                                this.ctx.fill(new Path2D(glyphData));
-                                this.ctx.restore();
-                            }
+                            this.paintShapedGlyphOutline(
+                                glyphData,
+                                explicitOutline,
+                                useExplicitOutline,
+                                x,
+                                y,
+                                isVisuallyEmpty
+                            );
                             this.ctx.restore();
                         };
 
@@ -1089,18 +1096,16 @@ export class GlyphCanvasRenderer {
                             : isHovered
                               ? 'hover'
                               : 'rest';
-                        this.ctx.save();
-                        this.ctx.translate(x, y);
-                        this.drawPlaceholderOverlay(
+                        this.paintPlaceholderOverlayAt(
                             placeholderName,
+                            x,
+                            y,
                             emphasis,
-                            'text',
                             isExplicitToken,
                             this.glyphCanvas.outlineEditor.active &&
                                 !this.glyphCanvas.outlineEditor.isPreviewMode &&
                                 !isSelected
                         );
-                        this.ctx.restore();
                     }
 
                     if (
@@ -1212,32 +1217,63 @@ export class GlyphCanvasRenderer {
             this.ctx.save();
             this.ctx.globalAlpha = op.alpha;
             this.ctx.fillStyle = fillColor;
-            if (useExplicitOutline && explicitOutline?.shapes) {
-                this.drawCachedExplicitGlyphOutline(
-                    explicitOutline,
-                    op.x,
-                    op.y
-                );
-            } else if (glyphData) {
-                this.ctx.save();
-                this.ctx.translate(op.x, op.y);
-                this.ctx.fill(new Path2D(glyphData));
-                this.ctx.restore();
-            }
+            this.paintShapedGlyphOutline(
+                glyphData,
+                explicitOutline,
+                useExplicitOutline,
+                op.x,
+                op.y
+            );
             if (placeholderName) {
-                this.ctx.save();
-                this.ctx.translate(op.x, op.y);
-                this.drawPlaceholderOverlay(
+                this.paintPlaceholderOverlayAt(
                     placeholderName,
+                    op.x,
+                    op.y,
                     'rest',
-                    'text',
                     !!explicitGlyphName,
                     inEditMode && !isSelected
                 );
-                this.ctx.restore();
             }
             this.ctx.restore();
         }
+    }
+
+    private paintShapedGlyphOutline(
+        glyphData: string | null,
+        explicitOutline: any,
+        useExplicitOutline: boolean,
+        x: number,
+        y: number,
+        isVisuallyEmpty = false
+    ): void {
+        if (useExplicitOutline && explicitOutline?.shapes) {
+            this.drawCachedExplicitGlyphOutline(explicitOutline, x, y);
+        } else if (glyphData && !isVisuallyEmpty) {
+            this.ctx.save();
+            this.ctx.translate(x, y);
+            this.ctx.fill(new Path2D(glyphData));
+            this.ctx.restore();
+        }
+    }
+
+    private paintPlaceholderOverlayAt(
+        placeholderName: string,
+        x: number,
+        y: number,
+        emphasis: PlaceholderEmphasis,
+        isExplicitToken: boolean,
+        dimForEditMode: boolean
+    ): void {
+        this.ctx.save();
+        this.ctx.translate(x, y);
+        this.drawPlaceholderOverlay(
+            placeholderName,
+            emphasis,
+            'text',
+            isExplicitToken,
+            dimForEditMode
+        );
+        this.ctx.restore();
     }
 
     private resolveShapedGlyphOutline(
@@ -3095,31 +3131,18 @@ export class GlyphCanvasRenderer {
     }
 
     private selectedGlyphOrigin(): { x: number; y: number } | null {
-        if (
-            this.textRunEditor.selectedGlyphIndex < 0 ||
-            this.textRunEditor.selectedGlyphIndex >=
-                this.textRunEditor.shapedGlyphs.length
-        ) {
+        const pos = this.getSelectedGlyphWorldPosition();
+        if (!pos) {
             return null;
         }
-        const glyph =
-            this.textRunEditor.shapedGlyphs[
-                this.textRunEditor.selectedGlyphIndex
-            ];
-        const layout = this.textRunEditor._getGlyphPosition(
-            this.textRunEditor.selectedGlyphIndex
-        );
-        let xPosition = layout.xPosition;
-        let xOffset = glyph.dx || 0;
         const animatedOriginX =
             this.glyphCanvas.featureChangeAnimator?.getSelectedGlyphOriginX();
-        if (animatedOriginX !== null && animatedOriginX !== undefined) {
-            xPosition = animatedOriginX;
-            xOffset = 0;
-        }
         return {
-            x: xPosition + xOffset,
-            y: layout.yOffset
+            x:
+                animatedOriginX !== null && animatedOriginX !== undefined
+                    ? animatedOriginX
+                    : pos.x,
+            y: pos.y
         };
     }
 
@@ -4907,20 +4930,19 @@ export class GlyphCanvasRenderer {
             return;
         }
 
-        // Get the current glyph name
-        const selectedGlyphIndex = this.textRunEditor.selectedGlyphIndex;
-        if (
-            selectedGlyphIndex < 0 ||
-            selectedGlyphIndex >= this.textRunEditor.shapedGlyphs.length
-        ) {
-            console.log('[Renderer] Invalid glyph index:', selectedGlyphIndex);
+        // Get the current glyph position and name
+        const pos = this.getSelectedGlyphWorldPosition();
+        if (!pos) {
+            console.log(
+                '[Renderer] Invalid glyph index:',
+                this.textRunEditor.selectedGlyphIndex
+            );
             return;
         }
 
         // Get glyph name from glyphNameBuffer (current shaped output)
         // instead of looking up GID in font manager (which uses full font glyph order)
-        const glyphName =
-            this.textRunEditor.glyphNameBuffer[selectedGlyphIndex] || '';
+        const glyphName = this.textRunEditor.glyphNameBuffer[pos.index] || '';
 
         // Get the current drawing data
         const drawingData =
@@ -4936,14 +4958,9 @@ export class GlyphCanvasRenderer {
             glyphName
         );
 
-        const layout = this.textRunEditor._getGlyphPosition(selectedGlyphIndex);
-        const glyph = this.textRunEditor.shapedGlyphs[selectedGlyphIndex];
-        const x = layout.xPosition + (glyph.dx || 0);
-        const y = layout.yOffset;
-
         // Save context and translate to glyph position
         this.ctx.save();
-        this.ctx.translate(x, y);
+        this.ctx.translate(pos.x, pos.y);
 
         // Apply accumulated component transform if editing a component
         const transform =
@@ -5054,30 +5071,16 @@ export class GlyphCanvasRenderer {
             return;
         }
 
-        if (
-            this.textRunEditor.selectedGlyphIndex < 0 ||
-            this.textRunEditor.selectedGlyphIndex >=
-                this.textRunEditor.shapedGlyphs.length
-        ) {
+        const pos = this.getSelectedGlyphWorldPosition();
+        if (!pos) {
             return;
         }
 
         const colors = this.getOutlineEditorColors();
-
-        const layout = this.textRunEditor._getGlyphPosition(
-            this.textRunEditor.selectedGlyphIndex
-        );
-        const glyph =
-            this.textRunEditor.shapedGlyphs[
-                this.textRunEditor.selectedGlyphIndex
-            ];
-        const x = layout.xPosition + (glyph.dx || 0);
-        const y = layout.yOffset;
-
         const invScale = this.chromeInvScale();
 
         this.ctx.save();
-        this.ctx.translate(x, y);
+        this.ctx.translate(pos.x, pos.y);
 
         const snapVisualizationState =
             this.glyphCanvas.outlineEditor.getSnapVisualizationState();
@@ -5310,11 +5313,8 @@ export class GlyphCanvasRenderer {
         }
 
         // Get the selected glyph's position
-        if (
-            this.textRunEditor.selectedGlyphIndex < 0 ||
-            this.textRunEditor.selectedGlyphIndex >=
-                this.textRunEditor.shapedGlyphs.length
-        ) {
+        const pos = this.getSelectedGlyphWorldPosition();
+        if (!pos) {
             return;
         }
 
@@ -5363,20 +5363,9 @@ export class GlyphCanvasRenderer {
         // Calculate dot radius in font units (inverse of scale to keep constant screen size)
         const dotRadius = 5 * this.chromeInvScale();
 
-        const layout = this.textRunEditor._getGlyphPosition(
-            this.textRunEditor.selectedGlyphIndex
-        );
-        const glyph =
-            this.textRunEditor.shapedGlyphs[
-                this.textRunEditor.selectedGlyphIndex
-            ];
-        const xOffset = glyph.dx || 0;
-        const glyphWorldX = layout.xPosition + xOffset;
-        const glyphWorldY = layout.yOffset;
-
         const transformToWorld = (point: { x: number; y: number }) => ({
-            x: point.x + glyphWorldX,
-            y: point.y + glyphWorldY
+            x: point.x + pos.x,
+            y: point.y + pos.y
         });
 
         // Draw measurement lines and dots first, then labels on top
@@ -5881,76 +5870,23 @@ export class GlyphCanvasRenderer {
                 `  Selection overlap: [${selStart}-${selEnd})`
             );
 
-            // Check if we're selecting the entire cluster or just part of it
-            const isFullySelected =
-                selStart === clusterStart && selEnd === clusterEnd;
-
             // Calculate visual position and width for selected portion
-            let highlightX, highlightWidth;
-
-            if (isFullySelected) {
-                // Entire cluster is selected - draw full width
+            const clusterLen = clusterEnd - clusterStart;
+            const isPartialMultiChar =
+                !(selStart === clusterStart && selEnd === clusterEnd) &&
+                clusterLen > 1;
+            let highlightX: number;
+            let highlightWidth: number;
+            if (!isPartialMultiChar) {
                 highlightX = cluster.x;
                 highlightWidth = cluster.width;
-                console.log(
-                    '[Renderer]',
-                    `  Full cluster selected: x=${highlightX.toFixed(0)}, width=${highlightWidth.toFixed(0)}`
-                );
-            } else if (cluster.isRTL) {
-                // RTL: right edge is start, left edge is end
-                const rightEdge = cluster.x + cluster.width;
-
-                // Only interpolate if this is a multi-character cluster
-                if (clusterEnd - clusterStart > 1) {
-                    const startProgress =
-                        (selStart - clusterStart) / (clusterEnd - clusterStart);
-                    const endProgress =
-                        (selEnd - clusterStart) / (clusterEnd - clusterStart);
-
-                    const startX = rightEdge - cluster.width * startProgress;
-                    const endX = rightEdge - cluster.width * endProgress;
-
-                    highlightX = Math.min(startX, endX);
-                    highlightWidth = Math.abs(startX - endX);
-                    console.log(
-                        '[Renderer]',
-                        `  RTL partial (multi-char): progress ${startProgress.toFixed(2)}-${endProgress.toFixed(2)}, x=${highlightX.toFixed(0)}, width=${highlightWidth.toFixed(0)}`
-                    );
-                } else {
-                    // Single character cluster - select full width
-                    highlightX = cluster.x;
-                    highlightWidth = cluster.width;
-                    console.log(
-                        '[Renderer]',
-                        `  RTL partial (single-char): x=${highlightX.toFixed(0)}, width=${highlightWidth.toFixed(0)}`
-                    );
-                }
             } else {
-                // LTR: left edge is start, right edge is end
-
-                // Only interpolate if this is a multi-character cluster
-                if (clusterEnd - clusterStart > 1) {
-                    const startProgress =
-                        (selStart - clusterStart) / (clusterEnd - clusterStart);
-                    const endProgress =
-                        (selEnd - clusterStart) / (clusterEnd - clusterStart);
-
-                    highlightX = cluster.x + cluster.width * startProgress;
-                    highlightWidth =
-                        cluster.width * (endProgress - startProgress);
-                    console.log(
-                        '[Renderer]',
-                        `  LTR partial (multi-char): progress ${startProgress.toFixed(2)}-${endProgress.toFixed(2)}, x=${highlightX.toFixed(0)}, width=${highlightWidth.toFixed(0)}`
-                    );
-                } else {
-                    // Single character cluster - select full width
-                    highlightX = cluster.x;
-                    highlightWidth = cluster.width;
-                    console.log(
-                        '[Renderer]',
-                        `  LTR partial (single-char): x=${highlightX.toFixed(0)}, width=${highlightWidth.toFixed(0)}`
-                    );
-                }
+                const startProgress = (selStart - clusterStart) / clusterLen;
+                const endProgress = (selEnd - clusterStart) / clusterLen;
+                highlightWidth = cluster.width * (endProgress - startProgress);
+                highlightX = cluster.isRTL
+                    ? cluster.x + cluster.width * (1 - endProgress)
+                    : cluster.x + cluster.width * startProgress;
             }
 
             // Draw highlight rectangle

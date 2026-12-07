@@ -124,6 +124,14 @@ import {
         }
     }
 
+    const HORIZONTAL_DIVIDER_HEIGHT = 4;
+
+    function getRowElement(rowKey: ViewRowKey): HTMLElement | null {
+        return document.querySelector(
+            rowKey === 'top' ? '.top-row' : '.bottom-row'
+        ) as HTMLElement | null;
+    }
+
     function getRowKeyForView(view: HTMLElement): ViewRowKey | null {
         if (view.closest('.top-row')) {
             return 'top';
@@ -135,13 +143,26 @@ import {
     }
 
     function getRowViews(rowKey: ViewRowKey): HTMLElement[] {
-        const selector = rowKey === 'top' ? '.top-row' : '.bottom-row';
-        const row = document.querySelector(selector) as HTMLElement | null;
+        const row = getRowElement(rowKey);
         if (!row) {
             return [];
         }
 
         return Array.from(row.querySelectorAll('.view')) as HTMLElement[];
+    }
+
+    function isViewCollapsed(view: HTMLElement | null): boolean {
+        return (
+            !!view &&
+            (view.classList.contains('collapsed') ||
+                view.classList.contains('collapsed-width'))
+        );
+    }
+
+    function consumeEvent(event: Event): void {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
     }
 
     function createDefaultRowVisitOrder(): RowVisitOrder {
@@ -410,12 +431,10 @@ import {
         if (!view) return false;
 
         const container = document.querySelector('.container') as HTMLElement;
-        const containerHeight = container.offsetHeight;
-        const horizontalDividerHeight = 4;
-        const availableHeight = containerHeight - horizontalDividerHeight;
+        const availableHeight =
+            container.offsetHeight - HORIZONTAL_DIVIDER_HEIGHT;
 
-        const isTopRow = view.closest('.top-row') !== null;
-        const isBottomRow = view.closest('.bottom-row') !== null;
+        const rowKey = getRowKeyForView(view);
         const editorWasCollapsed = isEditorViewportCollapsed();
         let preservationArmed = false;
 
@@ -431,24 +450,20 @@ import {
 
         let expanded = false;
 
-        if (isTopRow || isBottomRow) {
-            if (ensureActivationMinimumWidth(viewId)) {
-                armPreservation();
-                expanded = true;
-            }
+        if (rowKey && ensureActivationMinimumWidth(viewId)) {
+            armPreservation();
+            expanded = true;
         }
 
-        if (isTopRow) {
+        const topRow = getRowElement('top') as HTMLElement;
+        const bottomRow = getRowElement('bottom') as HTMLElement;
+
+        if (rowKey === 'top') {
             const config = settings.activation.editor;
-            const topRow = view.closest('.top-row') as HTMLElement;
-            const currentHeight = topRow.offsetHeight;
-            const heightRatio = currentHeight / availableHeight;
+            const heightRatio = topRow.offsetHeight / availableHeight;
 
             if (heightRatio < config.heightThreshold) {
                 const targetHeight = availableHeight * config.heightTarget;
-                const bottomRow = document.querySelector(
-                    '.bottom-row'
-                ) as HTMLElement;
                 if (availableHeight - targetHeight >= 24) {
                     armPreservation();
                     applyRowVerticalFlex(
@@ -460,24 +475,22 @@ import {
                     expanded = true;
                 }
             }
-        } else if (isBottomRow) {
+        } else if (rowKey === 'bottom') {
             // Secondary views in bottom row - expand by height if below threshold
             const config = settings.activation.secondary;
-            const bottomRow = view.closest('.bottom-row') as HTMLElement;
-            const topRow = document.querySelector('.top-row') as HTMLElement;
-
-            const currentHeight = bottomRow.offsetHeight;
-            const heightRatio = currentHeight / availableHeight;
+            const heightRatio = bottomRow.offsetHeight / availableHeight;
 
             if (heightRatio < config.heightThreshold) {
                 const targetHeight = availableHeight * config.heightTarget;
-                const topHeight = availableHeight - targetHeight;
-
-                if (topHeight >= 200) {
+                if (
+                    applyBottomRowHeightIfValid(
+                        topRow,
+                        bottomRow,
+                        targetHeight,
+                        availableHeight
+                    )
+                ) {
                     armPreservation();
-                    // Ensure top row keeps editor min size
-                    topRow.style.flex = `${topHeight / availableHeight}`;
-                    bottomRow.style.flex = `${targetHeight / availableHeight}`;
                     expanded = true;
                 }
             }
@@ -524,33 +537,30 @@ import {
         const container = document.querySelector('.container') as HTMLElement;
         const containerWidth = container.offsetWidth;
         const containerHeight = container.offsetHeight;
-        const horizontalDividerHeight = 4;
-        const availableHeight = containerHeight - horizontalDividerHeight;
+        const availableHeight = containerHeight - HORIZONTAL_DIVIDER_HEIGHT;
         const editorWasCollapsed = isEditorViewportCollapsed();
         let didLayoutChange = false;
 
         beginKeyboardEditorViewportPreservation();
         enableConfiguredTransitions(settings);
 
-        const isTopRow = view.closest('.top-row') !== null;
-        const isBottomRow = view.closest('.bottom-row') !== null;
-
+        const rowKey = getRowKeyForView(view);
         // Title bar size constant (matches resizer.js)
         const TITLE_BAR_SIZE = 24;
 
-        if (isTopRow) {
+        if (rowKey === 'top') {
             const largerWidthRatio =
                 settings.activation.fontinfo.widthTargetSecondary;
             const largerHeightRatio = settings.activation.editor.heightTarget;
             const currentWidth = view.offsetWidth;
-            const widthTolerance = containerWidth * 0.05;
             const isAtOrPastLarger =
                 currentWidth >=
-                containerWidth * largerWidthRatio - widthTolerance;
+                containerWidth * largerWidthRatio - containerWidth * 0.05;
 
-            const topRow = view.closest('.top-row') as HTMLElement;
-            const topRowViews = Array.from(topRow.querySelectorAll('.view'));
-            const otherTopRowViews = topRowViews.filter((v) => v !== view);
+            const topRow = getRowElement('top') as HTMLElement;
+            const otherTopRowViews = getRowViews('top').filter(
+                (v) => v !== view
+            );
             const fullMaxWidthRatio =
                 (containerWidth - TITLE_BAR_SIZE * otherTopRowViews.length) /
                 containerWidth;
@@ -565,83 +575,60 @@ import {
             const isMaximized =
                 currentWidth / containerWidth >= maxWidthRatio - 0.05 &&
                 topRow.offsetHeight / availableHeight >= maxHeightRatio - 0.05;
-            const collapseOtherViews = viewId !== 'view-fontinfo';
 
-            if (!isAtOrPastLarger) {
+            if (!isAtOrPastLarger || !isMaximized) {
+                const toLarger = !isAtOrPastLarger;
                 resizeTopRowView(
                     viewId,
                     view,
                     {
-                        width: largerWidthRatio,
-                        height: largerHeightRatio
+                        width: toLarger ? largerWidthRatio : maxWidthRatio,
+                        height: toLarger ? largerHeightRatio : maxHeightRatio
                     },
                     containerWidth,
                     containerHeight,
-                    false
-                );
-                didLayoutChange = true;
-            } else if (!isMaximized) {
-                resizeTopRowView(
-                    viewId,
-                    view,
-                    {
-                        width: maxWidthRatio,
-                        height: maxHeightRatio
-                    },
-                    containerWidth,
-                    containerHeight,
-                    collapseOtherViews
+                    !toLarger && viewId !== 'view-fontinfo'
                 );
                 didLayoutChange = true;
             }
-        } else if (secondaryBehavior === 'expandToTarget') {
-            if (isBottomRow) {
-                // Bottom row secondary views - expand height and width to resize target
-                const resizeConfig = settings.resize[viewId];
-                const bottomRow = view.closest('.bottom-row') as HTMLElement;
-                const topRow = document.querySelector(
-                    '.top-row'
-                ) as HTMLElement;
-                const views = Array.from(
-                    bottomRow.querySelectorAll('.view')
-                ) as HTMLElement[];
-                const viewIndex = views.indexOf(view);
+        } else if (
+            rowKey === 'bottom' &&
+            secondaryBehavior === 'expandToTarget'
+        ) {
+            // Bottom row secondary views - expand height and width to resize target
+            const resizeConfig = settings.resize[viewId];
+            if (resizeConfig) {
+                const topRow = getRowElement('top') as HTMLElement;
+                const bottomRow = getRowElement('bottom') as HTMLElement;
+                const views = getRowViews('bottom');
+                const targetHeight = availableHeight * resizeConfig.height;
 
-                if (resizeConfig) {
-                    // Expand height if smaller than resize target
-                    const currentHeight = bottomRow.offsetHeight;
-                    const targetHeight = availableHeight * resizeConfig.height;
+                if (
+                    bottomRow.offsetHeight < targetHeight &&
+                    applyBottomRowHeightIfValid(
+                        topRow,
+                        bottomRow,
+                        targetHeight,
+                        availableHeight
+                    )
+                ) {
+                    didLayoutChange = true;
+                }
 
-                    if (currentHeight < targetHeight) {
-                        const topHeight = availableHeight - targetHeight;
-
-                        if (topHeight >= 200) {
-                            topRow.style.flex = `${topHeight / availableHeight}`;
-                            bottomRow.style.flex = `${targetHeight / availableHeight}`;
-                            didLayoutChange = true;
-                        }
-                    }
-
-                    // Expand width if smaller than resize target
-                    const currentWidth = view.offsetWidth;
-                    const targetWidth = containerWidth * resizeConfig.width;
-
-                    if (currentWidth < targetWidth && views.length > 1) {
-                        const remainingWidth = containerWidth - targetWidth;
-                        const otherViewsCount = views.length - 1;
-                        const remainingWidthPerView =
-                            remainingWidth / otherViewsCount;
-
-                        if (remainingWidthPerView >= 100) {
-                            views.forEach((v, i) => {
-                                const width =
-                                    i === viewIndex
-                                        ? targetWidth
-                                        : remainingWidthPerView;
-                                v.style.flex = `${width / containerWidth}`;
-                            });
-                            didLayoutChange = true;
-                        }
+                // Expand width if smaller than resize target
+                const targetWidth = containerWidth * resizeConfig.width;
+                if (view.offsetWidth < targetWidth && views.length > 1) {
+                    const remainingWidthPerView =
+                        (containerWidth - targetWidth) / (views.length - 1);
+                    if (remainingWidthPerView >= 100) {
+                        views.forEach((v) => {
+                            const width =
+                                v === view
+                                    ? targetWidth
+                                    : remainingWidthPerView;
+                            v.style.flex = `${width / containerWidth}`;
+                        });
+                        didLayoutChange = true;
                     }
                 }
             }
@@ -707,6 +694,22 @@ import {
         }
     }
 
+    function applyBottomRowHeightIfValid(
+        topRow: HTMLElement,
+        bottomRow: HTMLElement,
+        targetHeight: number,
+        availableHeight: number
+    ): boolean {
+        const topHeight = availableHeight - targetHeight;
+        if (topHeight < 200) {
+            return false;
+        }
+        // Ensure top row keeps editor min size
+        topRow.style.flex = `${topHeight / availableHeight}`;
+        bottomRow.style.flex = `${targetHeight / availableHeight}`;
+        return true;
+    }
+
     function finishLayoutMutation(
         editorWasCollapsed: boolean,
         afterFinish?: () => void
@@ -734,57 +737,25 @@ import {
             return;
         }
 
-        const isTopRow = view.closest('.top-row') !== null;
-        const isBottomRow = view.closest('.bottom-row') !== null;
-
-        console.log(
-            '[KeyboardNav]',
-            'View location - topRow:',
-            isTopRow,
-            'bottomRow:',
-            isBottomRow
-        );
-
+        const rowKey = getRowKeyForView(view);
         const editorWasCollapsed = isEditorViewportCollapsed();
 
         beginKeyboardEditorViewportPreservation();
         enableConfiguredTransitions(getViewSettings());
 
-        if (isTopRow) {
+        if (rowKey === 'top') {
             // Collapse width to minimum (24px for top-row views)
-            const topRow = view.closest('.top-row') as HTMLElement;
-            const views = Array.from(
-                topRow.querySelectorAll('.view')
-            ) as HTMLElement[];
-            const viewIndex = views.indexOf(view);
-            const minWidth = getViewMinimumWidth(view); // Minimum collapsed width
+            const views = getRowViews('top');
+            const minWidth = getViewMinimumWidth(view);
             const replacementFocusViewId =
                 getTopRowReplacementFocusViewId(viewId);
+            const freedSpace = view.offsetWidth - minWidth;
 
-            const currentWidth = view.offsetWidth;
-            const freedSpace = currentWidth - minWidth;
-
-            console.log(
-                '[KeyboardNav]',
-                'Collapsing view, current:',
-                currentWidth,
-                'freed:',
-                freedSpace
-            );
-
-            // Find non-collapsed views (excluding the one being collapsed)
-            const otherViews = views.filter(
-                (v, i) => i !== viewIndex
-            ) as HTMLElement[];
-            const nonCollapsedOtherViews = otherViews.filter(
-                (v) => v.offsetWidth > getViewMinimumWidth(v) + 5
+            const nonCollapsedOtherViews = views.filter(
+                (v) => v !== view && v.offsetWidth > getViewMinimumWidth(v) + 5
             );
 
             if (nonCollapsedOtherViews.length === 0) {
-                console.log(
-                    '[KeyboardNav]',
-                    'No other non-collapsed views to expand'
-                );
                 endKeyboardEditorViewportPreservation();
                 return;
             }
@@ -799,28 +770,23 @@ import {
                 0
             );
 
-            views.forEach((v, i) => {
-                if (i === viewIndex) {
-                    // Collapse this view to exactly 24px
-                    v.style.flex = `0 0 ${minWidth}px`;
-                } else if (v.offsetWidth <= getViewMinimumWidth(v) + 5) {
-                    // Keep already-collapsed views at exactly 24px
-                    v.style.flex = `0 0 ${getViewMinimumWidth(v)}px`;
+            views.forEach((v) => {
+                const vMin = getViewMinimumWidth(v);
+                if (v === view || v.offsetWidth <= vMin + 5) {
+                    v.style.flex = `0 0 ${vMin}px`;
                 } else {
-                    // Expand non-collapsed views proportionally
                     const proportion = v.offsetWidth / totalOtherWidth;
-                    const newWidth = v.offsetWidth + freedSpace * proportion;
-                    v.style.flex = `${newWidth}`;
+                    v.style.flex = `${v.offsetWidth + freedSpace * proportion}`;
                 }
             });
 
             if (viewId === currentFocusedView && replacementFocusViewId) {
                 focusView(replacementFocusViewId);
             }
-        } else if (isBottomRow) {
+        } else if (rowKey === 'bottom') {
             // Collapse bottom row to minimum height (title bar height)
-            const topRow = document.querySelector('.top-row') as HTMLElement;
-            const bottomRow = view.closest('.bottom-row') as HTMLElement;
+            const topRow = getRowElement('top') as HTMLElement;
+            const bottomRow = getRowElement('bottom') as HTMLElement;
             topRow.style.flex = '1';
             bottomRow.style.flex = '0 0 24px';
         }
@@ -829,7 +795,7 @@ import {
             // Focus editor only if we collapsed a currently active bottom-row view
             if (
                 viewId === currentFocusedView &&
-                isBottomRow &&
+                rowKey === 'bottom' &&
                 viewId !== 'view-editor'
             ) {
                 focusView('view-editor');
@@ -850,112 +816,71 @@ import {
         containerHeight: number,
         forceResize = false
     ) {
-        const topRow = view.closest('.top-row') as HTMLElement;
-        const views = Array.from(
-            topRow.querySelectorAll('.view')
-        ) as HTMLElement[];
-        const viewIndex = views.indexOf(view);
-
-        if (viewIndex === -1) return;
+        const topRow = getRowElement('top') as HTMLElement;
+        const views = getRowViews('top');
+        if (!views.includes(view)) return;
 
         // Calculate target dimensions
-        const horizontalDividerHeight = 4;
-        const availableHeight = containerHeight - horizontalDividerHeight;
+        const availableHeight = containerHeight - HORIZONTAL_DIVIDER_HEIGHT;
         const targetViewWidth = containerWidth * resizeConfig.width;
         const targetViewHeight = availableHeight * resizeConfig.height;
 
-        // Get current dimensions
-        const currentWidth = view.offsetWidth;
-        const currentHeight = topRow.offsetHeight;
-
         // Resize if target is larger than current, or if forceResize is true
-        const shouldResizeWidth = forceResize || targetViewWidth > currentWidth;
+        const shouldResizeWidth =
+            forceResize || targetViewWidth > view.offsetWidth;
         const shouldResizeHeight =
-            forceResize || targetViewHeight > currentHeight;
-
-        console.log('[KeyboardNav]', 'resizeTopRowView:', {
-            viewId,
-            forceResize,
-            currentWidth,
-            targetViewWidth,
-            shouldResizeWidth,
-            currentHeight,
-            targetViewHeight,
-            shouldResizeHeight
-        });
+            forceResize || targetViewHeight > topRow.offsetHeight;
 
         // Handle width resizing
         if (shouldResizeWidth && views.length > 1) {
-            const otherViews = views.filter((v, i) => i !== viewIndex);
+            const otherViews = views.filter((v) => v !== view);
             const totalOtherWidth = containerWidth - targetViewWidth;
             const fontinfoMinWidth =
                 window.resizableViews?.constructor?.FONTINFO_MIN_WIDTH || 24;
-            const minWidthPerOther = fontinfoMinWidth;
 
-            if (totalOtherWidth >= minWidthPerOther * otherViews.length) {
-                // When forceResize is true (maximizing), collapse all other views
-                // Otherwise, separate based on current collapsed state
-                let collapsedViews: HTMLElement[],
-                    nonCollapsedViews: HTMLElement[];
+            if (totalOtherWidth >= fontinfoMinWidth * otherViews.length) {
+                // When forceResize is true (maximizing), collapse all other views;
+                // otherwise separate based on current collapsed state (5px tolerance).
+                const collapsedViews = forceResize
+                    ? otherViews
+                    : otherViews.filter(
+                          (v) => v.offsetWidth <= fontinfoMinWidth + 5
+                      );
+                const nonCollapsedViews = forceResize
+                    ? []
+                    : otherViews.filter(
+                          (v) => v.offsetWidth > fontinfoMinWidth + 5
+                      );
 
-                if (forceResize) {
-                    // Maximize mode: treat all other views as collapsed
-                    collapsedViews = otherViews;
-                    nonCollapsedViews = [];
-                } else {
-                    // Normal resize: separate based on current width
-                    collapsedViews = otherViews.filter(
-                        (v: HTMLElement) =>
-                            v.offsetWidth <= fontinfoMinWidth + 5
-                    ); // 5px tolerance
-                    nonCollapsedViews = otherViews.filter(
-                        (v: HTMLElement) => v.offsetWidth > fontinfoMinWidth + 5
-                    );
-                }
-
-                // Reserve width for collapsed views
-                const collapsedWidth = collapsedViews.length * fontinfoMinWidth;
                 const availableForDistribution =
-                    totalOtherWidth - collapsedWidth;
+                    totalOtherWidth - collapsedViews.length * fontinfoMinWidth;
 
-                // Set flex for the target view
                 view.style.flex = `${targetViewWidth}`;
-
-                // Set collapsed views to fixed pixel width
                 collapsedViews.forEach((v) => {
                     v.style.flex = `0 0 ${fontinfoMinWidth}px`;
                 });
-
-                // Distribute remaining width to non-collapsed views as ratios
                 if (nonCollapsedViews.length > 0) {
-                    const nonCollapsedViewWidth =
+                    const widthEach =
                         availableForDistribution / nonCollapsedViews.length;
                     nonCollapsedViews.forEach((v) => {
-                        v.style.flex = `${nonCollapsedViewWidth}`;
+                        v.style.flex = `${widthEach}`;
                     });
                 }
             }
         }
 
         // Handle height resizing
-        if (shouldResizeHeight) {
-            const bottomRow = document.querySelector(
-                '.bottom-row'
-            ) as HTMLElement;
-            if (availableHeight - targetViewHeight >= 24) {
-                applyRowVerticalFlex(
-                    topRow,
-                    bottomRow,
-                    targetViewHeight,
-                    availableHeight
-                );
-            }
+        if (shouldResizeHeight && availableHeight - targetViewHeight >= 24) {
+            const bottomRow = getRowElement('bottom') as HTMLElement;
+            applyRowVerticalFlex(
+                topRow,
+                bottomRow,
+                targetViewHeight,
+                availableHeight
+            );
         }
     }
 
-    /**
-     * Resize a view in the bottom row
-     */
     /**
      * Blur the console terminal cursor
      */
@@ -1512,14 +1437,30 @@ import {
         );
     }
 
+    function blockTourShortcutIfNeeded(
+        event: KeyboardEvent,
+        isAllowed: () => boolean,
+        consumeIfAllowed = true
+    ): boolean {
+        if (!isTourBlockingViewShortcuts()) {
+            return false;
+        }
+        if (!isAllowed()) {
+            consumeEvent(event);
+            return true;
+        }
+        if (consumeIfAllowed) {
+            consumeAllowedTourViewShortcut();
+        }
+        return false;
+    }
+
     /**
      * Handle keyboard shortcuts
      */
     function handleKeyDown(event: KeyboardEvent) {
         if (isTourBlockingViewShortcuts() && !isTourKeyEventAllowed(event)) {
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
+            consumeEvent(event);
             return;
         }
 
@@ -1533,17 +1474,15 @@ import {
         // (same as other view shortcuts). Closing is Cmd/Ctrl+Escape only.
         if (cmdKey && shiftKey && !event.altKey && key === 'd') {
             if (
-                isTourBlockingViewShortcuts() &&
-                !isViewShortcutAllowedDuringTour('d')
+                blockTourShortcutIfNeeded(
+                    event,
+                    () => isViewShortcutAllowedDuringTour('d'),
+                    false
+                )
             ) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
                 return;
             }
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
+            consumeEvent(event);
             if (window.docsViewer?.isOpen()) {
                 if (currentFocusedView === 'view-docs') {
                     resizeView('view-docs');
@@ -1558,14 +1497,8 @@ import {
 
         // Cmd/Ctrl+Escape closes the focused panel (including Docs).
         if (cmdKey && event.code === 'Escape' && !shiftKey && !event.altKey) {
-            if (isTourBlockingViewShortcuts() && !isTourCmdEscapeAllowed()) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+            if (blockTourShortcutIfNeeded(event, isTourCmdEscapeAllowed)) {
                 return;
-            }
-            if (isTourBlockingViewShortcuts()) {
-                consumeAllowedTourViewShortcut();
             }
             const focusedViewId =
                 currentFocusedView ||
@@ -1583,9 +1516,7 @@ import {
                 closeBtn.style.display !== 'none' &&
                 window.getComputedStyle(closeBtn).display !== 'none';
 
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
+            consumeEvent(event);
             if (closeBtnShown) {
                 closeBtn.click();
             }
@@ -1596,72 +1527,25 @@ import {
             return;
         }
 
-        // Debug: Log Cmd+Alt combinations
-        if (cmdKey && event.altKey) {
-            console.log(
-                '[KeyboardNav]',
-                'Cmd+Alt detected, key:',
-                key,
-                'shift:',
-                shiftKey
-            );
-        }
-
-        // Prevent browser back navigation shortcuts to avoid accidentally closing the app
+        // Prevent browser back/reload shortcuts to avoid accidentally leaving the app
         const activeElement = document.activeElement as HTMLElement | null;
         const isInTextInput = isTextInputElement(activeElement);
         const isInAce = isAceEditorElement(activeElement);
         const automationViewFocused = isAutomationUndoViewFocused();
 
-        // Backspace - browser back (when not in text input)
-        if (key === 'backspace' && !isInTextInput) {
-            console.log(
-                '[KeyboardNav]',
-                'Blocking Backspace browser navigation'
-            );
-            event.preventDefault();
-            return;
-        }
-
-        // Alt+Left Arrow - browser back (Windows/Linux). Preserve native
-        // Alt/Option word navigation and selection inside editable controls.
-        if (event.altKey && key === 'arrowleft' && !isInTextInput) {
-            console.log(
-                '[KeyboardNav]',
-                'Blocking Alt+Left browser navigation'
-            );
-            event.preventDefault();
-            return;
-        }
-
-        // Cmd+[ / Cmd+] - browser history (macOS)
-        if (
-            isMac &&
-            cmdKey &&
-            !shiftKey &&
-            !event.altKey &&
-            (key === '[' || key === ']')
-        ) {
-            console.log(
-                '[KeyboardNav]',
-                'Blocking Cmd+[ / Cmd+] browser navigation'
-            );
-            event.preventDefault();
-            return;
-        }
-
-        // Cmd+Left Arrow - browser back (some browsers on macOS)
-        if (
-            isMac &&
-            cmdKey &&
-            key === 'arrowleft' &&
-            !shiftKey &&
-            !event.altKey
-        ) {
-            console.log(
-                '[KeyboardNav]',
-                'Blocking Cmd+Left browser navigation'
-            );
+        // Backspace, Alt+Left (outside text inputs), macOS Cmd+[ / Cmd+] / Cmd+Left,
+        // and F5 in production.
+        const isBlockedBrowserNav =
+            (!isInTextInput &&
+                (key === 'backspace' ||
+                    (event.altKey && key === 'arrowleft'))) ||
+            (isMac &&
+                cmdKey &&
+                !shiftKey &&
+                !event.altKey &&
+                (key === '[' || key === ']' || key === 'arrowleft')) ||
+            (!window.isDevelopment?.() && key === 'f5');
+        if (isBlockedBrowserNav) {
             event.preventDefault();
             return;
         }
@@ -1669,56 +1553,20 @@ import {
         // Prevent browser reload and route script-runner shortcuts:
         // Cmd/Ctrl+R opens Run Python Script; Cmd/Ctrl+Alt+R re-runs the last script.
         // Use event.code — with Alt held, macOS remaps event.key (e.g. R → ®).
-        if ((cmdKey || event.ctrlKey) && event.code === 'KeyR') {
-            if (event.altKey && !shiftKey) {
-                event.preventDefault();
-                event.stopPropagation();
-                console.log(
-                    '[KeyboardNav]',
-                    'Routing Cmd/Ctrl+Alt+R to Re-run Python Script'
-                );
+        if ((cmdKey || event.ctrlKey) && event.code === 'KeyR' && !shiftKey) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.altKey) {
                 void window.runPythonScriptDialog?.reRunLast();
-                return;
-            }
-            if (!event.altKey && !shiftKey) {
-                event.preventDefault();
-                event.stopPropagation();
-                console.log(
-                    '[KeyboardNav]',
-                    'Routing Cmd/Ctrl+R to Run Python Script'
-                );
+            } else {
                 void window.runPythonScriptDialog?.open();
-                return;
             }
-        }
-
-        // Prevent remaining page reload shortcuts in production (allow in development)
-        if (!window.isDevelopment?.()) {
-            // F5 - reload page
-            if (key === 'f5') {
-                console.log(
-                    '[KeyboardNav]',
-                    'Blocking page reload shortcut (F5) in production'
-                );
-                event.preventDefault();
-                return;
-            }
+            return;
         }
 
         // Handle Cmd+A (select all) blocking
-        const isCmdA = cmdKey && key === 'a' && !shiftKey && !event.altKey;
-
-        if (isCmdA) {
-            const activeElement = document.activeElement as HTMLElement | null;
+        if (cmdKey && key === 'a' && !shiftKey && !event.altKey) {
             const tagName = activeElement?.tagName?.toLowerCase();
-
-            console.log('[KeyboardNav]', 'Cmd+A detected - activeElement:', {
-                tagName,
-                id: activeElement?.id,
-                glyphCanvasExists: !!window.glyphCanvas,
-                outlineEditorActive: window.glyphCanvas?.outlineEditor?.active,
-                isGlyphCanvas: window.glyphCanvas?.canvas === activeElement
-            });
 
             // Outline editing keeps Cmd/Ctrl+A when the editor view is focused,
             // even if focus sits on a sidebar or property-panel control.
@@ -1726,7 +1574,7 @@ import {
             if (
                 editorView?.classList.contains('focused') &&
                 window.glyphCanvas?.outlineEditor?.active &&
-                !isTextInputElement(activeElement)
+                !isInTextInput
             ) {
                 return;
             }
@@ -1738,22 +1586,10 @@ import {
             ) {
                 const glyphCanvas = window.glyphCanvas;
                 if (glyphCanvas?.outlineEditor?.active) {
-                    console.log(
-                        '[KeyboardNav]',
-                        'Allowing Cmd+A in canvas outline mode'
-                    );
                     return;
                 }
-
-                if (glyphCanvas && !glyphCanvas.outlineEditor?.active) {
-                    // In text mode - handle select all ourselves
-                    console.log(
-                        '[KeyboardNav]',
-                        'Handling Cmd+A in canvas text mode'
-                    );
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.stopImmediatePropagation();
+                if (glyphCanvas) {
+                    consumeEvent(event);
                     glyphCanvas.textRunEditor?.selectAll();
                     glyphCanvas.render();
                     return;
@@ -1762,7 +1598,7 @@ import {
 
             // Allow Cmd+A in text input elements. Modal search fields select
             // their own text instead of the list behind the dialog.
-            if (isTextInputElement(activeElement)) {
+            if (isInTextInput) {
                 if (
                     activeElement instanceof HTMLInputElement &&
                     (activeElement.classList.contains(
@@ -1771,23 +1607,14 @@ import {
                         (activeElement.type === 'search' &&
                             activeElement.closest('.info-popup')))
                 ) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.stopImmediatePropagation();
+                    consumeEvent(event);
                     activeElement.select();
                 }
                 return;
             }
 
             // Block Cmd+A everywhere else
-            console.log(
-                '[KeyboardNav]',
-                'Blocking Cmd+A outside text inputs',
-                activeElement?.tagName
-            );
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
+            consumeEvent(event);
             return;
         }
 
@@ -1796,9 +1623,7 @@ import {
         if (cmdKey && event.altKey && key === 'z') {
             const aceEditor = getFocusedAceEditor();
             if (aceEditor) {
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeEvent(event);
                 if (shiftKey) {
                     aceEditor.redo();
                 } else {
@@ -1826,9 +1651,7 @@ import {
                 activeElement.blur();
             }
 
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
+            consumeEvent(event);
 
             const bridge = window.patchSyncEngine;
             if (!bridge) return;
@@ -1850,18 +1673,9 @@ import {
                       surface: 'font' as const
                   };
 
-            if (oe?.active && (!effectiveRootGlyphName || !undoGlyphName)) {
-                if (!undoGlyphName && !undoDrawingId) {
-                    window.runBridgeUndoRedo?.(
-                        shiftKey ? 'redo' : 'undo',
-                        undefined,
-                        effectiveRootGlyphName,
-                        null,
-                        historyTargetKey,
-                        surface
-                    );
-                    return;
-                }
+            const incompleteGlyphStack =
+                oe?.active && (!effectiveRootGlyphName || !undoGlyphName);
+            if (incompleteGlyphStack && (undoGlyphName || undoDrawingId)) {
                 console.warn(
                     '[KeyboardNav]',
                     'Skipping undo/redo: active outline editor has incomplete glyph stack'
@@ -1871,9 +1685,9 @@ import {
 
             window.runBridgeUndoRedo?.(
                 shiftKey ? 'redo' : 'undo',
-                undoGlyphName,
+                incompleteGlyphStack ? undefined : undoGlyphName,
                 effectiveRootGlyphName,
-                undoDrawingId,
+                incompleteGlyphStack ? null : undoDrawingId,
                 historyTargetKey,
                 surface
             );
@@ -1883,11 +1697,9 @@ import {
         const settings = getViewSettings();
         if (!settings) return;
 
-        const shortcuts = settings.shortcuts;
-
         // Check each view's shortcut
         for (const [viewId, config] of Object.entries(
-            shortcuts as Record<
+            settings.shortcuts as Record<
                 string,
                 {
                     key: string;
@@ -1900,30 +1712,18 @@ import {
             if (config.modifiers.shift && !shiftKey) continue;
             if (key === config.key) {
                 if (
-                    isTourBlockingViewShortcuts() &&
-                    !isViewShortcutAllowedDuringTour(key)
+                    blockTourShortcutIfNeeded(event, () =>
+                        isViewShortcutAllowedDuringTour(key)
+                    )
                 ) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    event.stopImmediatePropagation();
                     return;
                 }
-                if (isTourBlockingViewShortcuts()) {
-                    consumeAllowedTourViewShortcut();
-                }
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation();
+                consumeEvent(event);
 
                 // Check if this view is already focused
                 if (currentFocusedView === viewId) {
                     const view = document.getElementById(viewId);
-                    const isCollapsed =
-                        !!view &&
-                        (view.classList.contains('collapsed') ||
-                            view.classList.contains('collapsed-width'));
-
-                    if (isCollapsed) {
+                    if (isViewCollapsed(view)) {
                         // Collapsed-but-focused: expand to activation minimum
                         focusView(viewId, true);
                     } else {
@@ -1932,7 +1732,7 @@ import {
                     }
                 } else {
                     // View is not focused, just focus it
-                    focusView(viewId, true); // Pass true for viaKeyboard
+                    focusView(viewId, true);
                 }
                 return;
             }
@@ -1942,12 +1742,7 @@ import {
         if (cmdKey && event.altKey && key === 'n') {
             if (currentFocusedView === 'view-assistant') {
                 event.preventDefault();
-                const newChatBtn = document.getElementById(
-                    'assistant-new-chat-btn'
-                );
-                if (newChatBtn) {
-                    newChatBtn.click();
-                }
+                document.getElementById('assistant-new-chat-btn')?.click();
             }
             return;
         }
@@ -1963,15 +1758,9 @@ import {
         // Find the closest parent view element
         const view = event.currentTarget as HTMLElement | null;
         if (view && view.id) {
-            // Scroll position for console already captured in mousedown handler
-
-            const isCollapsed =
-                view.classList.contains('collapsed') ||
-                view.classList.contains('collapsed-width');
-
             // Focus when not already focused. Also re-activate collapsed
             // views so title-bar clicks expand them to the activation minimum.
-            if (!view.classList.contains('focused') || isCollapsed) {
+            if (!view.classList.contains('focused') || isViewCollapsed(view)) {
                 focusView(view.id);
             } else {
                 restoreFocusedViewDomFocus();
