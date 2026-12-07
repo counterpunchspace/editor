@@ -1503,7 +1503,6 @@ export class CloudDurableWal {
         this._peerChannel?.close();
         this._peerChannel = null;
         this._latestWriteVersion.clear();
-        this._persistedKeys.clear();
         this._changeListeners.clear();
     }
 }

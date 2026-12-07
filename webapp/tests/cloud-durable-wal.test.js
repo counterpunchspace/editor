@@ -778,3 +778,43 @@ test('CL-1: acknowledgeMany deletes previously persisted IDB row re-marked unper
     reloaded.close();
     wal.close();
 });
+
+test('CL-1: post-close acknowledgeMany deletes previously persisted IDB row even after failed same-key overwrite', async () => {
+    const idb = createIndexedDbMock();
+    globalThis.indexedDB = idb;
+    const wal = new CloudDurableWal();
+    await wal.load('asset-cl1-post-close');
+
+    const key = 'asset-cl1-post-close:font-core:tx-post-close';
+    const first = {
+        ...sampleRecord('tx-post-close'),
+        assetId: 'asset-cl1-post-close',
+        updateBytes: new Uint8Array([1, 2, 3])
+    };
+    const second = {
+        ...sampleRecord('tx-post-close'),
+        assetId: 'asset-cl1-post-close',
+        updateBytes: new Uint8Array([4, 5, 6])
+    };
+
+    await wal.append(first);
+    expect(idb.records.has(key)).toBe(true);
+
+    // Subsequent same-key overwrite fails in IDB, leaving the key in both
+    // _unpersisted and IndexedDB.
+    idb.control.failPuts = 3;
+    await expect(wal.append(second)).rejects.toThrow();
+    expect(wal._unpersisted.has(key)).toBe(true);
+    expect(idb.records.has(key)).toBe(true);
+
+    idb.control.failPuts = 0;
+    wal.close();
+
+    // Late acknowledge after close() must still delete the persisted IDB row.
+    await wal.acknowledge(second);
+    expect(idb.records.has(key)).toBe(false);
+
+    const reloaded = new CloudDurableWal();
+    expect(await reloaded.load('asset-cl1-post-close')).toEqual([]);
+    reloaded.close();
+});
