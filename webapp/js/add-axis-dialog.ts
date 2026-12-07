@@ -39,6 +39,16 @@ const esc = (value: unknown): string =>
         (c) =>
             ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c
     );
+const attrSelector = (attr: string, value: string): string =>
+    `[${attr}="${value
+        .replace(/\\/g, '\\\\')
+        .replace(/"/g, '\\"')
+        .replace(/\n/g, '\\a ')
+        .replace(/\r/g, '\\d ')}"]`;
+const splitStationKey = (key: string): [string, Side] => {
+    const sep = key.lastIndexOf(':');
+    return [key.slice(0, sep), key.slice(sep + 1) as Side];
+};
 const fmt = (value: number): string =>
     Number.isFinite(value) ? String(value) : '–';
 const plural = (n: number, one: string, many: string) =>
@@ -346,12 +356,13 @@ export function openAddAxisDialog(
                         const cells = sides
                             .map((side) => {
                                 const k = `${station.id}:${side}`;
+                                const ek = esc(k);
                                 const on = model.cell(station.id, side).on;
                                 return `<td><div class="add-axis-cell${on ? '' : ' is-off'}">
-                                <input type="checkbox" data-on="${k}" ${on ? 'checked' : ''} ${stationsBlocked ? 'disabled' : ''} aria-label="Add a copy of ${esc(station.name)}">
-                                <input type="text" class="dialog-input add-axis-cell-name" data-name="${k}" ${on ? '' : 'disabled'} aria-label="Name">
-                                <input type="number" step="any" class="dialog-input add-axis-num" data-val="${k}" ${on ? '' : 'disabled'} aria-label="Position">
-                                <button type="button" class="add-axis-reset" data-reset="${k}" hidden>Reset</button>
+                                <input type="checkbox" data-on="${ek}" ${on ? 'checked' : ''} ${stationsBlocked ? 'disabled' : ''} aria-label="Add a copy of ${esc(station.name)}">
+                                <input type="text" class="dialog-input add-axis-cell-name" data-name="${ek}" ${on ? '' : 'disabled'} aria-label="Name">
+                                <input type="number" step="any" class="dialog-input add-axis-num" data-val="${ek}" ${on ? '' : 'disabled'} aria-label="Position">
+                                <button type="button" class="add-axis-reset" data-reset="${ek}" hidden>Reset</button>
                             </div></td>`;
                             })
                             .join('');
@@ -382,15 +393,19 @@ export function openAddAxisDialog(
                     const cell = model.cell(station.id, side);
                     const custom = model.isCustomValue(station.id, side);
                     const bad = shown.bad.has(k);
-                    const nameEl = q<HTMLInputElement>(`[data-name="${k}"]`);
-                    const valueEl = q<HTMLInputElement>(`[data-val="${k}"]`);
+                    const nameEl = q<HTMLInputElement>(
+                        attrSelector('data-name', k)
+                    );
+                    const valueEl = q<HTMLInputElement>(
+                        attrSelector('data-val', k)
+                    );
                     setVal(nameEl, model.cellName(station, side));
                     nameEl.classList.toggle('is-custom', cell.name !== null);
                     nameEl.classList.toggle('is-bad', shown.bad.has(`n:${k}`));
                     setVal(valueEl, model.cellValue(station.id, side));
                     valueEl.classList.toggle('is-bad', bad);
                     valueEl.classList.toggle('is-custom', !bad && custom);
-                    q<HTMLElement>(`[data-reset="${k}"]`).hidden = !(
+                    q<HTMLElement>(attrSelector('data-reset', k)).hidden = !(
                         cell.on &&
                         (custom || cell.name !== null || cell.user !== null)
                     );
@@ -463,18 +478,19 @@ export function openAddAxisDialog(
             if (key !== mapKey) {
                 mapKey = key;
                 map.innerHTML = `<thead><tr><th>Stations</th><th>Position</th><th>Userspace</th><th></th></tr></thead><tbody>${rows
-                    .map(
-                        (
-                            row
-                        ) => `<tr><td class="add-axis-who" data-who="${row.key}"></td><td class="add-axis-mono" data-pos="${row.key}"></td>
-                        <td><input type="number" step="any" class="dialog-input add-axis-num" data-mapu="${row.key}" ${model.separate ? '' : 'disabled title="Tick “Set userspace values separately” to change this."'} aria-label="Userspace value"></td>
-                        <td class="add-axis-stylename" data-style="${row.key}"></td></tr>`
-                    )
+                    .map((row) => {
+                        const ek = esc(row.key);
+                        return `<tr><td class="add-axis-who" data-who="${ek}"></td><td class="add-axis-mono" data-pos="${ek}"></td>
+                        <td><input type="number" step="any" class="dialog-input add-axis-num" data-mapu="${ek}" ${model.separate ? '' : 'disabled title="Tick “Set userspace values separately” to change this."'} aria-label="Userspace value"></td>
+                        <td class="add-axis-stylename" data-style="${ek}"></td></tr>`;
+                    })
                     .join('')}</tbody>`;
             }
             for (const row of rows) {
                 const cell = (attr: string) =>
-                    map.querySelector(`[${attr}="${row.key}"]`) as HTMLElement;
+                    map.querySelector(
+                        attrSelector(attr, row.key)
+                    ) as HTMLElement;
                 const who = cell('data-who');
                 who.textContent =
                     row.all && row.names.length > 3
@@ -832,8 +848,8 @@ export function openAddAxisDialog(
                 model.defaultChoice = target.dataset.def as DefaultChoice;
                 render(false);
             } else if (target.dataset.reset) {
-                const [stationId, side] = target.dataset.reset.split(':');
-                model.resetCell(stationId, side as Side);
+                const [stationId, side] = splitStationKey(target.dataset.reset);
+                model.resetCell(stationId, side);
                 render(false);
             } else if (role === 'close' || role === 'cancel') {
                 close({ kind: 'cancel' });
@@ -893,16 +909,16 @@ export function openAddAxisDialog(
             const el = target as HTMLInputElement;
             const role = el.dataset.role;
             if (el.dataset.on) {
-                const [stationId, side] = el.dataset.on.split(':');
-                model.cell(stationId, side as Side).on = el.checked;
+                const [stationId, side] = splitStationKey(el.dataset.on);
+                model.cell(stationId, side).on = el.checked;
             } else if (el.dataset.colchk) {
                 model.setColumnOn(el.dataset.colchk as Side, el.checked);
             } else if (el.dataset.val) {
-                const [stationId, side] = el.dataset.val.split(':');
-                model.setCellValue(stationId, side as Side, number(el));
+                const [stationId, side] = splitStationKey(el.dataset.val);
+                model.setCellValue(stationId, side, number(el));
             } else if (el.dataset.name) {
-                const [stationId, side] = el.dataset.name.split(':');
-                model.setCellName(stationId, side as Side, el.value);
+                const [stationId, side] = splitStationKey(el.dataset.name);
+                model.setCellName(stationId, side, el.value);
             } else if (el.dataset.suffix) {
                 model.setSuffix(el.dataset.suffix as Side, el.value);
             } else if (el.dataset.mapu) {

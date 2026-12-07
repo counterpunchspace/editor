@@ -86,12 +86,14 @@ export class DocumentRootAdapter extends NativeAdapter {
         this.document = doc;
         this.directoryHandle = doc.parent ?? singleEntryRoot(doc.handle);
         this.rootPath = '/';
+        this.resetPermissionCheckState();
     }
 
     detach(): void {
         this.document = null;
         this.directoryHandle = null;
         this.rootPath = '';
+        this.resetPermissionCheckState();
     }
 
     get attachedDocument(): DiskDocument | null {

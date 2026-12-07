@@ -199,12 +199,18 @@ export class NativeAdapter implements FileSystemAdapter {
         return this.directoryHandle;
     }
 
+    protected resetPermissionCheckState(): void {
+        this.pendingPermissionCheck = null;
+        this.permissionQueryTimedOutAt = null;
+    }
+
     async initialize(): Promise<boolean> {
         // Try to restore persisted directory handle
         const handle = await get(this.storageKey);
         if (handle && handle instanceof FileSystemDirectoryHandle) {
             this.directoryHandle = handle;
             this.rootPath = '/';
+            this.resetPermissionCheckState();
             console.log(
                 '[NativeAdapter]',
                 `Restored directory handle (${this.storageKey}):`,
@@ -259,8 +265,7 @@ export class NativeAdapter implements FileSystemAdapter {
             const handle = await pickerPromise;
             this.directoryHandle = handle;
             this.rootPath = '/';
-            this.pendingPermissionCheck = null;
-            this.permissionQueryTimedOutAt = null;
+            this.resetPermissionCheckState();
 
             await set(this.storageKey, handle);
             await this.requestPermission();
@@ -290,8 +295,7 @@ export class NativeAdapter implements FileSystemAdapter {
         await del(this.storageKey);
         this.directoryHandle = null;
         this.rootPath = '';
-        this.pendingPermissionCheck = null;
-        this.permissionQueryTimedOutAt = null;
+        this.resetPermissionCheckState();
         console.log(
             '[NativeAdapter]',
             `Directory handle cleared (${this.storageKey})`
@@ -339,7 +343,9 @@ export class NativeAdapter implements FileSystemAdapter {
                 // cooldown so subsequent checks see the real state.
                 void queryPromise.then(
                     () => {
-                        this.permissionQueryTimedOutAt = null;
+                        if (this.directoryHandle === handle) {
+                            this.permissionQueryTimedOutAt = null;
+                        }
                     },
                     () => undefined
                 );
@@ -366,14 +372,18 @@ export class NativeAdapter implements FileSystemAdapter {
                 >([queryPromise, timeoutPromise]);
                 settled = true;
                 if (permission === 'timeout') {
-                    this.permissionQueryTimedOutAt = Date.now();
+                    if (this.directoryHandle === handle) {
+                        this.permissionQueryTimedOutAt = Date.now();
+                    }
                     console.warn(
                         '[NativeAdapter]',
                         `Timed out checking directory permission (${this.storageKey}); treating as prompt`
                     );
                     return 'prompt';
                 }
-                this.permissionQueryTimedOutAt = null;
+                if (this.directoryHandle === handle) {
+                    this.permissionQueryTimedOutAt = null;
+                }
                 return permission;
             } catch (error) {
                 settled = true;
@@ -403,8 +413,7 @@ export class NativeAdapter implements FileSystemAdapter {
         if (!this.directoryHandle) {
             return 'prompt';
         }
-        this.pendingPermissionCheck = null;
-        this.permissionQueryTimedOutAt = null;
+        this.resetPermissionCheckState();
         try {
             const permission = await (
                 this.directoryHandle as any

@@ -639,8 +639,10 @@ export class AddAxisModel {
         } else if (key.startsWith('col:')) {
             this.newUser[key.slice(4) as Side] = value;
         } else if (key.startsWith('cell:')) {
-            const [stationId, side] = key.slice(5).split(':');
-            this.cell(stationId, side as Side).user = value;
+            const rest = key.slice(5);
+            const sep = rest.lastIndexOf(':');
+            this.cell(rest.slice(0, sep), rest.slice(sep + 1) as Side).user =
+                value;
         }
     }
 
