@@ -366,6 +366,26 @@ function parsePullRequestSummary(
     };
 }
 
+function parseCommitNamedRef(
+    item: unknown
+): { name: string; sha: string } | null {
+    if (!isRecord(item) || !isRecord(item.commit)) return null;
+    const { name } = item;
+    const { sha } = item.commit;
+    return typeof name === 'string' && typeof sha === 'string'
+        ? { name, sha }
+        : null;
+}
+
+function parsePullRequestInfo(value: unknown): GitHubPullRequestInfo | null {
+    if (!isRecord(value)) return null;
+    const number = value.number;
+    const url = value.html_url;
+    return typeof number === 'number' && typeof url === 'string'
+        ? { number, url }
+        : null;
+}
+
 export class GitHubClient {
     private readonly token: string | null;
     private readonly owner: string;
@@ -440,11 +460,51 @@ export class GitHubClient {
     private async json(
         method: string,
         path: string,
-        parse: (value: unknown) => unknown,
         body?: unknown
     ): Promise<unknown> {
         const response = await this.request(method, path, { body });
-        return parse(await response.json());
+        return response.json();
+    }
+
+    private async paginate<T>(
+        initialPath: string,
+        maxPages: number,
+        parseItem: (item: unknown) => T | null,
+        throwOnNonArray?: string
+    ): Promise<T[]> {
+        const results: T[] = [];
+        let path: string | null = initialPath;
+        for (let page = 0; path && page < maxPages; page += 1) {
+            const response = await this.request('GET', path);
+            const value: unknown = await response.json();
+            if (!Array.isArray(value)) {
+                if (throwOnNonArray) {
+                    throw new Error(throwOnNonArray);
+                }
+                break;
+            }
+            for (const item of value) {
+                const parsed = parseItem(item);
+                if (parsed !== null) {
+                    results.push(parsed);
+                }
+            }
+            path = nextPagePath(response.headers?.get('link') ?? null);
+        }
+        return results;
+    }
+
+    private async postForSha(
+        suffix: string,
+        body: unknown,
+        missingMessage: string,
+        label: string
+    ): Promise<string> {
+        const value = await this.json('POST', this.repoPath(suffix), body);
+        if (!isRecord(value)) {
+            throw new Error(missingMessage);
+        }
+        return requireString(value, 'sha', label);
     }
 
     /**
@@ -452,7 +512,7 @@ export class GitHubClient {
      * does not count against the rate limit itself.
      */
     async getRateLimit(): Promise<GitHubRateLimit> {
-        const value = await this.json('GET', '/rate_limit', (body) => body);
+        const value = await this.json('GET', '/rate_limit');
         if (
             !isRecord(value) ||
             !isRecord(value.resources) ||
@@ -477,7 +537,7 @@ export class GitHubClient {
 
     /** The account the token belongs to. Needs no repository access. */
     async getAccount(): Promise<{ login: string; avatarUrl: string }> {
-        const value = await this.json('GET', '/user', (body) => body);
+        const value = await this.json('GET', '/user');
         if (!isRecord(value)) {
             throw new Error('GitHub returned an unexpected account record.');
         }
@@ -496,23 +556,15 @@ export class GitHubClient {
     async listAccessibleRepositories(
         options: { writableOnly?: boolean } = {}
     ): Promise<GitHubWritableRepository[]> {
-        const found: GitHubWritableRepository[] = [];
-        let path: string | null =
-            '/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100';
-        for (let page = 0; path && page < MAX_REPOSITORY_PAGES; page += 1) {
-            const response = await this.request('GET', path);
-            const value: unknown = await response.json();
-            if (!Array.isArray(value)) {
-                throw new Error('GitHub returned no repository list.');
-            }
-            for (const item of value) {
-                if (!isRecord(item) || !isRecord(item.owner)) continue;
+        return this.paginate(
+            '/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100',
+            MAX_REPOSITORY_PAGES,
+            (item) => {
+                if (!isRecord(item) || !isRecord(item.owner)) return null;
                 const canPush =
                     isRecord(item.permissions) &&
                     item.permissions.push === true;
-                if (options.writableOnly && !canPush) {
-                    continue;
-                }
+                if (options.writableOnly && !canPush) return null;
                 const owner = item.owner.login;
                 const repo = item.name;
                 const defaultBranch = item.default_branch;
@@ -521,9 +573,9 @@ export class GitHubClient {
                     typeof repo !== 'string' ||
                     typeof defaultBranch !== 'string'
                 ) {
-                    continue;
+                    return null;
                 }
-                found.push({
+                return {
                     owner,
                     repo,
                     defaultBranch,
@@ -533,11 +585,10 @@ export class GitHubClient {
                         typeof item.description === 'string'
                             ? item.description
                             : ''
-                });
-            }
-            path = nextPagePath(response.headers?.get('link') ?? null);
-        }
-        return found;
+                };
+            },
+            'GitHub returned no repository list.'
+        );
     }
 
     /** Every repository the account can push to. */
@@ -546,7 +597,7 @@ export class GitHubClient {
     }
 
     async getRepository(): Promise<GitHubRepositoryInfo> {
-        const value = await this.json('GET', this.repoPath(''), (body) => body);
+        const value = await this.json('GET', this.repoPath(''));
         if (!isRecord(value)) {
             throw new Error('GitHub returned an unexpected repository record.');
         }
@@ -568,78 +619,44 @@ export class GitHubClient {
     }
 
     async listBranches(maxPages = 5): Promise<GitHubBranchInfo[]> {
-        const branches: GitHubBranchInfo[] = [];
-        let path: string | null = this.repoPath('/branches?per_page=100');
-        for (let page = 0; path && page < maxPages; page += 1) {
-            const response = await this.request('GET', path);
-            const value: unknown = await response.json();
-            if (!Array.isArray(value)) break;
-            for (const item of value) {
-                if (!isRecord(item) || !isRecord(item.commit)) continue;
-                const name = item.name;
-                const sha = item.commit.sha;
-                if (typeof name !== 'string' || typeof sha !== 'string') {
-                    continue;
-                }
-                branches.push({
-                    name,
-                    sha,
-                    protected: item.protected === true
-                });
+        return this.paginate(
+            this.repoPath('/branches?per_page=100'),
+            maxPages,
+            (item) => {
+                const ref = parseCommitNamedRef(item);
+                return ref
+                    ? {
+                          ...ref,
+                          protected: isRecord(item) && item.protected === true
+                      }
+                    : null;
             }
-            path = nextPagePath(response.headers?.get('link') ?? null);
-        }
-        return branches;
+        );
     }
 
     async listTags(maxPages = 3): Promise<GitHubTagInfo[]> {
-        const tags: GitHubTagInfo[] = [];
-        let path: string | null = this.repoPath('/tags?per_page=100');
-        for (let page = 0; path && page < maxPages; page += 1) {
-            const response = await this.request('GET', path);
-            const value: unknown = await response.json();
-            if (!Array.isArray(value)) break;
-            for (const item of value) {
-                if (!isRecord(item) || !isRecord(item.commit)) continue;
-                const name = item.name;
-                const sha = item.commit.sha;
-                if (typeof name !== 'string' || typeof sha !== 'string') {
-                    continue;
-                }
-                tags.push({ name, sha });
-            }
-            path = nextPagePath(response.headers?.get('link') ?? null);
-        }
-        return tags;
+        return this.paginate(
+            this.repoPath('/tags?per_page=100'),
+            maxPages,
+            parseCommitNamedRef
+        );
     }
 
     async listPullRequests(
         state: 'open' | 'closed' | 'all' = 'open',
         maxPages = 3
     ): Promise<GitHubPullRequestSummary[]> {
-        const pulls: GitHubPullRequestSummary[] = [];
-        let path: string | null = this.repoPath(
-            `/pulls?state=${state}&sort=updated&direction=desc&per_page=100`
+        return this.paginate(
+            this.repoPath(
+                `/pulls?state=${state}&sort=updated&direction=desc&per_page=100`
+            ),
+            maxPages,
+            parsePullRequestSummary
         );
-        for (let page = 0; path && page < maxPages; page += 1) {
-            const response = await this.request('GET', path);
-            const value: unknown = await response.json();
-            if (!Array.isArray(value)) break;
-            for (const item of value) {
-                const parsed = parsePullRequestSummary(item);
-                if (parsed) pulls.push(parsed);
-            }
-            path = nextPagePath(response.headers?.get('link') ?? null);
-        }
-        return pulls;
     }
 
     async getPullRequest(number: number): Promise<GitHubPullRequestSummary> {
-        const value = await this.json(
-            'GET',
-            this.repoPath(`/pulls/${number}`),
-            (body) => body
-        );
+        const value = await this.json('GET', this.repoPath(`/pulls/${number}`));
         const parsed = parsePullRequestSummary(value);
         if (!parsed) {
             throw new Error(`GitHub returned no pull request #${number}.`);
@@ -660,11 +677,7 @@ export class GitHubClient {
     }
 
     async getBranchHead(branch: string): Promise<string> {
-        const value = await this.json(
-            'GET',
-            this.refPath(branch),
-            (body) => body
-        );
+        const value = await this.json('GET', this.refPath(branch));
         if (!isRecord(value) || !isRecord(value.object)) {
             throw new Error(`GitHub returned no head for branch ${branch}.`);
         }
@@ -700,8 +713,7 @@ export class GitHubClient {
     async getCommitTree(commitSha: string): Promise<string> {
         const value = await this.json(
             'GET',
-            this.repoPath(`/git/commits/${commitSha}`),
-            (body) => body
+            this.repoPath(`/git/commits/${commitSha}`)
         );
         if (!isRecord(value) || !isRecord(value.tree)) {
             throw new Error('GitHub returned a commit without a tree.');
@@ -713,8 +725,7 @@ export class GitHubClient {
         const suffix = recursive ? '?recursive=1' : '';
         const value = await this.json(
             'GET',
-            this.repoPath(`/git/trees/${encodePath(ref)}${suffix}`),
-            (body) => body
+            this.repoPath(`/git/trees/${encodePath(ref)}${suffix}`)
         );
         if (!isRecord(value) || !Array.isArray(value.tree)) {
             throw new Error('GitHub returned no file tree.');
@@ -750,7 +761,7 @@ export class GitHubClient {
         const apiPath = clean
             ? `/contents/${encodePath(clean)}?ref=${encodeURIComponent(ref)}`
             : `/contents?ref=${encodeURIComponent(ref)}`;
-        const value = await this.json('GET', this.repoPath(apiPath), (b) => b);
+        const value = await this.json('GET', this.repoPath(apiPath));
         if (!Array.isArray(value)) {
             throw new Error(
                 `GitHub returned no directory listing for ${path}.`
@@ -816,16 +827,12 @@ export class GitHubClient {
     }
 
     async createBlob(bytes: Uint8Array): Promise<string> {
-        const value = await this.json(
-            'POST',
-            this.repoPath('/git/blobs'),
-            (body) => body,
-            { content: bytesToBase64(bytes), encoding: 'base64' }
+        return this.postForSha(
+            '/git/blobs',
+            { content: bytesToBase64(bytes), encoding: 'base64' },
+            'GitHub returned no blob for the uploaded file.',
+            'the new blob'
         );
-        if (!isRecord(value)) {
-            throw new Error('GitHub returned no blob for the uploaded file.');
-        }
-        return requireString(value, 'sha', 'the new blob');
     }
 
     /**
@@ -852,16 +859,12 @@ export class GitHubClient {
                       sha: entry.sha
                   }
         );
-        const value = await this.json(
-            'POST',
-            this.repoPath('/git/trees'),
-            (body) => body,
-            { base_tree: baseTree, tree }
+        return this.postForSha(
+            '/git/trees',
+            { base_tree: baseTree, tree },
+            'GitHub returned no tree for the commit.',
+            'the new tree'
         );
-        if (!isRecord(value)) {
-            throw new Error('GitHub returned no tree for the commit.');
-        }
-        return requireString(value, 'sha', 'the new tree');
     }
 
     async createCommit(
@@ -869,16 +872,12 @@ export class GitHubClient {
         treeSha: string,
         parentShas: string[]
     ): Promise<string> {
-        const value = await this.json(
-            'POST',
-            this.repoPath('/git/commits'),
-            (body) => body,
-            { message, tree: treeSha, parents: parentShas }
+        return this.postForSha(
+            '/git/commits',
+            { message, tree: treeSha, parents: parentShas },
+            'GitHub returned no commit.',
+            'the new commit'
         );
-        if (!isRecord(value)) {
-            throw new Error('GitHub returned no commit.');
-        }
-        return requireString(value, 'sha', 'the new commit');
     }
 
     async findOpenPullRequest(
@@ -892,16 +891,10 @@ export class GitHubClient {
         });
         const value = await this.json(
             'GET',
-            this.repoPath(`/pulls?${query.toString()}`),
-            (body) => body
+            this.repoPath(`/pulls?${query.toString()}`)
         );
         if (!Array.isArray(value) || value.length === 0) return null;
-        const first: unknown = value[0];
-        if (!isRecord(first)) return null;
-        const number = first.number;
-        const url = first.html_url;
-        if (typeof number !== 'number' || typeof url !== 'string') return null;
-        return { number, url };
+        return parsePullRequestInfo(value[0]);
     }
 
     async createPullRequest(options: {
@@ -911,21 +904,12 @@ export class GitHubClient {
         base: string;
         draft?: boolean;
     }): Promise<GitHubPullRequestInfo> {
-        const value = await this.json(
-            'POST',
-            this.repoPath('/pulls'),
-            (body) => body,
-            options
-        );
-        if (!isRecord(value)) {
+        const value = await this.json('POST', this.repoPath('/pulls'), options);
+        const info = parsePullRequestInfo(value);
+        if (!info) {
             throw new Error('GitHub returned no pull request.');
         }
-        const number = value.number;
-        const url = value.html_url;
-        if (typeof number !== 'number' || typeof url !== 'string') {
-            throw new Error('GitHub returned no pull request.');
-        }
-        return { number, url };
+        return info;
     }
 
     /**
@@ -937,12 +921,7 @@ export class GitHubClient {
         repo: string;
         defaultBranch: string;
     }> {
-        const value = await this.json(
-            'POST',
-            this.repoPath('/forks'),
-            (body) => body,
-            {}
-        );
+        const value = await this.json('POST', this.repoPath('/forks'), {});
         if (!isRecord(value) || !isRecord(value.owner)) {
             throw new Error('GitHub returned no fork record.');
         }

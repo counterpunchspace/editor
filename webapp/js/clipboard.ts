@@ -302,17 +302,19 @@ export function isTaggedStructuredClipboard(
  * Prefer {@link writeClipboardDocumentAsync} which uses ClipboardItem so
  * image/svg+xml maps to public.svg-image for Glyphs/Illustrator Cmd+V.
  */
+type FontraClipboardOptions = {
+    layerId?: string;
+    drawingWidth?: number;
+    codePoints?: number[];
+    glyphCodePoints?: Record<string, number[]>;
+    axisNameByKey?: Record<string, string>;
+};
+
 export function writeClipboardDocumentToDataTransfer(
     clipboardData: DataTransfer,
     document: CounterpunchClipboardDocument,
     paths: PastePath[],
-    fontraOptions?: {
-        layerId?: string;
-        drawingWidth?: number;
-        codePoints?: number[];
-        glyphCodePoints?: Record<string, number[]>;
-        axisNameByKey?: Record<string, string>;
-    }
+    fontraOptions?: FontraClipboardOptions
 ): void {
     const json = stringifyClipboardDocument(document);
     try {
@@ -353,13 +355,7 @@ export function writeClipboardDocumentToDataTransfer(
 export async function writeClipboardDocumentAsync(
     document: CounterpunchClipboardDocument,
     paths: PastePath[],
-    fontraOptions?: {
-        layerId?: string;
-        drawingWidth?: number;
-        codePoints?: number[];
-        glyphCodePoints?: Record<string, number[]>;
-        axisNameByKey?: Record<string, string>;
-    }
+    fontraOptions?: FontraClipboardOptions
 ): Promise<boolean> {
     if (
         typeof navigator === 'undefined' ||
@@ -893,6 +889,47 @@ type PasteOntoGlyphContext = {
     aggregate: ApplyPasteGlyphsResult;
 };
 
+function finiteDrawingWidth(width: unknown, fallback = 500): number {
+    return typeof width === 'number' && Number.isFinite(width)
+        ? width
+        : fallback;
+}
+
+function createAssociatedOrFreeDrawing(
+    sourceDrawing: PasteGlyphDrawing,
+    context: Omit<PasteOntoGlyphContext, 'defaultDrawingsByStationIndex'>
+): Drawing | 'skipped-brace' | null {
+    const station = sourceDrawing.master;
+    const location = sourceDrawing.location;
+    const hasBraceLocation = !!location && Object.keys(location).length > 0;
+    if (
+        hasBraceLocation &&
+        !locationAxesExistInTarget(location, context.targetAxisKeys)
+    ) {
+        return 'skipped-brace';
+    }
+    const width = finiteDrawingWidth(sourceDrawing.width);
+    let targetDrawing: Drawing;
+    if (station.type === 'FreeFloating') {
+        targetDrawing = context.targetGlyph.addDrawing(width, {
+            type: 'FreeFloating'
+        });
+    } else {
+        const targetStation = context.targetStations[station.masterIndex];
+        if (!targetStation?.id) {
+            return null;
+        }
+        targetDrawing = context.targetGlyph.addDrawing(width, {
+            type: 'AssociatedWithMaster',
+            master: targetStation.id
+        });
+    }
+    if (hasBraceLocation) {
+        targetDrawing.location = { ...location };
+    }
+    return targetDrawing;
+}
+
 function pasteDrawingsOntoGlyph(
     sourceDrawings: PasteGlyphDrawing[],
     context: PasteOntoGlyphContext
@@ -900,78 +937,25 @@ function pasteDrawingsOntoGlyph(
     let skippedBraces = 0;
     for (const sourceDrawing of sourceDrawings) {
         const station = sourceDrawing.master;
-        const location = sourceDrawing.location;
-        const hasBraceLocation = !!location && Object.keys(location).length > 0;
-
-        if (station.type === 'FreeFloating') {
-            if (
-                hasBraceLocation &&
-                !locationAxesExistInTarget(location, context.targetAxisKeys)
-            ) {
-                skippedBraces += 1;
-                continue;
-            }
-            const width =
-                typeof sourceDrawing.width === 'number' &&
-                Number.isFinite(sourceDrawing.width)
-                    ? sourceDrawing.width
-                    : 500;
-            const targetDrawing = context.targetGlyph.addDrawing(width, {
-                type: 'FreeFloating'
-            });
-            if (hasBraceLocation) {
-                targetDrawing.location = { ...location };
-            }
-            pasteDrawingContent(sourceDrawing, targetDrawing, context);
-            continue;
-        }
-
-        const stationIndex = station.masterIndex;
-        const targetStation = context.targetStations[stationIndex];
-        if (!targetStation?.id) {
-            continue;
-        }
-
         if (station.type === 'DefaultForMaster') {
-            const targetDrawing =
-                context.defaultDrawingsByStationIndex?.[stationIndex];
-            if (!targetDrawing) {
-                continue;
+            const targetStation = context.targetStations[station.masterIndex];
+            const targetDrawing = targetStation?.id
+                ? context.defaultDrawingsByStationIndex?.[station.masterIndex]
+                : undefined;
+            if (targetDrawing) {
+                pasteDrawingContent(sourceDrawing, targetDrawing, context);
             }
-            pasteDrawingContent(sourceDrawing, targetDrawing, context);
             continue;
         }
 
-        // AssociatedWithMaster: free drawing or drawing copy
-        if (hasBraceLocation) {
-            if (!locationAxesExistInTarget(location, context.targetAxisKeys)) {
-                skippedBraces += 1;
-                continue;
-            }
-            const width =
-                typeof sourceDrawing.width === 'number' &&
-                Number.isFinite(sourceDrawing.width)
-                    ? sourceDrawing.width
-                    : 500;
-            const targetDrawing = context.targetGlyph.addDrawing(width, {
-                type: 'AssociatedWithMaster',
-                master: targetStation.id
-            });
-            targetDrawing.location = { ...location };
-            pasteDrawingContent(sourceDrawing, targetDrawing, context);
+        const created = createAssociatedOrFreeDrawing(sourceDrawing, context);
+        if (created === 'skipped-brace') {
+            skippedBraces += 1;
             continue;
         }
-
-        const width =
-            typeof sourceDrawing.width === 'number' &&
-            Number.isFinite(sourceDrawing.width)
-                ? sourceDrawing.width
-                : 500;
-        const targetDrawing = context.targetGlyph.addDrawing(width, {
-            type: 'AssociatedWithMaster',
-            master: targetStation.id
-        });
-        pasteDrawingContent(sourceDrawing, targetDrawing, context);
+        if (created) {
+            pasteDrawingContent(sourceDrawing, created, context);
+        }
     }
     return skippedBraces;
 }
@@ -984,50 +968,21 @@ function pasteFeatureVariationOntoGlyph(
     const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
 
     for (const sourceDrawing of featureVariation.layers) {
-        const station = sourceDrawing.master;
-        const location = sourceDrawing.location;
-        const hasBraceLocation = !!location && Object.keys(location).length > 0;
-        if (
-            hasBraceLocation &&
-            !locationAxesExistInTarget(location, context.targetAxisKeys)
-        ) {
+        const created = createAssociatedOrFreeDrawing(sourceDrawing, context);
+        if (created === 'skipped-brace') {
             skippedBraces += 1;
             continue;
         }
-
-        const width =
-            typeof sourceDrawing.width === 'number' &&
-            Number.isFinite(sourceDrawing.width)
-                ? sourceDrawing.width
-                : 500;
-        let targetDrawing: Drawing;
-        if (station.type === 'FreeFloating') {
-            targetDrawing = context.targetGlyph.addDrawing(width, {
-                type: 'FreeFloating'
-            });
-        } else {
-            const targetStation = context.targetStations[station.masterIndex];
-            if (!targetStation?.id) {
-                continue;
-            }
-            targetDrawing = context.targetGlyph.addDrawing(width, {
-                type: 'AssociatedWithMaster',
-                master: targetStation.id
-            });
+        if (!created) {
+            continue;
         }
-        if (hasBraceLocation) {
-            targetDrawing.location = { ...location };
-        }
-        targetDrawing.format_specific = {
-            ...(targetDrawing.format_specific || {}),
+        created.format_specific = {
+            ...(created.format_specific || {}),
             [GLYPHS_ATTR_KEY]: {
                 axisRules: featureVariation.axisRules
             }
         };
-        pasteDrawingContent(sourceDrawing, targetDrawing, {
-            ...context,
-            aggregate: context.aggregate
-        });
+        pasteDrawingContent(sourceDrawing, created, context);
     }
     return skippedBraces;
 }
@@ -1166,6 +1121,16 @@ function applyNonPathObjectsToDrawings(
         return;
     }
 
+    const addAnchorWithMetadata = (
+        drawing: Drawing,
+        anchor: PasteFragment['anchors'][number]
+    ): void => {
+        const added = drawing.addAnchor(anchor.x, anchor.y, anchor.name);
+        if (anchor.format_specific !== undefined) {
+            added.format_specific = anchor.format_specific;
+        }
+    };
+
     for (const anchor of working.anchors) {
         const existingOnActive = findAnchorByName(activeDrawing, anchor.name);
         if (existingOnActive) {
@@ -1176,65 +1141,48 @@ function applyNonPathObjectsToDrawings(
         }
 
         if (options.fanOutAnchors) {
-            let blocked = false;
-            for (const drawing of targetDrawings) {
-                if (findAnchorByName(drawing, anchor.name)) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (blocked) {
+            if (
+                targetDrawings.some((drawing) =>
+                    findAnchorByName(drawing, anchor.name)
+                )
+            ) {
                 console.warn(
                     `Skipped paste of anchor "${anchor.name}" because it exists on a linked drawing.`
                 );
                 continue;
             }
             for (const drawing of targetDrawings) {
-                const added = drawing.addAnchor(
-                    anchor.x,
-                    anchor.y,
-                    anchor.name
-                );
-                if (anchor.format_specific !== undefined) {
-                    added.format_specific = anchor.format_specific;
-                }
+                addAnchorWithMetadata(drawing, anchor);
             }
-            result.addedAnchorCount += 1;
-            continue;
-        }
-
-        if (findAnchorByName(activeDrawing, anchor.name)) {
-            continue;
-        }
-        const added = activeDrawing.addAnchor(anchor.x, anchor.y, anchor.name);
-        if (anchor.format_specific !== undefined) {
-            added.format_specific = anchor.format_specific;
+        } else {
+            addAnchorWithMetadata(activeDrawing, anchor);
         }
         result.addedAnchorCount += 1;
     }
 
+    const addGuideWithMetadata = (
+        owner: Station | Drawing,
+        guide: PasteFragment['guides'][number]
+    ): void => {
+        const added = owner.addGuide(
+            { x: guide.x, y: guide.y, angle: guide.angle },
+            guide.name
+        );
+        if (guide.format_specific !== undefined) {
+            added.format_specific = guide.format_specific;
+        }
+    };
+
     for (const guide of working.guides) {
         if (guide.global) {
             if (station) {
-                const added = station.addGuide(
-                    { x: guide.x, y: guide.y, angle: guide.angle },
-                    guide.name
-                );
-                if (guide.format_specific !== undefined) {
-                    added.format_specific = guide.format_specific;
-                }
+                addGuideWithMetadata(station, guide);
                 result.addedGuideCount += 1;
             }
             continue;
         }
         for (const drawing of targetDrawings) {
-            const added = drawing.addGuide(
-                { x: guide.x, y: guide.y, angle: guide.angle },
-                guide.name
-            );
-            if (guide.format_specific !== undefined) {
-                added.format_specific = guide.format_specific;
-            }
+            addGuideWithMetadata(drawing, guide);
         }
         result.addedGuideCount += 1;
     }

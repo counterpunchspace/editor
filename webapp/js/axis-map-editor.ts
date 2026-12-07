@@ -477,55 +477,34 @@ export class AxisMapEditor {
             return;
         }
         const selectedPoint = this.getSelectedPoint();
-        if (!selectedPoint) {
-            if (
-                (event.key === 'Delete' || event.key === 'Backspace') &&
-                this.selectedPointId
-            ) {
+        if (event.key === 'Delete' || event.key === 'Backspace') {
+            if (this.selectedPointId) {
                 event.preventDefault();
                 this.removeSelectedPoint();
             }
             return;
         }
-
-        if (event.key === 'Delete' || event.key === 'Backspace') {
-            event.preventDefault();
-            this.removeSelectedPoint();
+        if (!selectedPoint) {
             return;
         }
 
         const step = event.shiftKey ? 10 : 1;
         let nextUserspace = selectedPoint.userspace;
         let nextDesignspace = selectedPoint.designspace;
-        let changed = false;
 
-        if (event.key === 'ArrowLeft') {
+        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            const dir = event.key === 'ArrowLeft' ? -1 : 1;
             nextUserspace = this.ensureUniqueUserspace(
                 selectedPoint.id,
-                selectedPoint.userspace - step,
-                -1
+                selectedPoint.userspace + dir * step,
+                dir
             );
-            changed = true;
-        } else if (event.key === 'ArrowRight') {
-            nextUserspace = this.ensureUniqueUserspace(
-                selectedPoint.id,
-                selectedPoint.userspace + step,
-                1
-            );
-            changed = true;
-        } else if (event.key === 'ArrowUp') {
+        } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+            const dir = event.key === 'ArrowUp' ? 1 : -1;
             nextDesignspace = this.clampDesignspace(
-                selectedPoint.designspace + step
+                selectedPoint.designspace + dir * step
             );
-            changed = true;
-        } else if (event.key === 'ArrowDown') {
-            nextDesignspace = this.clampDesignspace(
-                selectedPoint.designspace - step
-            );
-            changed = true;
-        }
-
-        if (!changed) {
+        } else {
             return;
         }
 
@@ -645,44 +624,52 @@ export class AxisMapEditor {
         return String(this.toEditableInteger(value));
     }
 
+    private appendSvgEl<K extends keyof SVGElementTagNameMap>(
+        tag: K,
+        attrs: Record<string, string | number>,
+        textContent?: string
+    ): SVGElementTagNameMap[K] {
+        const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+        for (const [key, value] of Object.entries(attrs)) {
+            el.setAttribute(key, String(value));
+        }
+        if (textContent !== undefined) {
+            el.textContent = textContent;
+        }
+        this.chartLayer.appendChild(el);
+        return el;
+    }
+
     private renderAxesAndGrid() {
         const plot = this.getPlotRect();
         const { min: designMin, max: designMax } = this.getDesignBounds();
 
-        const frame = document.createElementNS(
-            'http://www.w3.org/2000/svg',
-            'rect'
+        this.appendSvgEl('rect', {
+            x: plot.x,
+            y: plot.y,
+            width: plot.width,
+            height: plot.height,
+            class: 'fontinfo-axis-map-frame'
+        });
+        this.appendSvgEl(
+            'text',
+            {
+                'x': plot.x + plot.width / 2,
+                'y': SVG_HEIGHT - 10,
+                'text-anchor': 'middle',
+                'class': 'fontinfo-axis-map-axis-label'
+            },
+            'Userspace'
         );
-        frame.setAttribute('x', String(plot.x));
-        frame.setAttribute('y', String(plot.y));
-        frame.setAttribute('width', String(plot.width));
-        frame.setAttribute('height', String(plot.height));
-        frame.setAttribute('class', 'fontinfo-axis-map-frame');
-        this.chartLayer.appendChild(frame);
-
-        const xLabel = document.createElementNS(
-            'http://www.w3.org/2000/svg',
-            'text'
+        this.appendSvgEl(
+            'text',
+            {
+                'transform': `translate(14 ${plot.y + plot.height / 2}) rotate(-90)`,
+                'text-anchor': 'middle',
+                'class': 'fontinfo-axis-map-axis-label'
+            },
+            'Designspace'
         );
-        xLabel.setAttribute('x', String(plot.x + plot.width / 2));
-        xLabel.setAttribute('y', String(SVG_HEIGHT - 10));
-        xLabel.setAttribute('text-anchor', 'middle');
-        xLabel.setAttribute('class', 'fontinfo-axis-map-axis-label');
-        xLabel.textContent = 'Userspace';
-        this.chartLayer.appendChild(xLabel);
-
-        const yLabel = document.createElementNS(
-            'http://www.w3.org/2000/svg',
-            'text'
-        );
-        yLabel.setAttribute(
-            'transform',
-            `translate(14 ${plot.y + plot.height / 2}) rotate(-90)`
-        );
-        yLabel.setAttribute('text-anchor', 'middle');
-        yLabel.setAttribute('class', 'fontinfo-axis-map-axis-label');
-        yLabel.textContent = 'Designspace';
-        this.chartLayer.appendChild(yLabel);
 
         const tickValues = [
             this.getAxisMin(),
@@ -691,52 +678,44 @@ export class AxisMapEditor {
         ].filter((value, index, values) => values.indexOf(value) === index);
         tickValues.forEach((value) => {
             const x = this.userspaceToSvgX(value);
-            const tick = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'line'
+            this.appendSvgEl('line', {
+                x1: x,
+                x2: x,
+                y1: plot.y + plot.height,
+                y2: plot.y + plot.height + 6,
+                class: 'fontinfo-axis-map-tick'
+            });
+            this.appendSvgEl(
+                'text',
+                {
+                    x,
+                    'y': plot.y + plot.height + 20,
+                    'text-anchor': 'middle',
+                    'class': 'fontinfo-axis-map-tick-label'
+                },
+                this.formatValue(value)
             );
-            tick.setAttribute('x1', String(x));
-            tick.setAttribute('x2', String(x));
-            tick.setAttribute('y1', String(plot.y + plot.height));
-            tick.setAttribute('y2', String(plot.y + plot.height + 6));
-            tick.setAttribute('class', 'fontinfo-axis-map-tick');
-            this.chartLayer.appendChild(tick);
-
-            const label = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'text'
-            );
-            label.setAttribute('x', String(x));
-            label.setAttribute('y', String(plot.y + plot.height + 20));
-            label.setAttribute('text-anchor', 'middle');
-            label.setAttribute('class', 'fontinfo-axis-map-tick-label');
-            label.textContent = this.formatValue(value);
-            this.chartLayer.appendChild(label);
         });
 
         [designMin, (designMin + designMax) / 2, designMax].forEach((value) => {
             const y = this.designspaceToSvgY(value);
-            const tick = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'line'
+            this.appendSvgEl('line', {
+                x1: plot.x - 6,
+                x2: plot.x,
+                y1: y,
+                y2: y,
+                class: 'fontinfo-axis-map-tick'
+            });
+            this.appendSvgEl(
+                'text',
+                {
+                    'x': plot.x - 10,
+                    'y': y + 4,
+                    'text-anchor': 'end',
+                    'class': 'fontinfo-axis-map-tick-label'
+                },
+                this.formatValue(value)
             );
-            tick.setAttribute('x1', String(plot.x - 6));
-            tick.setAttribute('x2', String(plot.x));
-            tick.setAttribute('y1', String(y));
-            tick.setAttribute('y2', String(y));
-            tick.setAttribute('class', 'fontinfo-axis-map-tick');
-            this.chartLayer.appendChild(tick);
-
-            const label = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'text'
-            );
-            label.setAttribute('x', String(plot.x - 10));
-            label.setAttribute('y', String(y + 4));
-            label.setAttribute('text-anchor', 'end');
-            label.setAttribute('class', 'fontinfo-axis-map-tick-label');
-            label.textContent = this.formatValue(value);
-            this.chartLayer.appendChild(label);
         });
     }
 
@@ -746,21 +725,15 @@ export class AxisMapEditor {
             return;
         }
 
-        const line = document.createElementNS(
-            'http://www.w3.org/2000/svg',
-            'polyline'
-        );
-        line.setAttribute(
-            'points',
-            ordered
+        this.appendSvgEl('polyline', {
+            points: ordered
                 .map(
                     (point) =>
                         `${this.userspaceToSvgX(point.userspace)},${this.designspaceToSvgY(point.designspace)}`
                 )
-                .join(' ')
-        );
-        line.setAttribute('class', 'fontinfo-axis-map-line');
-        this.chartLayer.appendChild(line);
+                .join(' '),
+            class: 'fontinfo-axis-map-line'
+        });
 
         const selectedPoint = this.getSelectedPoint();
         if (selectedPoint) {
@@ -768,52 +741,32 @@ export class AxisMapEditor {
             const guideY = this.designspaceToSvgY(selectedPoint.designspace);
             const plot = this.getPlotRect();
 
-            const vGuide = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'line'
-            );
-            vGuide.setAttribute('x1', String(guideX));
-            vGuide.setAttribute('x2', String(guideX));
-            vGuide.setAttribute('y1', String(plot.y));
-            vGuide.setAttribute('y2', String(plot.y + plot.height));
-            vGuide.setAttribute('class', 'fontinfo-axis-map-guide');
-            this.chartLayer.appendChild(vGuide);
-
-            const hGuide = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'line'
-            );
-            hGuide.setAttribute('x1', String(plot.x));
-            hGuide.setAttribute('x2', String(plot.x + plot.width));
-            hGuide.setAttribute('y1', String(guideY));
-            hGuide.setAttribute('y2', String(guideY));
-            hGuide.setAttribute('class', 'fontinfo-axis-map-guide');
-            this.chartLayer.appendChild(hGuide);
+            this.appendSvgEl('line', {
+                x1: guideX,
+                x2: guideX,
+                y1: plot.y,
+                y2: plot.y + plot.height,
+                class: 'fontinfo-axis-map-guide'
+            });
+            this.appendSvgEl('line', {
+                x1: plot.x,
+                x2: plot.x + plot.width,
+                y1: guideY,
+                y2: guideY,
+                class: 'fontinfo-axis-map-guide'
+            });
         }
 
         ordered.forEach((point) => {
-            const handle = document.createElementNS(
-                'http://www.w3.org/2000/svg',
-                'circle'
-            );
-            handle.setAttribute(
-                'cx',
-                String(this.userspaceToSvgX(point.userspace))
-            );
-            handle.setAttribute(
-                'cy',
-                String(this.designspaceToSvgY(point.designspace))
-            );
-            handle.setAttribute(
-                'r',
-                point.id === this.selectedPointId ? '6' : '5'
-            );
-            handle.setAttribute(
-                'class',
-                point.id === this.selectedPointId
+            const isSelected = point.id === this.selectedPointId;
+            const handle = this.appendSvgEl('circle', {
+                cx: this.userspaceToSvgX(point.userspace),
+                cy: this.designspaceToSvgY(point.designspace),
+                r: isSelected ? 6 : 5,
+                class: isSelected
                     ? 'fontinfo-axis-map-point selected'
                     : 'fontinfo-axis-map-point'
-            );
+            });
             handle.addEventListener('mousedown', (event) =>
                 this.startDrag(event, point.id)
             );
@@ -822,8 +775,29 @@ export class AxisMapEditor {
                 event.stopPropagation();
                 this.selectPoint(point.id);
             });
-            this.chartLayer.appendChild(handle);
         });
+    }
+
+    private commitListField(
+        point: AxisMapPoint,
+        field: 'userspace' | 'designspace',
+        rawValue: string
+    ): string {
+        const parsedValue = Number(rawValue.trim());
+        if (!Number.isFinite(parsedValue)) {
+            return this.formatValue(point[field]);
+        }
+        this.updatePoint(
+            point.id,
+            field === 'userspace' ? parsedValue : point.userspace,
+            field === 'designspace' ? parsedValue : point.designspace
+        );
+        this.commit();
+        return this.formatValue(
+            this.getOrderedPoints().find(
+                (candidate) => candidate.id === point.id
+            )?.[field] ?? point[field]
+        );
     }
 
     private renderList() {
@@ -845,57 +819,17 @@ export class AxisMapEditor {
                     : 'fontinfo-axis-map-row';
             row.addEventListener('click', () => this.selectPoint(point.id));
 
-            row.appendChild(
-                this.createListField({
-                    point,
-                    field: 'userspace',
-                    value: point.userspace,
-                    onCommit: (rawValue) => {
-                        const parsedValue = Number(rawValue.trim());
-                        if (!Number.isFinite(parsedValue)) {
-                            return this.formatValue(point.userspace);
-                        }
-
-                        this.updatePoint(
-                            point.id,
-                            parsedValue,
-                            point.designspace
-                        );
-                        this.commit();
-                        return this.formatValue(
-                            this.getOrderedPoints().find(
-                                (candidate) => candidate.id === point.id
-                            )?.userspace ?? point.userspace
-                        );
-                    }
-                })
-            );
-
-            row.appendChild(
-                this.createListField({
-                    point,
-                    field: 'designspace',
-                    value: point.designspace,
-                    onCommit: (rawValue) => {
-                        const parsedValue = Number(rawValue.trim());
-                        if (!Number.isFinite(parsedValue)) {
-                            return this.formatValue(point.designspace);
-                        }
-
-                        this.updatePoint(
-                            point.id,
-                            point.userspace,
-                            parsedValue
-                        );
-                        this.commit();
-                        return this.formatValue(
-                            this.getOrderedPoints().find(
-                                (candidate) => candidate.id === point.id
-                            )?.designspace ?? point.designspace
-                        );
-                    }
-                })
-            );
+            for (const field of ['userspace', 'designspace'] as const) {
+                row.appendChild(
+                    this.createListField({
+                        point,
+                        field,
+                        value: point[field],
+                        onCommit: (rawValue) =>
+                            this.commitListField(point, field, rawValue)
+                    })
+                );
+            }
 
             this.list.appendChild(row);
         });

@@ -67,6 +67,17 @@ class SettingsFolderService {
         return permission === 'granted' ? 'ready' : 'needsRenewal';
     }
 
+    private async finalizeFolderAccess(
+        source: 'attach' | 'renew'
+    ): Promise<void> {
+        await ensureSettingsFolderSubdirectories(this.adapter);
+        await this.refreshStartInCache();
+        this.dispatchAccessChanged({
+            hasSettingsFolderAccess: true,
+            source
+        });
+    }
+
     async renewPermission(): Promise<boolean> {
         if (!this.adapter.hasDirectory()) {
             return false;
@@ -75,12 +86,7 @@ class SettingsFolderService {
         if (permission !== 'granted') {
             return false;
         }
-        await ensureSettingsFolderSubdirectories(this.adapter);
-        await this.refreshStartInCache();
-        this.dispatchAccessChanged({
-            hasSettingsFolderAccess: true,
-            source: 'renew'
-        });
+        await this.finalizeFolderAccess('renew');
         return true;
     }
 
@@ -124,12 +130,7 @@ class SettingsFolderService {
             return false;
         }
 
-        await ensureSettingsFolderSubdirectories(this.adapter);
-        await this.refreshStartInCache();
-        this.dispatchAccessChanged({
-            hasSettingsFolderAccess: true,
-            source: 'attach'
-        });
+        await this.finalizeFolderAccess('attach');
         console.log(
             'Settings Folder selected:',
             this.adapter.getDirectoryName()
@@ -199,72 +200,94 @@ class SettingsFolderService {
         }
     }
 
-    showOpenFilePicker(options?: {
-        types?: { description: string; accept: Record<string, string[]> }[];
-        startIn?: string;
+    private runFilePicker<T>(config: {
+        inFlightKey: 'openPickerInFlight' | 'savePickerInFlight';
+        baseOptions?: Record<string, unknown>;
+        options?: {
+            suggestedName?: string;
+            types?: { description: string; accept: Record<string, string[]> }[];
+            startIn?: string;
+        };
+        invoke: (pickerOptions: Record<string, unknown>) => Promise<T>;
+        extractHandle: (result: T) => FileSystemFileHandle;
+        cancelLog: string;
+        errorLog: string;
     }): Promise<string | null> {
-        if (!this.adapter.hasDirectory()) {
-            return Promise.resolve(null);
-        }
-        if (this.openPickerInFlight) {
+        if (!this.adapter.hasDirectory() || this[config.inFlightKey]) {
             return Promise.resolve(null);
         }
 
         const pickerOptions: Record<string, unknown> = {
-            multiple: false
+            ...config.baseOptions
         };
-
-        if (options?.types) {
-            pickerOptions.types = options.types;
+        if (config.options?.suggestedName) {
+            pickerOptions.suggestedName = config.options.suggestedName;
         }
-
+        if (config.options?.types) {
+            pickerOptions.types = config.options.types;
+        }
         const startHandle = this.getCachedStartInHandle(
-            options?.startIn || '/'
+            config.options?.startIn || '/'
         );
         if (startHandle) {
             pickerOptions.startIn = startHandle;
         }
 
-        this.openPickerInFlight = true;
+        this[config.inFlightKey] = true;
 
-        let nativePromise: Promise<FileSystemFileHandle[]>;
+        let nativePromise: Promise<T>;
         try {
             // Invoke synchronously so the call stays inside the user gesture.
-            nativePromise = (
-                window as unknown as {
-                    showOpenFilePicker: (
-                        options?: Record<string, unknown>
-                    ) => Promise<FileSystemFileHandle[]>;
-                }
-            ).showOpenFilePicker(pickerOptions);
+            nativePromise = config.invoke(pickerOptions);
         } catch (error: unknown) {
-            this.openPickerInFlight = false;
+            this[config.inFlightKey] = false;
             if (error instanceof DOMException && error.name === 'AbortError') {
                 return Promise.resolve(null);
             }
-            console.error('Error opening Settings Folder file picker:', error);
+            console.error(config.errorLog, error);
             return Promise.reject(error);
         }
 
         return nativePromise
-            .then(async ([fileHandle]) => this.getRelativePath(fileHandle))
+            .then(async (result) =>
+                this.getRelativePath(config.extractHandle(result))
+            )
             .catch((error: unknown) => {
                 if (
                     error instanceof DOMException &&
                     error.name === 'AbortError'
                 ) {
-                    console.log('Open file picker cancelled');
+                    console.log(config.cancelLog);
                     return null;
                 }
-                console.error(
-                    'Error opening Settings Folder file picker:',
-                    error
-                );
+                console.error(config.errorLog, error);
                 throw error;
             })
             .finally(() => {
-                this.openPickerInFlight = false;
+                this[config.inFlightKey] = false;
             });
+    }
+
+    showOpenFilePicker(options?: {
+        types?: { description: string; accept: Record<string, string[]> }[];
+        startIn?: string;
+    }): Promise<string | null> {
+        return this.runFilePicker<FileSystemFileHandle[]>({
+            inFlightKey: 'openPickerInFlight',
+            baseOptions: { multiple: false },
+            options,
+            invoke: (pickerOptions) =>
+                (
+                    window as unknown as {
+                        showOpenFilePicker: (
+                            options?: Record<string, unknown>
+                        ) => Promise<FileSystemFileHandle[]>;
+                    }
+                ).showOpenFilePicker(pickerOptions),
+            extractHandle: ([fileHandle]) => fileHandle,
+            cancelLog: 'Open file picker cancelled',
+            errorLog: 'Error opening Settings Folder file picker:'
+        });
     }
 
     showSaveFilePicker(options?: {
@@ -272,70 +295,21 @@ class SettingsFolderService {
         types?: { description: string; accept: Record<string, string[]> }[];
         startIn?: string;
     }): Promise<string | null> {
-        if (!this.adapter.hasDirectory()) {
-            return Promise.resolve(null);
-        }
-        if (this.savePickerInFlight) {
-            return Promise.resolve(null);
-        }
-
-        const pickerOptions: Record<string, unknown> = {};
-
-        if (options?.suggestedName) {
-            pickerOptions.suggestedName = options.suggestedName;
-        }
-
-        if (options?.types) {
-            pickerOptions.types = options.types;
-        }
-
-        const startHandle = this.getCachedStartInHandle(
-            options?.startIn || '/'
-        );
-        if (startHandle) {
-            pickerOptions.startIn = startHandle;
-        }
-
-        this.savePickerInFlight = true;
-
-        let nativePromise: Promise<FileSystemFileHandle>;
-        try {
-            // Invoke synchronously so the call stays inside the user gesture.
-            nativePromise = (
-                window as unknown as {
-                    showSaveFilePicker: (
-                        options?: Record<string, unknown>
-                    ) => Promise<FileSystemFileHandle>;
-                }
-            ).showSaveFilePicker(pickerOptions);
-        } catch (error: unknown) {
-            this.savePickerInFlight = false;
-            if (error instanceof DOMException && error.name === 'AbortError') {
-                return Promise.resolve(null);
-            }
-            console.error('Error saving Settings Folder file picker:', error);
-            return Promise.reject(error);
-        }
-
-        return nativePromise
-            .then(async (fileHandle) => this.getRelativePath(fileHandle))
-            .catch((error: unknown) => {
-                if (
-                    error instanceof DOMException &&
-                    error.name === 'AbortError'
-                ) {
-                    console.log('Save file picker cancelled');
-                    return null;
-                }
-                console.error(
-                    'Error saving Settings Folder file picker:',
-                    error
-                );
-                throw error;
-            })
-            .finally(() => {
-                this.savePickerInFlight = false;
-            });
+        return this.runFilePicker<FileSystemFileHandle>({
+            inFlightKey: 'savePickerInFlight',
+            options,
+            invoke: (pickerOptions) =>
+                (
+                    window as unknown as {
+                        showSaveFilePicker: (
+                            options?: Record<string, unknown>
+                        ) => Promise<FileSystemFileHandle>;
+                    }
+                ).showSaveFilePicker(pickerOptions),
+            extractHandle: (fileHandle) => fileHandle,
+            cancelLog: 'Save file picker cancelled',
+            errorLog: 'Error saving Settings Folder file picker:'
+        });
     }
 
     private async getRelativePath(

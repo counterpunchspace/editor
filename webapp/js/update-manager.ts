@@ -71,10 +71,6 @@ export function getPendingUpdate(): PendingUpdate | null {
     return window.__pendingUpdate ?? null;
 }
 
-export function clearPendingUpdate(): void {
-    window.__pendingUpdate = null;
-}
-
 const VERSION_ASSIGN_RE = /\bVERSION\s*=\s*['"](v[^'"]+)['"]/;
 const DISPLAY_VERSION_ASSIGN_RE = /\bDISPLAY_VERSION\s*=\s*['"]([^'"]+)['"]/;
 const GITHUB_RELEASES_URL =
@@ -226,11 +222,33 @@ function setPendingUpdate(pending: PendingUpdate): void {
     );
 }
 
-function setHidden(element: HTMLElement | null, hidden: boolean): void {
-    if (!element) {
-        return;
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function getUpdateUiElements() {
+    return {
+        statusEl: document.getElementById('settings-update-status'),
+        checkBtn: document.getElementById(
+            'settings-check-updates-btn'
+        ) as HTMLButtonElement | null,
+        forceBtn: document.getElementById(
+            'settings-force-update-btn'
+        ) as HTMLButtonElement | null
+    };
+}
+
+function setUpdateStatus(text: string): void {
+    const statusEl = document.getElementById('settings-update-status');
+    if (statusEl) {
+        statusEl.textContent = text;
     }
-    element.hidden = hidden;
+}
+
+function setHidden(element: HTMLElement | null, hidden: boolean): void {
+    if (element) {
+        element.hidden = hidden;
+    }
 }
 
 function refreshPreferencesVersionUi(): void {
@@ -254,14 +272,9 @@ function refreshPreferencesVersionUi(): void {
     const changelogLink = document.getElementById(
         'settings-changelog-link'
     ) as HTMLAnchorElement | null;
-    const checkBtn = document.getElementById(
-        'settings-check-updates-btn'
-    ) as HTMLButtonElement | null;
+    const { statusEl, checkBtn, forceBtn } = getUpdateUiElements();
     const updateBtn = document.getElementById(
         'settings-apply-update-btn'
-    ) as HTMLButtonElement | null;
-    const forceBtn = document.getElementById(
-        'settings-force-update-btn'
     ) as HTMLButtonElement | null;
     const updateLabel = document.getElementById('settings-apply-update-label');
     const updateIcon = document.getElementById('settings-apply-update-icon');
@@ -306,7 +319,6 @@ function refreshPreferencesVersionUi(): void {
             updateDownloading ||
                 !shouldShowForceUpdate(pending, forceUpdateOffered)
         );
-        const statusEl = document.getElementById('settings-update-status');
         if (statusEl && updateDownloading) {
             statusEl.textContent = DOWNLOADING_STATUS;
         }
@@ -454,15 +466,12 @@ async function resolvePublishedVersion(): Promise<SwVersionInfo | null> {
         fetchPublishedSwVersion().catch((error) => {
             console.warn(
                 'Published service worker lookup failed:',
-                error instanceof Error ? error.message : String(error)
+                errorMessage(error)
             );
             return null;
         }),
         fetchPublishedGitHubVersion().catch((error) => {
-            console.warn(
-                'GitHub releases lookup failed:',
-                error instanceof Error ? error.message : String(error)
-            );
+            console.warn('GitHub releases lookup failed:', errorMessage(error));
             return null;
         })
     ]);
@@ -510,25 +519,13 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
     checkInFlight = true;
     lastAutoCheckAt = Date.now();
 
-    const statusEl = document.getElementById('settings-update-status');
-    const checkBtn = document.getElementById(
-        'settings-check-updates-btn'
-    ) as HTMLButtonElement | null;
-    const forceBtn = document.getElementById(
-        'settings-force-update-btn'
-    ) as HTMLButtonElement | null;
-    if (userInitiated && statusEl) {
-        statusEl.textContent = 'Checking for updates…';
-    }
+    const { statusEl, checkBtn, forceBtn } = getUpdateUiElements();
     if (userInitiated) {
+        if (statusEl) statusEl.textContent = 'Checking for updates…';
         upToDateConfirmed = false;
         refreshPreferencesVersionUi();
-    }
-    if (userInitiated && checkBtn) {
-        checkBtn.disabled = true;
-    }
-    if (userInitiated && forceBtn) {
-        forceBtn.disabled = true;
+        if (checkBtn) checkBtn.disabled = true;
+        if (forceBtn) forceBtn.disabled = true;
     }
 
     try {
@@ -541,7 +538,7 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
             ? (registration?.update() ?? Promise.resolve()).catch((error) => {
                   console.warn(
                       'Service worker update() failed:',
-                      error instanceof Error ? error.message : String(error)
+                      errorMessage(error)
                   );
               })
             : Promise.resolve();
@@ -568,9 +565,7 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
         });
 
         if (readiness === 'ready') {
-            if (statusEl) {
-                statusEl.textContent = '';
-            }
+            if (statusEl) statusEl.textContent = '';
             if (registration?.waiting) {
                 await markUpdateReady(registration.waiting);
             } else if (!autoUpdate && published) {
@@ -589,33 +584,24 @@ async function checkForUpdates(userInitiated = false): Promise<void> {
             return;
         }
 
-        if (userInitiated && statusEl) {
-            statusEl.textContent = '';
-        }
-        if (userInitiated && !getPendingUpdate()) {
-            upToDateConfirmed = true;
-            forceUpdateOffered = true;
+        if (userInitiated) {
+            if (statusEl) statusEl.textContent = '';
+            if (!getPendingUpdate()) {
+                upToDateConfirmed = true;
+                forceUpdateOffered = true;
+            }
         }
     } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn('Update check failed:', message);
-        if (userInitiated && statusEl) {
-            statusEl.textContent = 'Could not check for updates.';
-        }
+        console.warn('Update check failed:', errorMessage(error));
         if (userInitiated) {
+            if (statusEl) statusEl.textContent = 'Could not check for updates.';
             forceUpdateOffered = true;
         }
     } finally {
         checkInFlight = false;
-        if (checkBtn) {
-            checkBtn.disabled = false;
-        }
-        const forceBtn = document.getElementById(
-            'settings-force-update-btn'
-        ) as HTMLButtonElement | null;
-        if (forceBtn) {
-            forceBtn.disabled = forceReinstallInFlight;
-        }
+        if (checkBtn) checkBtn.disabled = false;
+        const currentForceBtn = getUpdateUiElements().forceBtn;
+        if (currentForceBtn) currentForceBtn.disabled = forceReinstallInFlight;
         refreshPreferencesVersionUi();
     }
 }
@@ -639,7 +625,7 @@ function initScheduledUpdateChecks(): void {
     void watchServiceWorkerRegistration().catch((error) => {
         console.warn(
             'Service worker registration watch failed:',
-            error instanceof Error ? error.message : String(error)
+            errorMessage(error)
         );
     });
     runScheduledUpdateCheck(false);
@@ -650,21 +636,22 @@ function initScheduledUpdateChecks(): void {
     let appWindowWasActive = isAppWindowActive();
     const syncAppWindowAndCheck = () => {
         const active = isAppWindowActive();
-        if (didAppWindowBecomeActive(appWindowWasActive, active)) {
-            appWindowWasActive = active;
-            runScheduledUpdateCheck(false);
-            return;
-        }
+        const becameActive = didAppWindowBecomeActive(
+            appWindowWasActive,
+            active
+        );
         appWindowWasActive = active;
+        if (becameActive) {
+            runScheduledUpdateCheck(false);
+        }
     };
 
-    window.addEventListener('focus', syncAppWindowAndCheck);
-    window.addEventListener('blur', syncAppWindowAndCheck);
-    window.addEventListener('pageshow', syncAppWindowAndCheck);
-    window.addEventListener('pagehide', syncAppWindowAndCheck);
-    document.addEventListener('visibilitychange', syncAppWindowAndCheck);
-    document.addEventListener('freeze', syncAppWindowAndCheck);
-    document.addEventListener('resume', syncAppWindowAndCheck);
+    for (const ev of ['focus', 'blur', 'pageshow', 'pagehide']) {
+        window.addEventListener(ev, syncAppWindowAndCheck);
+    }
+    for (const ev of ['visibilitychange', 'freeze', 'resume']) {
+        document.addEventListener(ev, syncAppWindowAndCheck);
+    }
     window.setInterval(syncAppWindowAndCheck, FOCUS_POLL_MS);
 
     window.setInterval(() => {
@@ -684,8 +671,19 @@ async function applyPendingUpdate(): Promise<void> {
         : undefined;
     const waiting = registration?.waiting;
 
+    const beginApplyUpdate = (statusText: string): void => {
+        applyUpdateInFlight = true;
+        markApplyingUpdate();
+        refreshPreferencesVersionUi();
+        setUpdateStatus(statusText);
+    };
+    const failApplyUpdate = (message: string): void => {
+        applyUpdateInFlight = false;
+        setUpdateStatus(message);
+        refreshPreferencesVersionUi();
+    };
+
     const activateWorker = (worker: ServiceWorker, timeoutMs: number): void => {
-        const statusEl = document.getElementById('settings-update-status');
         const previousController = navigator.serviceWorker.controller;
         navigator.serviceWorker.addEventListener('controllerchange', reload, {
             once: true
@@ -696,25 +694,16 @@ async function applyPendingUpdate(): Promise<void> {
                 reload();
                 return;
             }
-            applyUpdateInFlight = false;
-            if (statusEl) {
-                statusEl.textContent =
-                    'The update has not activated yet. Try again in a moment.';
-            }
-            refreshPreferencesVersionUi();
+            failApplyUpdate(
+                'The update has not activated yet. Try again in a moment.'
+            );
         }, timeoutMs);
     };
 
     if (waiting) {
-        applyUpdateInFlight = true;
         // The other windows follow once the new version takes over; this one
         // reloads below.
-        markApplyingUpdate();
-        refreshPreferencesVersionUi();
-        const statusEl = document.getElementById('settings-update-status');
-        if (statusEl) {
-            statusEl.textContent = '';
-        }
+        beginApplyUpdate('');
         activateWorker(waiting, APPLY_UPDATE_TIMEOUT_MS);
         return;
     }
@@ -722,13 +711,7 @@ async function applyPendingUpdate(): Promise<void> {
     // When automatic updates are off, the new worker has not downloaded yet.
     // Grant a one-shot manual install, download it, and activate once ready.
     if (registration && !isAutoUpdateEnabled()) {
-        applyUpdateInFlight = true;
-        markApplyingUpdate();
-        refreshPreferencesVersionUi();
-        const statusEl = document.getElementById('settings-update-status');
-        if (statusEl) {
-            statusEl.textContent = DOWNLOADING_STATUS;
-        }
+        beginApplyUpdate(DOWNLOADING_STATUS);
         try {
             await allowManualInstallOnce();
             const installedWorker = await new Promise<ServiceWorker | null>(
@@ -786,30 +769,19 @@ async function applyPendingUpdate(): Promise<void> {
                 }
             );
             if (installedWorker) {
-                if (statusEl) {
-                    statusEl.textContent = '';
-                }
+                setUpdateStatus('');
                 activateWorker(installedWorker, APPLY_UPDATE_TIMEOUT_MS);
                 return;
             }
-            applyUpdateInFlight = false;
-            if (statusEl) {
-                statusEl.textContent =
-                    'Could not download the update. Try again in a moment.';
-            }
-            refreshPreferencesVersionUi();
+            failApplyUpdate(
+                'Could not download the update. Try again in a moment.'
+            );
             return;
         } catch (error) {
-            console.warn(
-                'Manual update install failed:',
-                error instanceof Error ? error.message : String(error)
+            console.warn('Manual update install failed:', errorMessage(error));
+            failApplyUpdate(
+                'Could not download the update. Try again in a moment.'
             );
-            applyUpdateInFlight = false;
-            if (statusEl) {
-                statusEl.textContent =
-                    'Could not download the update. Try again in a moment.';
-            }
-            refreshPreferencesVersionUi();
             return;
         }
     }
@@ -839,22 +811,10 @@ async function forceReinstallFromNetwork(): Promise<void> {
     }
     forceReinstallInFlight = true;
 
-    const statusEl = document.getElementById('settings-update-status');
-    const checkBtn = document.getElementById(
-        'settings-check-updates-btn'
-    ) as HTMLButtonElement | null;
-    const forceBtn = document.getElementById(
-        'settings-force-update-btn'
-    ) as HTMLButtonElement | null;
-    if (statusEl) {
-        statusEl.textContent = 'Reinstalling from the network…';
-    }
-    if (checkBtn) {
-        checkBtn.disabled = true;
-    }
-    if (forceBtn) {
-        forceBtn.disabled = true;
-    }
+    const { statusEl, checkBtn, forceBtn } = getUpdateUiElements();
+    if (statusEl) statusEl.textContent = 'Reinstalling from the network…';
+    if (checkBtn) checkBtn.disabled = true;
+    if (forceBtn) forceBtn.disabled = true;
 
     try {
         if ('caches' in window) {
@@ -870,8 +830,7 @@ async function forceReinstallFromNetwork(): Promise<void> {
             await registration?.unregister();
         }
     } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn('Force update failed:', message);
+        console.warn('Force update failed:', errorMessage(error));
     }
 
     const url = new URL(window.location.href);

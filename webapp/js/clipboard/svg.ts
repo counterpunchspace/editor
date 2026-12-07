@@ -131,35 +131,34 @@ function pathDataToPastePaths(pathData: string): PastePath[] {
             continue;
         }
 
-        if (op === 'C') {
-            for (let i = 0; i + 5 < args.length; i += 6) {
-                const x1 = relative ? cx + args[i] : args[i];
-                const y1 = relative ? cy + args[i + 1] : args[i + 1];
-                const x2 = relative ? cx + args[i + 2] : args[i + 2];
-                const y2 = relative ? cy + args[i + 3] : args[i + 3];
-                const x = relative ? cx + args[i + 4] : args[i + 4];
-                const y = relative ? cy + args[i + 5] : args[i + 5];
-                current.push({ x: x1, y: y1, nodetype: 'OffCurve' });
-                current.push({ x: x2, y: y2, nodetype: 'OffCurve' });
-                current.push({ x, y, nodetype: 'Curve' });
-                lastCubicCp = { x: x2, y: y2 };
-                cx = x;
-                cy = y;
-            }
-            continue;
-        }
-
-        if (op === 'S') {
-            for (let i = 0; i + 3 < args.length; i += 4) {
-                const x1 = lastCubicCp ? 2 * cx - lastCubicCp.x : cx;
-                const y1 = lastCubicCp ? 2 * cy - lastCubicCp.y : cy;
-                const x2 = relative ? cx + args[i] : args[i];
-                const y2 = relative ? cy + args[i + 1] : args[i + 1];
-                const x = relative ? cx + args[i + 2] : args[i + 2];
-                const y = relative ? cy + args[i + 3] : args[i + 3];
-                current.push({ x: x1, y: y1, nodetype: 'OffCurve' });
-                current.push({ x: x2, y: y2, nodetype: 'OffCurve' });
-                current.push({ x, y, nodetype: 'Curve' });
+        if (op === 'C' || op === 'S') {
+            const isCubic = op === 'C';
+            const step = isCubic ? 6 : 4;
+            const coord = (base: number, v: number) =>
+                relative ? base + v : v;
+            for (let i = 0; i + step - 1 < args.length; i += step) {
+                const x1 = isCubic
+                    ? coord(cx, args[i])
+                    : lastCubicCp
+                      ? 2 * cx - lastCubicCp.x
+                      : cx;
+                const y1 = isCubic
+                    ? coord(cy, args[i + 1])
+                    : lastCubicCp
+                      ? 2 * cy - lastCubicCp.y
+                      : cy;
+                const o = isCubic ? i + 2 : i;
+                const [x2, y2, x, y] = [
+                    coord(cx, args[o]),
+                    coord(cy, args[o + 1]),
+                    coord(cx, args[o + 2]),
+                    coord(cy, args[o + 3])
+                ];
+                current.push(
+                    { x: x1, y: y1, nodetype: 'OffCurve' },
+                    { x: x2, y: y2, nodetype: 'OffCurve' },
+                    { x, y, nodetype: 'Curve' }
+                );
                 lastCubicCp = { x: x2, y: y2 };
                 cx = x;
                 cy = y;

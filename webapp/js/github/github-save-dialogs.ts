@@ -55,6 +55,43 @@ export type SavePlanPromptContext = {
     conflictBranch?: string | null;
 };
 
+function signInActionButtons(includeIcon: boolean): string {
+    return `<button type="button" class="dialog-button" data-token>Use an access token</button>
+            <button type="button" class="dialog-button dialog-button-primary" data-oauth>${includeIcon ? icon('login') : ''}Connect GitHub</button>`;
+}
+
+function bindGitHubSignInActions(
+    dialog: { body: HTMLElement; close: () => void },
+    onSignedIn: (credential: GitHubCredential) => void
+): () => void {
+    const unsubscribe = onGitHubSignIn(() => {
+        void loadGitHubCredential().then((credential) => {
+            if (credential) {
+                onSignedIn(credential);
+                dialog.close();
+            }
+        });
+    });
+
+    dialog.body.querySelector('[data-oauth]')?.addEventListener('click', () => {
+        startGitHubSignIn();
+    });
+
+    dialog.body
+        .querySelector('[data-token]')
+        ?.addEventListener('click', async () => {
+            const credential = await showGitHubTokenSignIn();
+            if (credential) {
+                await saveGitHubCredential(credential);
+                announceGitHubSignIn();
+                onSignedIn(credential);
+                dialog.close();
+            }
+        });
+
+    return unsubscribe;
+}
+
 /**
  * Prompt the user to sign in to GitHub inline (OAuth popup or access token).
  * Resolves with the new credential, or null if the user cancels.
@@ -81,36 +118,10 @@ export function promptGitHubSignIn(
             <p>${escapeHtml(options.reason ?? 'Sign in to GitHub to save your edits. Your unsaved changes stay in this window.')}</p>
             <div class="font-window-dialog-actions">
                 <button type="button" class="dialog-button" data-close>Cancel</button>
-                <button type="button" class="dialog-button" data-token>Use an access token</button>
-                <button type="button" class="dialog-button dialog-button-primary" data-oauth>${icon('login')}Connect GitHub</button>
+                ${signInActionButtons(true)}
             </div>`;
 
-        unsubscribe = onGitHubSignIn(() => {
-            void loadGitHubCredential().then((credential) => {
-                if (credential) {
-                    finish(credential);
-                    dialog.close();
-                }
-            });
-        });
-
-        dialog.body
-            .querySelector('[data-oauth]')
-            ?.addEventListener('click', () => {
-                startGitHubSignIn();
-            });
-
-        dialog.body
-            .querySelector('[data-token]')
-            ?.addEventListener('click', async () => {
-                const credential = await showGitHubTokenSignIn();
-                if (credential) {
-                    await saveGitHubCredential(credential);
-                    announceGitHubSignIn();
-                    finish(credential);
-                    dialog.close();
-                }
-            });
+        unsubscribe = bindGitHubSignInActions(dialog, finish);
     });
 }
 
@@ -141,39 +152,13 @@ export function showGitHubRateLimitDialog(
             ${signInHint}
             <div class="font-window-dialog-actions">
                 <button type="button" class="dialog-button" data-close>Close</button>
-                ${
-                    !error.authenticated
-                        ? `<button type="button" class="dialog-button" data-token>Use an access token</button>
-                           <button type="button" class="dialog-button dialog-button-primary" data-oauth>Connect GitHub</button>`
-                        : ''
-                }
+                ${!error.authenticated ? signInActionButtons(false) : ''}
             </div>`;
 
         if (!error.authenticated) {
-            unsubscribe = onGitHubSignIn(() => {
-                void loadGitHubCredential().then((credential) => {
-                    if (credential) {
-                        signedIn = true;
-                        dialog.close();
-                    }
-                });
+            unsubscribe = bindGitHubSignInActions(dialog, () => {
+                signedIn = true;
             });
-            dialog.body
-                .querySelector('[data-oauth]')
-                ?.addEventListener('click', () => {
-                    startGitHubSignIn();
-                });
-            dialog.body
-                .querySelector('[data-token]')
-                ?.addEventListener('click', async () => {
-                    const credential = await showGitHubTokenSignIn();
-                    if (credential) {
-                        await saveGitHubCredential(credential);
-                        announceGitHubSignIn();
-                        signedIn = true;
-                        dialog.close();
-                    }
-                });
         }
     });
 }
