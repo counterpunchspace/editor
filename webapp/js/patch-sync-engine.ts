@@ -13996,22 +13996,23 @@ export class PatchSyncEngine {
                 drawingId,
                 explicitDrawingTargets
             } of parsedEntries) {
-                if (explicitDrawingTargets.length > 0) {
-                    for (const target of explicitDrawingTargets) {
-                        if (glyphNames.has(target.glyphName)) {
-                            continue;
-                        }
-                        drawingTargets.set(
-                            getDrawingFingerprintTargetKey(
-                                target.glyphName,
-                                target.layerId
-                            ),
-                            target
-                        );
+                for (const target of explicitDrawingTargets) {
+                    if (glyphNames.has(target.glyphName)) {
+                        continue;
                     }
-                    continue;
+                    drawingTargets.set(
+                        getDrawingFingerprintTargetKey(
+                            target.glyphName,
+                            target.layerId
+                        ),
+                        target
+                    );
                 }
 
+                // Always include the entry's own path drawing too: cascade
+                // producers can stamp `workerReplayTargets` keyed on the
+                // source station while also mutating a sibling/variation
+                // drawing in the same transaction.
                 if (!glyphName || !drawingId || glyphNames.has(glyphName)) {
                     continue;
                 }

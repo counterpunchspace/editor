@@ -1286,6 +1286,11 @@ function collectReplayTargetsFromEntries(
     for (const entry of entries) {
         if (entry.workerReplayTargets?.length) {
             targets.push(...entry.workerReplayTargets);
+            const glyphName = deriveGlyphNameFromPath(entry.path);
+            const drawingId = deriveDrawingIdFromPath(entry.path);
+            if (glyphName && drawingId) {
+                targets.push({ glyphName, layerId: drawingId });
+            }
         }
     }
     return normalizeWorkerReplayTargets(targets);
