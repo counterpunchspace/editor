@@ -289,11 +289,11 @@ export class RenameGlyphsDialog {
     }
 
     private getReferenceRewires(
-        renames: Map<string, string>
+        renames: Map<string, string>,
+        search = this.searchInput?.value || '',
+        replace = this.replaceInput?.value || ''
     ): Map<string, Map<string, string>> {
         const font = window.currentFontModel;
-        const search = this.searchInput?.value || '';
-        const replace = this.replaceInput?.value || '';
         if (!font || !search || renames.size === 0) {
             return new Map();
         }
@@ -441,6 +441,8 @@ export class RenameGlyphsDialog {
     private async rename(): Promise<void> {
         if (this.isSubmitting || !this.isOpen()) return;
         const fontBefore = window.currentFontModel;
+        const search = this.searchInput?.value || '';
+        const replace = this.replaceInput?.value || '';
         const renames = this.getRenames();
         const errors = this.getPreflightErrors(renames);
         if (!this.canConfirm(renames, errors) || !fontBefore) return;
@@ -473,9 +475,8 @@ export class RenameGlyphsDialog {
                 }
                 return;
             }
-            const rewires = this.getReferenceRewires(renames);
+            const rewires = this.getReferenceRewires(renames, search, replace);
             const applyRewires =
-                this.rewireRow?.hidden === false &&
                 this.rewireInput?.checked === true &&
                 this.showReferenceColumn(rewires, errors);
             try {

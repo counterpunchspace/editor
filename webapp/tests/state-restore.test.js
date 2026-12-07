@@ -442,4 +442,166 @@ describe('ensureStartupStateReady', () => {
         expect(updateCursorVisualPosition).not.toHaveBeenCalled();
         expect(glyphCanvas.outlineEditor.active).toBe(true);
     });
+
+    test('superseded ensureStartupStateReady does not mark ready or re-enable sync after resetStartupStateReady', async () => {
+        const rafQueue = [];
+        global.requestAnimationFrame = (callback) => {
+            rafQueue.push(callback);
+            return rafQueue.length;
+        };
+        global.cancelAnimationFrame = () => {};
+
+        const initStateSync = jest.fn();
+        const enableSync = jest.fn();
+        const disableSync = jest.fn();
+
+        jest.doMock('../js/state-sync', () => ({
+            initStateSync,
+            enableSync,
+            disableSync
+        }));
+
+        const {
+            ensureStartupStateReady,
+            isStartupStateReady,
+            resetStartupStateReady
+        } = require('../js/state-restore');
+
+        const applyInitialViewportFit = jest.fn().mockResolvedValue(undefined);
+        const glyphCanvas = {
+            axesManager: null,
+            featuresManager: null,
+            textRunEditor: null,
+            outlineEditor: { active: false },
+            renderer: { render: jest.fn() },
+            autoSelectMatchingStation: jest.fn().mockResolvedValue(undefined),
+            alignTextModeEscapeStateWithCurrentStation: jest.fn(),
+            applyInitialViewportFit
+        };
+        window.stateManager = {
+            editor_file: '',
+            editor_text_buffer: '',
+            editor_cursor_position: 0,
+            editor_mode: 'text',
+            editor_variation_location: {},
+            editor_opentype_features_in_subset: {},
+            editor_opentype_features_not_in_subset: {}
+        };
+
+        // Start Font A restore; it suspends on the first animation frame.
+        const firstRestore = ensureStartupStateReady(glyphCanvas);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(rafQueue.length).toBe(1);
+
+        // Font B opens and resets startup state while Font A is still waiting.
+        resetStartupStateReady();
+
+        // Flush Font A's queued animation frames and settle its promise.
+        while (rafQueue.length > 0) {
+            const cb = rafQueue.shift();
+            cb(0);
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+        await firstRestore;
+
+        expect(isStartupStateReady()).toBe(false);
+        expect(enableSync).not.toHaveBeenCalled();
+        expect(applyInitialViewportFit).not.toHaveBeenCalled();
+
+        // Now Font B runs ensureStartupStateReady and completes normally.
+        const secondRestore = ensureStartupStateReady(glyphCanvas);
+        await Promise.resolve();
+        await Promise.resolve();
+        while (rafQueue.length > 0) {
+            const cb = rafQueue.shift();
+            cb(0);
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+        await secondRestore;
+
+        expect(isStartupStateReady()).toBe(true);
+        expect(enableSync).toHaveBeenCalledTimes(1);
+        expect(applyInitialViewportFit).toHaveBeenCalledTimes(1);
+
+        delete global.requestAnimationFrame;
+        delete global.cancelAnimationFrame;
+    });
+
+    test('superseded ensureStartupStateReady bails out mid-restoreStateFromUrl after resetStartupStateReady', async () => {
+        global.requestAnimationFrame = (callback) => setTimeout(callback, 0);
+        global.cancelAnimationFrame = (id) => clearTimeout(id);
+
+        const initStateSync = jest.fn();
+        const enableSync = jest.fn();
+        const disableSync = jest.fn();
+
+        jest.doMock('../js/state-sync', () => ({
+            initStateSync,
+            enableSync,
+            disableSync
+        }));
+
+        const {
+            ensureStartupStateReady,
+            isStartupStateReady,
+            resetStartupStateReady
+        } = require('../js/state-restore');
+
+        window.history.replaceState(
+            {},
+            '',
+            '/?features=liga&location=wght:600'
+        );
+
+        let resolveFeatures;
+        const setEnabledFeatures = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveFeatures = resolve;
+                })
+        );
+        const setAxisValue = jest.fn();
+        const applyInitialViewportFit = jest.fn().mockResolvedValue(undefined);
+        const glyphCanvas = {
+            featuresManager: { setEnabledFeatures },
+            axesManager: {
+                reconcileLocation: (loc) => ({ ...loc }),
+                setAxisValue,
+                updateAxisSliders: jest.fn()
+            },
+            textRunEditor: null,
+            outlineEditor: { active: false },
+            renderer: { render: jest.fn() },
+            autoSelectMatchingStation: jest.fn().mockResolvedValue(undefined),
+            alignTextModeEscapeStateWithCurrentStation: jest.fn(),
+            applyInitialViewportFit
+        };
+        window.stateManager = {
+            editor_file: '',
+            editor_text_buffer: '',
+            editor_cursor_position: 0,
+            editor_mode: 'text',
+            editor_variation_location: {},
+            editor_opentype_features_in_subset: {},
+            editor_opentype_features_not_in_subset: {}
+        };
+
+        const firstRestore = ensureStartupStateReady(glyphCanvas);
+        expect(setEnabledFeatures).toHaveBeenCalledWith(['liga']);
+
+        resetStartupStateReady();
+        resolveFeatures();
+        await firstRestore;
+
+        expect(setAxisValue).not.toHaveBeenCalled();
+        expect(applyInitialViewportFit).not.toHaveBeenCalled();
+        expect(enableSync).not.toHaveBeenCalled();
+        expect(isStartupStateReady()).toBe(false);
+
+        delete global.requestAnimationFrame;
+        delete global.cancelAnimationFrame;
+    });
 });

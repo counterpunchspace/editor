@@ -13,6 +13,7 @@ import { waitForNextAnimationFrame } from './yield-to-ui';
 const console = new Logger('StateRestore');
 let startupStateReady = false;
 let startupStateReadyPromise: Promise<void> | null = null;
+let startupStateEpoch = 0;
 let pendingUrlCursorRestore: {
     cursor: number;
     mode: 'text' | 'edit' | null;
@@ -26,6 +27,7 @@ export function isStartupStateReady(): boolean {
 
 /** Clear startup gate so the next font open re-runs URL/state restore. */
 export function resetStartupStateReady(): void {
+    startupStateEpoch += 1;
     startupStateReady = false;
     startupStateReadyPromise = null;
     pendingUrlCursorRestore = null;
@@ -43,7 +45,8 @@ export async function ensureStartupStateReady(
         return startupStateReadyPromise;
     }
 
-    startupStateReadyPromise = (async () => {
+    const epoch = startupStateEpoch;
+    const run = (async () => {
         try {
             disableSync();
 
@@ -52,24 +55,39 @@ export async function ensureStartupStateReady(
                 initStateSync(glyphCanvas);
             }
 
-            await restoreStateFromUrl(glyphCanvas);
+            await restoreStateFromUrl(glyphCanvas, epoch);
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
             await waitForNextAnimationFrame();
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
             await waitForNextAnimationFrame();
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
 
             if (typeof glyphCanvas.applyInitialViewportFit === 'function') {
                 await glyphCanvas.applyInitialViewportFit();
+                if (epoch !== startupStateEpoch) {
+                    return;
+                }
             }
 
             startupStateReady = true;
         } finally {
-            enableSync();
+            if (epoch === startupStateEpoch) {
+                enableSync();
+            }
         }
     })();
+    startupStateReadyPromise = run;
 
     try {
-        await startupStateReadyPromise;
+        await run;
     } finally {
-        if (!startupStateReady) {
+        if (startupStateReadyPromise === run && !startupStateReady) {
             startupStateReadyPromise = null;
         }
     }
@@ -81,7 +99,8 @@ export async function ensureStartupStateReady(
  * Writes to StateManager first, then applies to managers
  */
 export async function restoreStateFromUrl(
-    glyphCanvas: GlyphCanvas
+    glyphCanvas: GlyphCanvas,
+    epoch: number = startupStateEpoch
 ): Promise<void> {
     const urlState = readUrlState();
 
@@ -205,7 +224,7 @@ export async function restoreStateFromUrl(
         console.log('StateManager updated');
 
         // Now apply the state from StateManager to the actual managers
-        await applyStateToManagers(glyphCanvas);
+        await applyStateToManagers(glyphCanvas, epoch);
 
         console.log('State restoration complete');
     } catch (error) {
@@ -216,7 +235,10 @@ export async function restoreStateFromUrl(
 /**
  * Apply state from StateManager to actual managers
  */
-async function applyStateToManagers(glyphCanvas: GlyphCanvas): Promise<void> {
+async function applyStateToManagers(
+    glyphCanvas: GlyphCanvas,
+    epoch: number = startupStateEpoch
+): Promise<void> {
     // 1. Apply features FIRST (before text, as it affects shaping)
     const featuresInSubset =
         window.stateManager.editor_opentype_features_in_subset || {};
@@ -234,6 +256,9 @@ async function applyStateToManagers(glyphCanvas: GlyphCanvas): Promise<void> {
             .map(([tag]) => tag);
 
         await glyphCanvas.featuresManager.setEnabledFeatures(enabledFeatures);
+        if (epoch !== startupStateEpoch) {
+            return;
+        }
         // Text buffer restore in step 3 calls setTextBuffer(), which reshapes
         // with the restored HarfBuzz feature settings.
     }
@@ -273,6 +298,9 @@ async function applyStateToManagers(glyphCanvas: GlyphCanvas): Promise<void> {
                     error
                 );
             }
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
         }
     }
 
@@ -305,17 +333,26 @@ async function applyStateToManagers(glyphCanvas: GlyphCanvas): Promise<void> {
         pendingUrlCursorRestore?.cursor ?? cursorPosition,
         mode
     );
+    if (epoch !== startupStateEpoch) {
+        return;
+    }
     if (applied) {
         pendingUrlCursorRestore = null;
     } else if (!glyphCanvas.outlineEditor.active) {
         try {
             await glyphCanvas.autoSelectMatchingStation();
+            if (epoch !== startupStateEpoch) {
+                return;
+            }
             glyphCanvas.alignTextModeEscapeStateWithCurrentStation();
         } catch (error) {
             console.warn(
                 'autoSelectMatchingStation failed during default text-mode restore; continuing:',
                 error
             );
+        }
+        if (epoch !== startupStateEpoch) {
+            return;
         }
         glyphCanvas.renderer?.render();
     }
