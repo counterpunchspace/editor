@@ -166,6 +166,16 @@ type FontInfoTab =
     | 'custom_ot_values'
     | 'features'
     | 'compile_filters';
+type SyncableFontInfoTab = Exclude<FontInfoTab, 'compile_filters'>;
+const SYNCABLE_FONT_INFO_TABS: readonly SyncableFontInfoTab[] = [
+    'general',
+    'names',
+    'masters',
+    'instances',
+    'axes',
+    'custom_ot_values',
+    'features'
+];
 type FeatureItemType = 'prefix' | 'class' | 'feature';
 type FontNameFieldKey = keyof Babelfont.Names;
 type FontRootFieldKey = 'upm' | 'version' | 'note' | 'date';
@@ -1521,64 +1531,25 @@ class FontInfoManager {
     private sectionMenuInstance: TippyInstance | null = null;
     private sectionButton: HTMLButtonElement | null = null;
     private tabSyncState = new Map<
-        | 'general'
-        | 'names'
-        | 'masters'
-        | 'instances'
-        | 'axes'
-        | 'custom_ot_values'
-        | 'features',
+        SyncableFontInfoTab,
         'unloaded' | 'pending-sync' | 'fresh'
-    >([
-        ['general', 'unloaded'],
-        ['names', 'unloaded'],
-        ['masters', 'unloaded'],
-        ['instances', 'unloaded'],
-        ['axes', 'unloaded'],
-        ['custom_ot_values', 'unloaded'],
-        ['features', 'unloaded']
-    ]);
+    >(SYNCABLE_FONT_INFO_TABS.map((tab) => [tab, 'unloaded']));
     private tabRefreshSchedule:
         | { kind: 'idle' }
         | { kind: 'scheduled'; tab: string; force: boolean; rafId: number } = {
         kind: 'idle'
     };
 
-    private isTabStale(
-        tab:
-            | 'general'
-            | 'names'
-            | 'masters'
-            | 'instances'
-            | 'axes'
-            | 'custom_ot_values'
-            | 'features'
-    ): boolean {
+    private isTabStale(tab: SyncableFontInfoTab): boolean {
         return this.tabSyncState.get(tab) !== 'fresh';
     }
 
-    private hasPendingModelSyncRefresh(
-        tab:
-            | 'general'
-            | 'names'
-            | 'masters'
-            | 'instances'
-            | 'axes'
-            | 'custom_ot_values'
-            | 'features'
-    ): boolean {
+    private hasPendingModelSyncRefresh(tab: SyncableFontInfoTab): boolean {
         return this.tabSyncState.get(tab) === 'pending-sync';
     }
 
     private schedulePendingTabRefresh(
-        tab:
-            | 'general'
-            | 'names'
-            | 'masters'
-            | 'instances'
-            | 'axes'
-            | 'custom_ot_values'
-            | 'features',
+        tab: SyncableFontInfoTab,
         refresh: () => void,
         options?: { requireCurrentTab?: boolean }
     ): void {
@@ -1590,16 +1561,7 @@ class FontInfoManager {
         }
     }
 
-    private markTabFresh(
-        tab:
-            | 'general'
-            | 'names'
-            | 'masters'
-            | 'instances'
-            | 'axes'
-            | 'custom_ot_values'
-            | 'features'
-    ): void {
+    private markTabFresh(tab: SyncableFontInfoTab): void {
         this.tabSyncState.set(tab, 'fresh');
     }
 
@@ -3237,31 +3199,15 @@ class FontInfoManager {
         }
 
         const coordinateMode =
-            this.featureErrorIssue.coordinateMode || resolved?.coordinateMode;
+            this.featureErrorIssue.coordinateMode ||
+            resolved?.coordinateMode ||
+            'byte';
 
-        const localCodeUnitStartIndex =
-            coordinateMode === 'codeUnit'
-                ? Math.max(
-                      0,
-                      Math.min(
-                          target.code.length,
-                          this.featureErrorIssue.start -
-                              (target.globalCodeUnitStart +
-                                  target.codeUnitStart)
-                      )
-                  )
-                : this.utf8ByteOffsetToCodeUnitIndex(
-                      target.code,
-                      Math.max(
-                          0,
-                          Math.min(
-                              this.utf8ByteLength(target.code),
-                              this.featureErrorIssue.start -
-                                  (target.globalByteStart +
-                                      target.codeByteStart)
-                          )
-                      )
-                  );
+        const localCodeUnitStartIndex = this.resolveLocalFeatureCodeUnitIndex(
+            target,
+            this.featureErrorIssue.start,
+            coordinateMode
+        );
         const row = this.featuresEditor.session.doc.indexToPosition(
             localCodeUnitStartIndex
         ).row;
@@ -3310,6 +3256,40 @@ class FontInfoManager {
         this.renderFeatureErrorInEditor(this.featureErrorIssue, target);
     }
 
+    private resolveLocalFeatureCodeUnitIndex(
+        target: {
+            globalByteStart: number;
+            codeByteStart: number;
+            globalCodeUnitStart: number;
+            codeUnitStart: number;
+            code: string;
+        },
+        globalOffset: number,
+        coordinateMode: 'byte' | 'codeUnit'
+    ): number {
+        if (coordinateMode === 'codeUnit') {
+            return Math.max(
+                0,
+                Math.min(
+                    target.code.length,
+                    globalOffset -
+                        (target.globalCodeUnitStart + target.codeUnitStart)
+                )
+            );
+        }
+        return this.utf8ByteOffsetToCodeUnitIndex(
+            target.code,
+            Math.max(
+                0,
+                Math.min(
+                    this.utf8ByteLength(target.code),
+                    globalOffset -
+                        (target.globalByteStart + target.codeByteStart)
+                )
+            )
+        );
+    }
+
     private renderFeatureErrorInEditor(
         issue: FeatureErrorSpanIssue,
         target: {
@@ -3327,53 +3307,16 @@ class FontInfoManager {
         }
 
         const coordinateMode = issue.coordinateMode || 'byte';
-        const localCodeUnitStartIndex =
-            coordinateMode === 'codeUnit'
-                ? Math.max(
-                      0,
-                      Math.min(
-                          target.code.length,
-                          issue.start -
-                              (target.globalCodeUnitStart +
-                                  target.codeUnitStart)
-                      )
-                  )
-                : this.utf8ByteOffsetToCodeUnitIndex(
-                      target.code,
-                      Math.max(
-                          0,
-                          Math.min(
-                              this.utf8ByteLength(target.code),
-                              issue.start -
-                                  (target.globalByteStart +
-                                      target.codeByteStart)
-                          )
-                      )
-                  );
-
-        let localCodeUnitEndIndex =
-            coordinateMode === 'codeUnit'
-                ? Math.max(
-                      0,
-                      Math.min(
-                          target.code.length,
-                          issue.end -
-                              (target.globalCodeUnitStart +
-                                  target.codeUnitStart)
-                      )
-                  )
-                : this.utf8ByteOffsetToCodeUnitIndex(
-                      target.code,
-                      Math.max(
-                          0,
-                          Math.min(
-                              this.utf8ByteLength(target.code),
-                              issue.end -
-                                  (target.globalByteStart +
-                                      target.codeByteStart)
-                          )
-                      )
-                  );
+        const localCodeUnitStartIndex = this.resolveLocalFeatureCodeUnitIndex(
+            target,
+            issue.start,
+            coordinateMode
+        );
+        let localCodeUnitEndIndex = this.resolveLocalFeatureCodeUnitIndex(
+            target,
+            issue.end,
+            coordinateMode
+        );
 
         if (localCodeUnitEndIndex <= localCodeUnitStartIndex) {
             localCodeUnitEndIndex = Math.min(
@@ -3625,86 +3568,97 @@ class FontInfoManager {
         window.dispatchEvent(new CustomEvent('featureHistoryContextChanged'));
     }
 
+    private createTabContainer(
+        id: string,
+        overflow: 'auto' | 'hidden',
+        fields?: { id?: string; className: string }
+    ): { tab: HTMLElement; fields: HTMLElement | null } {
+        const tab = document.createElement('div');
+        tab.id = id;
+        tab.style.display = 'none';
+        tab.style.height = '100%';
+        tab.style.overflow = overflow;
+        if (!fields) {
+            return { tab, fields: null };
+        }
+        const fieldsEl = document.createElement('div');
+        if (fields.id) {
+            fieldsEl.id = fields.id;
+        }
+        fieldsEl.className = fields.className;
+        tab.appendChild(fieldsEl);
+        return { tab, fields: fieldsEl };
+    }
+
     private createContentContainers(viewContent: HTMLElement) {
-        this.generalTab = document.createElement('div');
-        this.generalTab.id = 'fontinfo-general-content';
-        this.generalTab.style.display = 'none';
-        this.generalTab.style.height = '100%';
-        this.generalTab.style.overflow = 'auto';
+        const general = this.createTabContainer(
+            'fontinfo-general-content',
+            'auto',
+            {
+                id: 'fontinfo-general-fields',
+                className: 'fontinfo-names-fields'
+            }
+        );
+        this.generalTab = general.tab;
+        this.generalFieldsContainer = general.fields;
 
         // Store existing content as Names tab
-        this.namesTab = document.createElement('div');
-        this.namesTab.id = 'fontinfo-names-content';
-        this.namesTab.style.display = 'none';
-        this.namesTab.style.height = '100%';
-        this.namesTab.style.overflow = 'auto';
-
-        // Move existing content to Names tab
+        const names = this.createTabContainer('fontinfo-names-content', 'auto');
+        this.namesTab = names.tab;
         while (viewContent.firstChild) {
             this.namesTab.appendChild(viewContent.firstChild);
         }
-
         this.namesFieldsContainer = document.createElement('div');
         this.namesFieldsContainer.id = 'fontinfo-names-fields';
         this.namesFieldsContainer.className = 'fontinfo-names-fields';
         this.namesTab.appendChild(this.namesFieldsContainer);
 
-        this.stationsTab = document.createElement('div');
-        this.stationsTab.id = 'fontinfo-stations-content';
-        this.stationsTab.style.display = 'none';
-        this.stationsTab.style.height = '100%';
-        this.stationsTab.style.overflow = 'hidden';
+        const stations = this.createTabContainer(
+            'fontinfo-stations-content',
+            'hidden',
+            {
+                id: 'fontinfo-stations-fields',
+                className: 'fontinfo-records-pane'
+            }
+        );
+        this.stationsTab = stations.tab;
+        this.stationsFieldsContainer = stations.fields;
 
-        this.stationsFieldsContainer = document.createElement('div');
-        this.stationsFieldsContainer.id = 'fontinfo-stations-fields';
-        this.stationsFieldsContainer.className = 'fontinfo-records-pane';
-        this.stationsTab.appendChild(this.stationsFieldsContainer);
+        const instances = this.createTabContainer(
+            'fontinfo-instances-content',
+            'hidden',
+            {
+                id: 'fontinfo-instances-fields',
+                className: 'fontinfo-records-pane'
+            }
+        );
+        this.instancesTab = instances.tab;
+        this.instancesFieldsContainer = instances.fields;
 
-        this.instancesTab = document.createElement('div');
-        this.instancesTab.id = 'fontinfo-instances-content';
-        this.instancesTab.style.display = 'none';
-        this.instancesTab.style.height = '100%';
-        this.instancesTab.style.overflow = 'hidden';
+        const axes = this.createTabContainer(
+            'fontinfo-axes-content',
+            'hidden',
+            { id: 'fontinfo-axes-fields', className: 'fontinfo-records-pane' }
+        );
+        this.axesTab = axes.tab;
+        this.axesFieldsContainer = axes.fields;
 
-        this.instancesFieldsContainer = document.createElement('div');
-        this.instancesFieldsContainer.id = 'fontinfo-instances-fields';
-        this.instancesFieldsContainer.className = 'fontinfo-records-pane';
-        this.instancesTab.appendChild(this.instancesFieldsContainer);
-
-        this.axesTab = document.createElement('div');
-        this.axesTab.id = 'fontinfo-axes-content';
-        this.axesTab.style.display = 'none';
-        this.axesTab.style.height = '100%';
-        this.axesTab.style.overflow = 'hidden';
-
-        this.axesFieldsContainer = document.createElement('div');
-        this.axesFieldsContainer.id = 'fontinfo-axes-fields';
-        this.axesFieldsContainer.className = 'fontinfo-records-pane';
-        this.axesTab.appendChild(this.axesFieldsContainer);
-
-        this.generalFieldsContainer = document.createElement('div');
-        this.generalFieldsContainer.id = 'fontinfo-general-fields';
-        this.generalFieldsContainer.className = 'fontinfo-names-fields';
-        this.generalTab.appendChild(this.generalFieldsContainer);
-
-        this.customOTValuesTab = document.createElement('div');
-        this.customOTValuesTab.id = 'fontinfo-custom-ot-values-content';
-        this.customOTValuesTab.style.display = 'none';
-        this.customOTValuesTab.style.height = '100%';
-        this.customOTValuesTab.style.overflow = 'auto';
-
-        this.customOTValuesFieldsContainer = document.createElement('div');
-        this.customOTValuesFieldsContainer.id =
-            'fontinfo-custom-ot-values-fields';
-        this.customOTValuesFieldsContainer.className = 'fontinfo-names-fields';
-        this.customOTValuesTab.appendChild(this.customOTValuesFieldsContainer);
+        const customOT = this.createTabContainer(
+            'fontinfo-custom-ot-values-content',
+            'auto',
+            {
+                id: 'fontinfo-custom-ot-values-fields',
+                className: 'fontinfo-names-fields'
+            }
+        );
+        this.customOTValuesTab = customOT.tab;
+        this.customOTValuesFieldsContainer = customOT.fields;
 
         // Create Features tab
-        this.featuresTab = document.createElement('div');
-        this.featuresTab.id = 'fontinfo-features-content';
-        this.featuresTab.style.display = 'none';
-        this.featuresTab.style.height = '100%';
-        this.featuresTab.style.overflow = 'hidden';
+        this.featuresTab = this.createTabContainer(
+            'fontinfo-features-content',
+            'hidden'
+        ).tab;
         this.featuresTab.innerHTML = `
             <div class="features-container">
                 <div class="features-sidebar view-sidebar view-sidebar-left">
@@ -3746,23 +3700,24 @@ class FontInfoManager {
             </div>
         `;
 
-        viewContent.appendChild(this.generalTab);
-        viewContent.appendChild(this.namesTab);
-        viewContent.appendChild(this.stationsTab);
-        viewContent.appendChild(this.instancesTab);
-        viewContent.appendChild(this.axesTab);
-        this.compileFiltersTab = document.createElement('div');
-        this.compileFiltersTab.id = 'fontinfo-compile-filters-content';
-        this.compileFiltersTab.style.display = 'none';
-        this.compileFiltersTab.style.height = '100%';
-        this.compileFiltersTab.style.overflow = 'auto';
-        this.compileFiltersFieldsContainer = document.createElement('div');
-        this.compileFiltersFieldsContainer.className = 'fontinfo-names-fields';
-        this.compileFiltersTab.appendChild(this.compileFiltersFieldsContainer);
+        const compileFilters = this.createTabContainer(
+            'fontinfo-compile-filters-content',
+            'auto',
+            { className: 'fontinfo-names-fields' }
+        );
+        this.compileFiltersTab = compileFilters.tab;
+        this.compileFiltersFieldsContainer = compileFilters.fields;
 
-        viewContent.appendChild(this.customOTValuesTab);
-        viewContent.appendChild(this.featuresTab);
-        viewContent.appendChild(this.compileFiltersTab);
+        viewContent.append(
+            this.generalTab,
+            this.namesTab,
+            this.stationsTab,
+            this.instancesTab,
+            this.axesTab,
+            this.customOTValuesTab,
+            this.featuresTab,
+            this.compileFiltersTab
+        );
 
         // Set up automatic checkbox handler
         const autoCheckbox = this.featuresTab.querySelector(
@@ -3906,36 +3861,11 @@ class FontInfoManager {
         this.refreshSectionPicker();
 
         // Show/hide content
-        if (this.generalTab) {
-            this.generalTab.style.display =
-                tab === 'general' ? 'block' : 'none';
-        }
-        if (this.namesTab) {
-            this.namesTab.style.display = tab === 'names' ? 'block' : 'none';
-        }
-        if (this.stationsTab) {
-            this.stationsTab.style.display =
-                tab === 'masters' ? 'block' : 'none';
-        }
-        if (this.instancesTab) {
-            this.instancesTab.style.display =
-                tab === 'instances' ? 'block' : 'none';
-        }
-        if (this.axesTab) {
-            this.axesTab.style.display = tab === 'axes' ? 'block' : 'none';
-        }
-        if (this.customOTValuesTab) {
-            this.customOTValuesTab.style.display =
-                tab === 'custom_ot_values' ? 'block' : 'none';
-        }
         this.cancelPendingModelSyncRefresh();
-        if (this.featuresTab) {
-            this.featuresTab.style.display =
-                tab === 'features' ? 'block' : 'none';
-        }
-        if (this.compileFiltersTab) {
-            this.compileFiltersTab.style.display =
-                tab === 'compile_filters' ? 'block' : 'none';
+        for (const [tabId, tabEl] of Object.entries(this.getTabElements())) {
+            if (tabEl) {
+                tabEl.style.display = tabId === tab ? 'block' : 'none';
+            }
         }
 
         if (tab === 'features') {
@@ -4238,17 +4168,24 @@ class FontInfoManager {
         this.refreshVisibleTab('masters', { force: true });
     }
 
-    private getCurrentTabScrollRoot(): HTMLElement | null {
-        const roots: Partial<Record<string, HTMLElement | null>> = {
+    private getTabElements(): Record<FontInfoTab, HTMLElement | null> {
+        return {
             general: this.generalTab,
             names: this.namesTab,
             masters: this.stationsTab,
             instances: this.instancesTab,
             axes: this.axesTab,
             custom_ot_values: this.customOTValuesTab,
+            features: this.featuresTab,
             compile_filters: this.compileFiltersTab
         };
-        return roots[this.currentTab] ?? null;
+    }
+
+    private getCurrentTabScrollRoot(): HTMLElement | null {
+        if (this.currentTab === 'features') {
+            return null;
+        }
+        return this.getTabElements()[this.currentTab] ?? null;
     }
 
     private pendingScrollRestoreCancel = new WeakMap<HTMLElement, () => void>();

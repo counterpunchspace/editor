@@ -509,6 +509,28 @@ const TEXT_CARET_FONT_Y_CENTER =
 const CURSOR_VIEW_MARGIN = 30;
 const BACKSPACE_PRECEDING_GLYPH_COUNT = 2;
 const BACKSPACE_SAFE_VIEWPORT_FRACTION = 1 / 5;
+const TEXT_INPUT_TYPES = new Set([
+    'text',
+    'password',
+    'email',
+    'search',
+    'tel',
+    'url',
+    'number'
+]);
+
+type ViewportSnapshot = {
+    scale: number;
+    panX: number;
+    panY: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    contentAnchorFontX?: number;
+    contentAnchorFontY?: number;
+    contentAnchorScreenFractionX?: number;
+    contentAnchorScreenFractionY?: number;
+};
+
 class GlyphCanvas {
     static COLLAPSED_EDITOR_VIEWPORT_FREEZE_WIDTH = 96;
 
@@ -566,28 +588,8 @@ class GlyphCanvas {
     lastCutoutLeft: number = 0;
     lastCutoutTop: number = 0;
     lastContentFrame: ViewportFrame | null = null;
-    lastStableViewportSnapshot: {
-        scale: number;
-        panX: number;
-        panY: number;
-        viewportWidth?: number;
-        viewportHeight?: number;
-        contentAnchorFontX?: number;
-        contentAnchorFontY?: number;
-        contentAnchorScreenFractionX?: number;
-        contentAnchorScreenFractionY?: number;
-    } | null = null;
-    collapsedViewportSnapshot: {
-        scale: number;
-        panX: number;
-        panY: number;
-        viewportWidth?: number;
-        viewportHeight?: number;
-        contentAnchorFontX?: number;
-        contentAnchorFontY?: number;
-        contentAnchorScreenFractionX?: number;
-        contentAnchorScreenFractionY?: number;
-    } | null = null;
+    lastStableViewportSnapshot: ViewportSnapshot | null = null;
+    collapsedViewportSnapshot: ViewportSnapshot | null = null;
     suppressNextViewportResizeAdjustment: boolean = false;
     /**
      * While > 0, keyboard-driven view layout changes keep the text cursor
@@ -596,17 +598,7 @@ class GlyphCanvas {
      */
     keyboardViewportResizePreservationCount: number = 0;
 
-    private snapshotCurrentViewport(): {
-        scale: number;
-        panX: number;
-        panY: number;
-        viewportWidth?: number;
-        viewportHeight?: number;
-        contentAnchorFontX?: number;
-        contentAnchorFontY?: number;
-        contentAnchorScreenFractionX?: number;
-        contentAnchorScreenFractionY?: number;
-    } | null {
+    private snapshotCurrentViewport(): ViewportSnapshot | null {
         if (!this.viewportManager) {
             return null;
         }
@@ -622,17 +614,7 @@ class GlyphCanvas {
             this.container.clientHeight ||
             this.lastContainerHeight ||
             0;
-        const snapshot: {
-            scale: number;
-            panX: number;
-            panY: number;
-            viewportWidth?: number;
-            viewportHeight?: number;
-            contentAnchorFontX?: number;
-            contentAnchorFontY?: number;
-            contentAnchorScreenFractionX?: number;
-            contentAnchorScreenFractionY?: number;
-        } = {
+        const snapshot: ViewportSnapshot = {
             scale: this.viewportManager.scale,
             panX: this.viewportManager.panX,
             panY: this.viewportManager.panY,
@@ -2986,34 +2968,11 @@ class GlyphCanvas {
 
     isTextInputElement(element: HTMLElement): boolean {
         if (!element) return false;
-
         const tagName = element.tagName?.toLowerCase();
+        if (tagName === 'textarea' || tagName === 'select') return true;
+        if (tagName !== 'input') return false;
         const type = (element as HTMLInputElement).type?.toLowerCase();
-
-        // Check if it's a text input type
-        if (tagName === 'input') {
-            const textInputTypes = [
-                'text',
-                'password',
-                'email',
-                'search',
-                'tel',
-                'url',
-                'number'
-            ];
-            return !type || textInputTypes.includes(type);
-        }
-
-        // Check if it's a textarea
-        if (tagName === 'textarea') {
-            return true;
-        }
-
-        if (tagName === 'select') {
-            return true;
-        }
-
-        return false;
+        return !type || TEXT_INPUT_TYPES.has(type);
     }
 
     /**
@@ -11857,15 +11816,7 @@ class GlyphCanvas {
                 this.textRunEditor,
                 {
                     reason: deferReason,
-                    viewport: {
-                        panX: this.viewportManager?.panX ?? null,
-                        panY: this.viewportManager?.panY ?? null,
-                        scale: this.viewportManager?.scale ?? null
-                    },
-                    pendingIdleViewLock: this.hasPendingIdleViewLock(),
-                    idleViewLockUsesBbox: this.idleViewLockUsesBbox,
-                    idleViewLockUsesRightEdge: this.idleViewLockUsesRightEdge,
-                    renderSuppressed: this.renderSuppressed
+                    ...this.buildRenderDiagnosticViewportState()
                 }
             );
             return;
@@ -11917,6 +11868,18 @@ class GlyphCanvas {
         (window as any).__glyphCanvasRenderState = nextRenderState;
         recordLiveTextDiagnostic('canvas.render', this.textRunEditor, {
             render: nextRenderState,
+            ...this.buildRenderDiagnosticViewportState()
+        });
+        window.dispatchEvent(
+            new CustomEvent('glyphCanvasRendered', {
+                detail: nextRenderState
+            })
+        );
+        timelineMark('canvas.render.completed');
+    }
+
+    private buildRenderDiagnosticViewportState() {
+        return {
             viewport: {
                 panX: this.viewportManager?.panX ?? null,
                 panY: this.viewportManager?.panY ?? null,
@@ -11926,13 +11889,7 @@ class GlyphCanvas {
             idleViewLockUsesBbox: this.idleViewLockUsesBbox,
             idleViewLockUsesRightEdge: this.idleViewLockUsesRightEdge,
             renderSuppressed: this.renderSuppressed
-        });
-        window.dispatchEvent(
-            new CustomEvent('glyphCanvasRendered', {
-                detail: nextRenderState
-            })
-        );
-        timelineMark('canvas.render.completed');
+        };
     }
 
     requestRepaintAfterCompile(options?: { immediate?: boolean }): void {

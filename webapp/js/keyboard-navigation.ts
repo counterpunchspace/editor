@@ -1439,45 +1439,32 @@ import {
         }, 200);
     }
 
+    const TEXT_INPUT_TYPES = new Set([
+        'text',
+        'password',
+        'email',
+        'search',
+        'tel',
+        'url',
+        'number'
+    ]);
+
     /**
      * Check if element is a text input where Cmd+A should be allowed
      */
     function isTextInputElement(element: HTMLElement | null) {
         if (!element) return false;
-
         const tagName = element.tagName?.toLowerCase();
-        const type = (element as HTMLInputElement).type?.toLowerCase();
-
-        // Allow in input fields (except non-text types)
         if (tagName === 'input') {
-            const textInputTypes = [
-                'text',
-                'password',
-                'email',
-                'search',
-                'tel',
-                'url',
-                'number'
-            ];
-            return !type || textInputTypes.includes(type);
+            const type = (element as HTMLInputElement).type?.toLowerCase();
+            return !type || TEXT_INPUT_TYPES.has(type);
         }
-
-        // Allow in textarea elements
-        if (tagName === 'textarea') {
-            return true;
-        }
-
-        // Allow in contenteditable elements (like Ace Editor)
-        if (element.isContentEditable || element.contentEditable === 'true') {
-            return true;
-        }
-
-        // Allow in elements within Ace Editor
-        if (element.closest('.ace_editor')) {
-            return true;
-        }
-
-        return false;
+        return (
+            tagName === 'textarea' ||
+            element.isContentEditable ||
+            element.contentEditable === 'true' ||
+            Boolean(element.closest('.ace_editor'))
+        );
     }
 
     /**

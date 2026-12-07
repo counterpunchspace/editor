@@ -1,8 +1,134 @@
+import { pathHasSubtractionFlag } from './path-boolean-flag';
+import {
+    multiplyAffineTransforms,
+    normalizeAffineTransform,
+    transformPointWithAffine
+} from './glyph-path-geometry';
+import { placeholderContoursForReference } from './skills/placeholder-outlines';
+
 export type PunchFillContour = {
     nodes: Array<{ x: number; y: number }>;
     subtract: boolean;
     fillStyle: string;
 };
+
+export type CollectPunchFillContoursOptions = {
+    componentFillFor?: (component: any, shapeIndex: number) => string;
+    defaultClosed?: boolean;
+};
+
+function isIdentityAffine(affine: readonly number[]): boolean {
+    return (
+        affine[0] === 1 &&
+        affine[1] === 0 &&
+        affine[2] === 0 &&
+        affine[3] === 1 &&
+        affine[4] === 0 &&
+        affine[5] === 0
+    );
+}
+
+export function transformOutlineNodes<T extends { x: number; y: number }>(
+    nodes: T[],
+    affine: number[]
+): T[] {
+    if (isIdentityAffine(affine)) {
+        return nodes;
+    }
+    return nodes.map((node) => {
+        const point = transformPointWithAffine(affine, node.x, node.y);
+        return { ...node, x: point.x, y: point.y };
+    });
+}
+
+/**
+ * Flatten paths and nested components in shape order for punch-out fill.
+ */
+export function collectPunchFillContours(
+    shapes: readonly any[] | undefined,
+    affine: number[],
+    fillStyle: string,
+    options?: CollectPunchFillContoursOptions
+): PunchFillContour[] {
+    const contours: PunchFillContour[] = [];
+    if (!Array.isArray(shapes)) {
+        return contours;
+    }
+    const defaultClosed = options?.defaultClosed ?? false;
+    const componentFillFor = options?.componentFillFor;
+    for (let index = 0; index < shapes.length; index++) {
+        const shape = shapes[index];
+        if (!shape || typeof shape !== 'object') {
+            continue;
+        }
+        if ('reference' in shape || 'Component' in shape) {
+            const inner =
+                shape.Component && typeof shape.Component === 'object'
+                    ? shape.Component
+                    : shape;
+            const childAffine = multiplyAffineTransforms(
+                affine,
+                normalizeAffineTransform(inner.transform)
+            );
+            const childFill = componentFillFor
+                ? componentFillFor(inner, index)
+                : fillStyle;
+            const nested = collectPunchFillContours(
+                inner.layerData?.shapes,
+                childAffine,
+                childFill,
+                { defaultClosed }
+            );
+            if (nested.length) {
+                contours.push(...nested);
+                continue;
+            }
+            const reference =
+                typeof inner.reference === 'string' ? inner.reference : '';
+            for (const leaf of placeholderContoursForReference(reference)) {
+                if (!leaf.closed || !leaf.nodes.length) {
+                    continue;
+                }
+                contours.push({
+                    nodes: transformOutlineNodes(leaf.nodes, childAffine),
+                    subtract: false,
+                    fillStyle: childFill
+                });
+            }
+            continue;
+        }
+        const data =
+            shape.Path && typeof shape.Path === 'object'
+                ? shape.Path
+                : shape.Contour && typeof shape.Contour === 'object'
+                  ? shape.Contour
+                  : shape;
+        const closed =
+            data && 'closed' in data
+                ? Boolean(data.closed)
+                : 'closed' in shape
+                  ? Boolean(shape.closed)
+                  : defaultClosed;
+        if (!closed) {
+            continue;
+        }
+        const nodes =
+            Array.isArray(shape.nodes) && shape.nodes.length > 0
+                ? shape.nodes
+                : data?.nodes;
+        if (!Array.isArray(nodes) || !nodes.length) {
+            continue;
+        }
+        contours.push({
+            nodes: transformOutlineNodes(nodes, affine),
+            subtract:
+                pathHasSubtractionFlag(data?.format_specific) ||
+                pathHasSubtractionFlag(shape?.format_specific),
+            fillStyle
+        });
+    }
+    return contours;
+}
 
 export type PunchFillPathBuilder = (
     ctx: CanvasRenderingContext2D,

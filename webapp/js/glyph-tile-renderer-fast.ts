@@ -5,15 +5,15 @@
 import type { Babelfont } from './babelfont';
 import { pathHasSubtractionFlag } from './path-boolean-flag';
 import {
+    collectPunchFillContours,
     fillPunchFillContoursOnContext,
+    transformOutlineNodes,
     type PunchFillContour
 } from './punch-fill-contours';
 import {
     buildGlyphPathFromNodes,
     calculateGlyphShapeBounds,
-    multiplyAffineTransforms,
-    normalizeAffineTransform,
-    transformPointWithAffine
+    normalizeAffineTransform
 } from './glyph-path-geometry';
 import { Logger } from './logger';
 import {
@@ -253,37 +253,6 @@ export function isCompiledTileGlyph(
     );
 }
 
-function isIdentityAffine(affine: number[]): boolean {
-    return (
-        affine[0] === 1 &&
-        affine[1] === 0 &&
-        affine[2] === 0 &&
-        affine[3] === 1 &&
-        affine[4] === 0 &&
-        affine[5] === 0
-    );
-}
-
-function transformOutlineNodes(nodes: any[], affine: number[]): any[] {
-    if (isIdentityAffine(affine)) {
-        return nodes;
-    }
-    return nodes.map((node) => {
-        const point = transformPointWithAffine(affine, node.x, node.y);
-        return { ...node, x: point.x, y: point.y };
-    });
-}
-
-function pathIsClosed(shape: any, data: any): boolean {
-    if (data && 'closed' in data) {
-        return Boolean(data.closed);
-    }
-    if (shape && 'closed' in shape) {
-        return Boolean(shape.closed);
-    }
-    return true;
-}
-
 function shapesIncludeComponent(
     shapes: Array<{ reference?: string; Component?: object } | null>
 ): boolean {
@@ -292,13 +261,6 @@ function shapesIncludeComponent(
             !!shape &&
             typeof shape === 'object' &&
             ('reference' in shape || 'Component' in shape)
-    );
-}
-
-function pathIsSubtraction(shape: any, data: any): boolean {
-    return (
-        pathHasSubtractionFlag(data?.format_specific) ||
-        pathHasSubtractionFlag(shape?.format_specific)
     );
 }
 
@@ -311,69 +273,12 @@ export function collectOverviewPunchFillContours(
     fillStyle: string,
     componentFillFor?: (component: any) => string
 ): PunchFillContour[] {
-    const contours: PunchFillContour[] = [];
-    if (!Array.isArray(shapes)) {
-        return contours;
-    }
-    for (const shape of shapes) {
-        if (!shape || typeof shape !== 'object') {
-            continue;
-        }
-        if ('reference' in shape || 'Component' in shape) {
-            const inner =
-                shape.Component && typeof shape.Component === 'object'
-                    ? shape.Component
-                    : shape;
-            const childAffine = multiplyAffineTransforms(
-                affine,
-                normalizeAffineTransform(inner.transform)
-            );
-            const childFill = componentFillFor
-                ? componentFillFor(inner)
-                : fillStyle;
-            const nested = collectOverviewPunchFillContours(
-                inner.layerData?.shapes,
-                childAffine,
-                childFill
-            );
-            if (nested.length) {
-                contours.push(...nested);
-                continue;
-            }
-            const reference =
-                typeof inner.reference === 'string' ? inner.reference : '';
-            for (const leaf of placeholderContoursForReference(reference)) {
-                if (!leaf.closed || !leaf.nodes.length) {
-                    continue;
-                }
-                contours.push({
-                    nodes: transformOutlineNodes(leaf.nodes, childAffine),
-                    subtract: false,
-                    fillStyle: childFill
-                });
-            }
-            continue;
-        }
-        const data =
-            shape.Path && typeof shape.Path === 'object'
-                ? shape.Path
-                : shape.Contour && typeof shape.Contour === 'object'
-                  ? shape.Contour
-                  : shape;
-        if (!pathIsClosed(shape, data)) {
-            continue;
-        }
-        const nodes = data.nodes;
-        if (!nodes?.length) {
-            continue;
-        }
-        contours.push({
-            nodes: transformOutlineNodes(nodes, affine),
-            subtract: pathIsSubtraction(shape, data),
-            fillStyle
-        });
-    }
-    return contours;
+    return collectPunchFillContours(shapes, affine, fillStyle, {
+        defaultClosed: true,
+        componentFillFor: componentFillFor
+            ? (component) => componentFillFor(component)
+            : undefined
+    });
 }
 
 class FastGlyphTileRenderer {

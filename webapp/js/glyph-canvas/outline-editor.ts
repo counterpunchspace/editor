@@ -121,6 +121,7 @@ import {
 import type { DesignspaceLocation, UserspaceLocation } from '../locations';
 import { SavedVariationState } from '../saved-variation-state';
 import {
+    boundsFromMinMax,
     clampUnitInterval,
     invertAffine,
     invertLinearAffine,
@@ -7890,24 +7891,23 @@ export class OutlineEditor {
             includePoint(bounds.maxX, bounds.maxY);
         }
 
-        if (
-            !Number.isFinite(minX) ||
-            !Number.isFinite(minY) ||
-            !Number.isFinite(maxX) ||
-            !Number.isFinite(maxY)
-        ) {
+        return this.selectionTransformBoundsFromMinMax(minX, minY, maxX, maxY);
+    }
+
+    private selectionTransformBoundsFromMinMax(
+        minX: number,
+        minY: number,
+        maxX: number,
+        maxY: number
+    ): SelectionTransformBounds | null {
+        const base = boundsFromMinMax(minX, minY, maxX, maxY);
+        if (!base) {
             return null;
         }
-
         return {
-            minX,
-            minY,
-            maxX,
-            maxY,
-            width: maxX - minX,
-            height: maxY - minY,
-            centerX: (minX + maxX) / 2,
-            centerY: (minY + maxY) / 2
+            ...base,
+            centerX: (base.minX + base.maxX) / 2,
+            centerY: (base.minY + base.maxY) / 2
         };
     }
 
@@ -7917,21 +7917,12 @@ export class OutlineEditor {
     ): SelectionTransformBounds {
         const expandX = bounds.width > 0.000001 ? padding : 0;
         const expandY = bounds.height > 0.000001 ? padding : 0;
-        const minX = bounds.minX - expandX;
-        const minY = bounds.minY - expandY;
-        const maxX = bounds.maxX + expandX;
-        const maxY = bounds.maxY + expandY;
-
-        return {
-            minX,
-            minY,
-            maxX,
-            maxY,
-            width: maxX - minX,
-            height: maxY - minY,
-            centerX: (minX + maxX) / 2,
-            centerY: (minY + maxY) / 2
-        };
+        return this.selectionTransformBoundsFromMinMax(
+            bounds.minX - expandX,
+            bounds.minY - expandY,
+            bounds.maxX + expandX,
+            bounds.maxY + expandY
+        )!;
     }
 
     getVisibleSelectionTransformBounds(): SelectionTransformBounds | null {
@@ -10042,24 +10033,12 @@ export class OutlineEditor {
                 return null;
             }
 
-            if (shouldSelectNewDrawing) {
-                if (this.selectedDrawingId === recreatedDrawing.id) {
-                    await this.refreshSelectedDrawingWithoutAnimation(
-                        recreatedDrawing,
-                        glyphName
-                    );
-                } else {
-                    await this.selectDrawing(recreatedDrawing);
-                }
-            } else if (this.selectedDrawingId === drawingId) {
-                this.selectedDrawingId = null;
-                this.drawingData = null;
-                this.renderVerticalMetrics = null;
-                this.clearAllSelections();
-                this.updateDrawingSelection();
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
-            }
+            await this.syncSelectionAfterDrawingReinterpolate(
+                drawingId,
+                recreatedDrawing,
+                glyphName,
+                shouldSelectNewDrawing
+            );
 
             return recreatedDrawing;
         }
@@ -10161,24 +10140,12 @@ export class OutlineEditor {
                 }
             );
 
-            if (shouldSelectNewDrawing) {
-                if (this.selectedDrawingId === newDrawing.id) {
-                    await this.refreshSelectedDrawingWithoutAnimation(
-                        newDrawing,
-                        glyphName
-                    );
-                } else {
-                    await this.selectDrawing(newDrawing);
-                }
-            } else if (this.selectedDrawingId === drawingId) {
-                this.selectedDrawingId = null;
-                this.drawingData = null;
-                this.renderVerticalMetrics = null;
-                this.clearAllSelections();
-                this.updateDrawingSelection();
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
-            }
+            await this.syncSelectionAfterDrawingReinterpolate(
+                drawingId,
+                newDrawing,
+                glyphName,
+                shouldSelectNewDrawing
+            );
 
             return newDrawing;
         } catch (error) {
@@ -21762,16 +21729,36 @@ export class OutlineEditor {
         );
     }
 
-    /**
-     * Paint the selected stored drawing from the object model without waiting
-     * for a WASM interpolation round-trip.
-     */
-    private paintExactSelectedDrawingFromModel(skipRender: boolean): boolean {
-        if (!this.selectedDrawingId) {
-            return false;
+    private async syncSelectionAfterDrawingReinterpolate(
+        drawingId: string,
+        nextDrawing: Drawing,
+        glyphName: string,
+        shouldSelectNewDrawing: boolean
+    ): Promise<void> {
+        if (shouldSelectNewDrawing) {
+            if (this.selectedDrawingId === nextDrawing.id) {
+                await this.refreshSelectedDrawingWithoutAnimation(
+                    nextDrawing,
+                    glyphName
+                );
+            } else {
+                await this.selectDrawing(nextDrawing);
+            }
+        } else if (this.selectedDrawingId === drawingId) {
+            this.selectedDrawingId = null;
+            this.drawingData = null;
+            this.renderVerticalMetrics = null;
+            this.clearAllSelections();
+            this.updateDrawingSelection();
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
         }
+    }
 
-        const glyphName = this.getAuthoringRootGlyphName();
+    private resolveExactDrawingTarget(
+        rootGlyphName?: string | null
+    ): { glyphName: string; selectionGlyphName: string } | null {
+        const glyphName = rootGlyphName ?? this.getAuthoringRootGlyphName();
         const parsedStack = this.parseGlyphStack();
         const selectionGlyphName =
             this.isEditingComponent() && parsedStack.length > 0
@@ -21782,19 +21769,35 @@ export class OutlineEditor {
             glyphName === 'undefined' ||
             glyphName.startsWith('GID ')
         ) {
+            return null;
+        }
+        return { glyphName, selectionGlyphName };
+    }
+
+    /**
+     * Paint the selected stored drawing from the object model without waiting
+     * for a WASM interpolation round-trip.
+     */
+    private paintExactSelectedDrawingFromModel(skipRender: boolean): boolean {
+        if (!this.selectedDrawingId) {
+            return false;
+        }
+
+        const target = this.resolveExactDrawingTarget();
+        if (!target) {
             return false;
         }
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                selectionGlyphName,
+                target.selectionGlyphName,
                 this.selectedDrawingId
             );
             if (!exactDrawingData) {
                 return false;
             }
             this.applyExactSelectedDrawingData(exactDrawingData, null);
-            this.finalizeFetchedDrawingData(glyphName, skipRender);
+            this.finalizeFetchedDrawingData(target.glyphName, skipRender);
             return true;
         } catch (error) {
             console.warn(
@@ -22137,23 +22140,15 @@ export class OutlineEditor {
         }
 
         // Always fetch root glyph name - never component reference
-        const glyphName = rootGlyphName ?? this.getAuthoringRootGlyphName();
-        const parsedStack = this.parseGlyphStack();
-        const selectionGlyphName =
-            this.isEditingComponent() && parsedStack.length > 0
-                ? parsedStack[parsedStack.length - 1].glyphName
-                : glyphName;
-        if (
-            !glyphName ||
-            glyphName === 'undefined' ||
-            glyphName.startsWith('GID ')
-        ) {
+        const target = this.resolveExactDrawingTarget(rootGlyphName);
+        if (!target) {
             console.warn(
                 '[OutlineEditor] Skipping fetchDrawingData due to invalid glyph name',
-                glyphName
+                rootGlyphName ?? this.getAuthoringRootGlyphName()
             );
             return;
         }
+        const { glyphName, selectionGlyphName } = target;
 
         console.log(
             `🔍 Fetching ROOT drawing data for glyph: "${glyphName}", drawing: ${this.selectedDrawingId}`

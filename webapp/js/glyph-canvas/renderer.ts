@@ -7,7 +7,11 @@ import APP_SETTINGS, {
 } from '../settings';
 import { Drawing, DecomposedAffineTransform } from '../babelfont-model';
 import { pathHasSubtractionFlag } from '../path-boolean-flag';
-import { fillPunchFillContoursOnContext } from '../punch-fill-contours';
+import {
+    collectPunchFillContours,
+    fillPunchFillContoursOnContext,
+    type PunchFillContour
+} from '../punch-fill-contours';
 import { Logger } from '../logger';
 import { isViewFocused } from '../undo-redo-context';
 import { getPathFillOpacity } from '../path-fill-opacity-pref';
@@ -207,16 +211,6 @@ function outlineShapeIsSubtraction(shape: any): boolean {
         getOutlineShapeFormatSpecific(shape) as
             Record<string, ReturnType<typeof JSON.parse>> | undefined
     );
-}
-
-function outlineShapeIsComponent(shape: any): boolean {
-    if (!shape || typeof shape !== 'object') {
-        return false;
-    }
-    if ('Component' in shape) {
-        return true;
-    }
-    return typeof shape.reference === 'string' && !Array.isArray(shape.nodes);
 }
 
 function parseRgbaColor(color: string): {
@@ -750,14 +744,7 @@ export class GlyphCanvasRenderer {
                 const transform = normalizeAffineTransform(transformRaw);
 
                 this.ctx.save();
-                this.ctx.transform(
-                    transform[0],
-                    transform[1],
-                    transform[2],
-                    transform[3],
-                    transform[4],
-                    transform[5]
-                );
+                this.applyAffineTransform(transform);
                 const hit = this.isPointInDrawingShapes(
                     nestedDrawingData,
                     mouseX,
@@ -831,14 +818,7 @@ export class GlyphCanvasRenderer {
             this.ctx.transform(1, 0, Math.tan(slantAngle), 1, 0, 0);
 
             this.ctx.translate(basePosition.baseX, basePosition.baseY);
-            this.ctx.transform(
-                node.transform[0],
-                node.transform[1],
-                node.transform[2],
-                node.transform[3],
-                node.transform[4],
-                node.transform[5]
-            );
+            this.applyAffineTransform(node.transform);
 
             const offsetDistance =
                 node.depth * animator.config.verticalSpacing * easedProgress;
@@ -882,6 +862,17 @@ export class GlyphCanvasRenderer {
      * preserving the translation (position).
      * @returns {boolean} True if inverse transform was applied, false if determinant is too small
      */
+    private applyAffineTransform(transform: readonly number[]): void {
+        this.ctx.transform(
+            transform[0],
+            transform[1],
+            transform[2],
+            transform[3],
+            transform[4] ?? 0,
+            transform[5] ?? 0
+        );
+    }
+
     applyInverseComponentTransform(): boolean {
         if (!this.glyphCanvas.outlineEditor.isEditingComponent()) {
             return false;
@@ -893,14 +884,14 @@ export class GlyphCanvasRenderer {
         if (!inverse) {
             return false;
         }
-        this.ctx.transform(
+        this.applyAffineTransform([
             inverse[0],
             inverse[1],
             inverse[2],
             inverse[3],
             0,
             0
-        );
+        ]);
         return true;
     }
 
@@ -2612,116 +2603,7 @@ export class GlyphCanvasRenderer {
         );
     }
 
-    private transformOutlineNodes(
-        nodes: Babelfont.Node[],
-        affine: number[]
-    ): Babelfont.Node[] {
-        const isIdentity =
-            affine[0] === 1 &&
-            affine[1] === 0 &&
-            affine[2] === 0 &&
-            affine[3] === 1 &&
-            affine[4] === 0 &&
-            affine[5] === 0;
-        if (isIdentity) {
-            return nodes;
-        }
-        return nodes.map((node) => {
-            const point = applyAffineToPoint(affine, node.x, node.y);
-            return { ...node, x: point.x, y: point.y };
-        });
-    }
-
-    private collectPunchFillContours(
-        shapes: unknown[] | undefined,
-        affine: number[],
-        fillStyle: string,
-        componentFillForIndex?: (shapeIndex: number) => string
-    ): Array<{
-        nodes: Babelfont.Node[];
-        subtract: boolean;
-        fillStyle: string;
-    }> {
-        const contours: Array<{
-            nodes: Babelfont.Node[];
-            subtract: boolean;
-            fillStyle: string;
-        }> = [];
-        if (!Array.isArray(shapes)) {
-            return contours;
-        }
-        for (let index = 0; index < shapes.length; index++) {
-            const shape = shapes[index];
-            if (outlineShapeIsComponent(shape)) {
-                const component = shape as {
-                    Component?: {
-                        reference?: string;
-                        transform?: unknown;
-                        layerData?: { shapes?: unknown[] };
-                    };
-                    reference?: string;
-                    transform?: unknown;
-                    layerData?: { shapes?: unknown[] };
-                };
-                const inner = component.Component || component;
-                const childAffine = multiplyAffineTransforms(
-                    affine,
-                    normalizeAffineTransform(inner.transform)
-                );
-                const childFill = componentFillForIndex
-                    ? componentFillForIndex(index)
-                    : fillStyle;
-                const nested = this.collectPunchFillContours(
-                    inner.layerData?.shapes,
-                    childAffine,
-                    childFill
-                );
-                if (nested.length) {
-                    contours.push(...nested);
-                    continue;
-                }
-                const reference =
-                    typeof inner.reference === 'string' ? inner.reference : '';
-                for (const leaf of placeholderContoursForReference(reference)) {
-                    if (!leaf.closed || !leaf.nodes.length) {
-                        continue;
-                    }
-                    contours.push({
-                        nodes: this.transformOutlineNodes(
-                            leaf.nodes,
-                            childAffine
-                        ),
-                        subtract: false,
-                        fillStyle: childFill
-                    });
-                }
-                continue;
-            }
-            if (!getClosedFromOutlineShape(shape)) {
-                continue;
-            }
-            const nodes =
-                getNodesFromShape(shape as Babelfont.Shape) ||
-                getNodesFromOutlineShape(shape);
-            if (!nodes?.length) {
-                continue;
-            }
-            contours.push({
-                nodes: this.transformOutlineNodes(nodes, affine),
-                subtract: outlineShapeIsSubtraction(shape),
-                fillStyle
-            });
-        }
-        return contours;
-    }
-
-    private fillPunchFillContoursOnContext(
-        contours: Array<{
-            nodes: Babelfont.Node[];
-            subtract: boolean;
-            fillStyle: string;
-        }>
-    ): void {
+    private fillPunchFillContoursOnContext(contours: PunchFillContour[]): void {
         fillPunchFillContoursOnContext(
             this.ctx,
             contours,
@@ -2740,12 +2622,15 @@ export class GlyphCanvasRenderer {
         const isAutomatic = isAutomaticallyAlignedComponentDrawing(
             drawingData as ComponentAlignmentDrawingSnapshot
         );
-        const contours = this.collectPunchFillContours(
+        const contours = collectPunchFillContours(
             drawingData.shapes,
             createIdentityAffine(),
             localFillStyle,
-            (shapeIndex) =>
-                this.getComponentPunchFillStyle(shapeIndex, isAutomatic)
+            {
+                defaultClosed: false,
+                componentFillFor: (_component, shapeIndex) =>
+                    this.getComponentPunchFillStyle(shapeIndex, isAutomatic)
+            }
         );
         if (!contours.length) {
             return;
@@ -3201,15 +3086,8 @@ export class GlyphCanvasRenderer {
         this.ctx.save();
         this.ctx.translate(origin.x, origin.y);
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
-            const transform =
-                this.glyphCanvas.outlineEditor.getAccumulatedTransform();
-            this.ctx.transform(
-                transform[0],
-                transform[1],
-                transform[2],
-                transform[3],
-                transform[4],
-                transform[5]
+            this.applyAffineTransform(
+                this.glyphCanvas.outlineEditor.getAccumulatedTransform()
             );
         }
         this.drawPlaceholderDrawing(drawingData, name, 'active');
@@ -3322,14 +3200,7 @@ export class GlyphCanvasRenderer {
                 '[Renderer] Applying accumulated transform:',
                 transform
             );
-            this.ctx.transform(
-                transform[0],
-                transform[1],
-                transform[2],
-                transform[3],
-                transform[4],
-                transform[5]
-            );
+            this.applyAffineTransform(transform);
         }
 
         if (!this.drawingHasPathInk(currentDrawingData)) {
@@ -3355,14 +3226,7 @@ export class GlyphCanvasRenderer {
 
             const inverse = invertAffine(transform);
             if (inverse) {
-                this.ctx.transform(
-                    inverse[0],
-                    inverse[1],
-                    inverse[2],
-                    inverse[3],
-                    inverse[4],
-                    inverse[5]
-                );
+                this.applyAffineTransform(inverse);
             }
 
             // Draw the compiled HarfBuzz outline of the parent glyph
@@ -5206,14 +5070,7 @@ export class GlyphCanvasRenderer {
         const transform =
             this.glyphCanvas.outlineEditor.getAccumulatedTransform();
         if (this.glyphCanvas.outlineEditor.isEditingComponent()) {
-            this.ctx.transform(
-                transform[0],
-                transform[1],
-                transform[2],
-                transform[3],
-                transform[4],
-                transform[5]
-            );
+            this.applyAffineTransform(transform);
         }
 
         // Call plugins (the actual drawing is synchronous, just the wrapper returns a promise)
@@ -6840,14 +6697,7 @@ export class GlyphCanvasRenderer {
             this.ctx.translate(baseX, baseY);
 
             // Apply accumulated transform for this component instance
-            this.ctx.transform(
-                node.transform[0],
-                node.transform[1],
-                node.transform[2],
-                node.transform[3],
-                node.transform[4],
-                node.transform[5]
-            );
+            this.applyAffineTransform(node.transform);
 
             // Apply animated diagonal offset using config angle
             const offsetDistance =
@@ -6896,14 +6746,7 @@ export class GlyphCanvasRenderer {
                 );
 
                 this.ctx.save();
-                this.ctx.transform(
-                    transform[0],
-                    transform[1],
-                    transform[2],
-                    transform[3],
-                    transform[4],
-                    transform[5]
-                );
+                this.applyAffineTransform(transform);
                 this.strokeDrawingOutlinesRecursively(nestedDrawingData);
                 this.ctx.restore();
                 continue;
@@ -7048,12 +6891,10 @@ export class GlyphCanvasRenderer {
             const componentShapes = this.shapesForComponentDraw(shape);
             if (!componentShapes.length) return;
 
-            const [a, b, c, d, tx, ty] = normalizeAffineTransform(
-                shape.transform
-            );
-
             this.ctx.save();
-            this.ctx.transform(a, b, c, d, tx, ty);
+            this.applyAffineTransform(
+                normalizeAffineTransform(shape.transform)
+            );
 
             // Draw the component's flattened outline (blue box) using existing function
             this.drawComponentWithOutlines(
@@ -7180,14 +7021,7 @@ export class GlyphCanvasRenderer {
 
                 if (transform) {
                     this.ctx.save();
-                    this.ctx.transform(
-                        transform[0],
-                        transform[1],
-                        transform[2],
-                        transform[3],
-                        transform[4],
-                        transform[5]
-                    );
+                    this.applyAffineTransform(transform);
                 }
                 this.buildPathFromNodes(nodes, closed);
                 this.ctx.closePath();
@@ -7206,14 +7040,7 @@ export class GlyphCanvasRenderer {
             ({ nodes, transform, closed, subtract, placeholder }) => {
                 this.ctx.save();
                 if (transform) {
-                    this.ctx.transform(
-                        transform[0],
-                        transform[1],
-                        transform[2],
-                        transform[3],
-                        transform[4],
-                        transform[5]
-                    );
+                    this.applyAffineTransform(transform);
                 }
                 this.ctx.beginPath();
                 this.buildPathFromNodes(nodes, closed);
