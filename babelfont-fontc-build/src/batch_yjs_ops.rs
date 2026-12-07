@@ -400,13 +400,13 @@ fn merge_json_map_entry(
     write_non_object_json_map_entry(txn, map, key, value)
 }
 
-/// Fixed-arity Babelfont tuple arrays (`(f64, f64)` / `(u16, u16)`).
+/// Fixed-arity Babelfont tuple arrays (`(f64, f64)` / `(u16, u16)` / `[u8; 10]`).
 /// Mutating these in place via `diff_json_array` merges concurrent inserts into
-/// 3+ element `Y.Array`s, which breaks tuple deserialization. Replacing the
-/// `Y.Map` key atomically uses LWW so concurrent updates always converge to a
-/// single 2-element `Y.Array` (matching `ATOMIC_TUPLE_ARRAY_KEYS` in
-/// `webapp/js/change-bridge-ydoc.ts`).
-const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &["translation", "scale", "skew", "version"];
+/// over-length `Y.Array`s, which breaks tuple/fixed-array deserialization.
+/// Replacing the `Y.Map` key atomically uses LWW so concurrent updates always
+/// converge to a single fixed-arity `Y.Array` (matching `ATOMIC_TUPLE_ARRAY_KEYS`
+/// in `webapp/js/change-bridge-ydoc.ts`).
+const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &["translation", "scale", "skew", "version", "os2_panose"];
 
 /// Write `items` as `map[key]`. A stored Y.Array is edited in place, never
 /// replaced: a collaborator may be appending to it at the same time (an
@@ -6203,6 +6203,82 @@ mod tests {
         assert_eq!(c1_a["transform"]["scale"].as_array().unwrap().len(), 2);
         assert_eq!(c1_a["transform"]["skew"].as_array().unwrap().len(), 2);
         assert_eq!(ver_a.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn m79_atomic_os2_panose_converges_to_length_10_on_concurrent_writes() {
+        use yrs::updates::decoder::Decode;
+        let base_doc = Doc::with_client_id(1);
+        {
+            let ot_map = base_doc.get_or_insert_map("custom_ot_values");
+            let mut txn = base_doc.transact_mut();
+            replace_json_map_entry(
+                &mut txn,
+                &ot_map,
+                "os2_panose",
+                &json!([2, 0, 6, 3, 0, 0, 0, 0, 0, 0]),
+            )
+            .unwrap();
+        }
+        let base_state = base_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let doc_a = Doc::with_client_id(10);
+        let doc_b = Doc::with_client_id(20);
+        for doc in [&doc_a, &doc_b] {
+            let mut txn = doc.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&base_state).unwrap());
+        }
+
+        let update_a = {
+            let ot_map = doc_a.get_or_insert_map("custom_ot_values");
+            let mut txn = doc_a.transact_mut();
+            replace_json_map_entry(
+                &mut txn,
+                &ot_map,
+                "os2_panose",
+                &json!([2, 0, 5, 3, 0, 0, 0, 0, 0, 0]),
+            )
+            .unwrap();
+            txn.encode_update_v1()
+        };
+        let update_b = {
+            let ot_map = doc_b.get_or_insert_map("custom_ot_values");
+            let mut txn = doc_b.transact_mut();
+            merge_json_map_entry(
+                &mut txn,
+                &ot_map,
+                "os2_panose",
+                &json!([2, 0, 7, 3, 0, 0, 0, 0, 0, 0]),
+            )
+            .unwrap();
+            txn.encode_update_v1()
+        };
+
+        {
+            let mut txn = doc_a.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_b).unwrap());
+        }
+        {
+            let mut txn = doc_b.transact_mut();
+            txn.apply_update(yrs::Update::decode_v1(&update_a).unwrap());
+        }
+
+        let read_ot = |doc: &Doc| -> JsonValue {
+            let txn = doc.transact();
+            let ot_map = txn.get_map("custom_ot_values").unwrap();
+            crate::yrs_value_to_json(yrs::types::Value::YMap(ot_map), &txn).unwrap()
+        };
+
+        let ot_a = read_ot(&doc_a);
+        let ot_b = read_ot(&doc_b);
+        assert_eq!(ot_a, ot_b, "docs must converge on custom_ot_values");
+        let panose = ot_a["os2_panose"].as_array().unwrap();
+        assert_eq!(panose.len(), 10, "os2_panose must stay exact length 10");
+        let parsed: babelfont::CustomOTValues = serde_json::from_value(ot_a)
+            .expect("merged custom_ot_values must deserialize cleanly into CustomOTValues");
+        assert!(parsed.os2_panose.is_some());
     }
 
     #[test]

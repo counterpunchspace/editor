@@ -57,18 +57,20 @@ const MEMBERSHIP_DICT_KEYS = new Set([
     'codepointIndex'
 ]);
 /**
- * Fixed-arity tuple arrays (`(f64, f64)` / `(u16, u16)` in Babelfont).
+ * Fixed-arity tuple arrays (`(f64, f64)` / `(u16, u16)` / `[u8; 10]` in Babelfont).
  * Mutating these in place via `diffYArray` merges concurrent inserts into
- * 3+ element `Y.Array`s, which corrupts `[x, y]` coordinates and causes Rust
- * serde to reject `Component` (falling through `#[serde(untagged)] Shape` to
- * `Shape::FormatSpecific`). Replacing the `Y.Map` key atomically uses LWW so
- * concurrent updates always resolve to a single 2-element `Y.Array`.
+ * over-length `Y.Array`s, which corrupts `[x, y]` coordinates or 10-byte PANOSE
+ * tuples and causes Rust serde deserialization to fail (falling through
+ * `#[serde(untagged)] Shape` to `Shape::FormatSpecific`, or rejecting
+ * `CustomOTValues.os2_panose`). Replacing the `Y.Map` key atomically uses LWW so
+ * concurrent updates always resolve to a single fixed-arity `Y.Array`.
  */
 const ATOMIC_TUPLE_ARRAY_KEYS = new Set([
     'translation',
     'scale',
     'skew',
-    'version'
+    'version',
+    'os2_panose'
 ]);
 
 function updateYMapArrayEntry(

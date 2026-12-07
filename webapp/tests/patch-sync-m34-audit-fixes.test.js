@@ -466,6 +466,65 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
         docB.destroy();
     });
 
+    test('CC-1 concurrent updates to custom_ot_values.os2_panose stay length 10 via atomic LWW', () => {
+        const docA = new Y.Doc();
+        const docB = new Y.Doc();
+        const fontA = docA.getMap('font');
+        const fontB = docB.getMap('font');
+
+        const initialPanose = [2, 0, 6, 3, 0, 0, 0, 0, 0, 0];
+        docA.transact(() => {
+            fontA.set(
+                'custom_ot_values',
+                toYType({ os2_panose: initialPanose })
+            );
+        });
+        Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+
+        const svA = Y.encodeStateVector(docA);
+        const svB = Y.encodeStateVector(docB);
+
+        const panoseA = [2, 0, 5, 3, 0, 0, 0, 0, 0, 0];
+        const panoseB = [2, 0, 7, 3, 0, 0, 0, 0, 0, 0];
+
+        docA.transact(() => {
+            setYPath(fontA, ['custom_ot_values', 'os2_panose'], panoseA);
+        });
+        docB.transact(() => {
+            replaceYMapContents(fontB.get('custom_ot_values'), {
+                os2_panose: panoseB
+            });
+        });
+
+        const deltaA = Y.encodeStateAsUpdate(docA, svB);
+        const deltaB = Y.encodeStateAsUpdate(docB, svA);
+        Y.applyUpdate(docA, deltaB);
+        Y.applyUpdate(docB, deltaA);
+
+        const resolvedA = fontA
+            .get('custom_ot_values')
+            .get('os2_panose')
+            .toArray();
+        const resolvedB = fontB
+            .get('custom_ot_values')
+            .get('os2_panose')
+            .toArray();
+        expect(resolvedA).toEqual(resolvedB);
+        expect(resolvedA).toHaveLength(10);
+        expect([panoseA, panoseB]).toContainEqual(resolvedA);
+
+        // No-op rewrite must emit zero Yjs updates.
+        const noopUpdates = [];
+        docA.on('update', (u) => noopUpdates.push(u));
+        docA.transact(() => {
+            setYPath(fontA, ['custom_ot_values', 'os2_panose'], resolvedA);
+        });
+        expect(noopUpdates).toHaveLength(0);
+
+        docA.destroy();
+        docB.destroy();
+    });
+
     test('#1547 Drawing.moveShapes settles automatic component alignment across all linked drawings in-place', () => {
         const fontJson = makeTwoStationFontJson();
         // Make `ab` an automatic-aligned 2-component composite across both M1 and M2.
