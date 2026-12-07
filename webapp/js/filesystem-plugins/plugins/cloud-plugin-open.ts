@@ -799,6 +799,19 @@ export const cloudPluginOpenMethods = {
                     clearPendingBootstrapGlobals();
                     resolve();
                 };
+                const disconnectOnBootstrapFailure = (): void => {
+                    if (options?.awaitLiveBridge !== false) {
+                        this._disconnectCurrent({ preserveOpeningState: true });
+                        expectedGeneration =
+                            this._openAssetState?.generation ?? 0;
+                        if (options?.openGenerationRef) {
+                            options.openGenerationRef.current =
+                                expectedGeneration;
+                        }
+                    } else {
+                        this._disconnectCurrent();
+                    }
+                };
                 const timeoutId = window.setTimeout(() => {
                     if (cancelledByDisconnect) {
                         return;
@@ -814,7 +827,7 @@ export const cloudPluginOpenMethods = {
                         !isSuperseded()
                     ) {
                         clearPendingBootstrapGlobals();
-                        this._disconnectCurrent();
+                        disconnectOnBootstrapFailure();
                     }
                     reject(new Error('cloud bridge bootstrap timed out'));
                 }, 30_000);
@@ -843,7 +856,7 @@ export const cloudPluginOpenMethods = {
                     ).detail?.bridgeError;
                     if (bridgeError) {
                         clearPendingBootstrapGlobals();
-                        this._disconnectCurrent();
+                        disconnectOnBootstrapFailure();
                         reject(bridgeError);
                         return;
                     }
@@ -905,7 +918,7 @@ export const cloudPluginOpenMethods = {
                             !isSuperseded()
                         ) {
                             clearPendingBootstrapGlobals();
-                            this._disconnectCurrent();
+                            disconnectOnBootstrapFailure();
                         }
                         reject(
                             error instanceof Error
