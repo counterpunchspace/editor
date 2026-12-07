@@ -2004,7 +2004,17 @@ fn apply_glyph_rename_transaction(
         Some(cached) => cached,
         None => {
             rebuilt_from_post_rename_ydoc = true;
-            Arc::new(stream_native_font_from_ydoc_set()?)
+            if LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed)
+                && lock_unpoisoned(&FONT_CACHE).is_some()
+            {
+                merge_ydoc_set_into_font_cache()?;
+                lock_unpoisoned(&FONT_CACHE)
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(|| JsValue::from_str("No font loaded. Open a font first."))?
+            } else {
+                Arc::new(stream_native_font_from_ydoc_set()?)
+            }
         }
     };
     let (candidate_native, candidate_index) = apply_glyph_rename_transaction_native(
@@ -28775,6 +28785,237 @@ mod tests {
             .get("B")
             .expect("CC-1: renamed g2 must be present under B");
         assert_eq!(b_glyph.layers.first().map(|l| l.width), Some(777.0));
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn m84_apply_glyph_rename_transaction_preserves_local_sparse_untouched_glyphs() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        // Start with a complete local font containing two glyphs that will stay
+        // untouched in FONT_CACHE ("Unloaded" and composite "UnloadedComp") plus
+        // one hydrated glyph ("A"), and a feature referencing "Unloaded".
+        let full_font_json = serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00.000Z",
+            "names": { "family_name": { "dflt": "LocalSparseRenameTest" } },
+            "axes": [],
+            "masters": [
+                {
+                    "id": "M1",
+                    "name": { "dflt": "Regular" },
+                    "location": {},
+                    "metrics": {},
+                    "guides": [],
+                    "kerning": {}
+                }
+            ],
+            "features": {
+                "classes": {},
+                "prefixes": {},
+                "features": [
+                    ["calt", { "code": "sub Unloaded by Unloaded;", "automatic": false }]
+                ]
+            },
+            "glyphs": [
+                {
+                    "name": "A",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [65],
+                    "layers": [
+                        {
+                            "id": "L_A",
+                            "width": 500.0,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "Unloaded",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [66],
+                    "layers": [
+                        {
+                            "id": "L_U",
+                            "width": 650.0,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": []
+                        }
+                    ]
+                },
+                {
+                    "name": "UnloadedComp",
+                    "category": "Base",
+                    "exported": true,
+                    "codepoints": [],
+                    "layers": [
+                        {
+                            "id": "L_UC",
+                            "width": 700.0,
+                            "master": { "type": "DefaultForMaster", "master": "M1" },
+                            "shapes": [
+                                {
+                                    "reference": "A",
+                                    "transform": {
+                                        "translation": [0.0, 0.0],
+                                        "rotation": 0.0,
+                                        "scale": [1.0, 1.0],
+                                        "skew": [0.0, 0.0]
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        store_font(&full_font_json.to_string()).unwrap();
+
+        // Bind a local-sparse Y.Doc set containing font-core + only glyph:g1 ("A").
+        reset_ydoc_set_preserving_font_cache();
+        let core_doc = yrs::Doc::with_client_id(1);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+            let version_arr = font_map.insert(&mut txn, "version", yrs::ArrayPrelim::default());
+            version_arr.push_back(&mut txn, 1i64);
+            version_arr.push_back(&mut txn, 0i64);
+            font_map.insert(&mut txn, "date", "2026-01-01T00:00:00.000Z");
+            let names_map = font_map.insert(&mut txn, "names", yrs::MapPrelim::<yrs::Any>::new());
+            let family =
+                names_map.insert(&mut txn, "family_name", yrs::MapPrelim::<yrs::Any>::new());
+            family.insert(&mut txn, "dflt", "LocalSparseRenameTest");
+            font_map.insert(&mut txn, "axes", yrs::ArrayPrelim::default());
+            let masters = font_map.insert(&mut txn, "masters", yrs::ArrayPrelim::default());
+            let m1 = masters.push_back(&mut txn, yrs::MapPrelim::<yrs::Any>::new());
+            m1.insert(&mut txn, "id", "M1");
+            let m1_name = m1.insert(&mut txn, "name", yrs::MapPrelim::<yrs::Any>::new());
+            m1_name.insert(&mut txn, "dflt", "Regular");
+            m1.insert(&mut txn, "location", yrs::MapPrelim::<yrs::Any>::new());
+            m1.insert(&mut txn, "metrics", yrs::MapPrelim::<yrs::Any>::new());
+            m1.insert(&mut txn, "guides", yrs::ArrayPrelim::default());
+            m1.insert(&mut txn, "kerning", yrs::MapPrelim::<yrs::Any>::new());
+            let features = font_map.insert(&mut txn, "features", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "classes", yrs::MapPrelim::<yrs::Any>::new());
+            features.insert(&mut txn, "prefixes", yrs::MapPrelim::<yrs::Any>::new());
+            let feat_arr = features.insert(&mut txn, "features", yrs::ArrayPrelim::default());
+            let calt_pair = feat_arr.push_back(&mut txn, yrs::ArrayPrelim::default());
+            calt_pair.push_back(&mut txn, "calt");
+            let calt_code = calt_pair.push_back(&mut txn, yrs::MapPrelim::<yrs::Any>::new());
+            calt_code.insert(&mut txn, "code", "sub Unloaded by Unloaded;");
+            calt_code.insert(&mut txn, "automatic", false);
+            let order_arr = font_map.insert(&mut txn, "glyphOrder", yrs::ArrayPrelim::default());
+            order_arr.push_back(&mut txn, "A");
+            order_arr.push_back(&mut txn, "Unloaded");
+            order_arr.push_back(&mut txn, "UnloadedComp");
+        }
+        let glyph_doc = yrs::Doc::with_client_id(2);
+        {
+            let mut txn = glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", "A");
+            gmap.insert(&mut txn, "category", "Base");
+            gmap.insert(&mut txn, "exported", true);
+            let cps = gmap.insert(&mut txn, "codepoints", yrs::ArrayPrelim::default());
+            cps.push_back(&mut txn, 65i64);
+            let layers = gmap.insert(&mut txn, "layers", yrs::MapPrelim::<yrs::Any>::new());
+            let layer = layers.insert(&mut txn, "L_A", yrs::MapPrelim::<yrs::Any>::new());
+            layer.insert(&mut txn, "id", "L_A");
+            layer.insert(&mut txn, "width", 500.0f64);
+            let master = layer.insert(&mut txn, "master", yrs::MapPrelim::<yrs::Any>::new());
+            master.insert(&mut txn, "type", "DefaultForMaster");
+            master.insert(&mut txn, "master", "M1");
+            layer.insert(&mut txn, "shapes", yrs::ArrayPrelim::default());
+        }
+        let core_state = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let glyph_state = glyph_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &core_state).unwrap();
+        seed_ydoc_document("glyph:g1", &glyph_state).unwrap();
+        merge_ydoc_set_into_font_cache().unwrap();
+        assert!(LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed));
+
+        // 1. Apply a top-level edit (upm: 1000 -> 2000). For local sparse fonts this
+        // preserves FONT_CACHE while resetting FONT_CACHE_BUILT_AT_EPOCH = 0.
+        let upm_update = {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 2000i64);
+            txn.encode_update_v1()
+        };
+        apply_yjs_update(
+            &upm_update,
+            r#"{"documentId":"font-core","changedGlyphs":[],"nonGlyphChangeHints":["top-level:upm"],"layerTargets":[]}"#,
+        )
+        .expect("top-level upm update must succeed");
+        assert_eq!(FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed), 0);
+
+        // 2. Rename hydrated glyph g1 ("A" -> "A.renamed") before any compile rebuilds
+        // FONT_CACHE. apply_glyph_rename_transaction must merge into FONT_CACHE rather
+        // than calling stream_native_font_from_ydoc_set() and wiping untouched glyphs.
+        let rename_update = {
+            let mut txn = glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "name", "A.renamed");
+            txn.encode_update_v1()
+        };
+        apply_yjs_update(
+            &rename_update,
+            r#"{"documentId":"glyph:g1","changedGlyphs":["A","A.renamed"],"nonGlyphChangeHints":[],"layerTargets":[],"glyphRenames":[{"oldName":"A","newName":"A.renamed"}]}"#,
+        )
+        .expect("CC-1: glyph rename after top-level edit on local sparse font must succeed without losing untouched glyphs");
+
+        assert!(
+            LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed),
+            "CC-1: LOCAL_SPARSE_BACKED_FONT must remain true"
+        );
+        let cached = get_or_rebuild_font_cache().unwrap();
+        assert_eq!(
+            cached.upm, 2000,
+            "CC-1: merged top-level upm must be preserved"
+        );
+        assert!(
+            cached.glyphs.get("A").is_none(),
+            "CC-1: old glyph name A must be removed"
+        );
+        let renamed = cached
+            .glyphs
+            .get("A.renamed")
+            .expect("CC-1: renamed glyph A.renamed must be present");
+        assert_eq!(renamed.layers.first().map(|l| l.width), Some(500.0));
+        let unloaded = cached
+            .glyphs
+            .get("Unloaded")
+            .expect("CC-1: untouched local sparse glyph Unloaded must survive rename");
+        assert_eq!(unloaded.layers.first().map(|l| l.width), Some(650.0));
+        let unloaded_comp = cached
+            .glyphs
+            .get("UnloadedComp")
+            .expect("CC-1: untouched local sparse composite UnloadedComp must survive rename");
+        let comp_ref = unloaded_comp
+            .layers
+            .first()
+            .and_then(|l| l.shapes.first())
+            .and_then(|s| match s {
+                babelfont::Shape::Component(c) => Some(c.reference.as_str()),
+                _ => None,
+            });
+        assert_eq!(
+            comp_ref,
+            Some("A.renamed"),
+            "CC-1: untouched local sparse composite must have its component reference rewritten to A.renamed"
+        );
 
         clear_font_cache();
         reset_ydoc_set();
