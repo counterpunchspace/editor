@@ -61,76 +61,62 @@ class ResizableViews {
         return getClosestExpandedTopRowViewId(collapsedView.id);
     }
 
+    private getLayoutRows(): {
+        topRow: HTMLElement | null;
+        bottomRow: HTMLElement | null;
+    } {
+        return {
+            topRow: document.querySelector('.top-row') as HTMLElement | null,
+            bottomRow: document.querySelector(
+                '.bottom-row'
+            ) as HTMLElement | null
+        };
+    }
+
+    private isCollapsedWidth(width: number, minWidth: number): boolean {
+        return width <= minWidth + 5;
+    }
+
     /**
      * Update collapsed state classes based on current view dimensions
      * @param options.allowFocusShift - when false, skip focus reassignment (safe for startup)
      */
     updateCollapsedStates(options?: { allowFocusShift?: boolean }) {
-        const allowFocusShift = options?.allowFocusShift !== false; // Default true
-        const views = document.querySelectorAll('.view');
+        const allowFocusShift = options?.allowFocusShift !== false;
         let replacementFocusViewId: string | null = null;
-        const currentFocusedView = window.getCurrentFocusedView
-            ? window.getCurrentFocusedView()
-            : null;
+        const currentFocusedView = window.getCurrentFocusedView?.() ?? null;
+        const collapseThreshold = ResizableViews.TITLE_BAR_HEIGHT + 5;
 
-        views.forEach((view: Element) => {
+        document.querySelectorAll('.view').forEach((view: Element) => {
             const viewEl = view as HTMLElement;
-            if (viewEl.id === 'view-docs') {
-                return;
-            }
+            if (viewEl.id === 'view-docs') return;
 
-            const inTopRow = Boolean(viewEl.closest('.top-row'));
-            const inBottomRow = Boolean(viewEl.closest('.bottom-row'));
-            if (inBottomRow) {
-                const row = viewEl.closest('.bottom-row') as HTMLElement;
-                const isRowHeightCollapsed =
-                    row.offsetHeight > 0 &&
-                    row.offsetHeight <= ResizableViews.TITLE_BAR_HEIGHT + 5;
-                viewEl.classList.remove('collapsed-width');
-                viewEl.classList.toggle('collapsed', isRowHeightCollapsed);
-                if (
-                    allowFocusShift &&
-                    isRowHeightCollapsed &&
-                    viewEl.id === currentFocusedView
-                ) {
-                    replacementFocusViewId ||= 'view-editor';
-                }
-                return;
-            }
-            if (inTopRow) {
-                const isWidthCollapsed = isViewWidthCollapsed(viewEl);
-                const wasCollapsed =
-                    viewEl.classList.contains('collapsed-width');
-                viewEl.classList.toggle('collapsed-width', isWidthCollapsed);
-                viewEl.classList.remove('collapsed');
+            const bottomRow = viewEl.closest(
+                '.bottom-row'
+            ) as HTMLElement | null;
+            const inTopRow = !bottomRow && Boolean(viewEl.closest('.top-row'));
+            const activeClass = inTopRow ? 'collapsed-width' : 'collapsed';
+            const inactiveClass = inTopRow ? 'collapsed' : 'collapsed-width';
+            const wasCollapsed = viewEl.classList.contains(activeClass);
+            const isCollapsed = bottomRow
+                ? bottomRow.offsetHeight > 0 &&
+                  bottomRow.offsetHeight <= collapseThreshold
+                : inTopRow
+                  ? isViewWidthCollapsed(viewEl)
+                  : viewEl.getBoundingClientRect().height <= collapseThreshold;
 
-                if (
-                    allowFocusShift &&
-                    isWidthCollapsed &&
-                    !wasCollapsed &&
-                    viewEl.id === currentFocusedView
-                ) {
-                    replacementFocusViewId ||=
-                        this.getTopRowReplacementFocusViewId(viewEl);
-                }
-                return;
-            }
-
-            const rect = viewEl.getBoundingClientRect();
-            const titleBarHeight = ResizableViews.TITLE_BAR_HEIGHT;
-            const threshold = 5;
-            const isHeightCollapsed = rect.height <= titleBarHeight + threshold;
-            const wasCollapsed = viewEl.classList.contains('collapsed');
-            viewEl.classList.toggle('collapsed', isHeightCollapsed);
-            viewEl.classList.remove('collapsed-width');
+            viewEl.classList.toggle(activeClass, isCollapsed);
+            viewEl.classList.remove(inactiveClass);
 
             if (
                 allowFocusShift &&
-                isHeightCollapsed &&
-                !wasCollapsed &&
+                isCollapsed &&
+                (bottomRow || !wasCollapsed) &&
                 viewEl.id === currentFocusedView
             ) {
-                replacementFocusViewId ||= 'view-editor';
+                replacementFocusViewId ||= inTopRow
+                    ? this.getTopRowReplacementFocusViewId(viewEl)
+                    : 'view-editor';
             }
         });
 
@@ -146,7 +132,7 @@ class ResizableViews {
      * Safe to call at startup without side effects on editor state.
      */
     normalizeTopRowWidths(): void {
-        const topRow = document.querySelector('.top-row') as HTMLElement | null;
+        const { topRow } = this.getLayoutRows();
         if (topRow) {
             this.normalizeRowWidths(topRow);
         }
@@ -307,17 +293,17 @@ class ResizableViews {
             const actualWidth = viewEl.offsetWidth;
             const minWidth = this.getMinWidth(viewEl);
             // If view is collapsed, lock to exact minimum width to prevent drift
-            const isCollapsed = actualWidth <= minWidth + 5;
-            this.startWidths[index] = isCollapsed ? minWidth : actualWidth;
+            this.startWidths[index] = this.isCollapsedWidth(
+                actualWidth,
+                minWidth
+            )
+                ? minWidth
+                : actualWidth;
         });
     }
 
     storeHorizontalDimensions() {
-        const topRow = document.querySelector('.top-row') as HTMLElement | null;
-        const bottomRow = document.querySelector(
-            '.bottom-row'
-        ) as HTMLElement | null;
-
+        const { topRow, bottomRow } = this.getLayoutRows();
         if (!topRow || !bottomRow) {
             return;
         }
@@ -346,228 +332,157 @@ class ResizableViews {
             return;
         }
         const deltaX = e.clientX - this.startX;
-        if (!this.currentDivider?.parentElement) {
-            return;
-        }
-        const container = this.currentDivider.parentElement;
+        const container = this.currentDivider?.parentElement;
+        if (!container || !this.currentDivider) return;
+
         const views = Array.from(
             container.querySelectorAll(':scope > .view')
         ) as HTMLElement[];
         const dividers = Array.from(
             container.querySelectorAll('.vertical-divider')
         );
-
-        // Find which divider is being dragged
         const dividerIndex = dividers.indexOf(this.currentDivider);
-        if (dividerIndex === -1) return;
-
-        // Get the view to the left of the divider
         const leftView = views[dividerIndex];
-        if (!leftView) return;
+        if (dividerIndex === -1 || !leftView) return;
 
-        // Get all views to the right
-        const rightViews = views.slice(dividerIndex + 1);
-        if (rightViews.length === 0) return;
+        const minWidths = views.map((view) => this.getMinWidth(view));
+        const rightIndices: number[] = [];
+        const nonCollapsedRightIndices: number[] = [];
+        let rightSlack = 0;
+        for (let i = dividerIndex + 1; i < views.length; i++) {
+            rightIndices.push(i);
+            if (!this.isCollapsedWidth(this.startWidths[i], minWidths[i])) {
+                nonCollapsedRightIndices.push(i);
+                rightSlack += this.startWidths[i] - minWidths[i];
+            }
+        }
+        if (rightIndices.length === 0) return;
 
-        // Filter out collapsed views from the right side
-        const nonCollapsedRightViews = rightViews.filter((view) => {
-            const index = views.indexOf(view);
-            const minWidth = this.getMinWidth(view);
-            return this.startWidths[index] > minWidth + 5;
-        });
-
-        // Calculate current widths
         const leftStartWidth = this.startWidths[dividerIndex];
+        const leftMinWidth = minWidths[dividerIndex];
         let newLeftWidth = leftStartWidth + deltaX;
-
-        // Check minimums
-        const leftMinWidth = this.getMinWidth(leftView);
-
-        // Snap to minimum if within 10 pixels
-        const snapThreshold = 10;
-        if (Math.abs(newLeftWidth - leftMinWidth) < snapThreshold) {
+        if (Math.abs(newLeftWidth - leftMinWidth) < 10) {
             newLeftWidth = leftMinWidth;
         }
 
-        const widthChangeBeforeClamp = newLeftWidth - leftStartWidth;
-        const isExpandingRightSide = widthChangeBeforeClamp < 0;
-
-        if (!isExpandingRightSide && nonCollapsedRightViews.length === 0) {
+        if (
+            newLeftWidth >= leftStartWidth &&
+            nonCollapsedRightIndices.length === 0
+        ) {
             return;
         }
 
-        // Clamp left width to the available slack on the right side
-        let rightSlack = 0;
-        nonCollapsedRightViews.forEach((view) => {
-            const index = views.indexOf(view);
-            rightSlack += this.startWidths[index] - this.getMinWidth(view);
-        });
+        newLeftWidth = Math.min(
+            leftStartWidth + rightSlack,
+            Math.max(leftMinWidth, newLeftWidth)
+        );
 
-        const maxLeftWidth = leftStartWidth + rightSlack;
-        if (newLeftWidth < leftMinWidth) {
-            newLeftWidth = leftMinWidth;
-        }
-        if (newLeftWidth > maxLeftWidth) {
-            newLeftWidth = maxLeftWidth;
-        }
-
-        // Calculate new widths
-        const newWidths: Record<number, number> = {};
-
-        // Set new left width (clamped to minimum)
-        newWidths[dividerIndex] = newLeftWidth;
-
-        // Recalculate right widths after clamping, keeping each view above its minimum
+        const newWidths: Record<number, number> = {
+            [dividerIndex]: newLeftWidth
+        };
         const widthChange = newLeftWidth - leftStartWidth;
-        const rightViewsToAdjust =
-            widthChange >= 0 ? nonCollapsedRightViews : rightViews;
+        const rightIndicesToAdjust =
+            widthChange >= 0 ? nonCollapsedRightIndices : rightIndices;
 
-        if (rightViewsToAdjust.length > 0) {
+        if (rightIndicesToAdjust.length > 0) {
             if (widthChange >= 0) {
-                const totalSlack = nonCollapsedRightViews.reduce(
-                    (sum, view) => {
-                        const index = views.indexOf(view);
-                        return (
-                            sum +
-                            (this.startWidths[index] - this.getMinWidth(view))
-                        );
-                    },
-                    0
-                );
-
-                nonCollapsedRightViews.forEach((view) => {
-                    const index = views.indexOf(view);
-                    const minWidth = this.getMinWidth(view);
-                    const viewSlack = this.startWidths[index] - minWidth;
+                for (const i of nonCollapsedRightIndices) {
+                    const viewSlack = this.startWidths[i] - minWidths[i];
                     const reduction =
-                        totalSlack > 0
-                            ? (viewSlack / totalSlack) * widthChange
+                        rightSlack > 0
+                            ? (viewSlack / rightSlack) * widthChange
                             : 0;
-                    newWidths[index] = this.startWidths[index] - reduction;
-                });
+                    newWidths[i] = this.startWidths[i] - reduction;
+                }
             } else {
                 const expansion = Math.abs(widthChange);
-                const totalStartWidth = rightViewsToAdjust.reduce(
-                    (sum, view) => {
-                        const index = views.indexOf(view);
-                        return sum + this.startWidths[index];
-                    },
+                const totalStartWidth = rightIndicesToAdjust.reduce(
+                    (sum, i) => sum + this.startWidths[i],
                     0
                 );
-
-                rightViewsToAdjust.forEach((view) => {
-                    const index = views.indexOf(view);
+                for (const i of rightIndicesToAdjust) {
                     const proportion =
                         totalStartWidth > 0
-                            ? this.startWidths[index] / totalStartWidth
-                            : 1 / rightViewsToAdjust.length;
-                    newWidths[index] =
-                        this.startWidths[index] + expansion * proportion;
-                });
+                            ? this.startWidths[i] / totalStartWidth
+                            : 1 / rightIndicesToAdjust.length;
+                    newWidths[i] = this.startWidths[i] + expansion * proportion;
+                }
             }
 
-            rightViewsToAdjust.forEach((view) => {
-                const index = views.indexOf(view);
-                const minWidth = this.getMinWidth(view);
-                if (newWidths[index] < minWidth) {
-                    newWidths[index] = minWidth;
+            for (const i of rightIndicesToAdjust) {
+                if (newWidths[i] < minWidths[i]) {
+                    newWidths[i] = minWidths[i];
                 }
-            });
+            }
         }
 
-        // Lock all other views to minimum width if collapsed, otherwise keep unchanged
-        views.forEach((view, index) => {
-            if (!(index in newWidths)) {
-                const minWidth = this.getMinWidth(view);
-                const isCollapsed = this.startWidths[index] <= minWidth + 5;
-                newWidths[index] = isCollapsed
-                    ? minWidth
-                    : this.startWidths[index];
-            }
-        });
-
-        // Calculate total width
         let totalWidth = 0;
-        views.forEach((view, index) => {
-            totalWidth += newWidths[index];
+        views.forEach((_view, i) => {
+            if (!(i in newWidths)) {
+                newWidths[i] = this.isCollapsedWidth(
+                    this.startWidths[i],
+                    minWidths[i]
+                )
+                    ? minWidths[i]
+                    : this.startWidths[i];
+            }
+            totalWidth += newWidths[i];
         });
 
-        // Check if we're in the bottom row - only apply 1/6 ratio there
-        const isBottomRow = container.classList.contains('bottom-row');
         const adjustedWidths = { ...newWidths };
-
-        if (isBottomRow) {
+        if (container.classList.contains('bottom-row')) {
             // Enforce 1/6 minimum ratio constraint per view in bottom row only
-            const minRatio = 1 / 6;
-
-            views.forEach((view, viewIndex) => {
+            const minRequiredWidth = totalWidth / 6;
+            for (let viewIndex = 0; viewIndex < views.length; viewIndex++) {
                 const viewWidth = adjustedWidths[viewIndex];
-                const minRequiredWidth = totalWidth * minRatio;
+                if (viewWidth >= minRequiredWidth) continue;
 
-                if (viewWidth < minRequiredWidth) {
-                    // This view is below minimum, lock it at minimum ratio
-                    adjustedWidths[viewIndex] = minRequiredWidth;
+                adjustedWidths[viewIndex] = minRequiredWidth;
+                const shortfall = minRequiredWidth - viewWidth;
+                const otherIndices: number[] = [];
+                let otherTotal = 0;
 
-                    // Take the shortfall from other non-minimal views proportionally
-                    const shortfall = minRequiredWidth - viewWidth;
-                    const otherIndices: number[] = [];
-                    let otherTotal = 0;
-
-                    views.forEach((otherView, otherIndex) => {
-                        if (otherIndex !== viewIndex) {
-                            const otherWidth = adjustedWidths[otherIndex];
-                            const otherMinWidth = totalWidth * minRatio;
-                            // Only take from views that have room to give
-                            if (otherWidth > otherMinWidth + 1) {
-                                otherIndices.push(otherIndex);
-                                otherTotal += otherWidth - otherMinWidth;
-                            }
-                        }
-                    });
-
-                    // Distribute the shortfall proportionally
-                    if (otherTotal >= shortfall) {
-                        otherIndices.forEach((otherIndex) => {
-                            const available =
-                                adjustedWidths[otherIndex] -
-                                totalWidth * minRatio;
-                            const reduction =
-                                (available / otherTotal) * shortfall;
-                            adjustedWidths[otherIndex] -= reduction;
-                        });
-                    } else {
-                        // Can't satisfy constraint, reject this resize
-                        return;
+                for (let j = 0; j < views.length; j++) {
+                    if (
+                        j !== viewIndex &&
+                        adjustedWidths[j] > minRequiredWidth + 1
+                    ) {
+                        otherIndices.push(j);
+                        otherTotal += adjustedWidths[j] - minRequiredWidth;
                     }
                 }
-            });
+
+                if (otherTotal >= shortfall) {
+                    for (const j of otherIndices) {
+                        const available = adjustedWidths[j] - minRequiredWidth;
+                        adjustedWidths[j] -=
+                            (available / otherTotal) * shortfall;
+                    }
+                }
+            }
         }
 
         let shouldRestoreCollapsedEditorViewport = false;
-
-        // Apply the adjusted widths - use fixed pixel width for collapsed views
         views.forEach((view, index) => {
-            const minWidth = this.getMinWidth(view);
-            if (adjustedWidths[index] <= minWidth + 5) {
-                const isNewlyCollapsed = this.startWidths[index] > minWidth + 5;
-                if (isNewlyCollapsed && view.id === 'view-editor') {
+            const minWidth = minWidths[index];
+            const wasCollapsed = this.isCollapsedWidth(
+                this.startWidths[index],
+                minWidth
+            );
+            if (this.isCollapsedWidth(adjustedWidths[index], minWidth)) {
+                if (!wasCollapsed && view.id === 'view-editor') {
                     window.glyphCanvas?.freezeViewportForCollapse?.();
                 }
-
-                // Collapsed view - use fixed pixel width
                 view.style.flex = `0 0 ${minWidth}px`;
             } else {
-                const isNewlyExpanded = this.startWidths[index] <= minWidth + 5;
-                if (isNewlyExpanded && view.id === 'view-editor') {
+                if (wasCollapsed && view.id === 'view-editor') {
                     shouldRestoreCollapsedEditorViewport = true;
                 }
-
                 // Non-collapsed view - keep pixel-proportional flex weights so the row fully fills.
                 view.style.flex = `${adjustedWidths[index]}`;
             }
         });
 
-        // Update collapsed states
         this.updateCollapsedStates();
 
         if (shouldRestoreCollapsedEditorViewport) {
@@ -581,36 +496,20 @@ class ResizableViews {
 
     resizeHorizontal(e: MouseEvent) {
         const deltaY = e.clientY - this.startY;
-        const topRow = document.querySelector('.top-row') as HTMLElement | null;
-        const bottomRow = document.querySelector(
-            '.bottom-row'
-        ) as HTMLElement | null;
-
-        if (!topRow || !bottomRow) {
-            return;
-        }
+        const { topRow, bottomRow } = this.getLayoutRows();
+        if (!topRow || !bottomRow) return;
 
         const containerHeight = (
             document.querySelector('.container') as HTMLElement
         ).offsetHeight;
-        const dividerHeight = 4; // Fixed divider height
-        const availableHeight = containerHeight - dividerHeight;
-
-        const topStartHeight = this.startHeights.top;
-        const bottomStartHeight = this.startHeights.bottom;
-
-        let newTopHeight = topStartHeight + deltaY;
-        let newBottomHeight = bottomStartHeight - deltaY;
-
-        // Calculate minimum heights based on views in each row
-        // Top row contains fontinfo and editor - use editor's min height
+        const availableHeight = containerHeight - 4;
         const topMinHeight = ResizableViews.PRIMARY_MIN_HEIGHT;
-        // Bottom row contains secondary views - use title bar height
         const bottomMinHeight = ResizableViews.SECONDARY_MIN_HEIGHT;
 
-        // Snap to minimum height if within 10 pixels (for bottom row collapse)
-        const snapThreshold = 10;
-        if (Math.abs(newBottomHeight - bottomMinHeight) < snapThreshold) {
+        let newTopHeight = this.startHeights.top + deltaY;
+        let newBottomHeight = this.startHeights.bottom - deltaY;
+
+        if (Math.abs(newBottomHeight - bottomMinHeight) < 10) {
             newBottomHeight = bottomMinHeight;
             newTopHeight = availableHeight - bottomMinHeight;
         }
@@ -619,25 +518,14 @@ class ResizableViews {
             newTopHeight >= topMinHeight &&
             newBottomHeight >= bottomMinHeight
         ) {
-            // Check if bottom row is collapsed (at or near minimum height)
-            const isBottomCollapsed =
-                Math.abs(newBottomHeight - bottomMinHeight) < 5;
-
-            if (isBottomCollapsed) {
-                // Use fixed pixel height for collapsed bottom row
+            if (Math.abs(newBottomHeight - bottomMinHeight) < 5) {
                 topRow.style.flex = `1`;
                 bottomRow.style.flex = `0 0 ${bottomMinHeight}px`;
             } else {
-                // Calculate flex-grow values based on the ratio of each row
                 const totalHeight = newTopHeight + newBottomHeight;
-                const topFlex = newTopHeight / totalHeight;
-                const bottomFlex = newBottomHeight / totalHeight;
-
-                topRow.style.flex = `${topFlex}`;
-                bottomRow.style.flex = `${bottomFlex}`;
+                topRow.style.flex = `${newTopHeight / totalHeight}`;
+                bottomRow.style.flex = `${newBottomHeight / totalHeight}`;
             }
-
-            // Update collapsed states
             this.updateCollapsedStates();
         }
     }
@@ -645,30 +533,18 @@ class ResizableViews {
     resizeDocsColumn(e: MouseEvent) {
         const docsView = document.getElementById('view-docs');
         const shell = document.getElementById('app-shell');
-        if (!docsView || !shell || !this.currentDivider) {
-            return;
-        }
+        if (!docsView || !shell || !this.currentDivider) return;
 
         const minDocs = ResizableViews.DOCS_MIN_WIDTH;
-        const minWorkspace = ResizableViews.WORKSPACE_MIN_WIDTH;
         const maxDocs = Math.max(
             minDocs,
-            shell.clientWidth - this.currentDivider.offsetWidth - minWorkspace
+            shell.clientWidth -
+                this.currentDivider.offsetWidth -
+                ResizableViews.WORKSPACE_MIN_WIDTH
         );
         let newWidth = this.startWidths[0] + (e.clientX - this.startX);
-
-        const snapThreshold = 10;
-        if (Math.abs(newWidth - minDocs) < snapThreshold) {
-            newWidth = minDocs;
-        }
-        if (newWidth < minDocs) {
-            newWidth = minDocs;
-        }
-        if (newWidth > maxDocs) {
-            newWidth = maxDocs;
-        }
-
-        docsView.style.flex = `0 0 ${newWidth}px`;
+        if (Math.abs(newWidth - minDocs) < 10) newWidth = minDocs;
+        docsView.style.flex = `0 0 ${Math.min(maxDocs, Math.max(minDocs, newWidth))}px`;
     }
 
     stopResize() {

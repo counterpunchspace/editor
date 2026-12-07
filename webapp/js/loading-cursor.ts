@@ -117,16 +117,18 @@ function getOrCreateLoadingCursorSpinner(): HTMLDivElement {
     const spinner = document.createElement('div');
     spinner.id = 'loading-cursor-spinner';
     spinner.setAttribute('aria-hidden', 'true');
-    spinner.style.position = 'fixed';
-    spinner.style.width = '12px';
-    spinner.style.height = '12px';
-    spinner.style.border = '2px solid var(--text-primary)';
-    spinner.style.borderTopColor = 'transparent';
-    spinner.style.borderRadius = '50%';
-    spinner.style.background = 'transparent';
-    spinner.style.pointerEvents = 'none';
-    spinner.style.zIndex = '2147483647';
-    spinner.style.display = 'none';
+    Object.assign(spinner.style, {
+        position: 'fixed',
+        width: '12px',
+        height: '12px',
+        border: '2px solid var(--text-primary)',
+        borderTopColor: 'transparent',
+        borderRadius: '50%',
+        background: 'transparent',
+        pointerEvents: 'none',
+        zIndex: '2147483647',
+        display: 'none'
+    });
 
     loadingCursorSpinner = spinner;
     return spinner;
@@ -162,39 +164,17 @@ function showCursorSpinner(body: HTMLElement): void {
     }
 }
 
-function hideCursorSpinner(): void {
-    if (loadingCursorSpinner) {
-        loadingCursorSpinner.style.display = 'none';
-    }
-
-    if (spinnerAnimation) {
-        spinnerAnimation.pause();
-    }
-}
-
 function applyLoadingCursor(): void {
-    if (!canUseLoadingCursorDom) {
-        return;
-    }
-
+    if (!canUseLoadingCursorDom) return;
     document.documentElement.classList.add(BUSY_CLASS);
-
-    const body = document.body;
-
-    if (!body) {
-        return;
-    }
-
-    showCursorSpinner(body);
+    if (document.body) showCursorSpinner(document.body);
 }
 
 function clearLoadingCursor(): void {
-    if (!canUseLoadingCursorDom) {
-        return;
-    }
-
+    if (!canUseLoadingCursorDom) return;
     document.documentElement.classList.remove(BUSY_CLASS);
-    hideCursorSpinner();
+    if (loadingCursorSpinner) loadingCursorSpinner.style.display = 'none';
+    spinnerAnimation?.pause();
 }
 
 /** Show the busy cursor while `work` runs, however it ends. */

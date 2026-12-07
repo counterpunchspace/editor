@@ -57,7 +57,7 @@ export const LINK_FOLDERS_BUTTON_LABEL = 'Link Folder';
 const FOLDER_PERMISSIONS_AUTO_PROMPTED_SESSION_KEY =
     'folderPermissionsAutoPrompted';
 
-function wasAutoPromptedThisSession(): boolean {
+function readAutoPromptedThisSession(): boolean {
     try {
         return (
             window.sessionStorage.getItem(
@@ -69,22 +69,18 @@ function wasAutoPromptedThisSession(): boolean {
     }
 }
 
-function markAutoPromptedThisSession(): void {
+function setAutoPromptedThisSession(prompted: boolean): void {
     try {
-        window.sessionStorage.setItem(
-            FOLDER_PERMISSIONS_AUTO_PROMPTED_SESSION_KEY,
-            'true'
-        );
-    } catch {
-        // Ignore storage restrictions.
-    }
-}
-
-function clearAutoPromptedThisSession(): void {
-    try {
-        window.sessionStorage.removeItem(
-            FOLDER_PERMISSIONS_AUTO_PROMPTED_SESSION_KEY
-        );
+        if (prompted) {
+            window.sessionStorage.setItem(
+                FOLDER_PERMISSIONS_AUTO_PROMPTED_SESSION_KEY,
+                'true'
+            );
+        } else {
+            window.sessionStorage.removeItem(
+                FOLDER_PERMISSIONS_AUTO_PROMPTED_SESSION_KEY
+            );
+        }
     } catch {
         // Ignore storage restrictions.
     }
@@ -256,13 +252,9 @@ function bindInfoButton(
 }
 
 function folderPathLabel(status: FolderStatus): string {
-    if (status.state === 'ready' && status.name) {
-        return status.name;
-    }
-    if (status.state === 'needsRenewal' && status.name) {
-        return status.name;
-    }
-    return 'No folder selected yet';
+    return status.state !== 'missing' && status.name
+        ? status.name
+        : 'No folder selected yet';
 }
 
 function renderFolderSection(
@@ -405,7 +397,7 @@ async function handleFolderAction(action: 'select' | 'renew'): Promise<void> {
     }
     const status = await refreshFolderSetupStatus();
     if (granted && isFolderSetupComplete(status)) {
-        clearAutoPromptedThisSession();
+        setAutoPromptedThisSession(false);
         closeDialog();
         return;
     }
@@ -461,31 +453,24 @@ export async function openFolderPermissionsDialog(): Promise<void> {
     overlay.addEventListener('click', (event) => {
         if (event.target === overlay) {
             closeDialog();
+            return;
         }
-    });
-    overlay
-        .querySelector('.confirm-dialog-close-btn')
-        ?.addEventListener('click', closeDialog);
-    overlay
-        .querySelector('[data-action="skip"]')
-        ?.addEventListener('click', closeDialog);
-    overlay.addEventListener('click', (event) => {
         const target = (event.target as Element | null)?.closest(
             '[data-folder-action]'
         ) as HTMLElement | null;
-        if (!target) {
-            return;
-        }
-        const kind = target.dataset.folderKind;
-        const action = target.dataset.folderAction;
+        if (!target) return;
+        const { folderKind, folderAction } = target.dataset;
         if (
-            kind === 'settings' &&
-            (action === 'select' || action === 'renew')
+            folderKind === 'settings' &&
+            (folderAction === 'select' || folderAction === 'renew')
         ) {
             event.preventDefault();
-            void handleFolderAction(action);
+            void handleFolderAction(folderAction);
         }
     });
+    overlay
+        .querySelectorAll('.confirm-dialog-close-btn, [data-action="skip"]')
+        .forEach((el) => el.addEventListener('click', closeDialog));
 
     try {
         await paintDialog();
@@ -535,41 +520,22 @@ function updateLinkFolderButton(): void {
     button.hidden = !show;
 }
 
-function folderKindIconElement(
-    kind: FolderSetupKind,
-    className: string
-): HTMLSpanElement {
-    const icon = document.createElement('span');
-    icon.className = `material-symbols-outlined ${className}`;
-    icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = FOLDER_KIND_ICON[kind];
-    return icon;
-}
-
 export function createFolderSetupCallout(
     message?: string,
     kind: FolderSetupKind = 'settings'
 ): HTMLElement {
-    const callout = document.createElement('div');
-    callout.className = 'folder-setup-callout';
-    const heading = document.createElement('div');
-    heading.className = 'folder-setup-callout-heading';
-    const title = document.createElement('h2');
-    title.textContent = FOLDER_KIND_CALLOUT_TITLE[kind];
-    heading.append(
-        folderKindIconElement(kind, 'folder-setup-callout-icon'),
-        title
-    );
-    const text = document.createElement('p');
-    text.textContent = message || FOLDER_KIND_CALLOUT_MESSAGE[kind];
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'toolbar-link-folder-btn';
-    button.textContent = LINK_FOLDERS_BUTTON_LABEL;
-    button.addEventListener('click', () => {
+    const temp = document.createElement('div');
+    temp.innerHTML = getFolderSetupCalloutHtml(kind);
+    const callout = temp.firstElementChild as HTMLElement;
+    if (message) {
+        const text = callout.querySelector('p');
+        if (text) text.textContent = message;
+    }
+    const button = callout.querySelector('button');
+    button?.removeAttribute('data-action');
+    button?.addEventListener('click', () => {
         void openFolderPermissionsDialog();
     });
-    callout.append(heading, text, button);
     return callout;
 }
 
@@ -603,7 +569,7 @@ export async function maybeShowFolderPermissionsDialog(): Promise<void> {
     if (
         isAutomatedSession() ||
         host.autoPrompted ||
-        wasAutoPromptedThisSession() ||
+        readAutoPromptedThisSession() ||
         isTourLinkLaunch() ||
         isLinkedWindowLaunch()
     ) {
@@ -625,7 +591,7 @@ export async function maybeShowFolderPermissionsDialog(): Promise<void> {
         return;
     }
     host.autoPromptAwaitingClose = true;
-    markAutoPromptedThisSession();
+    setAutoPromptedThisSession(true);
     await openFolderPermissionsDialog();
 }
 

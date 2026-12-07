@@ -389,13 +389,12 @@ export class FindGlyphDialog {
             return;
         }
 
-        if (this.selectionMode === 'single') {
-            this.selectedGlyphNames = new Set([restoredNames[0]!]);
-            this.selectionAnchorName = restoredNames[0]!;
-        } else {
-            this.selectedGlyphNames = new Set(restoredNames);
-            this.selectionAnchorName = restoredNames[0]!;
-        }
+        this.selectedGlyphNames = new Set(
+            this.selectionMode === 'single'
+                ? [restoredNames[0]!]
+                : restoredNames
+        );
+        this.selectionAnchorName = restoredNames[0]!;
         this.activeIndex = this.visibleGlyphs.findIndex((glyph) =>
             this.selectedGlyphNames.has(glyph.name)
         );
@@ -503,23 +502,21 @@ export class FindGlyphDialog {
     ): void {
         this.activeIndex = index;
 
-        if (this.selectionMode === 'single') {
-            this.selectedGlyphNames = new Set([glyphName]);
-            this.selectionAnchorName = glyphName;
-        } else if (event.shiftKey) {
+        if (this.selectionMode !== 'single' && event.shiftKey) {
             this.applyMouseRangeSelection(index);
-            this.selectionAnchorName = glyphName;
-        } else if (event.metaKey || event.ctrlKey) {
+        } else if (
+            this.selectionMode !== 'single' &&
+            (event.metaKey || event.ctrlKey)
+        ) {
             if (this.selectedGlyphNames.has(glyphName)) {
                 this.selectedGlyphNames.delete(glyphName);
             } else {
                 this.selectedGlyphNames.add(glyphName);
             }
-            this.selectionAnchorName = glyphName;
         } else {
             this.selectedGlyphNames = new Set([glyphName]);
-            this.selectionAnchorName = glyphName;
         }
+        this.selectionAnchorName = glyphName;
 
         this.syncConfirmButton();
         this.renderVisibleWindow(true);
@@ -659,26 +656,18 @@ export class FindGlyphDialog {
         this.list.className = 'find-glyph-list';
         this.list.setAttribute('role', 'listbox');
 
-        this.content.replaceChildren(search, this.list);
-
         const actions = document.createElement('div');
         actions.className = 'find-glyph-actions';
-
-        const cancel = document.createElement('button');
-        cancel.className = 'dialog-button';
-        cancel.type = 'button';
-        cancel.textContent = 'Cancel';
-        cancel.addEventListener('click', () => this.close());
-        this.cancelButton = cancel;
-        actions.appendChild(cancel);
-
-        this.confirmButton = document.createElement('button');
-        this.confirmButton.className = 'dialog-button dialog-button-primary';
-        this.confirmButton.type = 'button';
-        this.confirmButton.addEventListener('click', () =>
-            this.confirmSelection()
+        actions.innerHTML =
+            '<button type="button" class="dialog-button">Cancel</button>' +
+            '<button type="button" class="dialog-button dialog-button-primary"></button>';
+        const [cancel, confirm] = Array.from(
+            actions.querySelectorAll('button')
         );
-        actions.appendChild(this.confirmButton);
+        cancel.addEventListener('click', () => this.close());
+        confirm.addEventListener('click', () => this.confirmSelection());
+        this.cancelButton = cancel;
+        this.confirmButton = confirm;
 
         this.content.replaceChildren(search, this.list, actions);
     }
@@ -722,17 +711,13 @@ export class FindGlyphDialog {
                     return;
                 }
 
-                if (event.key === 'ArrowDown') {
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                     event.preventDefault();
                     event.stopImmediatePropagation();
-                    this.moveSelection(1, event.shiftKey);
-                    return;
-                }
-
-                if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    this.moveSelection(-1, event.shiftKey);
+                    this.moveSelection(
+                        event.key === 'ArrowDown' ? 1 : -1,
+                        event.shiftKey
+                    );
                     return;
                 }
 
@@ -824,8 +809,10 @@ export class FindGlyphDialog {
         row.dataset.glyphName = glyph.name;
         row.setAttribute('role', 'option');
         row.tabIndex = -1;
-        const selected = this.selectedGlyphNames.has(glyph.name);
-        row.setAttribute('aria-selected', String(selected));
+        row.setAttribute(
+            'aria-selected',
+            String(this.selectedGlyphNames.has(glyph.name))
+        );
         row.addEventListener('click', (event) =>
             this.handleRowClick(glyph.name, index, event)
         );
@@ -837,19 +824,13 @@ export class FindGlyphDialog {
             this.confirmSelection();
         });
 
-        const canvas = document.createElement('canvas');
-        canvas.className = 'find-glyph-preview';
-        canvas.setAttribute('aria-hidden', 'true');
-        row.appendChild(canvas);
+        row.innerHTML =
+            '<canvas class="find-glyph-preview" aria-hidden="true"></canvas>' +
+            '<div class="find-glyph-details"><div class="find-glyph-name"></div></div>';
+        const canvas = row.querySelector('canvas')!;
         this.previewCanvases.set(glyph.name, canvas);
-
-        const details = document.createElement('div');
-        details.className = 'find-glyph-details';
-
-        const name = document.createElement('div');
-        name.className = 'find-glyph-name';
-        name.textContent = glyph.name;
-        details.appendChild(name);
+        const details = row.querySelector('.find-glyph-details')!;
+        details.firstElementChild!.textContent = glyph.name;
 
         const unicode = formatUnicodeValue(glyph.codepoints);
         if (unicode) {
@@ -859,7 +840,6 @@ export class FindGlyphDialog {
             details.appendChild(value);
         }
 
-        row.appendChild(details);
         return row;
     }
 

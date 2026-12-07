@@ -234,6 +234,71 @@ function sharedOutlineName(outline: unknown): string | null {
     return null;
 }
 
+async function requestWorkerOutlines(
+    fontComp: NonNullable<typeof window.fontCompilation>,
+    glyphNames: string[],
+    location: Record<string, number>
+) {
+    const useBinary =
+        Boolean(fontComp.worker) &&
+        typeof decodeOverviewBinaryOutlines === 'function';
+    return fontComp.sendMessage(
+        useBinary
+            ? {
+                  type: 'getGlyphOutlinesBinary',
+                  glyphNames,
+                  location
+              }
+            : {
+                  type: 'getGlyphOutlines',
+                  glyphNames,
+                  location,
+                  flattenComponents: false
+              }
+    );
+}
+
+function decodeWorkerOutlines(
+    response: {
+        buffer?: ArrayBuffer;
+        byteOffset?: number;
+        byteLength?: number;
+        outlinesJson?: string;
+    },
+    glyphCount: number,
+    trace: boolean
+): unknown {
+    const isBinary = response.buffer instanceof ArrayBuffer;
+    const spanId = trace
+        ? timelineSpanStart(
+              isBinary
+                  ? 'overview.outlines.decodeBinaryBatch'
+                  : 'overview.outlines.parseBatch',
+              isBinary
+                  ? {
+                        binaryBytes:
+                            response.byteLength ?? response.buffer!.byteLength,
+                        glyphCount
+                    }
+                  : {
+                        jsonBytes: (response.outlinesJson || '').length,
+                        glyphCount
+                    }
+          )
+        : null;
+    try {
+        return isBinary
+            ? decodeOverviewBinaryOutlines(
+                  response.buffer!,
+                  response.byteOffset ?? 0,
+                  response.byteLength ?? response.buffer!.byteLength
+              )
+            : JSON.parse(response.outlinesJson || '[]');
+    } finally {
+        if (spanId) timelineSpanEnd(spanId);
+    }
+}
+
 function storeSharedOutlines(
     fontKey: string,
     locationKey: string,
@@ -838,13 +903,9 @@ export class GlyphOverviewView {
             typeof navigator !== 'undefined' &&
             navigator.userAgent.includes('jsdom');
         if (viewWidth <= 0 || viewHeight <= 0) {
-            let hasAnyCachedTile = false;
-            for (const tile of this.tiles.values()) {
-                if (tile.cachedData) {
-                    hasAnyCachedTile = true;
-                    break;
-                }
-            }
+            const hasAnyCachedTile = Array.from(this.tiles.values()).some(
+                (tile) => Boolean(tile.cachedData)
+            );
             if (isJsdom && hasAnyCachedTile && this.container.isConnected) {
                 const dims = this.getTileDimensions();
                 viewWidth = dims.width;
@@ -892,15 +953,34 @@ export class GlyphOverviewView {
         }
 
         const ctx = this.viewportCanvas.getContext('2d', { alpha: true });
-        if (!ctx) {
-            return;
-        }
+        if (!ctx) return;
+
+        const clearCanvas = () => {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+        };
+        const isTilePaintable = (
+            tile: GlyphTile | undefined
+        ): tile is GlyphTile =>
+            Boolean(
+                tile &&
+                tile.cachedData &&
+                !tile.element.classList.contains('glyph-tile-unhydrated') &&
+                !tile.element.classList.contains('glyph-tile-ccmp-shell')
+            );
+        const makeFrameMetrics = (height: number) =>
+            typeof fastGlyphTileRenderer.createFrameMetrics === 'function'
+                ? fastGlyphTileRenderer.createFrameMetrics(
+                      this.renderMetrics || undefined,
+                      height,
+                      dpr
+                  )
+                : null;
 
         if (isLinesMode) {
             const total = this.visibleGlyphIds.length;
             if (total === 0) {
-                ctx.setTransform(1, 0, 0, 1, 0, 0);
-                ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+                clearCanvas();
                 this.viewportPaintState = null;
                 this.needsFullViewportRepaint = true;
                 this.dirtyViewportTileIds.clear();
@@ -963,26 +1043,23 @@ export class GlyphOverviewView {
                 return;
             }
 
-            const frameMetrics =
-                typeof fastGlyphTileRenderer.createFrameMetrics === 'function'
-                    ? fastGlyphTileRenderer.createFrameMetrics(
-                          this.renderMetrics || undefined,
-                          tileHeight,
-                          dpr
-                      )
-                    : null;
-
+            const frameMetrics = makeFrameMetrics(tileHeight);
             const totalRows = Math.ceil(total / columns);
             const baseTop = OVERVIEW_TILE_PADDING_PX + topSpacerGap;
-            const isTilePaintable = (
-                tile: GlyphTile | undefined
-            ): tile is GlyphTile =>
-                Boolean(
-                    tile &&
-                    tile.cachedData &&
-                    !tile.element.classList.contains('glyph-tile-unhydrated') &&
-                    !tile.element.classList.contains('glyph-tile-ccmp-shell')
-                );
+            const rowRange = (topCss: number, bottomCss: number) => ({
+                startRow: Math.max(
+                    0,
+                    Math.floor(
+                        (alignedScrollTop + topCss - baseTop) / rowHeight
+                    )
+                ),
+                endRow: Math.min(
+                    totalRows - 1,
+                    Math.floor(
+                        (alignedScrollTop + bottomCss - baseTop) / rowHeight
+                    )
+                )
+            });
             const tileGridCoords = (index: number) => {
                 const row = Math.floor(index / columns);
                 const col = index - row * columns;
@@ -1001,9 +1078,7 @@ export class GlyphOverviewView {
                 for (let index = startIndex; index < endIndex; index++) {
                     const glyphId = this.visibleGlyphIds[index];
                     const tile = this.tiles.get(glyphId);
-                    if (!isTilePaintable(tile)) {
-                        continue;
-                    }
+                    if (!isTilePaintable(tile)) continue;
                     const { x, y } = tileGridCoords(index);
                     if (
                         options?.cullVertical &&
@@ -1028,9 +1103,6 @@ export class GlyphOverviewView {
             };
 
             if (canScrollBlit && prev) {
-                let exposedTopPx = 0;
-                let exposedBottomPx = 0;
-
                 if (dyPx !== 0) {
                     // Shift already-painted pixels in one GPU drawImage blit
                     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1038,76 +1110,40 @@ export class GlyphOverviewView {
                     ctx.drawImage(this.viewportCanvas, 0, -dyPx);
                     ctx.globalCompositeOperation = 'source-over';
 
-                    if (dyPx > 0) {
-                        exposedTopPx = Math.max(0, pixelHeight - dyPx - 1);
-                        exposedBottomPx = pixelHeight;
-                    } else {
-                        exposedTopPx = 0;
-                        exposedBottomPx = Math.min(pixelHeight, -dyPx + 1);
-                    }
+                    const exposedTopPx =
+                        dyPx > 0 ? Math.max(0, pixelHeight - dyPx - 1) : 0;
+                    const exposedBottomPx =
+                        dyPx > 0
+                            ? pixelHeight
+                            : Math.min(pixelHeight, -dyPx + 1);
+                    const exposedHeightPx = exposedBottomPx - exposedTopPx;
 
-                    ctx.clearRect(
-                        0,
-                        exposedTopPx,
-                        pixelWidth,
-                        exposedBottomPx - exposedTopPx
-                    );
-
-                    const exposedTopCss = exposedTopPx / dpr;
-                    const exposedBottomCss = exposedBottomPx / dpr;
-                    const startRow = Math.max(
-                        0,
-                        Math.floor(
-                            (alignedScrollTop + exposedTopCss - baseTop) /
-                                rowHeight
-                        )
-                    );
-                    const endRow = Math.min(
-                        totalRows - 1,
-                        Math.floor(
-                            (alignedScrollTop + exposedBottomCss - baseTop) /
-                                rowHeight
-                        )
+                    ctx.clearRect(0, exposedTopPx, pixelWidth, exposedHeightPx);
+                    const { startRow, endRow } = rowRange(
+                        exposedTopPx / dpr,
+                        exposedBottomPx / dpr
                     );
 
                     ctx.save();
                     ctx.beginPath();
-                    ctx.rect(
-                        0,
-                        exposedTopPx,
-                        pixelWidth,
-                        exposedBottomPx - exposedTopPx
-                    );
+                    ctx.rect(0, exposedTopPx, pixelWidth, exposedHeightPx);
                     ctx.clip();
-
                     paintTileRange(startRow, endRow, { clearDirty: true });
-
                     ctx.restore();
-                    if (frameMetrics) {
-                        frameMetrics.lastFillStyle = '';
-                    }
+                    if (frameMetrics) frameMetrics.lastFillStyle = '';
                 }
 
                 // Paint any remaining dirty tiles (e.g. newly arrived outlines)
                 if (this.dirtyViewportTileIds.size > 0) {
-                    const visStartRow = Math.max(
-                        0,
-                        Math.floor((alignedScrollTop - baseTop) / rowHeight)
-                    );
-                    const visEndRow = Math.min(
-                        totalRows - 1,
-                        Math.floor(
-                            (alignedScrollTop + viewHeight - baseTop) /
-                                rowHeight
-                        )
-                    );
-                    const visStart = visStartRow * columns;
-                    const visEnd = Math.min(total, (visEndRow + 1) * columns);
-                    for (let index = visStart; index < visEnd; index++) {
+                    const { startRow, endRow } = rowRange(0, viewHeight);
+                    const visEnd = Math.min(total, (endRow + 1) * columns);
+                    for (
+                        let index = startRow * columns;
+                        index < visEnd;
+                        index++
+                    ) {
                         const glyphId = this.visibleGlyphIds[index];
-                        if (!this.dirtyViewportTileIds.has(glyphId)) {
-                            continue;
-                        }
+                        if (!this.dirtyViewportTileIds.has(glyphId)) continue;
                         const tile = this.tiles.get(glyphId);
                         const { x, y } = tileGridCoords(index);
                         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1138,19 +1174,8 @@ export class GlyphOverviewView {
             }
 
             // Full viewport repaint in lines mode (O(visible) with zero DOM reflow)
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.clearRect(0, 0, pixelWidth, pixelHeight);
-
-            const startRow = Math.max(
-                0,
-                Math.floor((alignedScrollTop - baseTop) / rowHeight)
-            );
-            const endRow = Math.min(
-                totalRows - 1,
-                Math.floor(
-                    (alignedScrollTop + viewHeight - baseTop) / rowHeight
-                )
-            );
+            clearCanvas();
+            const { startRow, endRow } = rowRange(0, viewHeight);
             paintTileRange(startRow, endRow, { cullVertical: true });
 
             this.viewportPaintState = {
@@ -1175,34 +1200,20 @@ export class GlyphOverviewView {
 
         // Matrix (grid) mode fallback: measure connected visible tiles
         const rect = containerRect ?? this.container.getBoundingClientRect();
-        const dims = this.getTileDimensions();
-        const frameMetrics =
-            typeof fastGlyphTileRenderer.createFrameMetrics === 'function'
-                ? fastGlyphTileRenderer.createFrameMetrics(
-                      this.renderMetrics || undefined,
-                      dims.height,
-                      dpr
-                  )
-                : null;
-
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+        const frameMetrics = makeFrameMetrics(this.getTileDimensions().height);
+        clearCanvas();
 
         for (const tile of this.tiles.values()) {
             if (
-                !tile.cachedData ||
+                !isTilePaintable(tile) ||
                 !tile.element.isConnected ||
-                tile.element.style.display === 'none' ||
-                tile.element.classList.contains('glyph-tile-unhydrated') ||
-                tile.element.classList.contains('glyph-tile-ccmp-shell')
+                tile.element.style.display === 'none'
             ) {
                 continue;
             }
 
             const tileRect = tile.element.getBoundingClientRect();
-            if (tileRect.width <= 0 || tileRect.height <= 0) {
-                continue;
-            }
+            if (tileRect.width <= 0 || tileRect.height <= 0) continue;
 
             const x = tileRect.left - rect.left;
             const y = tileRect.top - rect.top;
@@ -1875,6 +1886,22 @@ export class GlyphOverviewView {
             return tile;
         };
 
+        const createSpacer = (role: string, height: number): HTMLDivElement => {
+            const spacer = document.createElement('div');
+            spacer.style.width = '100%';
+            spacer.style.height = `${height}px`;
+            spacer.dataset.role = role;
+            return spacer;
+        };
+        const buildRangeFragment = (from: number, to: number) => {
+            const frag = document.createDocumentFragment();
+            for (let i = from; i < to; i++) {
+                const tile = ensureTile(i);
+                if (tile) frag.appendChild(tile.element);
+            }
+            return frag;
+        };
+
         // Incremental DOM diff on overlapping scroll windows: keeps surviving
         // tile elements mounted instead of wiping & re-inserting 250+ nodes.
         const canIncrementalDiff =
@@ -1899,114 +1926,84 @@ export class GlyphOverviewView {
                     ? lastChild
                     : null;
 
-            // Remove tiles that scrolled out at top or bottom
-            for (let i = prevRange.start; i < start; i++) {
-                const tile = this.tiles.get(this.visibleGlyphIds[i]);
-                if (tile && tile.element.parentNode === this.container) {
-                    this.container.removeChild(tile.element);
+            const removeRange = (from: number, to: number) => {
+                for (let i = from; i < to; i++) {
+                    const tile = this.tiles.get(this.visibleGlyphIds[i]);
+                    if (tile && tile.element.parentNode === this.container) {
+                        this.container!.removeChild(tile.element);
+                    }
                 }
-            }
-            for (let i = end; i < prevRange.end; i++) {
-                const tile = this.tiles.get(this.visibleGlyphIds[i]);
-                if (tile && tile.element.parentNode === this.container) {
-                    this.container.removeChild(tile.element);
-                }
-            }
+            };
+            removeRange(prevRange.start, start);
+            removeRange(end, prevRange.end);
 
-            // Update/insert/remove top spacer
             if (topSpacerHeight > 0) {
                 if (!topSpacer) {
-                    topSpacer = document.createElement('div');
-                    topSpacer.style.width = '100%';
-                    topSpacer.dataset.role = 'virtual-spacer-top';
+                    topSpacer = createSpacer(
+                        'virtual-spacer-top',
+                        topSpacerHeight
+                    );
                     this.container.insertBefore(
                         topSpacer,
                         this.container.firstChild
                     );
+                } else {
+                    topSpacer.style.height = `${topSpacerHeight}px`;
                 }
-                topSpacer.style.height = `${topSpacerHeight}px`;
             } else if (topSpacer) {
                 this.container.removeChild(topSpacer);
                 topSpacer = null;
             }
 
-            // Insert newly exposed tiles at the top
             if (start < prevRange.start) {
-                const frag = document.createDocumentFragment();
-                for (let i = start; i < prevRange.start; i++) {
-                    const tile = ensureTile(i);
-                    if (tile) frag.appendChild(tile.element);
-                }
-                const insertAnchor = topSpacer
-                    ? topSpacer.nextSibling
-                    : this.container.firstChild;
-                this.container.insertBefore(frag, insertAnchor);
+                this.container.insertBefore(
+                    buildRangeFragment(start, prevRange.start),
+                    topSpacer
+                        ? topSpacer.nextSibling
+                        : this.container.firstChild
+                );
             }
-
-            // Insert newly exposed tiles at the bottom
             if (end > prevRange.end) {
-                const frag = document.createDocumentFragment();
-                for (let i = prevRange.end; i < end; i++) {
-                    const tile = ensureTile(i);
-                    if (tile) frag.appendChild(tile.element);
-                }
-                this.container.insertBefore(frag, bottomSpacer);
+                this.container.insertBefore(
+                    buildRangeFragment(prevRange.end, end),
+                    bottomSpacer
+                );
             }
 
-            // Update/insert/remove bottom spacer
             if (bottomSpacerHeight > 0) {
                 if (!bottomSpacer) {
-                    bottomSpacer = document.createElement('div');
-                    bottomSpacer.style.width = '100%';
-                    bottomSpacer.dataset.role = 'virtual-spacer-bottom';
+                    bottomSpacer = createSpacer(
+                        'virtual-spacer-bottom',
+                        bottomSpacerHeight
+                    );
                     this.container.appendChild(bottomSpacer);
+                } else {
+                    bottomSpacer.style.height = `${bottomSpacerHeight}px`;
                 }
-                bottomSpacer.style.height = `${bottomSpacerHeight}px`;
             } else if (bottomSpacer) {
                 this.container.removeChild(bottomSpacer);
             }
-
-            this.enforceTileCacheBudget();
-            if (!skipSchedulePaint) {
-                this.scheduleViewportPaint();
+        } else {
+            const fragment = document.createDocumentFragment();
+            if (topSpacerHeight > 0) {
+                fragment.appendChild(
+                    createSpacer('virtual-spacer-top', topSpacerHeight)
+                );
             }
-            if (queuedVisibleTileCount > 0) {
-                this.scheduleBatchRender();
+            fragment.appendChild(buildRangeFragment(start, end));
+            if (bottomSpacerHeight > 0) {
+                fragment.appendChild(
+                    createSpacer('virtual-spacer-bottom', bottomSpacerHeight)
+                );
             }
-            return;
+            this.container.innerHTML = '';
+            this.container.appendChild(fragment);
         }
 
-        const fragment = document.createDocumentFragment();
-
-        if (topSpacerHeight > 0) {
-            const topSpacer = document.createElement('div');
-            topSpacer.style.width = '100%';
-            topSpacer.style.height = `${topSpacerHeight}px`;
-            topSpacer.dataset.role = 'virtual-spacer-top';
-            fragment.appendChild(topSpacer);
-        }
-
-        for (let index = start; index < end; index += 1) {
-            const tile = ensureTile(index);
-            if (!tile) continue;
-            fragment.appendChild(tile.element);
-        }
-
-        if (bottomSpacerHeight > 0) {
-            const bottomSpacer = document.createElement('div');
-            bottomSpacer.style.width = '100%';
-            bottomSpacer.style.height = `${bottomSpacerHeight}px`;
-            bottomSpacer.dataset.role = 'virtual-spacer-bottom';
-            fragment.appendChild(bottomSpacer);
-        }
-
-        this.container.innerHTML = '';
-        this.container.appendChild(fragment);
         this.enforceTileCacheBudget();
         if (!skipSchedulePaint) {
             this.scheduleViewportPaint();
         }
-
         if (queuedVisibleTileCount > 0) {
             this.scheduleBatchRender();
         }
@@ -2439,15 +2436,7 @@ export class GlyphOverviewView {
             nextScrollTop = bounds.bottom - this.container.clientHeight;
         }
 
-        const maxScroll = Math.max(
-            0,
-            this.container.scrollHeight - this.container.clientHeight
-        );
-        this.container.scrollTop = Math.min(
-            Math.max(0, nextScrollTop),
-            maxScroll
-        );
-        this.renderVirtualizedLinesWindow(true);
+        this.setClampedScrollTop(nextScrollTop);
     }
 
     protected getVisibleGlyphIdsContentBounds(
@@ -2461,14 +2450,7 @@ export class GlyphOverviewView {
             return this.getConnectedTileContentBounds(glyphIds);
         }
 
-        const visibleSelectedGlyphIds = glyphIds.filter((glyphId) =>
-            this.visibleGlyphIds.includes(glyphId)
-        );
-        if (!visibleSelectedGlyphIds.length) {
-            return null;
-        }
-
-        const visibleIndexes = visibleSelectedGlyphIds
+        const visibleIndexes = glyphIds
             .map((glyphId) => this.visibleGlyphIds.indexOf(glyphId))
             .filter((index) => index !== -1)
             .sort((a, b) => a - b);
@@ -2547,21 +2529,24 @@ export class GlyphOverviewView {
         };
     }
 
-    protected setCenteredScrollTop(contentCenterY: number): void {
-        if (!this.container) {
-            return;
-        }
-
-        const targetScroll = Math.max(
-            0,
-            contentCenterY - this.container.clientHeight / 2
-        );
+    private setClampedScrollTop(targetScroll: number): void {
+        if (!this.container) return;
         const maxScroll = Math.max(
             0,
             this.container.scrollHeight - this.container.clientHeight
         );
-        this.container.scrollTop = Math.min(targetScroll, maxScroll);
+        this.container.scrollTop = Math.min(
+            Math.max(0, targetScroll),
+            maxScroll
+        );
         this.renderVirtualizedLinesWindow(true);
+    }
+
+    protected setCenteredScrollTop(contentCenterY: number): void {
+        if (!this.container) return;
+        this.setClampedScrollTop(
+            contentCenterY - this.container.clientHeight / 2
+        );
     }
 
     /**
@@ -3118,26 +3103,17 @@ export class GlyphOverviewView {
 
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
         for (const name of glyphNames) {
-            if (glyphNameToTile.has(name)) {
-                continue;
-            }
+            if (glyphNameToTile.has(name)) continue;
             const tile = this.getTileByGlyphName(name);
-            if (tile) {
-                glyphNameToTile.set(name, tile);
-            }
+            if (tile) glyphNameToTile.set(name, tile);
         }
 
         const refreshGlyphNames = Array.from(glyphNameToTile.keys());
-
-        if (!refreshGlyphNames.length) {
-            return;
-        }
+        if (!refreshGlyphNames.length) return;
 
         try {
             const fontComp = window.fontCompilation;
-            if (!fontComp) {
-                return;
-            }
+            if (!fontComp) return;
             // The change that asked for this refresh reaches the worker
             // asynchronously, behind any sync in flight. Fetching first
             // would draw the old outline, and nothing asks again.
@@ -3146,27 +3122,12 @@ export class GlyphOverviewView {
 
             // The location can change while the worker answers (opening a
             // glyph at a station moves the sliders): outlines for the old
-            // one must not land in the tiles or the shared cache. Ask again
-            // at the new one: the render that moved it may draw these
-            // glyphs from the shared cache, which still holds the outlines
-            // from before this change.
+            // one must not land in the tiles or the shared cache.
             const location = { ...this.currentLocation };
-            const useBinary =
-                Boolean(fontComp.worker) &&
-                typeof decodeOverviewBinaryOutlines === 'function';
-            const response = await fontComp.sendMessage(
-                useBinary
-                    ? {
-                          type: 'getGlyphOutlinesBinary',
-                          glyphNames: refreshGlyphNames,
-                          location
-                      }
-                    : {
-                          type: 'getGlyphOutlines',
-                          glyphNames: refreshGlyphNames,
-                          location,
-                          flattenComponents: false
-                      }
+            const response = await requestWorkerOutlines(
+                fontComp,
+                refreshGlyphNames,
+                location
             );
             if (
                 sharedOutlineLocationKey(location) !==
@@ -3184,17 +3145,12 @@ export class GlyphOverviewView {
                 return;
             }
 
-            const outlines =
-                response.buffer instanceof ArrayBuffer
-                    ? decodeOverviewBinaryOutlines(
-                          response.buffer,
-                          response.byteOffset ?? 0,
-                          response.byteLength ?? response.buffer.byteLength
-                      )
-                    : JSON.parse(response.outlinesJson || '[]');
-            if (!Array.isArray(outlines) || !outlines.length) {
-                return;
-            }
+            const outlines = decodeWorkerOutlines(
+                response,
+                refreshGlyphNames.length,
+                false
+            );
+            if (!Array.isArray(outlines) || !outlines.length) return;
             storeSharedOutlines(
                 this.overviewFontIdentityKey(),
                 sharedOutlineLocationKey(location),
@@ -3203,16 +3159,12 @@ export class GlyphOverviewView {
 
             const dims = this.getTileDimensions();
             for (const outline of outlines) {
-                if (!outline?.name) {
-                    continue;
+                const tile = outline?.name
+                    ? glyphNameToTile.get(outline.name)
+                    : undefined;
+                if (tile) {
+                    this.renderTile(tile, outline, dims.width, dims.height);
                 }
-
-                const tile = glyphNameToTile.get(outline.name);
-                if (!tile) {
-                    continue;
-                }
-
-                this.renderTile(tile, outline, dims.width, dims.height);
             }
         } catch (error) {
             console.error(
@@ -3315,15 +3267,7 @@ export class GlyphOverviewView {
             elementTop - containerRect.height / 2 + elementRect.height / 2;
 
         if (!animate) {
-            const maxScroll = Math.max(
-                0,
-                this.container.scrollHeight - this.container.clientHeight
-            );
-            this.container.scrollTop = Math.min(
-                Math.max(0, targetScroll),
-                maxScroll
-            );
-            this.renderVirtualizedLinesWindow(true);
+            this.setClampedScrollTop(targetScroll);
             return;
         }
 
@@ -3382,16 +3326,9 @@ export class GlyphOverviewView {
             return;
         }
 
-        const targetScroll = Math.max(
-            0,
+        this.setClampedScrollTop(
             tileTop - this.container.clientHeight / 2 + dims.height / 2
         );
-        const maxScroll = Math.max(
-            0,
-            this.container.scrollHeight - this.container.clientHeight
-        );
-        this.container.scrollTop = Math.min(targetScroll, maxScroll);
-        this.renderVirtualizedLinesWindow(true);
     }
 
     protected setupLazyLoading(): void {
@@ -3539,23 +3476,11 @@ export class GlyphOverviewView {
                     }
                 );
                 let response;
-                const useBinary =
-                    Boolean(fontComp.worker) &&
-                    typeof decodeOverviewBinaryOutlines === 'function';
                 try {
-                    response = await fontComp.sendMessage(
-                        useBinary
-                            ? {
-                                  type: 'getGlyphOutlinesBinary',
-                                  glyphNames: fetchNames,
-                                  location: batchLocation
-                              }
-                            : {
-                                  type: 'getGlyphOutlines',
-                                  glyphNames: fetchNames,
-                                  location: batchLocation,
-                                  flattenComponents: false // Don't flatten - preserve component structure with layerData
-                              }
+                    response = await requestWorkerOutlines(
+                        fontComp,
+                        fetchNames,
+                        batchLocation
                     );
                 } catch (error) {
                     // The worker is between fonts: keep the tiles queued. The
@@ -3580,39 +3505,11 @@ export class GlyphOverviewView {
                     throw new Error(response.error);
                 }
 
-                if (response.buffer instanceof ArrayBuffer) {
-                    const parseBatchSpanId = timelineSpanStart(
-                        'overview.outlines.decodeBinaryBatch',
-                        {
-                            binaryBytes:
-                                response.byteLength ??
-                                response.buffer.byteLength,
-                            glyphCount: fetchNames.length
-                        }
-                    );
-                    try {
-                        fetched = decodeOverviewBinaryOutlines(
-                            response.buffer,
-                            response.byteOffset ?? 0,
-                            response.byteLength ?? response.buffer.byteLength
-                        );
-                    } finally {
-                        timelineSpanEnd(parseBatchSpanId);
-                    }
-                } else {
-                    const parseBatchSpanId = timelineSpanStart(
-                        'overview.outlines.parseBatch',
-                        {
-                            jsonBytes: response.outlinesJson.length,
-                            glyphCount: fetchNames.length
-                        }
-                    );
-                    try {
-                        fetched = JSON.parse(response.outlinesJson);
-                    } finally {
-                        timelineSpanEnd(parseBatchSpanId);
-                    }
-                }
+                fetched = decodeWorkerOutlines(
+                    response,
+                    fetchNames.length,
+                    true
+                );
                 storeSharedOutlines(fontKey, locationKey, fetched);
             }
             const outlines = [

@@ -322,48 +322,52 @@ export class KerningEditorDialog {
         );
     }
 
+    private getStationKerning(station: Station): KerningContainer | undefined {
+        return (
+            this.direction === 'rtl' ? station.kerning_rtl : station.kerning
+        ) as KerningContainer | undefined;
+    }
+
+    private runKerningTransaction(label: string, fn: () => void): void {
+        runBridgeTransaction(
+            window.patchSyncEngine,
+            label,
+            null,
+            {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            },
+            fn
+        );
+    }
+
     private collectRows(stations: Station[]): KerningPairRow[] {
-        const isRTL = this.direction === 'rtl';
         const byPair = new Map<string, KerningPairRow>();
 
-        for (
-            let stationIndex = 0;
-            stationIndex < stations.length;
-            stationIndex++
-        ) {
-            const station = stations[stationIndex];
-            const kerning = (isRTL ? station.kerning_rtl : station.kerning) as
-                KerningContainer | undefined;
-            forEachKerningPair(kerning, (first, second) => {
-                const key = `${first}\u0000${second}`;
-                let row = byPair.get(key);
-                if (!row) {
-                    row = {
-                        first,
-                        second,
-                        values: stations.map(() => null)
-                    };
-                    byPair.set(key, row);
+        for (const station of stations) {
+            forEachKerningPair(
+                this.getStationKerning(station),
+                (first, second) => {
+                    const key = `${first}\u0000${second}`;
+                    if (!byPair.has(key)) {
+                        byPair.set(key, {
+                            first,
+                            second,
+                            values: stations.map(() => null)
+                        });
+                    }
                 }
-            });
+            );
         }
 
         for (const row of byPair.values()) {
-            for (
-                let stationIndex = 0;
-                stationIndex < stations.length;
-                stationIndex++
-            ) {
-                const station = stations[stationIndex];
-                const kerning = (
-                    isRTL ? station.kerning_rtl : station.kerning
-                ) as KerningContainer | undefined;
+            stations.forEach((station, stationIndex) => {
                 row.values[stationIndex] = getKerningPairValue(
-                    kerning,
+                    this.getStationKerning(station),
                     row.first,
                     row.second
                 );
-            }
+            });
         }
 
         const rows = [...byPair.values()].filter((row) =>
@@ -619,16 +623,14 @@ export class KerningEditorDialog {
                         ) {
                             return Number(trimmed);
                         }
-                        const stations = this.getStations();
-                        const station = stations[stationIndex];
-                        if (!station) {
-                            return 0;
-                        }
-                        const isRTL = this.direction === 'rtl';
-                        const kerning = (
-                            isRTL ? station.kerning_rtl : station.kerning
-                        ) as KerningContainer | undefined;
-                        return getKerningPairValue(kerning, first, second) ?? 0;
+                        const station = this.getStations()[stationIndex];
+                        return station
+                            ? (getKerningPairValue(
+                                  this.getStationKerning(station),
+                                  first,
+                                  second
+                              ) ?? 0)
+                            : 0;
                     },
                     applyValue: async (nextValue) => {
                         element.dataset.skipNextCommit = 'true';
@@ -731,9 +733,11 @@ export class KerningEditorDialog {
         }
 
         const isRTL = this.direction === 'rtl';
-        const kerning = (isRTL ? station.kerning_rtl : station.kerning) as
-            KerningContainer | undefined;
-        const currentValue = getKerningPairValue(kerning, first, second);
+        const currentValue = getKerningPairValue(
+            this.getStationKerning(station),
+            first,
+            second
+        );
         if (currentValue === nextValue) {
             delete input.dataset.skipNextCommit;
             input.value = nextValue === null ? '' : String(nextValue);
@@ -741,22 +745,14 @@ export class KerningEditorDialog {
         }
 
         try {
-            runBridgeTransaction(
-                window.patchSyncEngine,
-                'Edit kerning pair',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-value',
-                    compileEditType: 'kerning-value'
-                },
-                () =>
-                    setKerningPairValueOnStation(
-                        station,
-                        first,
-                        second,
-                        nextValue,
-                        isRTL
-                    )
+            this.runKerningTransaction('Edit kerning pair', () =>
+                setKerningPairValueOnStation(
+                    station,
+                    first,
+                    second,
+                    nextValue,
+                    isRTL
+                )
             );
             this.selectedFirst = first;
             this.selectedSecond = second;
@@ -769,42 +765,32 @@ export class KerningEditorDialog {
     }
 
     private deleteSelectedRow(): void {
-        if (this.selectedFirst === null || this.selectedSecond === null) {
-            return;
-        }
-        if (!this.hasVisibleSelectedRow()) {
+        if (
+            this.selectedFirst === null ||
+            this.selectedSecond === null ||
+            !this.hasVisibleSelectedRow()
+        ) {
             return;
         }
 
         const first = this.selectedFirst;
         const second = this.selectedSecond;
         const stations = this.getStations();
-        if (stations.length === 0) {
-            return;
-        }
+        if (stations.length === 0) return;
 
         const isRTL = this.direction === 'rtl';
         try {
-            runBridgeTransaction(
-                window.patchSyncEngine,
-                'Delete kerning pair',
-                null,
-                {
-                    compileChangeSource: 'keyboard-kerning-value',
-                    compileEditType: 'kerning-value'
-                },
-                () => {
-                    for (const station of stations) {
-                        setKerningPairValueOnStation(
-                            station,
-                            first,
-                            second,
-                            null,
-                            isRTL
-                        );
-                    }
+            this.runKerningTransaction('Delete kerning pair', () => {
+                for (const station of stations) {
+                    setKerningPairValueOnStation(
+                        station,
+                        first,
+                        second,
+                        null,
+                        isRTL
+                    );
                 }
-            );
+            });
         } catch (error) {
             reportRefusedEdit(error);
         }

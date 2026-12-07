@@ -422,45 +422,34 @@ class GlyphOverview extends GlyphOverviewView {
         document.addEventListener(
             'keydown',
             (e) => {
-                if (!this.isViewActive()) {
+                if (!this.isViewActive()) return;
+                const mod = e.metaKey || e.ctrlKey;
+                const keyLower = e.key.toLowerCase();
+
+                if (mod && !e.shiftKey && keyLower === 'f') {
+                    e.preventDefault();
+                    this.searchInput?.focus();
+                    this.searchInput?.select();
                     return;
                 }
-                if (
-                    (e.metaKey || e.ctrlKey) &&
-                    !e.shiftKey &&
-                    e.key.toLowerCase() === 'f'
-                ) {
+                if (mod && e.key === 'Enter') {
                     e.preventDefault();
-                    if (this.searchInput) {
-                        this.searchInput.focus();
-                        this.searchInput.select();
-                    }
-                } else if (e.key === 'Escape') {
-                    if (this.isEditableEventTarget(e.target)) {
-                        return;
-                    }
-                    // Clear all glyph and group selections
+                    this.insertSelectedGlyphTokens();
+                    return;
+                }
+                if (this.isEditableEventTarget(e.target)) return;
+
+                if (e.key === 'Escape') {
                     e.preventDefault();
                     this.clearTypeaheadBuffer();
                     this.clearSelection();
-                    // Also clear keyboard anchor
                     this.keyboardAnchorGlyphId = null;
-                    if (window.glyphOverviewFilterManager) {
-                        window.glyphOverviewFilterManager.clearGroupSelection();
-                    }
-                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    this.insertSelectedGlyphTokens();
+                    window.glyphOverviewFilterManager?.clearGroupSelection();
                 } else if (e.key === 'Backspace' || e.key === 'Delete') {
-                    if (this.isEditableEventTarget(e.target)) {
-                        return;
-                    }
                     if (this.typeaheadBuffer.length > 0) {
                         e.preventDefault();
                         this.clearTypeaheadBuffer();
-                        return;
-                    }
-                    if (
+                    } else if (
                         this.getSelectedGlyphNames().length > 0 &&
                         window.fontManager?.currentFont
                     ) {
@@ -468,14 +457,11 @@ class GlyphOverview extends GlyphOverviewView {
                         window.deleteGlyphsDialog?.open();
                     }
                 } else if (
-                    (e.metaKey || e.ctrlKey) &&
+                    mod &&
                     !e.shiftKey &&
                     !e.altKey &&
-                    e.key.toLowerCase() === 'd'
+                    keyLower === 'd'
                 ) {
-                    if (this.isEditableEventTarget(e.target)) {
-                        return;
-                    }
                     if (
                         this.getSelectedGlyphNames().length > 0 &&
                         window.fontManager?.currentFont
@@ -484,17 +470,11 @@ class GlyphOverview extends GlyphOverviewView {
                         this.duplicateSelectedGlyphs();
                     }
                 } else if (
-                    [
-                        'ArrowUp',
-                        'ArrowDown',
-                        'ArrowLeft',
-                        'ArrowRight'
-                    ].includes(e.key)
+                    e.key === 'ArrowUp' ||
+                    e.key === 'ArrowDown' ||
+                    e.key === 'ArrowLeft' ||
+                    e.key === 'ArrowRight'
                 ) {
-                    if (this.isEditableEventTarget(e.target)) {
-                        return;
-                    }
-                    // Handle arrow key navigation for glyph selection
                     e.preventDefault();
                     this.clearTypeaheadBuffer();
                     this.handleArrowKeyNavigation(e.key, e.shiftKey);
@@ -1796,102 +1776,67 @@ class GlyphOverview extends GlyphOverviewView {
         shiftKey: boolean = false
     ): void {
         const selectedGlyphs = this.getSelectedGlyphs();
-
-        // Get the current glyph to navigate from
-        let currentGlyphId: string | null = null;
-
         if (selectedGlyphs.length === 0) {
-            // No selection yet, select the first visible glyph
             const firstVisibleTile = this.findFirstVisibleTile();
             if (firstVisibleTile) {
                 if (shiftKey) {
-                    // With shift, set anchor and select
                     this.keyboardAnchorGlyphId = firstVisibleTile.glyphId;
                 }
                 this.selectTile(firstVisibleTile.glyphId);
                 this.scrollToTile(firstVisibleTile.element);
             }
             return;
-        } else {
-            // Use the appropriate selected glyph as reference based on direction
-            if (key === 'ArrowLeft') {
-                // When moving left, use the leftmost (first) selected glyph
-                currentGlyphId = selectedGlyphs[0];
-            } else if (key === 'ArrowRight') {
-                // When moving right, use the rightmost (last) selected glyph
-                currentGlyphId = selectedGlyphs[selectedGlyphs.length - 1];
-            } else {
-                // For up/down, prefer the last clicked glyph if it's in the selection
-                // This handles shift+click range selections properly
-                if (
-                    this.lastClickedGlyphId &&
-                    selectedGlyphs.includes(this.lastClickedGlyphId)
-                ) {
-                    currentGlyphId = this.lastClickedGlyphId;
-                } else {
-                    // Fall back to the rightmost selected glyph
-                    currentGlyphId = selectedGlyphs[selectedGlyphs.length - 1];
-                }
-            }
         }
 
-        if (!currentGlyphId) return;
-
-        // Get all visible glyph IDs in order
+        const currentGlyphId =
+            key === 'ArrowLeft'
+                ? selectedGlyphs[0]
+                : key === 'ArrowRight'
+                  ? selectedGlyphs[selectedGlyphs.length - 1]
+                  : this.lastClickedGlyphId &&
+                      selectedGlyphs.includes(this.lastClickedGlyphId)
+                    ? this.lastClickedGlyphId
+                    : selectedGlyphs[selectedGlyphs.length - 1];
         const visibleGlyphIds = this.getVisibleGlyphIds();
-        if (visibleGlyphIds.length === 0) return;
+        if (!currentGlyphId || visibleGlyphIds.length === 0) return;
 
         let targetGlyphId: string | null = null;
-
         if (this.viewMode === 'grid') {
             targetGlyphId = this.getGridNavigationTarget(currentGlyphId, key);
         } else {
             const columns = this.getGridColumns();
-            if (columns === 0) return;
-
             const currentIndex = visibleGlyphIds.indexOf(currentGlyphId);
-            if (currentIndex === -1) return;
-
-            let targetIndex = -1;
-            switch (key) {
-                case 'ArrowRight':
-                    targetIndex = currentIndex + 1;
-                    break;
-                case 'ArrowLeft':
-                    targetIndex = currentIndex - 1;
-                    break;
-                case 'ArrowDown':
-                    targetIndex = currentIndex + columns;
-                    break;
-                case 'ArrowUp':
-                    targetIndex = currentIndex - columns;
-                    break;
-            }
-
-            if (targetIndex >= 0 && targetIndex < visibleGlyphIds.length) {
+            if (columns === 0 || currentIndex === -1) return;
+            const deltas: Record<string, number> = {
+                ArrowRight: 1,
+                ArrowLeft: -1,
+                ArrowDown: columns,
+                ArrowUp: -columns
+            };
+            const targetIndex = currentIndex + (deltas[key] ?? 0);
+            if (
+                key in deltas &&
+                targetIndex >= 0 &&
+                targetIndex < visibleGlyphIds.length
+            ) {
                 targetGlyphId = visibleGlyphIds[targetIndex];
             }
         }
 
-        if (targetGlyphId) {
-            const targetTile = this.tiles.get(targetGlyphId);
-            if (!targetTile) return;
+        const targetTile = targetGlyphId ? this.tiles.get(targetGlyphId) : null;
+        if (!targetGlyphId || !targetTile) return;
 
-            if (shiftKey) {
-                this.handleKeyboardRangeSelection(
-                    targetGlyphId,
-                    visibleGlyphIds
-                );
-            } else {
-                this.clearSelection(false);
-                this.selectTile(targetGlyphId, false);
-                this.flushSelectionUi();
-                this.keyboardAnchorGlyphId = targetGlyphId;
-            }
-
-            this.lastClickedGlyphId = targetGlyphId;
-            this.scrollToTile(targetTile.element);
+        if (shiftKey) {
+            this.handleKeyboardRangeSelection(targetGlyphId, visibleGlyphIds);
+        } else {
+            this.clearSelection(false);
+            this.selectTile(targetGlyphId, false);
+            this.flushSelectionUi();
+            this.keyboardAnchorGlyphId = targetGlyphId;
         }
+
+        this.lastClickedGlyphId = targetGlyphId;
+        this.scrollToTile(targetTile.element);
     }
 
     private getGridNavigationTarget(
@@ -2423,6 +2368,55 @@ class GlyphOverview extends GlyphOverviewView {
         };
     }
 
+    private createPropertyInputControl(options: {
+        wrapperClass?: string;
+        labelText: string;
+        labelTitle: string;
+        propertyField: string;
+        disabled: boolean;
+        value: string;
+        placeholder?: string;
+        labelExtra?: HTMLElement;
+        kerningSide?: 'first' | 'second';
+        sidebearingSide?: SidebearingSide;
+    }): { wrapper: HTMLDivElement; input: HTMLInputElement } {
+        const wrapper = document.createElement('div');
+        wrapper.className = options.wrapperClass
+            ? `glyph-property-control ${options.wrapperClass}`
+            : 'glyph-property-control';
+
+        const label = document.createElement('span');
+        label.className = 'glyph-property-control-label';
+        label.textContent = options.labelText;
+        label.title = options.labelTitle;
+        if (options.kerningSide)
+            label.dataset.kerningSide = options.kerningSide;
+
+        if (options.labelExtra) {
+            const labelRow = document.createElement('div');
+            labelRow.className = 'glyph-property-control-label-row';
+            labelRow.append(label, options.labelExtra);
+            wrapper.appendChild(labelRow);
+        } else {
+            wrapper.appendChild(label);
+        }
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'glyph-property-input';
+        input.dataset.propertyField = options.propertyField;
+        if (options.sidebearingSide) {
+            input.dataset.sidebearingSide = options.sidebearingSide;
+        }
+        input.spellcheck = false;
+        input.disabled = options.disabled;
+        input.value = options.value;
+        if (options.placeholder) input.placeholder = options.placeholder;
+        wrapper.appendChild(input);
+
+        return { wrapper, input };
+    }
+
     updatePropertyPanel(): void {
         if (!this.propertyPanel) {
             return;
@@ -2450,42 +2444,20 @@ class GlyphOverview extends GlyphOverviewView {
         const sidebearingSummary = this.summarizeOverviewSidebearings(drawings);
         const fontModel = window.currentFontModel;
 
-        const nameControl = document.createElement('div');
-        nameControl.className =
-            'glyph-property-control glyph-overview-property-name';
-
-        const nameLabel = document.createElement('span');
-        nameLabel.className = 'glyph-property-control-label';
-        nameLabel.textContent = 'Name';
-        nameLabel.title = 'Glyph name';
-        nameControl.appendChild(nameLabel);
-
-        const nameInput = document.createElement('input');
-        nameInput.type = 'text';
-        nameInput.className = 'glyph-property-input';
-        nameInput.dataset.propertyField = 'glyph-name';
-        nameInput.spellcheck = false;
-        nameInput.disabled = !nameEditable || !unicodeEditable;
-        nameInput.value = singleGlyph?.name || '';
-        if (selectedNames.length > 1) {
-            nameInput.placeholder = 'Multiple';
-        }
+        const { wrapper: nameControl, input: nameInput } =
+            this.createPropertyInputControl({
+                wrapperClass: 'glyph-overview-property-name',
+                labelText: 'Name',
+                labelTitle: 'Glyph name',
+                propertyField: 'glyph-name',
+                disabled: !nameEditable || !unicodeEditable,
+                value: singleGlyph?.name || '',
+                placeholder: selectedNames.length > 1 ? 'Multiple' : undefined
+            });
         this.bindOverviewPropertyInput(nameInput, () => {
             this.commitOverviewGlyphName(nameInput.value);
         });
-        nameControl.appendChild(nameInput);
 
-        const unicodeControl = document.createElement('div');
-        unicodeControl.className =
-            'glyph-property-control glyph-overview-property-unicode';
-
-        const unicodeLabel = document.createElement('span');
-        unicodeLabel.className = 'glyph-property-control-label';
-        unicodeLabel.textContent = 'Unicode';
-        unicodeLabel.title = 'Unicode codepoints (comma-separated hex)';
-        const unicodeLabelRow = document.createElement('div');
-        unicodeLabelRow.className = 'glyph-property-control-label-row';
-        unicodeLabelRow.appendChild(unicodeLabel);
         const glyphDataButton = document.createElement('button');
         glyphDataButton.type = 'button';
         glyphDataButton.className =
@@ -2499,44 +2471,44 @@ class GlyphOverview extends GlyphOverviewView {
             glyphDataButton,
             () => glyphDataName
         );
-        unicodeLabelRow.appendChild(glyphDataButton);
-        unicodeControl.appendChild(unicodeLabelRow);
 
-        const unicodeInput = document.createElement('input');
-        unicodeInput.type = 'text';
-        unicodeInput.className = 'glyph-property-input';
-        unicodeInput.dataset.propertyField = 'glyph-unicode';
-        unicodeInput.spellcheck = false;
-        unicodeInput.disabled = !unicodeEditable;
-        unicodeInput.value =
-            selectedNames.length === 1
-                ? formatCodepointsHexList(singleGlyph?.codepoints)
-                : '';
-        if (selectedNames.length > 1) {
-            unicodeInput.placeholder = 'Multiple';
-        } else if (nameEditable) {
-            unicodeInput.placeholder = '0041, 00E4';
-        }
+        const { wrapper: unicodeControl, input: unicodeInput } =
+            this.createPropertyInputControl({
+                wrapperClass: 'glyph-overview-property-unicode',
+                labelText: 'Unicode',
+                labelTitle: 'Unicode codepoints (comma-separated hex)',
+                propertyField: 'glyph-unicode',
+                disabled: !unicodeEditable,
+                value:
+                    selectedNames.length === 1
+                        ? formatCodepointsHexList(singleGlyph?.codepoints)
+                        : '',
+                placeholder:
+                    selectedNames.length > 1
+                        ? 'Multiple'
+                        : nameEditable
+                          ? '0041, 00E4'
+                          : undefined,
+                labelExtra: glyphDataButton
+            });
         this.bindOverviewPropertyInput(unicodeInput, () => {
             this.commitOverviewGlyphCodepoints(unicodeInput.value);
         });
-        unicodeControl.appendChild(unicodeInput);
 
-        content.appendChild(
+        const sideEditable = drawings.length > 0 && sparseEditable;
+        content.append(
             this.createOverviewSidebearingControl(
                 'left',
                 'LSB',
-                drawings.length > 0 && sparseEditable,
+                sideEditable,
                 sidebearingSummary.left
-            )
-        );
-        content.appendChild(nameControl);
-        content.appendChild(unicodeControl);
-        content.appendChild(
+            ),
+            nameControl,
+            unicodeControl,
             this.createOverviewSidebearingControl(
                 'right',
                 'RSB',
-                drawings.length > 0 && sparseEditable,
+                sideEditable,
                 sidebearingSummary.right
             )
         );
@@ -2597,45 +2569,29 @@ class GlyphOverview extends GlyphOverviewView {
         editable: boolean,
         summary: OverviewSidebearingSideSummary
     ): HTMLDivElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'glyph-property-control';
+        const isMixed = editable && summary.sharedDisplay === null;
+        const { wrapper, input } = this.createPropertyInputControl({
+            labelText: shortLabel,
+            labelTitle:
+                side === 'left' ? 'Left sidebearing' : 'Right sidebearing',
+            propertyField: `side-${side}`,
+            kerningSide: side === 'left' ? 'second' : 'first',
+            sidebearingSide: side,
+            disabled: !editable,
+            value: editable && !isMixed ? (summary.sharedDisplay ?? '') : '',
+            placeholder: isMixed
+                ? 'Multiple values'
+                : editable && summary.showAutoPlaceholder
+                  ? '=+0 or ==+0'
+                  : undefined
+        });
 
-        const label = document.createElement('span');
-        label.className = 'glyph-property-control-label';
-        label.dataset.kerningSide = side === 'left' ? 'second' : 'first';
-        label.textContent = shortLabel;
-        label.title =
-            side === 'left' ? 'Left sidebearing' : 'Right sidebearing';
-        wrapper.appendChild(label);
-
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.className = 'glyph-property-input';
-        input.dataset.sidebearingSide = side;
-        input.dataset.propertyField = `side-${side}`;
-        input.spellcheck = false;
-        input.disabled = !editable;
-
-        if (!editable) {
-            input.value = '';
-        } else if (summary.sharedDisplay === null) {
-            input.value = '';
-            input.placeholder = 'Multiple values';
-            input.classList.add('glyph-property-input-mixed');
-        } else {
-            input.value = summary.sharedDisplay;
-            if (summary.showAutoPlaceholder) {
-                input.placeholder = '=+0 or ==+0';
-            }
-        }
-
+        if (isMixed) input.classList.add('glyph-property-input-mixed');
         if (summary.allAutomatic) {
             input.title =
                 'Automatic drawings only accept =+/- or ==+/- sidebearing adjustments';
         }
-        if (summary.anyError) {
-            input.classList.add('invalid');
-        }
+        if (summary.anyError) input.classList.add('invalid');
 
         const arrowInputController =
             editable && !summary.allAutomatic
@@ -2674,7 +2630,6 @@ class GlyphOverview extends GlyphOverviewView {
             void this.commitOverviewSidebearing(side, input.value);
         });
 
-        wrapper.appendChild(input);
         return wrapper;
     }
 
@@ -3173,75 +3128,75 @@ class GlyphOverview extends GlyphOverviewView {
      * @param filePath - Optional file path for user filters (to enable "Fix with AI" button)
      * @param pythonCode - Optional Python code that caused the error
      */
+    private showFilterOverlay(options: {
+        overlayClass: string;
+        iconName: string;
+        title: string;
+        messageTag: 'pre' | 'div';
+        messageClass: string;
+        messageText: string;
+    }): void {
+        this.clearFilterError();
+
+        const overlay = document.createElement('div');
+        overlay.className = options.overlayClass;
+        overlay.innerHTML =
+            '<div class="glyph-overview-error-content">' +
+            `<span class="material-symbols-outlined glyph-overview-error-icon">${options.iconName}</span>` +
+            '<div class="glyph-overview-error-title"></div>' +
+            `<${options.messageTag} class="${options.messageClass}"></${options.messageTag}>` +
+            '</div>';
+        overlay.querySelector('.glyph-overview-error-title')!.textContent =
+            options.title;
+        overlay.querySelector('.glyph-overview-error-message')!.textContent =
+            options.messageText;
+        this.errorOverlay = overlay;
+
+        if (this.container) {
+            this.container.style.display = 'none';
+            this.container.parentElement?.appendChild(overlay);
+        }
+    }
+
     public showFilterError(
         pluginName: string,
         error: any,
         lineOffset: number = 0,
-        filePath?: string,
-        pythonCode?: string
+        _filePath?: string,
+        _pythonCode?: string
     ): void {
-        this.clearFilterError();
-
-        // Create error overlay
-        this.errorOverlay = document.createElement('div');
-        this.errorOverlay.className = 'glyph-overview-error-overlay';
-
-        const errorContent = document.createElement('div');
-        errorContent.className = 'glyph-overview-error-content';
-
-        const icon = document.createElement('span');
-        icon.className = 'material-symbols-outlined glyph-overview-error-icon';
-        icon.textContent = 'error';
-
-        const title = document.createElement('div');
-        title.className = 'glyph-overview-error-title';
-        title.textContent = `Filter "${pluginName}" Error`;
-
-        const message = document.createElement('pre');
-        message.className = 'glyph-overview-error-message';
-        // Extract error message
         let errorText = '';
         if (error instanceof Error) {
-            // For PythonError from Pyodide, message already contains full Python traceback
-            // Don't append stack (which contains JS/WASM traces)
             errorText = error.message;
             if (error.stack && error.constructor.name !== 'PythonError') {
                 errorText += '\n\n' + error.stack;
             }
-            // Clean Python traceback to remove Pyodide internal frames and adjust line numbers
-            if (error.constructor.name === 'PythonError') {
-                const tracebackCleaner =
-                    typeof window !== 'undefined' &&
-                    typeof window.cleanPythonTraceback === 'function'
-                        ? window.cleanPythonTraceback
-                        : null;
-                if (tracebackCleaner) {
-                    errorText = tracebackCleaner(errorText, {
-                        lineOffset,
-                        skipExecFrames: true
-                    });
-                }
+            if (
+                error.constructor.name === 'PythonError' &&
+                typeof window !== 'undefined' &&
+                typeof window.cleanPythonTraceback === 'function'
+            ) {
+                errorText = window.cleanPythonTraceback(errorText, {
+                    lineOffset,
+                    skipExecFrames: true
+                });
             }
         } else if (typeof error === 'string') {
             errorText = error;
-        } else if (error && error.toString) {
+        } else if (error?.toString) {
             errorText = error.toString();
         } else {
             errorText = JSON.stringify(error, null, 2);
         }
-        message.textContent = errorText;
 
-        errorContent.appendChild(icon);
-        errorContent.appendChild(title);
-        errorContent.appendChild(message);
-
-        this.errorOverlay.appendChild(errorContent);
-
-        // Hide tiles and show error
-        if (this.container) {
-            this.container.style.display = 'none';
-            this.container.parentElement?.appendChild(this.errorOverlay);
-        }
+        this.showFilterOverlay({
+            overlayClass: 'glyph-overview-error-overlay',
+            iconName: 'error',
+            title: `Filter "${pluginName}" Error`,
+            messageTag: 'pre',
+            messageClass: 'glyph-overview-error-message',
+            messageText: errorText
+        });
     }
 
     /**
@@ -3255,38 +3210,15 @@ class GlyphOverview extends GlyphOverviewView {
         message: string,
         type: 'info' | 'warning' = 'info'
     ): void {
-        this.clearFilterError();
-
-        // Create notice overlay
-        this.errorOverlay = document.createElement('div');
-        this.errorOverlay.className = `glyph-overview-error-overlay glyph-overview-notice-${type}`;
-
-        const noticeContent = document.createElement('div');
-        noticeContent.className = 'glyph-overview-error-content';
-
-        const icon = document.createElement('span');
-        icon.className = 'material-symbols-outlined glyph-overview-error-icon';
-        icon.textContent = type === 'warning' ? 'warning' : 'info';
-
-        const title = document.createElement('div');
-        title.className = 'glyph-overview-error-title';
-        title.textContent = `Filter "${pluginName}"`;
-
-        const messageEl = document.createElement('div');
-        messageEl.className =
-            'glyph-overview-error-message glyph-overview-notice-message';
-        messageEl.textContent = message;
-
-        noticeContent.appendChild(icon);
-        noticeContent.appendChild(title);
-        noticeContent.appendChild(messageEl);
-        this.errorOverlay.appendChild(noticeContent);
-
-        // Hide tiles and show notice
-        if (this.container) {
-            this.container.style.display = 'none';
-            this.container.parentElement?.appendChild(this.errorOverlay);
-        }
+        this.showFilterOverlay({
+            overlayClass: `glyph-overview-error-overlay glyph-overview-notice-${type}`,
+            iconName: type === 'warning' ? 'warning' : 'info',
+            title: `Filter "${pluginName}"`,
+            messageTag: 'div',
+            messageClass:
+                'glyph-overview-error-message glyph-overview-notice-message',
+            messageText: message
+        });
     }
 
     /**

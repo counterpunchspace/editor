@@ -568,6 +568,78 @@ export interface ChangeLogEntry {
 
 let _nextId = 1;
 
+function buildChangeLogEntry(
+    fields: Partial<
+        Omit<
+            ChangeLogEntry,
+            | 'semanticChangeLogEntries'
+            | 'workerReplayTargets'
+            | 'glyphRenames'
+            | 'undoScope'
+        >
+    > &
+        Pick<
+            ChangeLogEntry,
+            | 'id'
+            | 'timestamp'
+            | 'windowId'
+            | 'windowRoleLabel'
+            | 'transactionLabel'
+            | 'transactionId'
+            | 'op'
+            | 'path'
+            | 'oldValue'
+            | 'newValue'
+            | 'historyItemId'
+            | 'historyAction'
+            | 'undoSurfaceAffinity'
+        > & {
+            undoScope?: UndoScope | null;
+            workerReplayTargets?: WorkerReplayTarget[] | null;
+            glyphRenames?: GlyphRename[] | null;
+            semanticChangeLogEntries?: ChangeLogEntry[];
+        }
+): ChangeLogEntry {
+    const glyphName = deriveGlyphNameFromPath(fields.path);
+    const drawingId = deriveDrawingIdFromPath(fields.path);
+    return attachDerivedEntryAccessors({
+        id: fields.id,
+        historyItemId: fields.historyItemId,
+        historyAction: fields.historyAction,
+        targetHistoryItemId: fields.targetHistoryItemId ?? null,
+        undoScope: fields.undoScope ?? deriveUndoScope(glyphName, drawingId),
+        undoSurfaceAffinity: fields.undoSurfaceAffinity,
+        timestamp: fields.timestamp,
+        transactionDurationMs: fields.transactionDurationMs ?? null,
+        windowId: fields.windowId,
+        windowRoleLabel: fields.windowRoleLabel,
+        transactionLabel: fields.transactionLabel,
+        transactionId: fields.transactionId,
+        op: fields.op,
+        path: fields.path,
+        oldValue: fields.oldValue,
+        newValue: fields.newValue,
+        replayOldValue: fields.replayOldValue,
+        replayNewValue: fields.replayNewValue,
+        editSource: fields.editSource ?? null,
+        compileChangeSource: fields.compileChangeSource ?? null,
+        compileEditType: fields.compileEditType ?? null,
+        historySummary: fields.historySummary ?? null,
+        promptGroupId: fields.promptGroupId ?? null,
+        historyTargetType: fields.historyTargetType ?? null,
+        historyTargetKey: fields.historyTargetKey ?? null,
+        historyTargetLabel: fields.historyTargetLabel ?? null,
+        originatingGlyphName: fields.originatingGlyphName ?? null,
+        originatingLayerId: fields.originatingLayerId ?? null,
+        visualAnchorSide: fields.visualAnchorSide ?? null,
+        workerReplayTargets: normalizeWorkerReplayTargets(
+            fields.workerReplayTargets
+        ),
+        glyphRenames: normalizeGlyphRenames(fields.glyphRenames),
+        semanticChangeLogEntries: fields.semanticChangeLogEntries
+    });
+}
+
 /** Create a new ChangeLogEntry with an auto-incremented id. */
 export function createLogEntry(
     fields: Omit<
@@ -626,42 +698,12 @@ export function createLogEntry(
     }
 ): ChangeLogEntry {
     const nextId = _nextId++;
-    const glyphName = deriveGlyphNameFromPath(fields.path);
-    const drawingId = deriveDrawingIdFromPath(fields.path);
-    return attachDerivedEntryAccessors({
+    return buildChangeLogEntry({
+        ...fields,
         id: nextId,
         historyItemId: fields.historyItemId ?? `history-item-${nextId}`,
         historyAction: fields.historyAction ?? 'change',
-        targetHistoryItemId: fields.targetHistoryItemId ?? null,
-        undoScope: fields.undoScope ?? deriveUndoScope(glyphName, drawingId),
         undoSurfaceAffinity: fields.undoSurfaceAffinity ?? null,
-        timestamp: fields.timestamp,
-        transactionDurationMs: fields.transactionDurationMs ?? null,
-        windowId: fields.windowId,
-        windowRoleLabel: fields.windowRoleLabel,
-        transactionLabel: fields.transactionLabel,
-        transactionId: fields.transactionId,
-        op: fields.op,
-        path: fields.path,
-        oldValue: fields.oldValue,
-        newValue: fields.newValue,
-        replayOldValue: fields.replayOldValue,
-        replayNewValue: fields.replayNewValue,
-        editSource: fields.editSource ?? null,
-        compileChangeSource: fields.compileChangeSource ?? null,
-        compileEditType: fields.compileEditType ?? null,
-        historySummary: fields.historySummary ?? null,
-        promptGroupId: fields.promptGroupId ?? null,
-        historyTargetType: fields.historyTargetType ?? null,
-        historyTargetKey: fields.historyTargetKey ?? null,
-        historyTargetLabel: fields.historyTargetLabel ?? null,
-        originatingGlyphName: fields.originatingGlyphName ?? null,
-        originatingLayerId: fields.originatingLayerId ?? null,
-        visualAnchorSide: fields.visualAnchorSide ?? null,
-        workerReplayTargets: normalizeWorkerReplayTargets(
-            fields.workerReplayTargets
-        ),
-        glyphRenames: normalizeGlyphRenames(fields.glyphRenames),
         semanticChangeLogEntries: fields.semanticChangeLogEntries ?? undefined
     });
 }
@@ -1234,49 +1276,26 @@ function processHistoryEntry(
         ) {
             item.undoSurfaceAffinity = entry.undoSurfaceAffinity;
         }
-        if (entryGlyphName && !item.glyphNameSet.has(entryGlyphName)) {
-            item.glyphNameSet.add(entryGlyphName);
+        if (entryGlyphName) item.glyphNameSet.add(entryGlyphName);
+        if (entryDrawingId) item.drawingIdSet.add(entryDrawingId);
+        if (!item.originatingGlyphName && !item.originatingLayerId) {
+            if (entry.originatingGlyphName && entry.originatingLayerId) {
+                item.originatingGlyphName = entry.originatingGlyphName;
+                item.originatingLayerId = entry.originatingLayerId;
+            } else if (entryGlyphName && entryDrawingId) {
+                // First drawing path in the transaction is the edit origin (cascades
+                // append dependents after the source write).
+                item.originatingGlyphName = entryGlyphName;
+                item.originatingLayerId = entryDrawingId;
+            }
         }
-        if (entryDrawingId && !item.drawingIdSet.has(entryDrawingId)) {
-            item.drawingIdSet.add(entryDrawingId);
-        }
-        if (
-            !item.originatingGlyphName &&
-            !item.originatingLayerId &&
-            entry.originatingGlyphName &&
-            entry.originatingLayerId
-        ) {
-            item.originatingGlyphName = entry.originatingGlyphName;
-            item.originatingLayerId = entry.originatingLayerId;
-        }
-        if (
-            !item.originatingGlyphName &&
-            !item.originatingLayerId &&
-            entryGlyphName &&
-            entryDrawingId
-        ) {
-            // First drawing path in the transaction is the edit origin (cascades
-            // append dependents after the source write).
-            item.originatingGlyphName = entryGlyphName;
-            item.originatingLayerId = entryDrawingId;
-        }
-        if (!item.touchedPathSet.has(entry.path)) {
-            item.touchedPathSet.add(entry.path);
-        }
+        item.touchedPathSet.add(entry.path);
         const touchedDrawingKey = getDrawingTouchKey(
             entryGlyphName,
             entryDrawingId
         );
-        if (
-            touchedDrawingKey &&
-            !item.touchedDrawingKeySet.has(touchedDrawingKey)
-        ) {
-            item.touchedDrawingKeySet.add(touchedDrawingKey);
-        }
-        if (
-            entry.historyTargetKey &&
-            !item.historyTargetKeySet.has(entry.historyTargetKey)
-        ) {
+        if (touchedDrawingKey) item.touchedDrawingKeySet.add(touchedDrawingKey);
+        if (entry.historyTargetKey) {
             item.historyTargetKeySet.add(entry.historyTargetKey);
         }
         for (const target of normalizeWorkerReplayTargets(
@@ -1848,21 +1867,26 @@ export function deriveObjectInfo(path: (string | number)[]): {
         return { objectType: 'glyph', objectId: glyphName };
     }
 
-    if (first === 'axes' && path.length >= 2)
-        return { objectType: 'axis', objectId: String(path[1]) };
-    if (first === 'masters' && path.length >= 2)
-        return { objectType: 'master', objectId: String(path[1]) };
-    if (first === 'instances' && path.length >= 2)
-        return { objectType: 'instance', objectId: String(path[1]) };
-    if (first === 'features' && path.length >= 2) {
-        if (path[1] === 'prefixes' && path.length >= 3) {
-            return { objectType: 'prefix', objectId: String(path[2]) };
-        }
-        if (path[1] === 'classes' && path.length >= 3) {
-            return { objectType: 'class', objectId: String(path[2]) };
-        }
-        if (path[1] === 'features' && path.length >= 3) {
-            return { objectType: 'feature', objectId: String(path[2]) };
+    const topLevelTypes: Record<string, ChangeObjectType> = {
+        axes: 'axis',
+        masters: 'master',
+        instances: 'instance'
+    };
+    const topType =
+        typeof first === 'string' ? topLevelTypes[first] : undefined;
+    if (topType && path.length >= 2) {
+        return { objectType: topType, objectId: String(path[1]) };
+    }
+    if (first === 'features' && path.length >= 3) {
+        const featureTypes: Record<string, ChangeObjectType> = {
+            prefixes: 'prefix',
+            classes: 'class',
+            features: 'feature'
+        };
+        const featType =
+            typeof path[1] === 'string' ? featureTypes[path[1]] : undefined;
+        if (featType) {
+            return { objectType: featType, objectId: String(path[2]) };
         }
     }
 
@@ -1908,83 +1932,47 @@ export function deriveObjectInfoFromPath(path: string): {
     return deriveObjectInfo(getPathSegments(path));
 }
 
-export function deriveGlyphNamesFromPaths(paths: string[]): string[] {
-    const glyphNames = new Set<string>();
+function collectUniqueFromPaths(
+    paths: string[],
+    extract: (path: string) => string | null
+): string[] {
+    const unique = new Set<string>();
     for (const path of paths) {
-        const glyphName = deriveGlyphNameFromPath(path);
-        if (glyphName) {
-            glyphNames.add(glyphName);
-        }
+        const value = extract(path);
+        if (value) unique.add(value);
     }
-    return [...glyphNames];
+    return [...unique];
+}
+
+export function deriveGlyphNamesFromPaths(paths: string[]): string[] {
+    return collectUniqueFromPaths(paths, deriveGlyphNameFromPath);
 }
 
 export function deriveDrawingIdsFromPaths(paths: string[]): string[] {
-    const drawingIds = new Set<string>();
-    for (const path of paths) {
-        const drawingId = deriveDrawingIdFromPath(path);
-        if (drawingId) {
-            drawingIds.add(drawingId);
-        }
-    }
-    return [...drawingIds];
+    return collectUniqueFromPaths(paths, deriveDrawingIdFromPath);
 }
 
 export function deriveDrawingTouchKeysFromPaths(paths: string[]): string[] {
-    const drawingKeys = new Set<string>();
-    for (const path of paths) {
-        const glyphName = deriveGlyphNameFromPath(path);
-        const drawingId = deriveDrawingIdFromPath(path);
-        const drawingKey = getDrawingTouchKey(glyphName, drawingId);
-        if (drawingKey) {
-            drawingKeys.add(drawingKey);
-        }
-    }
-    return [...drawingKeys];
+    return collectUniqueFromPaths(paths, (path) =>
+        getDrawingTouchKey(
+            deriveGlyphNameFromPath(path),
+            deriveDrawingIdFromPath(path)
+        )
+    );
 }
 
 export function normalizeChangeLogEntry(
     entry: ChangeLogEntryLike
 ): ChangeLogEntry {
-    const glyphName = deriveGlyphNameFromPath(entry.path);
-    const drawingId = deriveDrawingIdFromPath(entry.path);
-    return attachDerivedEntryAccessors({
-        id: entry.id,
-        timestamp: entry.timestamp,
-        transactionDurationMs: entry.transactionDurationMs ?? null,
-        windowId: entry.windowId,
-        transactionLabel: entry.transactionLabel,
-        transactionId: entry.transactionId,
-        op: entry.op,
-        path: entry.path,
-        oldValue: entry.oldValue,
-        newValue: entry.newValue,
-        replayOldValue: entry.replayOldValue,
-        replayNewValue: entry.replayNewValue,
-        editSource: entry.editSource ?? null,
-        compileChangeSource: entry.compileChangeSource ?? null,
-        compileEditType: entry.compileEditType ?? null,
-        historySummary: entry.historySummary ?? null,
-        promptGroupId: entry.promptGroupId ?? null,
+    return buildChangeLogEntry({
+        ...entry,
         historyItemId: normalizeHistoryItemId(entry.historyItemId, entry.id),
         historyAction: normalizeHistoryAction(entry.historyAction),
-        undoScope: entry.undoScope ?? deriveUndoScope(glyphName, drawingId),
         undoSurfaceAffinity:
             entry.undoSurfaceAffinity === 'canvas' ||
             entry.undoSurfaceAffinity === 'overview'
                 ? entry.undoSurfaceAffinity
                 : null,
-        targetHistoryItemId: entry.targetHistoryItemId ?? null,
-        historyTargetType: entry.historyTargetType ?? null,
-        historyTargetKey: entry.historyTargetKey ?? null,
-        historyTargetLabel: entry.historyTargetLabel ?? null,
-        originatingGlyphName: entry.originatingGlyphName ?? null,
-        originatingLayerId: entry.originatingLayerId ?? null,
-        visualAnchorSide: entry.visualAnchorSide ?? null,
-        workerReplayTargets: normalizeWorkerReplayTargets(
-            entry.workerReplayTargets
-        ),
-        glyphRenames: normalizeGlyphRenames(entry.glyphRenames),
         semanticChangeLogEntries: entry.semanticChangeLogEntries?.map(
             (semanticEntry) => normalizeChangeLogEntry(semanticEntry)
         ),
