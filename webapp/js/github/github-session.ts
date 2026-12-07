@@ -147,21 +147,6 @@ export function sameRepository(
     );
 }
 
-export function sameGitHubRef(
-    a: GitHubRef | null,
-    b: GitHubRef | null
-): boolean {
-    if (a === b) return true;
-    if (!a || !b || a.kind !== b.kind) return false;
-    if (a.kind === 'pr' && b.kind === 'pr') return a.number === b.number;
-    if (a.kind === 'commit' && b.kind === 'commit') {
-        return a.sha.toLowerCase() === b.sha.toLowerCase();
-    }
-    if (a.kind === 'branch' && b.kind === 'branch') return a.name === b.name;
-    if (a.kind === 'tag' && b.kind === 'tag') return a.name === b.name;
-    return false;
-}
-
 /** Encode a ref for the `repo@<encodedRef>` path segment (no raw slashes). */
 export function encodeGitHubRef(ref: GitHubRef): string {
     switch (ref.kind) {

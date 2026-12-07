@@ -346,10 +346,6 @@ export function getHighestVisibleVerticalMetricValue(
     return metricValues.length ? Math.max(...metricValues) : null;
 }
 
-export function isAdditionalMetricsPanelKey(metricKey: string): boolean {
-    return ADDITIONAL_METRICS_PANEL_KEY_SET.has(metricKey);
-}
-
 /**
  * Station metrics that exist on Glyphs imports but are not useful in Font Info.
  * `baseline` is always 0; italic angle has no meaningful overshoot zone.

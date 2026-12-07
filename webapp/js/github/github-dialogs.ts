@@ -284,6 +284,11 @@ export function showAddGitHubRepository(
             onClose: () => resolve(added)
         });
 
+        const repoInputFieldsHtml = `
+            <div class="font-window-fields">
+                <label>Repository or URL<span class="font-window-control">${icon('code')}<input type="text" data-repository placeholder="owner/repo or https://github.com/…" autocomplete="off" spellcheck="false"></span></label>
+                <label>Base branch<span class="font-window-control">${icon('fork_right')}<input type="text" data-branch placeholder="The repository’s default branch" autocomplete="off" spellcheck="false"></span></label>
+            </div>`;
         const signedInSection = credential
             ? `
             <p>Repositories ${escapeHtml(credential.login)} can access, or paste any public repository or GitHub URL below.</p>
@@ -293,18 +298,12 @@ export function showAddGitHubRepository(
             <div class="font-window-list" data-list><div class="launcher-empty">Loading your repositories…</div></div>
             <details class="github-picker-more" open>
                 <summary>Or enter any repository, branch, PR, or font URL</summary>
-                <div class="font-window-fields">
-                    <label>Repository or URL<span class="font-window-control">${icon('code')}<input type="text" data-repository placeholder="owner/repo or https://github.com/…" autocomplete="off" spellcheck="false"></span></label>
-                    <label>Base branch<span class="font-window-control">${icon('fork_right')}<input type="text" data-branch placeholder="The repository’s default branch" autocomplete="off" spellcheck="false"></span></label>
-                </div>
+                ${repoInputFieldsHtml}
                 <button type="button" class="dialog-button" data-submit>Add repository</button>
             </details>`
             : `
             <p>Enter any public GitHub repository, branch, pull request, tag, commit, or font URL. No sign-in is required to open fonts.</p>
-            <div class="font-window-fields">
-                <label>Repository or URL<span class="font-window-control">${icon('code')}<input type="text" data-repository placeholder="owner/repo or https://github.com/…" autocomplete="off" spellcheck="false"></span></label>
-                <label>Base branch<span class="font-window-control">${icon('fork_right')}<input type="text" data-branch placeholder="The repository’s default branch" autocomplete="off" spellcheck="false"></span></label>
-            </div>
+            ${repoInputFieldsHtml}
             <button type="button" class="dialog-button dialog-button-primary" data-submit>Add repository</button>`;
 
         dialog.body.innerHTML = `
@@ -546,15 +545,27 @@ export function showGitHubRepositories(
                 <option value="">${escapeHtml(defaultLabel)} (loading refs…)</option>
             </select>`;
         }
+        const renderOption = (
+            ref: GitHubRef,
+            label: string,
+            fallbackSelected = false
+        ) => {
+            const val = encodeGitHubRef(ref);
+            const selected =
+                val === currentValue || (!currentValue && fallbackSelected);
+            return `<option value="${escapeHtml(val)}"${selected ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+        };
         const branchOptions = cached.branches
-            .map((b) => {
-                const val = encodeGitHubRef({ kind: 'branch', name: b.name });
-                return `<option value="${escapeHtml(val)}"${val === currentValue || (!currentValue && b.name === defaultLabel) ? ' selected' : ''}>${escapeHtml(b.name)}</option>`;
-            })
+            .map((b) =>
+                renderOption(
+                    { kind: 'branch', name: b.name },
+                    b.name,
+                    b.name === defaultLabel
+                )
+            )
             .join('');
         const prOptions = cached.pulls
             .map((pr) => {
-                const val = encodeGitHubRef({ kind: 'pr', number: pr.number });
                 const badge = pr.draft ? ' [Draft]' : '';
                 const fork =
                     pr.headOwner &&
@@ -562,14 +573,14 @@ export function showGitHubRepositories(
                         repository.owner.toLowerCase()
                         ? ` (${pr.headOwner}:${pr.headRef})`
                         : ` (${pr.headRef})`;
-                return `<option value="${escapeHtml(val)}"${val === currentValue ? ' selected' : ''}>#${pr.number}${badge} ${escapeHtml(pr.title)}${escapeHtml(fork)}</option>`;
+                return renderOption(
+                    { kind: 'pr', number: pr.number },
+                    `#${pr.number}${badge} ${pr.title}${fork}`
+                );
             })
             .join('');
         const tagOptions = cached.tags
-            .map((t) => {
-                const val = encodeGitHubRef({ kind: 'tag', name: t.name });
-                return `<option value="${escapeHtml(val)}"${val === currentValue ? ' selected' : ''}>${escapeHtml(t.name)}</option>`;
-            })
+            .map((t) => renderOption({ kind: 'tag', name: t.name }, t.name))
             .join('');
         return `<select class="github-ref-select" data-ref-select="${index}" aria-label="Branch, pull request, or tag">
             ${branchOptions ? `<optgroup label="Branches">${branchOptions}</optgroup>` : `<option value="">${escapeHtml(defaultLabel)}</option>`}

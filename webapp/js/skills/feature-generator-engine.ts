@@ -275,9 +275,14 @@ class FeatureGeneratorEngine {
         return this.runGenerators(batch);
     }
 
-    async regenerate(generatorId: string): Promise<void> {
+    private async runFeatureUpdateTransaction(options: {
+        label: string;
+        batches: FeatureBatch[];
+        onlyGeneratorId?: string;
+        onError: (error: unknown) => void;
+    }): Promise<void> {
         const font = window.currentFontModel;
-        if (!font) {
+        if (!font || !options.batches.length) {
             return;
         }
         if (window.fontManager?.isLocalSparseFont?.()) {
@@ -291,82 +296,22 @@ class FeatureGeneratorEngine {
             return;
         }
         try {
-            bridge.assertLocalWriteAllowed?.('edit “Regenerate feature”');
+            bridge.assertLocalWriteAllowed?.(`edit “${options.label}”`);
             let changed = false;
             runBridgeTransaction(
                 bridge,
-                'Regenerate feature',
+                options.label,
                 null,
                 {
                     compileChangeSource: 'feature-code',
                     compileEditType: null
                 },
                 () => {
-                    const operations = this.runGenerators(
-                        MANUAL_BATCH(),
-                        generatorId,
-                        { mutateModel: false }
-                    );
-                    if (operations[0]) {
-                        font.features = operations[0]
-                            .newValue as typeof font.features;
-                        changed = true;
-                    }
-                }
-            );
-            if (changed) {
-                window.dispatchEvent(
-                    new CustomEvent('generatedFeaturesChanged')
-                );
-            }
-        } catch (error) {
-            reportRefusedEdit(error);
-        }
-    }
-
-    async flushPending(): Promise<void> {
-        const font = window.currentFontModel;
-        if (!this.pending.length || !font) {
-            return;
-        }
-        const batches = this.pending
-            .splice(0)
-            .filter((entry) => entry.font === font)
-            .map((entry) => entry.batch);
-        if (!batches.length) {
-            return;
-        }
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-            if (window.currentFontModel !== font) {
-                return;
-            }
-        }
-        const bridge = window.patchSyncEngine;
-        if (!bridge) {
-            return;
-        }
-        try {
-            bridge.assertLocalWriteAllowed?.(
-                'edit “Update generated features”'
-            );
-            let changed = false;
-            runBridgeTransaction(
-                bridge,
-                'Update generated features',
-                null,
-                {
-                    compileChangeSource: 'feature-code',
-                    compileEditType: null
-                },
-                () => {
-                    for (const batch of batches) {
+                    for (const batch of options.batches) {
                         const operations = this.runGenerators(
                             batch,
-                            undefined,
-                            {
-                                mutateModel: false
-                            }
+                            options.onlyGeneratorId,
+                            { mutateModel: false }
                         );
                         if (operations[0]) {
                             font.features = operations[0]
@@ -382,8 +327,35 @@ class FeatureGeneratorEngine {
                 );
             }
         } catch (error) {
-            console.warn('Deferred feature generation skipped:', error);
+            options.onError(error);
         }
+    }
+
+    async regenerate(generatorId: string): Promise<void> {
+        await this.runFeatureUpdateTransaction({
+            label: 'Regenerate feature',
+            batches: [MANUAL_BATCH()],
+            onlyGeneratorId: generatorId,
+            onError: reportRefusedEdit
+        });
+    }
+
+    async flushPending(): Promise<void> {
+        const font = window.currentFontModel;
+        if (!this.pending.length || !font) {
+            return;
+        }
+        const batches = this.pending
+            .splice(0)
+            .filter((entry) => entry.font === font)
+            .map((entry) => entry.batch);
+        await this.runFeatureUpdateTransaction({
+            label: 'Update generated features',
+            batches,
+            onError: (error) => {
+                console.warn('Deferred feature generation skipped:', error);
+            }
+        });
     }
 
     /** Features as plain data, or an empty document. */

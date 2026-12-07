@@ -34,5 +34,3 @@ export function whenLoadingScreenFree(hide: () => void): void {
     }
     waiting.push(hide);
 }
-
-export const isLoadingScreenHeld = () => holds > 0;

@@ -57,30 +57,34 @@ export class OPFSAdapter implements FileSystemAdapter {
         return this.fsPromise;
     }
 
+    private stripRootPrefix(
+        path: string,
+        trimTrailingSlashes: boolean
+    ): string {
+        const clean = trimTrailingSlashes
+            ? path.replace(/^\/+|\/+$/g, '')
+            : path.replace(/^\/+/, '');
+        if (!this.rootDir) return clean;
+        const rootName = this.rootDir.replace(/^\/+/, '');
+        if (!clean || clean === rootName) return '';
+        return clean.startsWith(`${rootName}/`)
+            ? clean.slice(rootName.length + 1)
+            : clean;
+    }
+
     /**
      * Map a plugin-relative path (e.g. `/Fustat.glyphs`, or legacy
      * `/user/Fustat.glyphs`) to its physical OPFS path under `rootDir`.
      */
     private toPhysicalPath(path: string): string {
-        const clean = path.replace(/^\/+/, '');
-        if (!this.rootDir) return clean ? `/${clean}` : '/';
-        const rootName = this.rootDir.replace(/^\/+/, '');
-        if (!clean || clean === rootName) return this.rootDir;
-        const stripped = clean.startsWith(`${rootName}/`)
-            ? clean.slice(rootName.length + 1)
-            : clean;
+        const stripped = this.stripRootPrefix(path, false);
+        if (!this.rootDir) return stripped ? `/${stripped}` : '/';
         return stripped ? `${this.rootDir}/${stripped}` : this.rootDir;
     }
 
     /** Convert a plugin-relative directory path to a normalized logical prefix. */
     private toLogicalPath(path: string): string {
-        const clean = path.replace(/^\/+|\/+$/g, '');
-        if (!this.rootDir) return clean ? `/${clean}` : '/';
-        const rootName = this.rootDir.replace(/^\/+/, '');
-        if (!clean || clean === rootName) return '/';
-        const stripped = clean.startsWith(`${rootName}/`)
-            ? clean.slice(rootName.length + 1)
-            : clean;
+        const stripped = this.stripRootPrefix(path, true);
         return stripped ? `/${stripped}` : '/';
     }
 
@@ -449,6 +453,24 @@ export class NativeAdapter implements FileSystemAdapter {
         }
     }
 
+    private async _buildFileInfo(
+        itemPath: string,
+        childHandle: FileSystemFileHandle | FileSystemDirectoryHandle
+    ): Promise<FileInfo | null> {
+        const is_dir = childHandle.kind === 'directory';
+        let size = 0;
+        let mtime = '';
+        if (!is_dir && childHandle instanceof FileSystemFileHandle) {
+            const stats = await this._readFileStats(childHandle);
+            if (!stats) {
+                return null;
+            }
+            size = stats.size;
+            mtime = stats.mtime;
+        }
+        return { path: itemPath, is_dir, size, mtime, handle: childHandle };
+    }
+
     async scanDirectory(path: string = '/'): Promise<Record<string, FileInfo>> {
         if (!this.directoryHandle) {
             return {};
@@ -463,27 +485,11 @@ export class NativeAdapter implements FileSystemAdapter {
             const items: Record<string, FileInfo> = {};
 
             for await (const [name, childHandle] of (handle as any).entries()) {
-                const is_dir = childHandle.kind === 'directory';
                 const itemPath = path === '/' ? `/${name}` : `${path}/${name}`;
-                let size = 0;
-                let mtime = '';
-
-                if (!is_dir && childHandle instanceof FileSystemFileHandle) {
-                    const stats = await this._readFileStats(childHandle);
-                    if (!stats) {
-                        continue;
-                    }
-                    size = stats.size;
-                    mtime = stats.mtime;
+                const info = await this._buildFileInfo(itemPath, childHandle);
+                if (info) {
+                    items[name] = info;
                 }
-
-                items[name] = {
-                    path: itemPath,
-                    is_dir,
-                    size,
-                    mtime,
-                    handle: childHandle
-                };
             }
 
             return items;
@@ -539,21 +545,24 @@ export class NativeAdapter implements FileSystemAdapter {
         return currentHandle;
     }
 
+    private _splitParentAndName(path: string): {
+        parts: string[];
+        name: string;
+    } {
+        const parts = path.split('/').filter(Boolean);
+        const name = parts.pop();
+        if (!name) {
+            throw new Error('Invalid file path');
+        }
+        return { parts, name };
+    }
+
     async writeFile(path: string, content: string | Uint8Array): Promise<void> {
         if (!this.directoryHandle) {
             throw new Error('No directory selected');
         }
 
-        const normalizedPath = path.replace(/^\/+/, '');
-        if (!normalizedPath) {
-            throw new Error('Invalid file path');
-        }
-
-        const parts = normalizedPath.split('/').filter(Boolean);
-        const fileName = parts.pop();
-        if (!fileName) {
-            throw new Error('Invalid file path');
-        }
+        const { parts, name: fileName } = this._splitParentAndName(path);
 
         const parentHandle = await this._resolveDirectoryParts(parts, true);
 
@@ -581,11 +590,7 @@ export class NativeAdapter implements FileSystemAdapter {
     }
 
     async deleteItem(path: string, isDir: boolean): Promise<void> {
-        const parts = path.split('/').filter(Boolean);
-        const fileName = parts.pop();
-        if (!fileName) {
-            throw new Error('Invalid file path');
-        }
+        const { parts, name: fileName } = this._splitParentAndName(path);
         const currentHandle = await this._resolveDirectoryParts(parts, false);
 
         await currentHandle.removeEntry(fileName, { recursive: isDir });
@@ -596,11 +601,7 @@ export class NativeAdapter implements FileSystemAdapter {
         newName: string,
         isDir: boolean
     ): Promise<void> {
-        const parts = oldPath.split('/').filter(Boolean);
-        const oldName = parts.pop();
-        if (!oldName) {
-            throw new Error('Invalid file path');
-        }
+        const { parts, name: oldName } = this._splitParentAndName(oldPath);
 
         // Get parent directory handle
         const parentHandle = await this._resolveDirectoryParts(parts, false);
@@ -677,24 +678,18 @@ export class NativeAdapter implements FileSystemAdapter {
                 for await (const [name, childHandle] of (
                     handle as any
                 ).entries()) {
-                    const isDir = childHandle.kind === 'directory';
                     const itemPath =
                         dirPath === '/' ? `/${name}` : `${dirPath}/${name}`;
-
-                    if (isDir) {
+                    if (childHandle.kind === 'directory') {
                         await scanDir(itemPath, depth + 1);
                     } else {
-                        const stats = await this._readFileStats(childHandle);
-                        if (!stats) {
-                            continue;
+                        const info = await this._buildFileInfo(
+                            itemPath,
+                            childHandle
+                        );
+                        if (info) {
+                            results.push(info);
                         }
-                        results.push({
-                            path: itemPath,
-                            is_dir: false,
-                            size: stats.size,
-                            mtime: stats.mtime,
-                            handle: childHandle
-                        });
                     }
                 }
             } catch (error) {

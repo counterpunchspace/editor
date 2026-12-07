@@ -609,11 +609,6 @@ export class StateManager {
     }
 }
 
-// Export singleton instance creation helper
-export function createStateManager(): StateManager {
-    return new StateManager();
-}
-
 // Create singleton instance
 const stateManager = new StateManager();
 

@@ -150,9 +150,35 @@ export function stripAutomaticBlocks(
 }
 
 const FEA_NAME = '[A-Za-z_][A-Za-z0-9_.\\-]*';
+const FEA_CLASS_DEF_PATTERNS = [
+    new RegExp(`@(${FEA_NAME})\\s*=`, 'g'),
+    new RegExp(`\\bmarkClass\\b[^;]*?@(${FEA_NAME})\\s*;`, 'g')
+];
+const FEA_LOOKUP_DEF_PATTERNS = [
+    new RegExp(`\\blookup\\s+(${FEA_NAME})\\s*(?:useExtension\\s*)?\\{`, 'g')
+];
+const FEA_CLASS_REF_PATTERNS = [
+    new RegExp(`@(${FEA_NAME})(?![A-Za-z0-9_.\\-]|\\s*=)`, 'g')
+];
+const FEA_LOOKUP_REF_PATTERNS = [
+    new RegExp(`\\blookup\\s+(${FEA_NAME})\\s*;`, 'g')
+];
 
 function stripFeaComments(code: string): string {
     return code.replace(/#[^\n]*/g, '');
+}
+
+function collectCaptureGroupMatches(
+    source: string,
+    patterns: readonly RegExp[]
+): Set<string> {
+    const names = new Set<string>();
+    for (const pattern of patterns) {
+        for (const match of source.matchAll(pattern)) {
+            names.add(match[1]);
+        }
+    }
+    return names;
 }
 
 /** Named classes and lookups a piece of feature code defines. */
@@ -161,27 +187,10 @@ export function feaDefinitions(code: string): {
     lookups: Set<string>;
 } {
     const source = stripFeaComments(code);
-    const classes = new Set<string>();
-    const lookups = new Set<string>();
-    for (const match of source.matchAll(
-        new RegExp(`@(${FEA_NAME})\\s*=`, 'g')
-    )) {
-        classes.add(match[1]);
-    }
-    for (const match of source.matchAll(
-        new RegExp(`\\bmarkClass\\b[^;]*?@(${FEA_NAME})\\s*;`, 'g')
-    )) {
-        classes.add(match[1]);
-    }
-    for (const match of source.matchAll(
-        new RegExp(
-            `\\blookup\\s+(${FEA_NAME})\\s*(?:useExtension\\s*)?\\{`,
-            'g'
-        )
-    )) {
-        lookups.add(match[1]);
-    }
-    return { classes, lookups };
+    return {
+        classes: collectCaptureGroupMatches(source, FEA_CLASS_DEF_PATTERNS),
+        lookups: collectCaptureGroupMatches(source, FEA_LOOKUP_DEF_PATTERNS)
+    };
 }
 
 /** Named classes and lookups a piece of feature code uses. */
@@ -190,19 +199,10 @@ export function feaReferences(code: string): {
     lookups: Set<string>;
 } {
     const source = stripFeaComments(code);
-    const classes = new Set<string>();
-    const lookups = new Set<string>();
-    for (const match of source.matchAll(
-        new RegExp(`@(${FEA_NAME})(?![A-Za-z0-9_.\\-]|\\s*=)`, 'g')
-    )) {
-        classes.add(match[1]);
-    }
-    for (const match of source.matchAll(
-        new RegExp(`\\blookup\\s+(${FEA_NAME})\\s*;`, 'g')
-    )) {
-        lookups.add(match[1]);
-    }
-    return { classes, lookups };
+    return {
+        classes: collectCaptureGroupMatches(source, FEA_CLASS_REF_PATTERNS),
+        lookups: collectCaptureGroupMatches(source, FEA_LOOKUP_REF_PATTERNS)
+    };
 }
 
 /** Every code body in a features document, classes as definitions. */

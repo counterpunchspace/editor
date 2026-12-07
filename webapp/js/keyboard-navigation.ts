@@ -32,7 +32,6 @@ import {
         if (!window.VIEW_SETTINGS) {
             console.error(
                 '[KeyboardNav]',
-                '[KeyboardNav]',
                 'VIEW_SETTINGS not loaded! Make sure view-settings.js is loaded before keyboard-navigation.js'
             );
             return null;
@@ -428,13 +427,7 @@ import {
             preservationArmed = true;
         };
 
-        // Enable transitions if configured
-        if (settings.animation && settings.animation.enabled) {
-            enableTransitions(
-                settings.animation.duration,
-                settings.animation.easing
-            );
-        }
+        enableConfiguredTransitions(settings);
 
         let expanded = false;
 
@@ -452,23 +445,18 @@ import {
             const heightRatio = currentHeight / availableHeight;
 
             if (heightRatio < config.heightThreshold) {
-                // Expand height
                 const targetHeight = availableHeight * config.heightTarget;
                 const bottomRow = document.querySelector(
                     '.bottom-row'
                 ) as HTMLElement;
-                const bottomHeight = availableHeight - targetHeight;
-
-                if (bottomHeight >= 24) {
+                if (availableHeight - targetHeight >= 24) {
                     armPreservation();
-                    // Check if bottom row is at minimum (collapsed)
-                    if (Math.abs(bottomHeight - 24) < 5) {
-                        topRow.style.flex = `1`;
-                        bottomRow.style.flex = `0 0 24px`;
-                    } else {
-                        topRow.style.flex = `${targetHeight / availableHeight}`;
-                        bottomRow.style.flex = `${bottomHeight / availableHeight}`;
-                    }
+                    applyRowVerticalFlex(
+                        topRow,
+                        bottomRow,
+                        targetHeight,
+                        availableHeight
+                    );
                     expanded = true;
                 }
             }
@@ -482,7 +470,6 @@ import {
             const heightRatio = currentHeight / availableHeight;
 
             if (heightRatio < config.heightThreshold) {
-                // Expand height
                 const targetHeight = availableHeight * config.heightTarget;
                 const topHeight = availableHeight - targetHeight;
 
@@ -498,22 +485,12 @@ import {
 
         // Disable transitions and update collapsed states after animation
         if (preservationArmed) {
-            scheduleKeyboardLayoutFinish(() => {
-                disableTransitions();
-                updateCollapsedStates();
-                if (window.resizableViews) {
-                    window.resizableViews.saveLayout();
-                }
-            }, editorWasCollapsed);
-        } else if (settings.animation && settings.animation.enabled) {
-            setTimeout(() => {
-                disableTransitions();
-            }, settings.animation.duration);
+            finishLayoutMutation(editorWasCollapsed);
+        } else if (settings.animation?.enabled) {
+            setTimeout(disableTransitions, settings.animation.duration);
         } else {
             updateCollapsedStates();
-            if (window.resizableViews) {
-                window.resizableViews.saveLayout();
-            }
+            window.resizableViews?.saveLayout();
         }
 
         return expanded;
@@ -553,14 +530,7 @@ import {
         let didLayoutChange = false;
 
         beginKeyboardEditorViewportPreservation();
-
-        // Enable transitions if configured
-        if (settings.animation && settings.animation.enabled) {
-            enableTransitions(
-                settings.animation.duration,
-                settings.animation.easing
-            );
-        }
+        enableConfiguredTransitions(settings);
 
         const isTopRow = view.closest('.top-row') !== null;
         const isBottomRow = view.closest('.bottom-row') !== null;
@@ -687,35 +657,23 @@ import {
 
         if (!didLayoutChange) {
             endKeyboardEditorViewportPreservation();
-            if (settings.animation && settings.animation.enabled) {
+            if (settings.animation?.enabled) {
                 disableTransitions();
             }
             return;
         }
 
-        // Disable transitions and update collapsed states after animation completes
-        scheduleKeyboardLayoutFinish(() => {
-            disableTransitions();
-            updateCollapsedStates();
-            if (window.resizableViews) {
-                window.resizableViews.saveLayout();
-            }
+        finishLayoutMutation(editorWasCollapsed, () => {
             window.dispatchEvent(
                 new CustomEvent('viewResized', { detail: { viewId } })
             );
             if (viewId === 'view-editor') {
                 transferViewDomFocus('view-editor', true, false);
             }
-        }, editorWasCollapsed);
+        });
     }
 
-    /**
-     * Enable CSS transitions for smooth resizing
-     */
-    function enableTransitions(duration: number, easing: string) {
-        const transition = `flex ${duration}ms ${easing}`;
-
-        // Apply to all views and rows
+    function setLayoutTransitions(transition: string) {
         document
             .querySelectorAll('.view, .top-row, .bottom-row')
             .forEach((element: Element) => {
@@ -723,15 +681,46 @@ import {
             });
     }
 
-    /**
-     * Disable CSS transitions
-     */
+    function enableConfiguredTransitions(
+        settings: ReturnType<typeof getViewSettings>
+    ) {
+        if (settings?.animation?.enabled) {
+            setLayoutTransitions(
+                `flex ${settings.animation.duration}ms ${settings.animation.easing}`
+            );
+        }
+    }
+
     function disableTransitions() {
-        document
-            .querySelectorAll('.view, .top-row, .bottom-row')
-            .forEach((element: Element) => {
-                (element as HTMLElement).style.transition = '';
-            });
+        setLayoutTransitions('');
+    }
+
+    function applyRowVerticalFlex(
+        topRow: HTMLElement,
+        bottomRow: HTMLElement,
+        topHeight: number,
+        availableHeight: number
+    ) {
+        const bottomHeight = availableHeight - topHeight;
+        if (Math.abs(bottomHeight - 24) < 5) {
+            topRow.style.flex = '1';
+            bottomRow.style.flex = '0 0 24px';
+        } else {
+            topRow.style.flex = `${topHeight / availableHeight}`;
+            bottomRow.style.flex = `${bottomHeight / availableHeight}`;
+        }
+    }
+
+    function finishLayoutMutation(
+        editorWasCollapsed: boolean,
+        afterFinish?: () => void
+    ) {
+        scheduleKeyboardLayoutFinish(() => {
+            disableTransitions();
+            updateCollapsedStates();
+            window.resizableViews?.saveLayout();
+            afterFinish?.();
+        }, editorWasCollapsed);
     }
 
     /**
@@ -763,14 +752,7 @@ import {
         const editorWasCollapsed = isEditorViewportCollapsed();
 
         beginKeyboardEditorViewportPreservation();
-
-        const settings = getViewSettings();
-        if (settings && settings.animation && settings.animation.enabled) {
-            enableTransitions(
-                settings.animation.duration,
-                settings.animation.easing
-            );
-        }
+        enableConfiguredTransitions(getViewSettings());
 
         if (isTopRow) {
             // Collapse width to minimum (24px for top-row views)
@@ -863,13 +845,7 @@ import {
             bottomRow.style.flex = `0 0 ${minBottomHeight}px`;
         }
 
-        // Disable transitions and update collapsed states after animation completes
-        scheduleKeyboardLayoutFinish(() => {
-            disableTransitions();
-            updateCollapsedStates();
-            if (window.resizableViews) {
-                window.resizableViews.saveLayout();
-            }
+        finishLayoutMutation(editorWasCollapsed, () => {
             // Focus editor only if we collapsed a currently active bottom-row view
             if (
                 viewId === currentFocusedView &&
@@ -882,7 +858,7 @@ import {
             window.dispatchEvent(
                 new CustomEvent('viewResized', { detail: { viewId } })
             );
-        }, editorWasCollapsed);
+        });
     }
 
     /**
@@ -989,20 +965,13 @@ import {
             const bottomRow = document.querySelector(
                 '.bottom-row'
             ) as HTMLElement;
-            const bottomTargetHeight = availableHeight - targetViewHeight;
-
-            if (bottomTargetHeight >= 24) {
-                // Check if bottom row is at minimum (collapsed)
-                if (Math.abs(bottomTargetHeight - 24) < 5) {
-                    topRow.style.flex = `1`;
-                    bottomRow.style.flex = `0 0 24px`;
-                } else {
-                    const topFlex = targetViewHeight / availableHeight;
-                    const bottomFlex = bottomTargetHeight / availableHeight;
-
-                    topRow.style.flex = `${topFlex}`;
-                    bottomRow.style.flex = `${bottomFlex}`;
-                }
+            if (availableHeight - targetViewHeight >= 24) {
+                applyRowVerticalFlex(
+                    topRow,
+                    bottomRow,
+                    targetViewHeight,
+                    availableHeight
+                );
             }
         }
     }
@@ -1045,19 +1014,39 @@ import {
         }
     }
 
-    let pendingEditorCanvasFocusTimer: ReturnType<typeof setTimeout> | null =
-        null;
-    let pendingScriptEditorFocusTimer: ReturnType<typeof setTimeout> | null =
-        null;
+    const pendingFocusTimers: Partial<
+        Record<'editor' | 'scripts', ReturnType<typeof setTimeout>>
+    > = {};
+
+    function clearPendingFocusTimer(key: 'editor' | 'scripts') {
+        const timer = pendingFocusTimers[key];
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            delete pendingFocusTimers[key];
+        }
+    }
+
+    function scheduleFocusedViewAction(
+        key: 'editor' | 'scripts',
+        viewId: string,
+        action: () => void
+    ) {
+        clearPendingFocusTimer(key);
+        pendingFocusTimers[key] = setTimeout(() => {
+            delete pendingFocusTimers[key];
+            if (
+                document.getElementById(viewId)?.classList.contains('focused')
+            ) {
+                action();
+            }
+        }, 100);
+    }
 
     /**
      * Blur the editing-view glyph canvas so keystrokes stop reaching text mode.
      */
     function blurEditorCanvas() {
-        if (pendingEditorCanvasFocusTimer !== null) {
-            clearTimeout(pendingEditorCanvasFocusTimer);
-            pendingEditorCanvasFocusTimer = null;
-        }
+        clearPendingFocusTimer('editor');
         const canvas = window.glyphCanvas?.canvas as HTMLElement | null;
         if (canvas && document.activeElement === canvas) {
             canvas.blur();
@@ -1079,10 +1068,7 @@ import {
      * Blur the scripts Ace editor (and its textarea).
      */
     function blurScriptEditor() {
-        if (pendingScriptEditorFocusTimer !== null) {
-            clearTimeout(pendingScriptEditorFocusTimer);
-            pendingScriptEditorFocusTimer = null;
-        }
+        clearPendingFocusTimer('scripts');
         const scriptEditorElement = document.getElementById('script-editor');
         if (scriptEditorElement && window.ace) {
             try {
@@ -1148,16 +1134,7 @@ import {
         }
 
         if (viewId === 'view-scripts') {
-            if (pendingScriptEditorFocusTimer !== null) {
-                clearTimeout(pendingScriptEditorFocusTimer);
-                pendingScriptEditorFocusTimer = null;
-            }
-            pendingScriptEditorFocusTimer = setTimeout(() => {
-                pendingScriptEditorFocusTimer = null;
-                const scriptsView = document.getElementById('view-scripts');
-                if (!scriptsView?.classList.contains('focused')) {
-                    return;
-                }
+            scheduleFocusedViewAction('scripts', 'view-scripts', () => {
                 const scriptEditor = document.getElementById('script-editor');
                 if (!scriptEditor) {
                     return;
@@ -1174,15 +1151,11 @@ import {
                         );
                     }
                 }
-            }, 100);
+            });
             return;
         }
 
         if (viewId === 'view-console') {
-            const prompt = document.getElementById('assistant-prompt');
-            if (prompt) {
-                prompt.blur();
-            }
             // Console focus/scroll behavior stays in focusView (needs scroll capture).
             return;
         }
@@ -1195,38 +1168,24 @@ import {
 
             setTimeout(() => {
                 if (viaKeyboard || wasExpanded) {
-                    const prompt = document.getElementById('assistant-prompt');
-                    if (prompt) {
-                        prompt.focus();
-                    }
+                    document.getElementById('assistant-prompt')?.focus();
                 }
             }, delay);
             return;
         }
 
         if (viewId === 'view-editor') {
-            if (pendingEditorCanvasFocusTimer !== null) {
-                clearTimeout(pendingEditorCanvasFocusTimer);
-                pendingEditorCanvasFocusTimer = null;
-            }
+            clearPendingFocusTimer('editor');
             // Clicks on property-panel fields bubble to the view and call
             // restoreFocusedViewDomFocus; keep the field focused for typing.
             if (shouldPreserveActiveEditableInView(viewId)) {
                 return;
             }
-            pendingEditorCanvasFocusTimer = setTimeout(() => {
-                pendingEditorCanvasFocusTimer = null;
-                const editorView = document.getElementById('view-editor');
-                if (!editorView?.classList.contains('focused')) {
-                    return;
+            scheduleFocusedViewAction('editor', 'view-editor', () => {
+                if (!shouldPreserveActiveEditableInView('view-editor')) {
+                    window.glyphCanvas?.canvas?.focus();
                 }
-                if (shouldPreserveActiveEditableInView('view-editor')) {
-                    return;
-                }
-                if (window.glyphCanvas && window.glyphCanvas.canvas) {
-                    window.glyphCanvas.canvas.focus();
-                }
-            }, 100);
+            });
             return;
         }
 
@@ -1303,22 +1262,15 @@ import {
         let consoleScrollBefore = 0;
         let terminalScroller: HTMLElement | null = null;
         if (viewId === 'view-console') {
+            terminalScroller = document.querySelector(
+                '#console-container .terminal-scroller'
+            );
             // Use scroll position from click handler if available (most accurate)
             if (consoleScrollFromClick !== null) {
                 consoleScrollBefore = consoleScrollFromClick;
                 consoleScrollFromClick = null; // Reset for next time
             } else {
-                terminalScroller = document.querySelector(
-                    '#console-container .terminal-scroller'
-                );
-                consoleScrollBefore = terminalScroller
-                    ? terminalScroller.scrollTop
-                    : 0;
-            }
-            if (!terminalScroller) {
-                terminalScroller = document.querySelector(
-                    '#console-container .terminal-scroller'
-                );
+                consoleScrollBefore = terminalScroller?.scrollTop ?? 0;
             }
         }
 

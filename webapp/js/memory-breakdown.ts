@@ -715,11 +715,6 @@ export async function refreshWorkerMemoryDomains(): Promise<MemoryDomain[]> {
     return run;
 }
 
-export async function collectMemoryBreakdown(): Promise<MemoryBreakdown> {
-    await refreshWorkerMemoryDomains();
-    return collectLocalMemoryBreakdown();
-}
-
 function renderSizeCell(bytes: number): string {
     return `<td class="memory-breakdown-num" title="${escapeHtml(
         `${Math.round(bytes)} B`

@@ -118,6 +118,17 @@ function classifyShapesArrayContents(value: unknown): {
     return { hasPaths, hasComponents };
 }
 
+function singleSubtreeEvent(
+    metadata: Record<string, string | string[]>,
+    type: GlyphFilterEventType,
+    mayAffectCompatibility: boolean
+): {
+    changes: GlyphFilterChange[];
+    mayAffectCompatibility: boolean;
+} {
+    return { changes: [{ type, metadata }], mayAffectCompatibility };
+}
+
 /**
  * Classify a committed entry under `glyphs.<name>.layers.<id>…`.
  * Returns semantic events for the touched subtree; never emits compatibility.
@@ -133,10 +144,6 @@ function deriveDrawingSubtreeChanges(
 } {
     const changes: GlyphFilterChange[] = [];
     const meta = drawingMetadata(glyphName, drawingId);
-    const single = (
-        type: GlyphFilterEventType,
-        mayAffectCompatibility: boolean
-    ) => ({ changes: [{ type, metadata: meta }], mayAffectCompatibility });
     const field = rest[0];
 
     // Whole-drawing write / structural drawing add-remove.
@@ -178,30 +185,29 @@ function deriveDrawingSubtreeChanges(
 
     switch (field) {
         case 'location':
-            return single('glyph.drawing.location.changed', false);
+            return singleSubtreeEvent(
+                meta,
+                'glyph.drawing.location.changed',
+                false
+            );
         case 'width':
-            return single('glyph.metrics.changed', false);
+            return singleSubtreeEvent(meta, 'glyph.metrics.changed', false);
         case 'anchors':
             // Fingerprints include anchor names, so compatibility may toggle.
-            return single('glyph.anchors.changed', true);
+            return singleSubtreeEvent(meta, 'glyph.anchors.changed', true);
         case 'guides':
-            return single('glyph.guides.changed', false);
+            return singleSubtreeEvent(meta, 'glyph.guides.changed', false);
         case 'format_specific':
             return METRICS_KEY_SUFFIXES.some((suffix) =>
                 entry.path.endsWith(suffix)
             )
-                ? single('glyph.metrics-key.changed', false)
+                ? singleSubtreeEvent(meta, 'glyph.metrics-key.changed', false)
                 : { changes, mayAffectCompatibility: false };
         case 'shapes':
-            return deriveShapesSubtreeChanges(
-                glyphName,
-                drawingId,
-                rest.slice(1),
-                entry
-            );
+            return deriveShapesSubtreeChanges(meta, rest.slice(1), entry);
         default:
             // Unknown drawing field: treat as a structural drawing change.
-            return single('glyph.drawings.changed', true);
+            return singleSubtreeEvent(meta, 'glyph.drawings.changed', true);
     }
 }
 
@@ -209,8 +215,7 @@ function deriveDrawingSubtreeChanges(
  * Classify edits under `…shapes…` into path vs component semantic events.
  */
 function deriveShapesSubtreeChanges(
-    glyphName: string,
-    drawingId: string | undefined,
+    meta: Record<string, string | string[]>,
     rest: string[],
     entry: GlyphFilterCommittedEntry
 ): {
@@ -218,11 +223,6 @@ function deriveShapesSubtreeChanges(
     mayAffectCompatibility: boolean;
 } {
     const changes: GlyphFilterChange[] = [];
-    const meta = drawingMetadata(glyphName, drawingId);
-    const single = (
-        type: GlyphFilterEventType,
-        mayAffectCompatibility: boolean
-    ) => ({ changes: [{ type, metadata: meta }], mayAffectCompatibility });
 
     // Entire shapes array replaced.
     if (rest.length === 0) {
@@ -269,21 +269,30 @@ function deriveShapesSubtreeChanges(
 
     switch (shapeProperty) {
         case 'reference':
-            return single('glyph.component.reference.changed', true);
+            return singleSubtreeEvent(
+                meta,
+                'glyph.component.reference.changed',
+                true
+            );
         case 'transform':
             // Transforms are excluded from outline fingerprints.
-            return single('glyph.component.transform.changed', false);
+            return singleSubtreeEvent(
+                meta,
+                'glyph.component.transform.changed',
+                false
+            );
         case 'nodes':
         case 'closed':
         case 'format_specific':
         case 'Path':
-            return single('glyph.paths.changed', true);
+            return singleSubtreeEvent(meta, 'glyph.paths.changed', true);
         case 'Component':
-            return single('glyph.components.changed', true);
+            return singleSubtreeEvent(meta, 'glyph.components.changed', true);
         default:
             // Nested property on an existing shape: classify by old/new shape
             // when available, otherwise assume path geometry.
-            return single(
+            return singleSubtreeEvent(
+                meta,
                 isComponentShapeValue(entry.oldValue) ||
                     isComponentShapeValue(entry.newValue)
                     ? 'glyph.components.changed'

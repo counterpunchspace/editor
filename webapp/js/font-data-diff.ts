@@ -62,6 +62,35 @@ function isSameOrderFeatureTupleList(
     );
 }
 
+function keyedEntries(
+    items: unknown[],
+    keyField: 'name' | 'id'
+): Array<[string, Record<string, unknown>]> {
+    return items.flatMap((item) => {
+        if (!isPlainObject(item)) {
+            return [];
+        }
+        const key = String(item[keyField] ?? '');
+        return key
+            ? ([[key, item]] as Array<[string, Record<string, unknown>]>)
+            : [];
+    });
+}
+
+function pushReplacePairIfDifferent(
+    patchPairs: FontDataPatchPair[],
+    path: (string | number)[],
+    beforeValue: unknown,
+    afterValue: unknown
+): void {
+    if (valuesDiffer(beforeValue, afterValue)) {
+        patchPairs.push({
+            forward: { op: 'replace', path, value: cloneValue(afterValue) },
+            inverse: { op: 'replace', path, value: cloneValue(beforeValue) }
+        });
+    }
+}
+
 /**
  * Derive forward and inverse structural operations between two font snapshots.
  * Glyphs and drawings are keyed by their stable names and ids. Feature lists
@@ -98,28 +127,8 @@ export function diffFontDataToPatchPairs(
     if (Array.isArray(beforeValue) && Array.isArray(afterValue)) {
         if (collectionKind === 'glyphs' || collectionKind === 'layers') {
             const keyField = collectionKind === 'glyphs' ? 'name' : 'id';
-            const beforeEntries = beforeValue.flatMap((item) => {
-                if (!isPlainObject(item)) {
-                    return [];
-                }
-                const key = String(item[keyField] ?? '');
-                return key
-                    ? ([[key, item]] as Array<
-                          [string, Record<string, unknown>]
-                      >)
-                    : [];
-            });
-            const afterEntries = afterValue.flatMap((item) => {
-                if (!isPlainObject(item)) {
-                    return [];
-                }
-                const key = String(item[keyField] ?? '');
-                return key
-                    ? ([[key, item]] as Array<
-                          [string, Record<string, unknown>]
-                      >)
-                    : [];
-            });
+            const beforeEntries = keyedEntries(beforeValue, keyField);
+            const afterEntries = keyedEntries(afterValue, keyField);
             const beforeMap = new Map(beforeEntries);
             const afterMap = new Map(afterEntries);
             const keys = new Set([...beforeMap.keys(), ...afterMap.keys()]);
@@ -187,16 +196,7 @@ export function diffFontDataToPatchPairs(
             return patchPairs;
         }
 
-        if (valuesDiffer(beforeValue, afterValue)) {
-            patchPairs.push({
-                forward: { op: 'replace', path, value: cloneValue(afterValue) },
-                inverse: {
-                    op: 'replace',
-                    path,
-                    value: cloneValue(beforeValue)
-                }
-            });
-        }
+        pushReplacePairIfDifferent(patchPairs, path, beforeValue, afterValue);
         return patchPairs;
     }
 
@@ -221,16 +221,6 @@ export function diffFontDataToPatchPairs(
         return patchPairs;
     }
 
-    if (valuesDiffer(beforeValue, afterValue)) {
-        patchPairs.push({
-            forward: { op: 'replace', path, value: cloneValue(afterValue) },
-            inverse: {
-                op: 'replace',
-                path,
-                value: cloneValue(beforeValue)
-            }
-        });
-    }
-
+    pushReplacePairIfDifferent(patchPairs, path, beforeValue, afterValue);
     return patchPairs;
 }

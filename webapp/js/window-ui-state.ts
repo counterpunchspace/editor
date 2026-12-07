@@ -160,10 +160,6 @@ export function getWindowUiSlot(): string {
     return 'main';
 }
 
-export function isApplyingWindowUi(): boolean {
-    return getRuntime().applying;
-}
-
 const COLLAPSED_FLEX = `0 0 ${TITLE_BAR_PX}px`;
 
 /** Direct pane children only — nested `.view` nodes are not layout slots. */
@@ -863,11 +859,6 @@ export function applyDefaultWindowUi(): void {
 export function saveWindowUiFromDom(): void {
     captureWindowUiFromDom();
     persistWindowUi();
-}
-
-export function scheduleSaveWindowUi(): void {
-    captureWindowUiFromDom();
-    scheduleSave();
 }
 
 function mutate(patch: Partial<WindowUiState>): void {

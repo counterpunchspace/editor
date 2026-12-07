@@ -1627,19 +1627,19 @@ class FontInfoManager {
     private renderedInstanceListSignature = '';
     private renderedAxisListSignature = '';
     private readonly stationDragController = new RecordListDragController({
-        getItems: () => this.getStationListItems(),
+        getItems: () => this.getRecordListItems(this.stationsFieldsContainer),
         getContainer: () => this.stationsFieldsContainer,
         onReorder: (from, to) => this.reorderStationsList(from, to),
         onRefresh: () => this.forceRefreshVisibleStationsContent()
     });
     private readonly instanceDragController = new RecordListDragController({
-        getItems: () => this.getInstanceListItems(),
+        getItems: () => this.getRecordListItems(this.instancesFieldsContainer),
         getContainer: () => this.instancesFieldsContainer,
         onReorder: (from, to) => this.reorderInstancesList(from, to),
-        onRefresh: () => this.forceRefreshVisibleInstancesContent()
+        onRefresh: () => this.refreshVisibleTab('instances', { force: true })
     });
     private readonly axisDragController = new RecordListDragController({
-        getItems: () => this.getAxisListItems(),
+        getItems: () => this.getRecordListItems(this.axesFieldsContainer),
         getContainer: () => this.axesFieldsContainer,
         onReorder: (from, to) => this.reorderAxesList(from, to),
         onRefresh: () => this.forceRefreshVisibleAxesContent()
@@ -3951,35 +3951,10 @@ class FontInfoManager {
             }
         } else {
             if (window.currentFontModel) {
-                if (tab === 'general' && this.isTabStale('general')) {
-                    this.refreshVisibleGeneralContent();
-                }
-
-                if (tab === 'names' && this.isTabStale('names')) {
-                    this.refreshVisibleNamesContent();
-                }
-
-                if (tab === 'masters' && this.isTabStale('masters')) {
-                    this.refreshVisibleStationsContent();
-                }
-
-                if (tab === 'instances' && this.isTabStale('instances')) {
-                    this.refreshVisibleInstancesContent();
-                }
-
-                if (tab === 'axes' && this.isTabStale('axes')) {
-                    this.refreshVisibleAxesContent();
-                }
-
                 if (tab === 'compile_filters') {
                     void this.renderCompileFiltersContent();
-                }
-
-                if (
-                    tab === 'custom_ot_values' &&
-                    this.isTabStale('custom_ot_values')
-                ) {
-                    this.refreshVisibleCustomOTValuesContent();
+                } else if (this.isTabStale(tab)) {
+                    this.refreshVisibleTab(tab);
                 }
             }
 
@@ -4098,10 +4073,6 @@ class FontInfoManager {
                     this.forceRefreshVisibleStationsContent();
                     return;
                 }
-                if (scheduledTab === 'instances') {
-                    this.forceRefreshVisibleInstancesContent();
-                    return;
-                }
                 if (scheduledTab === 'axes') {
                     this.forceRefreshVisibleAxesContent();
                     return;
@@ -4117,6 +4088,75 @@ class FontInfoManager {
         };
     }
 
+    private getRefreshableTabConfig(tab: string): {
+        tab: Exclude<FontInfoTab, 'compile_filters' | 'features'>;
+        isEditing: () => boolean;
+        render: () => void;
+        hasStructureChanged?: () => boolean;
+    } | null {
+        switch (tab) {
+            case 'general':
+                return {
+                    tab,
+                    isEditing: () => this.isGeneralEditing(),
+                    render: () => this.renderGeneralContent()
+                };
+            case 'names':
+                return {
+                    tab,
+                    isEditing: () => this.isNamesEditing(),
+                    render: () => this.renderNamesContent()
+                };
+            case 'masters':
+                return {
+                    tab,
+                    isEditing: () =>
+                        this.isEditableControlWithin(this.stationsTab),
+                    render: () => this.renderStationsContent(),
+                    hasStructureChanged: () =>
+                        this.renderedStationListSignature !==
+                        this.getRecordListStructureSignature(
+                            window.currentFontModel?.stations,
+                            'id'
+                        )
+                };
+            case 'instances':
+                return {
+                    tab,
+                    isEditing: () =>
+                        this.isEditableControlWithin(this.instancesTab),
+                    render: () => this.renderInstancesContent(),
+                    hasStructureChanged: () =>
+                        this.renderedInstanceListSignature !==
+                        this.getRecordListStructureSignature(
+                            window.currentFontModel?.instances,
+                            'id'
+                        )
+                };
+            case 'axes':
+                return {
+                    tab,
+                    isEditing: () => this.isEditableControlWithin(this.axesTab),
+                    render: () => this.renderAxesContent(),
+                    hasStructureChanged: () =>
+                        this.renderedAxisListSignature !==
+                        this.getRecordListStructureSignature(
+                            window.currentFontModel?.axes,
+                            'tag'
+                        )
+                };
+            case 'custom_ot_values':
+                return {
+                    tab,
+                    isEditing: () =>
+                        this.isEditableControlWithin(this.customOTValuesTab),
+                    render: () => this.renderCustomOTValuesContent()
+                };
+            default:
+                return null;
+        }
+    }
+
     private refreshVisibleTab(
         tab: string,
         options: { force?: boolean } = {}
@@ -4124,103 +4164,23 @@ class FontInfoManager {
         if (this.currentTab !== tab || !window.currentFontModel) {
             return;
         }
-        const force = Boolean(options.force);
-        switch (tab) {
-            case 'general':
-                if (!force && this.isGeneralEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderGeneralContent()
-                );
-                this.markTabFresh('general');
-                return;
-            case 'names':
-                if (!force && this.isNamesEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderNamesContent()
-                );
-                this.markTabFresh('names');
-                return;
-            case 'masters':
-                if (!force && this.isStationsEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderStationsContent()
-                );
-                this.markTabFresh('masters');
-                return;
-            case 'instances':
-                if (!force && this.isInstancesEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderInstancesContent()
-                );
-                this.markTabFresh('instances');
-                return;
-            case 'axes':
-                if (!force && this.isAxesEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderAxesContent()
-                );
-                this.markTabFresh('axes');
-                return;
-            case 'custom_ot_values':
-                if (!force && this.isCustomOTValuesEditing()) return;
-                this.preserveFontInfoScrollPosition(() =>
-                    this.renderCustomOTValuesContent()
-                );
-                this.markTabFresh('custom_ot_values');
-                return;
-            default:
-                return;
+        const config = this.getRefreshableTabConfig(tab);
+        if (!config || (!options.force && config.isEditing())) {
+            return;
         }
+        this.preserveFontInfoScrollPosition(config.render);
+        this.markTabFresh(config.tab);
     }
 
     private onFontModelSynced() {
         this.setAllTabsSyncState('pending-sync');
 
         const tab = this.currentTab;
-        if (tab === 'general') {
-            if (!this.isGeneralEditing()) {
-                this.scheduleVisibleTabRefresh(tab);
-            }
-            return;
-        }
-        if (tab === 'names') {
-            if (!this.isNamesEditing()) {
-                this.scheduleVisibleTabRefresh(tab);
-            }
-            return;
-        }
-        if (tab === 'masters') {
-            if (this.hasStationListStructureChanged()) {
+        const config = this.getRefreshableTabConfig(tab);
+        if (config) {
+            if (config.hasStructureChanged?.()) {
                 this.scheduleVisibleTabRefresh(tab, { force: true });
-                return;
-            }
-            if (!this.isStationsEditing()) {
-                this.scheduleVisibleTabRefresh(tab);
-            }
-            return;
-        }
-        if (tab === 'instances') {
-            if (this.hasInstanceListStructureChanged()) {
-                this.scheduleVisibleTabRefresh(tab, { force: true });
-                return;
-            }
-            if (!this.isInstancesEditing()) {
-                this.scheduleVisibleTabRefresh(tab);
-            }
-            return;
-        }
-        if (tab === 'axes') {
-            if (this.hasAxisListStructureChanged()) {
-                this.scheduleVisibleTabRefresh(tab, { force: true });
-                return;
-            }
-            if (!this.isAxesEditing()) {
-                this.scheduleVisibleTabRefresh(tab);
-            }
-            return;
-        }
-        if (tab === 'custom_ot_values') {
-            if (!this.isCustomOTValuesEditing()) {
+            } else if (!config.isEditing()) {
                 this.scheduleVisibleTabRefresh(tab);
             }
             return;
@@ -4254,18 +4214,6 @@ class FontInfoManager {
         );
     }
 
-    private isStationsEditing(): boolean {
-        return this.isEditableControlWithin(this.stationsTab);
-    }
-
-    private isInstancesEditing(): boolean {
-        return this.isEditableControlWithin(this.instancesTab);
-    }
-
-    private isCustomOTValuesEditing(): boolean {
-        return this.isEditableControlWithin(this.customOTValuesTab);
-    }
-
     private isEditableControlWithin(
         container: HTMLElement | null | undefined
     ): boolean {
@@ -4286,53 +4234,21 @@ class FontInfoManager {
         );
     }
 
-    private refreshVisibleGeneralContent() {
-        this.refreshVisibleTab('general');
-    }
-
-    private refreshVisibleNamesContent() {
-        this.refreshVisibleTab('names');
-    }
-
-    private refreshVisibleStationsContent() {
-        this.refreshVisibleTab('masters');
-    }
-
     private forceRefreshVisibleStationsContent() {
         this.refreshVisibleTab('masters', { force: true });
     }
 
-    private refreshVisibleInstancesContent() {
-        this.refreshVisibleTab('instances');
-    }
-
-    private forceRefreshVisibleInstancesContent() {
-        this.refreshVisibleTab('instances', { force: true });
-    }
-
-    private isAxesEditing(): boolean {
-        return this.isEditableControlWithin(this.axesTab);
-    }
-
     private getCurrentTabScrollRoot(): HTMLElement | null {
-        switch (this.currentTab) {
-            case 'general':
-                return this.generalTab;
-            case 'names':
-                return this.namesTab;
-            case 'masters':
-                return this.stationsTab;
-            case 'instances':
-                return this.instancesTab;
-            case 'axes':
-                return this.axesTab;
-            case 'custom_ot_values':
-                return this.customOTValuesTab;
-            case 'compile_filters':
-                return this.compileFiltersTab;
-            default:
-                return null;
-        }
+        const roots: Partial<Record<string, HTMLElement | null>> = {
+            general: this.generalTab,
+            names: this.namesTab,
+            masters: this.stationsTab,
+            instances: this.instancesTab,
+            axes: this.axesTab,
+            custom_ot_values: this.customOTValuesTab,
+            compile_filters: this.compileFiltersTab
+        };
+        return roots[this.currentTab] ?? null;
     }
 
     private pendingScrollRestoreCancel = new WeakMap<HTMLElement, () => void>();
@@ -4448,75 +4364,24 @@ class FontInfoManager {
         restore();
     }
 
-    private refreshVisibleAxesContent() {
-        this.refreshVisibleTab('axes');
-    }
-
     private forceRefreshVisibleAxesContent() {
         this.refreshVisibleTab('axes', { force: true });
     }
 
-    private getStationListStructureSignature(
-        stations?: Babelfont.Master[] | undefined
+    private getRecordListStructureSignature<K extends 'id' | 'tag'>(
+        records: ReadonlyArray<Partial<Record<K, string>>> | undefined,
+        keyField: K
     ): string {
-        const font = window.currentFontModel ?? undefined;
-        const sourceStations = stations ?? font?.stations ?? [];
-
-        return sourceStations
-            .map((station, index) => station.id ?? `index:${index}`)
+        return (records ?? [])
+            .map((record, index) => record[keyField] ?? `index:${index}`)
             .join('|');
-    }
-
-    private getInstanceListStructureSignature(
-        instances?: Babelfont.Instance[] | undefined
-    ): string {
-        const font = window.currentFontModel ?? undefined;
-        const sourceInstances = instances ?? font?.instances ?? [];
-
-        return sourceInstances
-            .map((instance, index) => instance.id ?? `index:${index}`)
-            .join('|');
-    }
-
-    private hasStationListStructureChanged(): boolean {
-        return (
-            this.renderedStationListSignature !==
-            this.getStationListStructureSignature()
-        );
-    }
-
-    private hasInstanceListStructureChanged(): boolean {
-        return (
-            this.renderedInstanceListSignature !==
-            this.getInstanceListStructureSignature()
-        );
-    }
-
-    private getAxisListStructureSignature(
-        axes?: Babelfont.Axis[] | undefined
-    ): string {
-        const font = window.currentFontModel ?? undefined;
-        const sourceAxes = axes ?? font?.axes ?? [];
-
-        return sourceAxes
-            .map((axis, index) => axis.tag ?? `index:${index}`)
-            .join('|');
-    }
-
-    private hasAxisListStructureChanged(): boolean {
-        return (
-            this.renderedAxisListSignature !==
-            this.getAxisListStructureSignature()
-        );
     }
 
     private getAxisListSummary(axisIndex: number): {
         primary: string;
         secondary: string;
     } {
-        const font = window.currentFontModel ?? undefined;
-        const axis = font?.axes?.[axisIndex];
-
+        const axis = window.currentFontModel?.axes?.[axisIndex];
         return {
             primary: getLocalizedDictionarySummary(
                 axis?.name,
@@ -4526,63 +4391,32 @@ class FontInfoManager {
         };
     }
 
-    private getStationListSummary(stationIndex: number): {
-        primary: string;
-        secondary: string[];
-    } {
+    private getRecordListSummary(
+        kind: 'station' | 'instance',
+        index: number
+    ): { primary: string; secondary: string[] } {
         const font = window.currentFontModel ?? undefined;
-        const station = font?.stations?.[stationIndex];
-
+        const record =
+            kind === 'station'
+                ? font?.stations?.[index]
+                : font?.instances?.[index];
         return {
             primary: getLocalizedDictionarySummary(
-                station?.name,
-                `Station ${stationIndex + 1}`
+                record?.name,
+                `${kind === 'station' ? 'Station' : 'Instance'} ${index + 1}`
             ),
             secondary: formatLocationSummary(
                 font?.axes,
-                station?.location as Record<string, number> | undefined
+                record?.location as Record<string, number> | undefined
             )
         };
     }
 
-    private getInstanceListSummary(instanceIndex: number): {
-        primary: string;
-        secondary: string[];
-    } {
-        const font = window.currentFontModel ?? undefined;
-        const instance = font?.instances?.[instanceIndex];
-
-        return {
-            primary: getLocalizedDictionarySummary(
-                instance?.name,
-                `Instance ${instanceIndex + 1}`
-            ),
-            secondary: formatLocationSummary(
-                font?.axes,
-                instance?.location as Record<string, number> | undefined
-            )
-        };
-    }
-
-    private getStationListItems(): HTMLElement[] {
+    private getRecordListItems(
+        container: HTMLElement | null | undefined
+    ): HTMLElement[] {
         return Array.from(
-            this.stationsFieldsContainer?.querySelectorAll(
-                '.fontinfo-records-list .fontinfo-record-item'
-            ) ?? []
-        ) as HTMLElement[];
-    }
-
-    private getInstanceListItems(): HTMLElement[] {
-        return Array.from(
-            this.instancesFieldsContainer?.querySelectorAll(
-                '.fontinfo-records-list .fontinfo-record-item'
-            ) ?? []
-        ) as HTMLElement[];
-    }
-
-    private getAxisListItems(): HTMLElement[] {
-        return Array.from(
-            this.axesFieldsContainer?.querySelectorAll(
+            container?.querySelectorAll(
                 '.fontinfo-records-list .fontinfo-record-item'
             ) ?? []
         ) as HTMLElement[];
@@ -4612,41 +4446,84 @@ class FontInfoManager {
         }
     }
 
-    private refreshStationSidebarItemSummary(stationIndex: number) {
-        if (this.currentTab !== 'masters') {
+    private refreshRecordSidebarItemSummary(
+        tab: 'masters' | 'instances' | 'axes',
+        index: number
+    ) {
+        if (this.currentTab !== tab) {
             return;
         }
-
+        const container =
+            tab === 'masters'
+                ? this.stationsFieldsContainer
+                : tab === 'instances'
+                  ? this.instancesFieldsContainer
+                  : this.axesFieldsContainer;
+        const summary =
+            tab === 'axes'
+                ? this.getAxisListSummary(index)
+                : this.getRecordListSummary(
+                      tab === 'masters' ? 'station' : 'instance',
+                      index
+                  );
         this.updateRecordListItemSummary(
-            this.getStationListItems()[stationIndex],
-            this.getStationListSummary(stationIndex)
-        );
-    }
-
-    private refreshInstanceSidebarItemSummary(instanceIndex: number) {
-        if (this.currentTab !== 'instances') {
-            return;
-        }
-
-        this.updateRecordListItemSummary(
-            this.getInstanceListItems()[instanceIndex],
-            this.getInstanceListSummary(instanceIndex)
+            this.getRecordListItems(container)[index],
+            summary
         );
     }
 
     private refreshAxisSidebarItemSummary(axisIndex: number) {
-        if (this.currentTab !== 'axes') {
-            return;
-        }
-
-        this.updateRecordListItemSummary(
-            this.getAxisListItems()[axisIndex],
-            this.getAxisListSummary(axisIndex)
-        );
+        this.refreshRecordSidebarItemSummary('axes', axisIndex);
     }
 
-    private refreshVisibleCustomOTValuesContent() {
-        this.refreshVisibleTab('custom_ot_values');
+    private createHelperText(text: string): HTMLElement {
+        const helper = document.createElement('div');
+        helper.className = 'localized-string-helper';
+        helper.textContent = text;
+        return helper;
+    }
+
+    private createFieldShell(options: {
+        label: string;
+        dataField?: string;
+    }): HTMLElement {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'localized-string-editor';
+        if (options.dataField) {
+            wrapper.setAttribute('data-font-field', options.dataField);
+        }
+        const label = document.createElement('label');
+        label.className = 'localized-string-label';
+        label.textContent = options.label;
+        wrapper.appendChild(label);
+        return wrapper;
+    }
+
+    private bindFieldCommitKeydown(
+        input: HTMLInputElement | HTMLTextAreaElement,
+        onCommit: () => void,
+        onEscape: () => void
+    ): void {
+        input.addEventListener('blur', onCommit);
+        input.addEventListener('keydown', (event) => {
+            const keyboardEvent = event as KeyboardEvent;
+            if (keyboardEvent.key === 'Escape') {
+                keyboardEvent.preventDefault();
+                onEscape();
+                input.blur();
+                return;
+            }
+            if (
+                !(input instanceof HTMLInputElement) ||
+                keyboardEvent.key !== 'Enter' ||
+                keyboardEvent.isComposing
+            ) {
+                return;
+            }
+            keyboardEvent.preventDefault();
+            onCommit();
+            input.blur();
+        });
     }
 
     private createSimpleFieldEditor(options: {
@@ -4661,16 +4538,10 @@ class FontInfoManager {
         min?: string;
         dataField?: string;
     }): HTMLElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'localized-string-editor';
-        if (options.dataField) {
-            wrapper.setAttribute('data-font-field', options.dataField);
-        }
-
-        const label = document.createElement('label');
-        label.className = 'localized-string-label';
-        label.textContent = options.label;
-        wrapper.appendChild(label);
+        const wrapper = this.createFieldShell({
+            label: options.label,
+            dataField: options.dataField
+        });
 
         const input = options.multiline
             ? document.createElement('textarea')
@@ -4697,54 +4568,30 @@ class FontInfoManager {
         wrapper.appendChild(input);
 
         if (options.helperText) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = options.helperText;
-            wrapper.appendChild(helper);
+            wrapper.appendChild(this.createHelperText(options.helperText));
         }
 
         let lastCommittedValue = options.value;
-        const commit = (): void => {
-            const normalizedValue = options.onCommit(input.value);
-            lastCommittedValue = normalizedValue;
-            input.value = normalizedValue;
-        };
-
-        input.addEventListener('blur', commit);
-        input.addEventListener('keydown', (event) => {
-            const keyboardEvent = event as KeyboardEvent;
-            if (keyboardEvent.key === 'Escape') {
-                keyboardEvent.preventDefault();
+        this.bindFieldCommitKeydown(
+            input,
+            () => {
+                const normalizedValue = options.onCommit(input.value);
+                lastCommittedValue = normalizedValue;
+                input.value = normalizedValue;
+            },
+            () => {
                 input.value = lastCommittedValue;
-                input.blur();
-                return;
             }
-
-            if (
-                !(input instanceof HTMLInputElement) ||
-                keyboardEvent.key !== 'Enter' ||
-                keyboardEvent.isComposing
-            ) {
-                return;
-            }
-
-            keyboardEvent.preventDefault();
-            commit();
-            input.blur();
-        });
+        );
 
         return wrapper;
     }
 
     private createCreatedFieldEditor(date?: Date | string): HTMLElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'localized-string-editor';
-        wrapper.setAttribute('data-font-field', 'date');
-
-        const label = document.createElement('label');
-        label.className = 'localized-string-label';
-        label.textContent = 'Created';
-        wrapper.appendChild(label);
+        const wrapper = this.createFieldShell({
+            label: 'Created',
+            dataField: 'date'
+        });
 
         const input = document.createElement('input');
         input.type = 'datetime-local';
@@ -4771,72 +4618,52 @@ class FontInfoManager {
         actions.appendChild(nowButton);
         wrapper.appendChild(actions);
 
-        const helper = document.createElement('div');
-        helper.className = 'localized-string-helper';
-        helper.textContent =
-            'Written to head.created. Shown in your local time and stored as UTC. Now stamps the current date and time.';
-        wrapper.appendChild(helper);
+        wrapper.appendChild(
+            this.createHelperText(
+                'Written to head.created. Shown in your local time and stored as UTC. Now stamps the current date and time.'
+            )
+        );
 
-        const commit = (): void => {
-            const nextValue = parseDateTimeLocalInput(input.value);
-            if (!nextValue) {
+        this.bindFieldCommitKeydown(
+            input,
+            () => {
+                const nextValue = parseDateTimeLocalInput(input.value);
+                if (!nextValue) {
+                    input.value = lastCommittedValue;
+                    return;
+                }
+                this.commitRootFontFieldValue('date', nextValue);
+                lastCommittedValue = formatDateTimeLocal(nextValue);
                 input.value = lastCommittedValue;
-                return;
-            }
-
-            this.commitRootFontFieldValue('date', nextValue);
-            lastCommittedValue = formatDateTimeLocal(nextValue);
-            input.value = lastCommittedValue;
-        };
-
-        input.addEventListener('blur', commit);
-        input.addEventListener('keydown', (event) => {
-            const keyboardEvent = event as KeyboardEvent;
-            if (keyboardEvent.key === 'Escape') {
-                keyboardEvent.preventDefault();
+            },
+            () => {
                 input.value = lastCommittedValue;
-                input.blur();
-                return;
             }
-
-            if (keyboardEvent.key !== 'Enter' || keyboardEvent.isComposing) {
-                return;
-            }
-
-            keyboardEvent.preventDefault();
-            commit();
-            input.blur();
-        });
+        );
 
         return wrapper;
     }
 
     private createVersionFieldEditor(version?: [number, number]): HTMLElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'localized-string-editor';
-        wrapper.setAttribute('data-font-field', 'version');
-
-        const label = document.createElement('label');
-        label.className = 'localized-string-label';
-        label.textContent = 'Version';
-        wrapper.appendChild(label);
+        const wrapper = this.createFieldShell({
+            label: 'Version',
+            dataField: 'version'
+        });
 
         const fields = document.createElement('div');
         fields.className = 'fontinfo-version-fields';
 
-        const majorInput = document.createElement('input');
-        majorInput.type = 'number';
-        majorInput.step = '1';
-        majorInput.min = '0';
-        majorInput.placeholder = 'Major';
-        majorInput.className = 'localized-string-input';
-
-        const minorInput = document.createElement('input');
-        minorInput.type = 'number';
-        minorInput.step = '1';
-        minorInput.min = '0';
-        minorInput.placeholder = 'Minor';
-        minorInput.className = 'localized-string-input';
+        const makePartInput = (placeholder: string) => {
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.step = '1';
+            input.min = '0';
+            input.placeholder = placeholder;
+            input.className = 'localized-string-input';
+            return input;
+        };
+        const majorInput = makePartInput('Major');
+        const minorInput = makePartInput('Minor');
 
         const setInputsFromVersion = (
             nextVersion: [number, number] | undefined
@@ -4865,35 +4692,19 @@ class FontInfoManager {
             setInputsFromVersion(nextVersion);
         };
 
-        [majorInput, minorInput].forEach((input) => {
-            input.addEventListener('blur', commit);
-            input.addEventListener('keydown', (event: KeyboardEvent) => {
-                if (event.key === 'Escape') {
-                    event.preventDefault();
-                    setInputsFromVersion(lastCommittedVersion);
-                    input.blur();
-                    return;
-                }
+        for (const input of [majorInput, minorInput]) {
+            this.bindFieldCommitKeydown(input, commit, () =>
+                setInputsFromVersion(lastCommittedVersion)
+            );
+        }
 
-                if (event.key !== 'Enter' || event.isComposing) {
-                    return;
-                }
-
-                event.preventDefault();
-                commit();
-                input.blur();
-            });
-        });
-
-        fields.appendChild(majorInput);
-        fields.appendChild(minorInput);
+        fields.append(majorInput, minorInput);
         wrapper.appendChild(fields);
-
-        const helper = document.createElement('div');
-        helper.className = 'localized-string-helper';
-        helper.textContent =
-            'Written to head.fontRevision, so 1 and 3 become 1.003. Name ID 5 defaults to “Version 1.003”; the compiler adds “;fontc” and its own version to it.';
-        wrapper.appendChild(helper);
+        wrapper.appendChild(
+            this.createHelperText(
+                'Written to head.fontRevision, so 1 and 3 become 1.003. Name ID 5 defaults to “Version 1.003”; the compiler adds “;fontc” and its own version to it.'
+            )
+        );
 
         return wrapper;
     }
@@ -4910,16 +4721,7 @@ class FontInfoManager {
 
         this.generalFieldsContainer.innerHTML = '';
 
-        const section = document.createElement('section');
-        section.className = 'fontinfo-name-group';
-
-        const title = document.createElement('h3');
-        title.className = 'sidebar-section-title';
-        title.textContent = 'Font';
-        section.appendChild(title);
-
-        const fields = document.createElement('div');
-        fields.className = 'fontinfo-name-group-fields';
+        const { section, fields } = this.createFontInfoSection('Font');
 
         fields.appendChild(
             this.createSimpleFieldEditor({
@@ -4963,7 +4765,6 @@ class FontInfoManager {
             })
         );
 
-        section.appendChild(fields);
         this.generalFieldsContainer.appendChild(section);
     }
 
@@ -5081,16 +4882,10 @@ class FontInfoManager {
         dataField?: string;
         onCommit: (checked: boolean) => void;
     }): HTMLElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'localized-string-editor';
-        if (options.dataField) {
-            wrapper.setAttribute('data-font-field', options.dataField);
-        }
-
-        const label = document.createElement('label');
-        label.className = 'localized-string-label';
-        label.textContent = options.label;
-        wrapper.appendChild(label);
+        const wrapper = this.createFieldShell({
+            label: options.label,
+            dataField: options.dataField
+        });
 
         const checkboxLabel = document.createElement('label');
         checkboxLabel.className = 'feature-auto-checkbox';
@@ -5103,15 +4898,11 @@ class FontInfoManager {
         const text = document.createElement('span');
         text.textContent = 'Enabled';
 
-        checkboxLabel.appendChild(input);
-        checkboxLabel.appendChild(text);
+        checkboxLabel.append(input, text);
         wrapper.appendChild(checkboxLabel);
 
         if (options.helperText) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = options.helperText;
-            wrapper.appendChild(helper);
+            wrapper.appendChild(this.createHelperText(options.helperText));
         }
 
         return wrapper;
@@ -5267,10 +5058,9 @@ class FontInfoManager {
             introSection.appendChild(titleEl);
 
             if (options.sectionHelperText) {
-                const helper = document.createElement('div');
-                helper.className = 'localized-string-helper';
-                helper.textContent = options.sectionHelperText;
-                introSection.appendChild(helper);
+                introSection.appendChild(
+                    this.createHelperText(options.sectionHelperText)
+                );
             }
 
             options.container.appendChild(introSection);
@@ -5413,16 +5203,9 @@ class FontInfoManager {
         onCommit: (axisTag: string, nextValue: number | undefined) => void;
     }) {
         const font = window.currentFontModel ?? undefined;
-        const section = document.createElement('section');
-        section.className = 'fontinfo-name-group';
-
-        const titleEl = document.createElement('h3');
-        titleEl.className = 'sidebar-section-title';
-        titleEl.textContent = options.title;
-        section.appendChild(titleEl);
-
-        const fieldsEl = document.createElement('div');
-        fieldsEl.className = 'fontinfo-name-group-fields';
+        const { section, fields: fieldsEl } = this.createFontInfoSection(
+            options.title
+        );
 
         const locationKeys = getLocationKeys(font?.axes, options.location);
         const axes = (font?.axes ?? []) as Babelfont.Axis[];
@@ -5491,13 +5274,12 @@ class FontInfoManager {
         });
 
         if (locationKeys.length === 0) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent =
-                'No axes defined, so there are no location coordinates to edit.';
-            section.appendChild(helper);
-        } else {
-            section.appendChild(fieldsEl);
+            fieldsEl.remove();
+            section.appendChild(
+                this.createHelperText(
+                    'No axes defined, so there are no location coordinates to edit.'
+                )
+            );
         }
 
         options.container.appendChild(section);
@@ -5555,35 +5337,26 @@ class FontInfoManager {
         }
         input.disabled = Boolean(options.disabled);
         let lastCommittedValue = input.value;
-        const commit = (): void => {
-            if (input.value === lastCommittedValue) {
-                return;
-            }
-            const parsedValue = parseNumericInput(input.value);
-            if (parsedValue === null) {
+        this.bindFieldCommitKeydown(
+            input,
+            () => {
+                if (input.value === lastCommittedValue) {
+                    return;
+                }
+                const parsedValue = parseNumericInput(input.value);
+                if (parsedValue === null) {
+                    input.value = lastCommittedValue;
+                    return;
+                }
+                lastCommittedValue =
+                    parsedValue === undefined ? '' : String(parsedValue);
                 input.value = lastCommittedValue;
-                return;
-            }
-            lastCommittedValue =
-                parsedValue === undefined ? '' : String(parsedValue);
-            input.value = lastCommittedValue;
-            options.onCommit(parsedValue);
-        };
-        input.addEventListener('blur', commit);
-        input.addEventListener('keydown', (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                event.preventDefault();
+                options.onCommit(parsedValue);
+            },
+            () => {
                 input.value = lastCommittedValue;
-                input.blur();
-                return;
             }
-            if (event.key !== 'Enter' || event.isComposing) {
-                return;
-            }
-            event.preventDefault();
-            commit();
-            input.blur();
-        });
+        );
         wrapper.appendChild(input);
         return wrapper;
     }
@@ -5612,10 +5385,7 @@ class FontInfoManager {
         options.inputs.forEach((input) => inputs.appendChild(input));
         row.appendChild(inputs);
         if (options.helper) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = options.helper;
-            row.appendChild(helper);
+            row.appendChild(this.createHelperText(options.helper));
         }
         return row;
     }
@@ -6181,10 +5951,7 @@ class FontInfoManager {
         detail.className = 'fontinfo-records-detail';
         const selected = records[selectedIndex];
         if (!selected) {
-            const helper = document.createElement('div');
-            helper.className = 'localized-string-helper';
-            helper.textContent = options.emptyMessage;
-            detail.appendChild(helper);
+            detail.appendChild(this.createHelperText(options.emptyMessage));
         } else {
             options.renderDetail(detail, selected, selectedIndex);
         }
@@ -6202,7 +5969,7 @@ class FontInfoManager {
         const font = window.currentFontModel ?? undefined;
         const stations = plainRecords<Babelfont.Master>(font?.stations);
         this.renderedStationListSignature =
-            this.getStationListStructureSignature(stations);
+            this.getRecordListStructureSignature(stations, 'id');
 
         const topologyGate = this.getStationTopologyGate();
         this.renderedStationTopologyGateSignature =
@@ -6224,7 +5991,7 @@ class FontInfoManager {
             setSelectedIndices: (s) => {
                 this.selectedStationIndices = s;
             },
-            getSummary: (index) => this.getStationListSummary(index),
+            getSummary: (index) => this.getRecordListSummary('station', index),
             dragController: this.stationDragController,
             onAdd: () => this.addStationRecord(),
             onRemove: () => this.removeSelectedStationRecord(),
@@ -6287,7 +6054,8 @@ class FontInfoManager {
                     value: selectedStation.name,
                     dataField: `masters.${selectedIndex}.name`,
                     onCommit: (nextValue) =>
-                        this.commitStationNameFieldValue(
+                        this.commitRecordNameFieldValue(
+                            'station',
                             selectedIndex,
                             nextValue
                         )
@@ -6330,7 +6098,7 @@ class FontInfoManager {
         const font = window.currentFontModel ?? undefined;
         const instances = font?.instances ?? [];
         this.renderedInstanceListSignature =
-            this.getInstanceListStructureSignature(instances);
+            this.getRecordListStructureSignature(instances, 'id');
 
         this.renderRecordsTab({
             container: this.instancesFieldsContainer,
@@ -6345,7 +6113,7 @@ class FontInfoManager {
             setSelectedIndices: (s) => {
                 this.selectedInstanceIndices = s;
             },
-            getSummary: (index) => this.getInstanceListSummary(index),
+            getSummary: (index) => this.getRecordListSummary('instance', index),
             dragController: this.instanceDragController,
             onAdd: () => this.addInstanceRecord(),
             onRemove: () => this.removeSelectedInstanceRecord(),
@@ -6373,7 +6141,8 @@ class FontInfoManager {
                             Record<string, number> | undefined
                     ),
                     onCommit: (axisTag, nextValue) =>
-                        this.commitInstanceLocationValue(
+                        this.commitRecordLocationValue(
+                            'instance',
                             selectedIndex,
                             axisTag,
                             nextValue
@@ -6417,8 +6186,10 @@ class FontInfoManager {
 
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
-        this.renderedAxisListSignature =
-            this.getAxisListStructureSignature(axes);
+        this.renderedAxisListSignature = this.getRecordListStructureSignature(
+            axes,
+            'tag'
+        );
 
         this.renderRecordsTab({
             container: this.axesFieldsContainer,
@@ -6541,11 +6312,11 @@ class FontInfoManager {
                 }
                 rangeTable.appendChild(rangeBody);
                 range.fields.appendChild(rangeTable);
-                const rangeHelp = document.createElement('div');
-                rangeHelp.className = 'localized-string-helper';
-                rangeHelp.textContent =
-                    'Without a mapping, design values equal user values. With a mapping, the default user value must be one of its points, or the font does not compile. An axis whose minimum equals its maximum is left out of the variable font.';
-                range.fields.appendChild(rangeHelp);
+                range.fields.appendChild(
+                    this.createHelperText(
+                        'Without a mapping, design values equal user values. With a mapping, the default user value must be one of its points, or the font does not compile. An axis whose minimum equals its maximum is left out of the variable font.'
+                    )
+                );
                 detail.appendChild(range.section);
 
                 const optionsSection = this.createFontInfoSection('Options');
@@ -6633,7 +6404,7 @@ class FontInfoManager {
 
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
             this.schedulePendingTabRefresh('names', () =>
-                this.refreshVisibleNamesContent()
+                this.refreshVisibleTab('names')
             );
             return;
         }
@@ -6655,7 +6426,7 @@ class FontInfoManager {
             omitCallOptions: true,
             refresh: () =>
                 this.schedulePendingTabRefresh('names', () =>
-                    this.refreshVisibleNamesContent()
+                    this.refreshVisibleTab('names')
                 )
         });
     }
@@ -6903,23 +6674,18 @@ class FontInfoManager {
 
         const previousValue = normalizeLocalizedStringValue(record.name);
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
+        const isStation = kind === 'station';
+        const tab = isStation ? 'masters' : 'instances';
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
-            if (kind === 'station') {
-                this.schedulePendingTabRefresh('masters', () =>
-                    this.refreshVisibleStationsContent()
-                );
-            } else if (kind === 'instance') {
-                this.schedulePendingTabRefresh('instances', () =>
-                    this.refreshVisibleInstancesContent()
-                );
-            }
+            this.schedulePendingTabRefresh(tab, () =>
+                this.refreshVisibleTab(tab)
+            );
             return;
         }
 
-        const isStation = kind === 'station';
         this.commitFontPathChange({
             label: isStation ? 'Edit station name' : 'Edit instance name',
-            path: [isStation ? 'masters' : 'instances', index, 'name'],
+            path: [tab, index, 'name'],
             oldValue: { ...previousValue },
             newValue: { ...normalizedNextValue },
             applyLocal: () =>
@@ -6931,10 +6697,7 @@ class FontInfoManager {
             markDirtyKey: isStation
                 ? 'font-info-station-name'
                 : 'font-info-instance-name',
-            refresh: () =>
-                isStation
-                    ? this.refreshStationSidebarItemSummary(index)
-                    : this.refreshInstanceSidebarItemSummary(index)
+            refresh: () => this.refreshRecordSidebarItemSummary(tab, index)
         });
     }
 
@@ -7010,17 +6773,11 @@ class FontInfoManager {
                 ? 'font-info-station-location'
                 : 'font-info-instance-location',
             refresh: () =>
-                isStation
-                    ? this.refreshStationSidebarItemSummary(index)
-                    : this.refreshInstanceSidebarItemSummary(index)
+                this.refreshRecordSidebarItemSummary(
+                    isStation ? 'masters' : 'instances',
+                    index
+                )
         });
-    }
-
-    private commitStationNameFieldValue(
-        stationIndex: number,
-        nextValue: Babelfont.I18NDictionary
-    ) {
-        this.commitRecordNameFieldValue('station', stationIndex, nextValue);
     }
 
     private commitStationLocationValue(
@@ -7140,19 +6897,6 @@ class FontInfoManager {
                 ),
             markDirtyKey: 'font-info-instance-field'
         });
-    }
-
-    private commitInstanceLocationValue(
-        instanceIndex: number,
-        axisTag: string,
-        nextValue: number | undefined
-    ) {
-        this.commitRecordLocationValue(
-            'instance',
-            instanceIndex,
-            axisTag,
-            nextValue
-        );
     }
 
     private createFontInfoRecordId(_prefix: string): string {
@@ -7792,7 +7536,7 @@ class FontInfoManager {
             label,
             nextRecords: nextInstances,
             cloneRecord: cloneInstanceRecord,
-            refresh: () => this.forceRefreshVisibleInstancesContent()
+            refresh: () => this.refreshVisibleTab('instances', { force: true })
         });
     }
 
@@ -7883,37 +7627,23 @@ class FontInfoManager {
             clonedNextAxes
         );
 
-        if (axisRuleRemap.changes.length > 0) {
-            this.commitMultipleFontPathChanges({
-                label,
-                changes: [
-                    {
-                        path: ['axes'],
-                        oldValue:
-                            previousAxes.length > 0 ? previousAxes : undefined,
-                        newValue: clonedNextAxes
-                    },
-                    ...axisRuleRemap.changes
-                ],
-                applyLocal: () => {
-                    this.applyLocalAxesList(clonedNextAxes);
-                    axisRuleRemap.applyLocal();
-                },
-                markDirtyKey: 'font-info-axes-list',
-                refresh: () => {
-                    this.forceRefreshVisibleAxesContent();
-                    void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-                }
-            });
-            return;
-        }
-
-        this.commitFontPathChange({
+        this.commitMultipleFontPathChanges({
             label,
-            path: ['axes'],
-            oldValue: previousAxes.length > 0 ? previousAxes : undefined,
-            newValue: clonedNextAxes,
-            applyLocal: () => this.applyLocalAxesList(clonedNextAxes),
+            changes: [
+                {
+                    path: ['axes'],
+                    oldValue:
+                        previousAxes.length > 0 ? previousAxes : undefined,
+                    newValue: clonedNextAxes
+                },
+                ...axisRuleRemap.changes
+            ],
+            applyLocal: () => {
+                this.applyLocalAxesList(clonedNextAxes);
+                if (axisRuleRemap.changes.length > 0) {
+                    axisRuleRemap.applyLocal();
+                }
+            },
             markDirtyKey: 'font-info-axes-list',
             refresh: () => {
                 this.forceRefreshVisibleAxesContent();
@@ -8454,7 +8184,7 @@ class FontInfoManager {
         const normalizedNextValue = normalizeLocalizedStringValue(nextValue);
         if (areLocalizedStringValuesEqual(previousValue, normalizedNextValue)) {
             this.schedulePendingTabRefresh('axes', () =>
-                this.refreshVisibleAxesContent()
+                this.refreshVisibleTab('axes')
             );
             return;
         }
@@ -8840,7 +8570,7 @@ class FontInfoManager {
 
         if (isEqual) {
             this.schedulePendingTabRefresh('general', () =>
-                this.refreshVisibleGeneralContent()
+                this.refreshVisibleTab('general')
             );
             return;
         }
@@ -8868,7 +8598,7 @@ class FontInfoManager {
             markDirtyKey: 'font-info-root',
             refresh: () =>
                 this.schedulePendingTabRefresh('general', () =>
-                    this.refreshVisibleGeneralContent()
+                    this.refreshVisibleTab('general')
                 )
         });
     }
@@ -8912,7 +8642,7 @@ class FontInfoManager {
         )?.[key];
         if (areCustomOTFieldValuesEqual(previousValue, nextValue)) {
             this.schedulePendingTabRefresh('custom_ot_values', () =>
-                this.refreshVisibleCustomOTValuesContent()
+                this.refreshVisibleTab('custom_ot_values')
             );
             return;
         }
@@ -8928,7 +8658,7 @@ class FontInfoManager {
             stampOperations: true,
             refresh: () =>
                 this.schedulePendingTabRefresh('custom_ot_values', () =>
-                    this.refreshVisibleCustomOTValuesContent()
+                    this.refreshVisibleTab('custom_ot_values')
                 )
         });
     }
@@ -10054,13 +9784,7 @@ class FontInfoManager {
 
         // Load code into editor
         if (this.featuresEditor) {
-            this.suppressFeatureEditorChange = true;
-            try {
-                this.featuresEditor.setValue(codeData.code || '', -1);
-            } finally {
-                this.suppressFeatureEditorChange = false;
-            }
-            this.markFeatureCodeClean();
+            this.setFeatureEditorValue(codeData.code || '');
             this.setFeatureEditorEditable(!codeData.automatic);
             // Enable line wrapping for all cases (prefixes, classes, and features)
             this.featuresEditor.session.setUseWrapMode(true);
@@ -10069,13 +9793,7 @@ class FontInfoManager {
         }
 
         // Update automatic checkbox
-        const autoCheckbox = document.getElementById(
-            'feature-automatic-checkbox'
-        ) as HTMLInputElement;
-        if (autoCheckbox) {
-            autoCheckbox.checked = codeData.automatic || false;
-            autoCheckbox.disabled = false;
-        }
+        this.setFeatureAutoCheckbox(Boolean(codeData.automatic), false);
         this.updateFeatureSourceHeader(codeData);
         this.updateAutomaticControl(codeData);
         this.updateFeatureTagIssue();
@@ -10087,6 +9805,29 @@ class FontInfoManager {
         console.log(`[FontInfo] Selected ${label}`);
     }
 
+    private setFeatureEditorValue(value: string): void {
+        if (!this.featuresEditor) {
+            return;
+        }
+        this.suppressFeatureEditorChange = true;
+        try {
+            this.featuresEditor.setValue(value, -1);
+        } finally {
+            this.suppressFeatureEditorChange = false;
+        }
+        this.markFeatureCodeClean();
+    }
+
+    private setFeatureAutoCheckbox(checked: boolean, disabled: boolean): void {
+        const autoCheckbox = document.getElementById(
+            'feature-automatic-checkbox'
+        ) as HTMLInputElement | null;
+        if (autoCheckbox) {
+            autoCheckbox.checked = checked;
+            autoCheckbox.disabled = disabled;
+        }
+    }
+
     private clearEditor() {
         this.transitionFeatureCodeEdit({ kind: 'unselected' });
         this.clearFeatureCodeCommitDebounce();
@@ -10094,26 +9835,14 @@ class FontInfoManager {
         this.featureErrorTarget = null;
         this.notifyHistoryScopeChange();
         if (this.featuresEditor) {
-            this.suppressFeatureEditorChange = true;
-            try {
-                this.featuresEditor.setValue('', -1);
-            } finally {
-                this.suppressFeatureEditorChange = false;
-            }
-            this.markFeatureCodeClean();
+            this.setFeatureEditorValue('');
             // Clear search markers when editor is cleared
             this.searchMarkers.forEach((id) =>
                 this.featuresEditor.session.removeMarker(id)
             );
             this.searchMarkers = [];
         }
-        const autoCheckbox = document.getElementById(
-            'feature-automatic-checkbox'
-        ) as HTMLInputElement;
-        if (autoCheckbox) {
-            autoCheckbox.checked = false;
-            autoCheckbox.disabled = true;
-        }
+        this.setFeatureAutoCheckbox(false, true);
         this.updateFeatureSourceHeader();
         this.setFeatureEditorEditable(false);
         this.updateAutomaticControl();
