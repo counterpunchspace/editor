@@ -2335,7 +2335,8 @@ class FontManager {
             throw new Error('Font compilation worker is not initialized');
         }
 
-        await fontCompilation.awaitWorkerDocumentSync();
+        await this.awaitWorkerCacheUpdate();
+        await fontCompilation.awaitWorkerDocumentReadyForCompile();
         const response = (await fontCompilation.sendMessage(message)) as {
             update?: unknown;
             updates?: unknown;

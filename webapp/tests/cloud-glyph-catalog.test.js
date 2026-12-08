@@ -4260,4 +4260,81 @@ describe('sparse hydration integrity regressions', () => {
         peerDocB.destroy();
         bridge.destroy();
     });
+
+    it('clears stale _glyphNameById entry for evicted dormant holder during catalog aliasing (P2)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'sharedGlyph',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 400,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'replacementGlyph',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('p2-dormant-eviction');
+        bridge.initFromJson(fontJson);
+        const oldId = fontJson.glyphs.find((g) => g.name === 'sharedGlyph').id;
+        const newId = fontJson.glyphs.find(
+            (g) => g.name === 'replacementGlyph'
+        ).id;
+
+        // Tombstone oldId in the catalog and assign 'sharedGlyph' to newId.
+        const catalog = catalogFromCoreJson(fontJson);
+        catalog.glyphCatalog[oldId] = {
+            ...catalog.glyphCatalog[oldId],
+            deleted: true
+        };
+        catalog.glyphCatalog[newId] = {
+            ...catalog.glyphCatalog[newId],
+            name: 'sharedGlyph'
+        };
+        bridge.syncCloudOwnedProjection(catalog);
+
+        // Simulate dormant holder state: oldId is no longer live (unloaded)
+        // but still sits in both name index maps, while newId is held under
+        // its fallback id name awaiting catalog aliasing.
+        bridge.unloadCleanGlyphDocuments(new Set([newId]));
+        bridge._glyphIdByName.set('sharedGlyph', oldId);
+        bridge._glyphNameById.set(oldId, 'sharedGlyph');
+        bridge._glyphNameById.set(newId, newId);
+
+        const aliased = bridge._aliasResidentGlyphNamesFromCatalog();
+
+        expect(aliased).toContain('sharedGlyph');
+        expect(bridge._glyphIdByName.get('sharedGlyph')).toBe(newId);
+        expect(bridge._glyphNameById.get(newId)).toBe('sharedGlyph');
+        expect(bridge._glyphNameById.get(oldId)).toBeUndefined();
+
+        bridge.destroy();
+    });
 });

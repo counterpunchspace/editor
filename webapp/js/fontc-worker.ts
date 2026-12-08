@@ -68,7 +68,11 @@ import {
     timelineSpanEnd,
     timelineSpanStart
 } from './perf-timeline';
-import { buildApplyYjsUpdateMetadataJson } from './apply-yjs-update-metadata';
+import {
+    buildApplyYjsUpdateMetadataJson,
+    sanitizeApplyYjsUpdateDrawingTargets,
+    type ApplyYjsUpdateDrawingTarget
+} from './apply-yjs-update-metadata';
 // Keep the WASM import static so development rebuilds re-emit its worker chunk.
 import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
 import { fingerprintFontJson } from './font-json-fingerprint';
@@ -552,10 +556,7 @@ type TimelineTraceContext = {
     fontRevisionKey?: string;
 };
 
-type DumpLayerTarget = {
-    glyphName: string;
-    layerId: string;
-};
+type DumpLayerTarget = ApplyYjsUpdateDrawingTarget;
 
 function payloadDebugPrefix(payload: string): string {
     const snippet = payload.slice(0, 32).replace(/\n/g, '\\n');
@@ -899,39 +900,11 @@ export function sanitizeDumpLayerTargets(
     drawingTargets: unknown,
     maxTargets = MAX_DUMP_DRAWING_TARGETS
 ): DumpLayerTarget[] {
-    if (!Array.isArray(drawingTargets)) {
-        throw new Error(
-            'dumpDrawingState requires an array of drawing targets'
-        );
-    }
-
-    if (drawingTargets.length > maxTargets) {
-        throw new Error(
-            `dumpDrawingState received ${drawingTargets.length} targets; max ${maxTargets}`
-        );
-    }
-
-    return drawingTargets.map((target, index) => {
-        const glyphName =
-            typeof target?.glyphName === 'string'
-                ? target.glyphName.trim()
-                : '';
-        const drawingId =
-            typeof target?.layerId === 'string' ? target.layerId.trim() : '';
-
-        if (!glyphName) {
-            throw new Error(
-                `dumpDrawingState target ${index} must include a non-empty glyphName`
-            );
-        }
-        if (!drawingId) {
-            throw new Error(
-                `dumpDrawingState target ${index} must include a non-empty layerId`
-            );
-        }
-
-        return { glyphName, layerId: drawingId };
-    });
+    return sanitizeApplyYjsUpdateDrawingTargets(
+        drawingTargets,
+        maxTargets,
+        'dumpDrawingState'
+    );
 }
 
 async function initializeWasm(traceContext?: TimelineTraceContext) {
@@ -2278,6 +2251,23 @@ const AUTO_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
     )
 };
 
+function dispatchHandler(
+    table: Record<string, WorkerMessageHandler>,
+    messageKey: string,
+    ctx: WorkerMessageContext
+): boolean | Promise<boolean> {
+    if (
+        !messageKey ||
+        !Object.prototype.hasOwnProperty.call(table, messageKey)
+    ) {
+        return false;
+    }
+    const result = table[messageKey](ctx);
+    return result && typeof (result as Promise<void>).then === 'function'
+        ? (result as Promise<void>).then(() => true)
+        : true;
+}
+
 async function handleWorkerMessage(event: MessageEvent): Promise<void> {
     const data = event.data;
     const messageType = data?.type || 'legacy';
@@ -2311,17 +2301,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
     try {
         const messageKey = typeof data?.type === 'string' ? data.type : '';
         // Protocol 1 + cold-safe handlers (manage their own init or stay cold).
-        if (
-            messageKey &&
-            Object.prototype.hasOwnProperty.call(PRE_INIT_HANDLERS, messageKey)
-        ) {
-            const result = PRE_INIT_HANDLERS[messageKey](ctx);
-            if (
-                result &&
-                typeof (result as Promise<void>).then === 'function'
-            ) {
-                await result;
-            }
+        const preInit = dispatchHandler(PRE_INIT_HANDLERS, messageKey, ctx);
+        if (preInit) {
+            if (typeof preInit !== 'boolean') await preInit;
             return;
         }
 
@@ -2352,17 +2334,9 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
             }
         }
 
-        if (
-            messageKey &&
-            Object.prototype.hasOwnProperty.call(AUTO_INIT_HANDLERS, messageKey)
-        ) {
-            const result = AUTO_INIT_HANDLERS[messageKey](ctx);
-            if (
-                result &&
-                typeof (result as Promise<void>).then === 'function'
-            ) {
-                await result;
-            }
+        const autoInit = dispatchHandler(AUTO_INIT_HANDLERS, messageKey, ctx);
+        if (autoInit) {
+            if (typeof autoInit !== 'boolean') await autoInit;
             return;
         }
 

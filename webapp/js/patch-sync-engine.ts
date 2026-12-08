@@ -7729,6 +7729,9 @@ export class PatchSyncEngine {
                     continue;
                 }
                 this._deleteGlyphNameIfOwned(entry.name, previousId);
+                if (this._glyphNameById.get(previousId) === entry.name) {
+                    this._forgetGlyphNameForId(previousId);
+                }
             }
             this._glyphIdByName.set(entry.name, entry.glyphId);
             this._glyphNameById.set(entry.glyphId, entry.name);

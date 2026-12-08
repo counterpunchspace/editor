@@ -15,15 +15,18 @@ export const APPLY_YJS_UPDATE_MAX_DRAWING_TARGETS = 512;
  */
 export function sanitizeApplyYjsUpdateDrawingTargets(
     drawingTargets: unknown,
-    maxTargets = APPLY_YJS_UPDATE_MAX_DRAWING_TARGETS
+    maxTargets = APPLY_YJS_UPDATE_MAX_DRAWING_TARGETS,
+    operationName = 'applyYjsUpdate'
 ): ApplyYjsUpdateDrawingTarget[] {
     if (!Array.isArray(drawingTargets)) {
-        throw new Error('applyYjsUpdate requires an array of drawing targets');
+        throw new Error(
+            `${operationName} requires an array of drawing targets`
+        );
     }
 
     if (drawingTargets.length > maxTargets) {
         throw new Error(
-            `applyYjsUpdate received ${drawingTargets.length} targets; max ${maxTargets}`
+            `${operationName} received ${drawingTargets.length} targets; max ${maxTargets}`
         );
     }
 
@@ -37,12 +40,12 @@ export function sanitizeApplyYjsUpdateDrawingTargets(
 
         if (!glyphName) {
             throw new Error(
-                `applyYjsUpdate target ${index} must include a non-empty glyphName`
+                `${operationName} target ${index} must include a non-empty glyphName`
             );
         }
         if (!drawingId) {
             throw new Error(
-                `applyYjsUpdate target ${index} must include a non-empty layerId`
+                `${operationName} target ${index} must include a non-empty layerId`
             );
         }
 

@@ -3765,7 +3765,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         if (fullFontCompilation.hasSeededWorkerDocuments()) {
             fullFontCompilation.scheduleReplaceWorkerDocument(
                 documentId,
-                state,
+                state.slice(),
                 readCurrent
             );
         }

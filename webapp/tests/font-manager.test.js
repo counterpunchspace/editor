@@ -7552,4 +7552,137 @@ describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
         expect(result).toBe(false);
         expect(submitSpy).not.toHaveBeenCalled();
     });
+
+    test('requestRustBatchFromWorker drains workerCacheUpdatePromise and awaits workerDocumentReadyForCompile before sendMessage (P2)', async () => {
+        const order = [];
+        let releaseCacheUpdate;
+        fontManager.workerCacheUpdatePromise = new Promise((resolve) => {
+            releaseCacheUpdate = resolve;
+        });
+
+        jest.spyOn(fontCompilation, 'initialize').mockResolvedValue(true);
+        const awaitCacheSpy = jest
+            .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+            .mockImplementation(async () => {
+                await fontManager.workerCacheUpdatePromise;
+                order.push('cacheUpdate');
+            });
+        const readyForCompileSpy = jest
+            .spyOn(fontCompilation, 'awaitWorkerDocumentReadyForCompile')
+            .mockImplementation(async () => {
+                order.push('readyForCompile');
+            });
+        const syncSpy = jest
+            .spyOn(fontCompilation, 'awaitWorkerDocumentSync')
+            .mockImplementation(async () => {
+                order.push('documentSync');
+            });
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockImplementation(async () => {
+                order.push('sendMessage');
+                return {
+                    update: new Uint8Array([1, 2, 3]),
+                    metadataJson: JSON.stringify({ changedGlyphs: ['A'] })
+                };
+            });
+
+        const batchPromise = fontManager.buildWorkerReinterpolateDrawingBatch(
+            'A',
+            'master-1'
+        );
+
+        // Flush microtasks; sendMessage and readyForCompile must still be gated.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(order).toEqual([]);
+        expect(readyForCompileSpy).not.toHaveBeenCalled();
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+
+        releaseCacheUpdate();
+        const result = await batchPromise;
+
+        expect(awaitCacheSpy).toHaveBeenCalledTimes(1);
+        expect(readyForCompileSpy).toHaveBeenCalledTimes(1);
+        expect(syncSpy).not.toHaveBeenCalled();
+        expect(sendMessageSpy).toHaveBeenCalledTimes(1);
+        expect(order).toEqual([
+            'cacheUpdate',
+            'readyForCompile',
+            'sendMessage'
+        ]);
+        expect(result.metadata.changedGlyphs).toEqual(['A']);
+    });
+
+    test('change-bridge-init passes an independent Uint8Array copy to fullFontCompilation.scheduleReplaceWorkerDocument (P2)', () => {
+        const { fullFontCompilation } = require('../js/font-compilation');
+        const { PatchSyncEngine } = require('../js/patch-sync-engine');
+
+        // Ensure change-bridge-init listener is registered.
+        require('../js/change-bridge-init');
+
+        let capturedReplaceCallback = null;
+        const setReplaceSpy = jest
+            .spyOn(
+                PatchSyncEngine.prototype,
+                'setWorkerDocumentReplaceCallback'
+            )
+            .mockImplementation(function (cb) {
+                capturedReplaceCallback = cb;
+            });
+        const editScheduleSpy = jest
+            .spyOn(fontCompilation, 'scheduleReplaceWorkerDocument')
+            .mockImplementation(() => {});
+        const hasSeededSpy = jest
+            .spyOn(fullFontCompilation, 'hasSeededWorkerDocuments')
+            .mockReturnValue(true);
+        const fullScheduleSpy = jest
+            .spyOn(fullFontCompilation, 'scheduleReplaceWorkerDocument')
+            .mockImplementation(() => {});
+
+        const originalFontManager = window.fontManager;
+        const originalBridge = window.patchSyncEngine;
+        window.fontManager = fontManager;
+
+        try {
+            window.dispatchEvent(
+                new CustomEvent('fontModelReady', {
+                    detail: {
+                        babelfontData: {
+                            upm: 1000,
+                            masters: [
+                                { id: 'm1', name: 'Regular', location: {} }
+                            ],
+                            glyphs: []
+                        },
+                        path: 'p2-slice-test.babelfont'
+                    }
+                })
+            );
+
+            expect(typeof capturedReplaceCallback).toBe('function');
+
+            const originalBytes = new Uint8Array([10, 20, 30, 40]);
+            capturedReplaceCallback('font-core', originalBytes);
+
+            expect(editScheduleSpy).toHaveBeenCalledTimes(1);
+            expect(fullScheduleSpy).toHaveBeenCalledTimes(1);
+
+            const editState = editScheduleSpy.mock.calls[0][1];
+            const fullState = fullScheduleSpy.mock.calls[0][1];
+            expect(editState).toBe(originalBytes);
+            expect(fullState).toBeInstanceOf(Uint8Array);
+            expect(fullState).not.toBe(originalBytes);
+            expect(fullState.buffer).not.toBe(originalBytes.buffer);
+            expect(Array.from(fullState)).toEqual([10, 20, 30, 40]);
+        } finally {
+            window.patchSyncEngine?.destroy?.();
+            window.patchSyncEngine = originalBridge;
+            window.fontManager = originalFontManager;
+            setReplaceSpy.mockRestore();
+            editScheduleSpy.mockRestore();
+            hasSeededSpy.mockRestore();
+            fullScheduleSpy.mockRestore();
+        }
+    });
 });
