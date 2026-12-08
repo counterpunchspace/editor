@@ -1507,7 +1507,11 @@ export class WindowSync {
         this._bridge.unloadCleanGlyphDocuments?.(residency.residentGlyphIds, {
             ignorePeers: true
         });
-        this._scheduleMissingWorkingGlyphHydration(residency.workingGlyphIds);
+        this._scheduleMissingWorkingGlyphHydration(
+            residency.sparse
+                ? residency.workingGlyphIds
+                : residency.residentGlyphIds
+        );
     }
 
     private _isGlyphStillMissingForHydration(glyphId: string): boolean {
@@ -2752,6 +2756,16 @@ export class WindowSync {
             for (const documentId of this._heldUntilLoaded.documentIds()) {
                 if (documentId.startsWith('glyph:')) {
                     this._requestHydrationForHeldGlyph(documentId);
+                }
+            }
+            if (
+                window.windowRole?.isLinkedWindow?.() === true &&
+                this._bridge.hasSparseWorkingSet?.() !== true
+            ) {
+                const liveCatalogIds =
+                    this._bridge.listLiveCatalogGlyphIds?.() ?? [];
+                if (liveCatalogIds.length > 0) {
+                    this._enqueueMissingGlyphIds(liveCatalogIds);
                 }
             }
         }

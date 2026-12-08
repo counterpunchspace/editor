@@ -1261,4 +1261,120 @@ describe('linked window collaborator relay', () => {
             sync.destroy();
         }
     });
+
+    test('full-mode linked window hydrates a live catalog glyph missing after delete+undo even without a held delta (CT-292)', async () => {
+        jest.useFakeTimers();
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const ensureSparseHydration = jest.fn(async () => ['fuzz.comp']);
+        const prevCloudPlugin = window.cloudPlugin;
+        const prevFontManager = window.fontManager;
+        window.cloudPlugin = { ensureSparseHydration };
+        window.fontManager = undefined;
+
+        const glyphId = 'ea583f75-ac5d-4988-9df9-827eb9c0597e';
+        const glyphDocId = `glyph:${glyphId}`;
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            applyRemoteUpdate: jest.fn(() => true),
+            hasSparseWorkingSet: () => false,
+            hasResidentGlyphDocument: (docId) => docId !== glyphDocId,
+            isDeletedGlyphDocument: () => false,
+            listLiveCatalogGlyphIds: () => [glyphId],
+            getFontJsonSnapshot: () => ({
+                glyphCatalog: {
+                    [glyphId]: { glyphId, name: 'fuzz.comp' }
+                }
+            })
+        };
+        const sync = new WindowSync(bridge, 'test-ct292-catalog');
+        try {
+            sync._applyInboundYjsMessages(
+                [
+                    {
+                        updates: [
+                            {
+                                update: new Uint8Array([1, 2]),
+                                documentId: 'catalog:1',
+                                fromCollaborator: true
+                            }
+                        ]
+                    }
+                ],
+                { updateBytes: 0, collaborationMessageCount: 0 }
+            );
+            jest.advanceTimersByTime(250);
+            await Promise.resolve();
+            expect(ensureSparseHydration).toHaveBeenCalledWith({
+                glyphNames: ['fuzz.comp'],
+                purpose: 'ui'
+            });
+        } finally {
+            sync.destroy();
+            window.fontManager = prevFontManager;
+            window.cloudPlugin = prevCloudPlugin;
+            jest.useRealTimers();
+        }
+    });
+
+    test('full-mode linked window hydrates missing residentGlyphIds on sparse-residency relay (CT-292)', async () => {
+        jest.useFakeTimers();
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const ensureSparseHydration = jest.fn(async () => ['fuzz.comp']);
+        const prevCloudPlugin = window.cloudPlugin;
+        const prevFontManager = window.fontManager;
+        window.cloudPlugin = {
+            ensureSparseHydration,
+            applyRelayedSparseResidency: jest.fn()
+        };
+        window.fontManager = undefined;
+
+        const glyphId = 'ea583f75-ac5d-4988-9df9-827eb9c0597e';
+        const glyphDocId = `glyph:${glyphId}`;
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            setSparseResidency: jest.fn(),
+            unloadCleanGlyphDocuments: jest.fn(),
+            hasSparseWorkingSet: () => false,
+            hasResidentGlyphDocument: (docId) => docId !== glyphDocId,
+            isDeletedGlyphDocument: () => false,
+            getFontJsonSnapshot: () => ({
+                glyphCatalog: {
+                    [glyphId]: { glyphId, name: 'fuzz.comp' }
+                }
+            })
+        };
+        const sync = new WindowSync(bridge, 'test-ct292-residency');
+        try {
+            sync._applySparseResidency(
+                {
+                    sparse: false,
+                    workingGlyphIds: [],
+                    residentGlyphIds: [glyphId],
+                    previewOnly: false
+                },
+                { unload: true }
+            );
+            jest.advanceTimersByTime(250);
+            await Promise.resolve();
+            expect(ensureSparseHydration).toHaveBeenCalledWith({
+                glyphNames: ['fuzz.comp'],
+                purpose: 'ui'
+            });
+        } finally {
+            sync.destroy();
+            window.fontManager = prevFontManager;
+            window.cloudPlugin = prevCloudPlugin;
+            jest.useRealTimers();
+        }
+    });
 });
