@@ -4952,60 +4952,68 @@ export class OutlineEditor {
         return true;
     }
 
-    private async runKeyboardAnchorPreview(): Promise<boolean> {
-        const currentFont = fontManager.currentFont;
-        const fontModel = currentFont?.fontModel;
-        const sourceGlyphName = this.getCurrentGlyphModel()?.name;
-        if (!fontModel || !sourceGlyphName) {
-            return false;
-        }
-
-        const allowedGlyphNames = this.getCachedAnchorDragScopeGlyphNames(
-            sourceGlyphName,
-            fontModel
-        );
-        this._anchorAffectedGlyphNames =
-            this.rebuildAutomaticCompositesForCurrentEditedGlyph({
-                allowedGlyphNames
-            });
-
-        await this.syncDependentGlyphsAfterAnchorEdit(
-            sourceGlyphName,
-            this._anchorAffectedGlyphNames,
-            {
-                liveVisibleOnly: true,
+    private async runKeyboardDependentGlyphPreview(
+        run: (
+            sourceGlyphName: string,
+            fontModel: NonNullable<typeof fontManager.currentFont>['fontModel'],
+            options: {
+                liveVisibleOnly: true;
                 explicitDrawingInput:
-                    this.getCurrentExplicitDrawingCacheInput() ?? undefined
+                    | NonNullable<
+                          ReturnType<
+                              OutlineEditor['getCurrentExplicitDrawingCacheInput']
+                          >
+                      >
+                    | undefined;
             }
-        );
-
+        ) => Promise<void>
+    ): Promise<boolean> {
+        const fontModel = fontManager.currentFont?.fontModel;
+        const sourceGlyphName = this.getCurrentGlyphModel()?.name;
+        if (!fontModel || !sourceGlyphName) return false;
+        await run(sourceGlyphName, fontModel, {
+            liveVisibleOnly: true,
+            explicitDrawingInput:
+                this.getCurrentExplicitDrawingCacheInput() ?? undefined
+        });
         return true;
     }
 
-    private async runKeyboardSidebearingPreview(): Promise<boolean> {
-        const currentFont = fontManager.currentFont;
-        const fontModel = currentFont?.fontModel;
-        const sourceGlyphName = this.getCurrentGlyphModel()?.name;
-        if (!fontModel || !sourceGlyphName) {
-            return false;
-        }
-
-        const affectedGlyphNames =
-            this._sidebearingAffectedGlyphNames.size > 0
-                ? new Set(this._sidebearingAffectedGlyphNames)
-                : new Set<string>([sourceGlyphName]);
-
-        await this.syncDependentGlyphsAfterSidebearingEdit(
-            sourceGlyphName,
-            affectedGlyphNames,
-            {
-                liveVisibleOnly: true,
-                explicitDrawingInput:
-                    this.getCurrentExplicitDrawingCacheInput() ?? undefined
+    private runKeyboardAnchorPreview(): Promise<boolean> {
+        return this.runKeyboardDependentGlyphPreview(
+            (sourceGlyphName, fontModel, options) => {
+                const allowedGlyphNames =
+                    this.getCachedAnchorDragScopeGlyphNames(
+                        sourceGlyphName,
+                        fontModel
+                    );
+                this._anchorAffectedGlyphNames =
+                    this.rebuildAutomaticCompositesForCurrentEditedGlyph({
+                        allowedGlyphNames
+                    });
+                return this.syncDependentGlyphsAfterAnchorEdit(
+                    sourceGlyphName,
+                    this._anchorAffectedGlyphNames,
+                    options
+                );
             }
         );
+    }
 
-        return true;
+    private runKeyboardSidebearingPreview(): Promise<boolean> {
+        return this.runKeyboardDependentGlyphPreview(
+            (sourceGlyphName, _fontModel, options) => {
+                const affectedGlyphNames =
+                    this._sidebearingAffectedGlyphNames.size > 0
+                        ? new Set(this._sidebearingAffectedGlyphNames)
+                        : new Set<string>([sourceGlyphName]);
+                return this.syncDependentGlyphsAfterSidebearingEdit(
+                    sourceGlyphName,
+                    affectedGlyphNames,
+                    options
+                );
+            }
+        );
     }
 
     private queueKeyboardPreviewMovement(
@@ -18544,15 +18552,25 @@ export class OutlineEditor {
         } else {
             this.syncCurrentContourDataFromModel(pathIndex, shapeIndex);
         }
-        this.selectedPoints = [{ contourIndex: shapeIndex, nodeIndex: 0 }];
-        this.clearNonPointSelection();
+        this.refreshAfterCommandPathEdit('starting command path drawing', {
+            contourIndex: shapeIndex,
+            nodeIndex: 0
+        });
+        return !!activePath;
+    }
+
+    private refreshAfterCommandPathEdit(
+        compileReason: string,
+        selectedPoint?: Point
+    ): void {
+        if (selectedPoint) {
+            this.selectedPoints = [selectedPoint];
+            this.clearNonPointSelection();
+        }
         this.performHitDetection(null);
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
-        this.queueStructuralOutlineCompileFromModel(
-            'starting command path drawing'
-        );
-        return !!activePath;
+        this.queueStructuralOutlineCompileFromModel(compileReason);
     }
 
     private syncMaterializedBackgroundDrawing(drawing: Drawing): void {
@@ -18649,19 +18667,10 @@ export class OutlineEditor {
             session.pathIndex,
             session.shapeIndex
         );
-        this.selectedPoints = [
-            {
-                contourIndex: session.shapeIndex,
-                nodeIndex: insertedNodeIndex
-            }
-        ];
-        this.clearNonPointSelection();
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        this.queueStructuralOutlineCompileFromModel(
-            'extending command path drawing'
-        );
+        this.refreshAfterCommandPathEdit('extending command path drawing', {
+            contourIndex: session.shapeIndex,
+            nodeIndex: insertedNodeIndex
+        });
         return true;
     }
 
@@ -18757,12 +18766,7 @@ export class OutlineEditor {
         this.notePendingCommandPathEdit('convert');
         this.activePathDrawingSession = null;
         this.syncCurrentContourDataFromModel(hit.pathIndex, hit.shapeIndex);
-        this.performHitDetection(null);
-        this.glyphCanvas.updatePropertyPanel();
-        this.glyphCanvas.render();
-        this.queueStructuralOutlineCompileFromModel(
-            'converting line segment to curve'
-        );
+        this.refreshAfterCommandPathEdit('converting line segment to curve');
         return true;
     }
 
@@ -18834,172 +18838,178 @@ export class OutlineEditor {
         }
     }
 
-    /**
-     * After a structural cut/split has already been committed to Yjs, refresh
-     * exact drawing data, select the produced node, and re-render.
-     */
-    private _finalizePathCutOrSplitEdit(
-        currentGlyphModel: any,
-        selectedPoint: Point
-    ): void {
-        this._finalizeSelectedPointAfterPathEdit(
-            currentGlyphModel,
-            selectedPoint,
-            { suppressCommandSeed: true }
+    private runStructuralPathMutation<T>(options: {
+        contourIndex: number;
+        expectClosed: boolean;
+        label: string;
+        transactionOptions: {
+            onlyIfNotInTransaction?: boolean;
+            reuseTransaction?: boolean;
+        };
+        syncContourBeforeCommit?: boolean;
+        recomputeKeyedMetrics?: boolean;
+        suppressCommandSeed?: boolean;
+        canMutate?: (
+            ctx: NonNullable<
+                ReturnType<OutlineEditor['getActiveDrawingContext']>
+            >,
+            pathIndex: number
+        ) => boolean;
+        mutate: (
+            ctx: NonNullable<
+                ReturnType<OutlineEditor['getActiveDrawingContext']>
+            >,
+            activePath: any,
+            pathIndex: number
+        ) => T | null | false;
+        getSelectedPoint: (
+            ctx: NonNullable<
+                ReturnType<OutlineEditor['getActiveDrawingContext']>
+            >,
+            pathIndex: number,
+            result: T
+        ) => Point;
+    }): boolean {
+        const ctx = this.getActiveDrawingContext();
+        if (!ctx) return false;
+        const pathIndex = this.getPathIndexForShapeIndex(options.contourIndex);
+        if (pathIndex === null) return false;
+        const activePath = ctx.drawing.paths?.[pathIndex];
+        if (!activePath || Boolean(activePath.closed) !== options.expectClosed)
+            return false;
+        if (options.canMutate && !options.canMutate(ctx, pathIndex))
+            return false;
+        if (!this.checkOutlineWriteAllowed(options.label)) return false;
+
+        const structuralDrawingTargets =
+            this.getCurrentGlyphStructuralDrawingTargets();
+        let result: T | null | false = null;
+
+        this.withSyncTransaction(
+            options.label,
+            () => {
+                withSuppressedModelRecording(() => {
+                    result = options.mutate(ctx, activePath, pathIndex);
+                });
+                if (!result) return;
+                if (options.syncContourBeforeCommit) {
+                    this.syncCurrentContourDataFromModel(
+                        pathIndex,
+                        options.contourIndex
+                    );
+                }
+                const bboxCenterAnchorScreen = options.recomputeKeyedMetrics
+                    ? this.getBoundingBoxCenterScreenPosition()
+                    : null;
+                const affectedGlyphNames = options.recomputeKeyedMetrics
+                    ? this.recomputeMetricsKeysForGlyph(ctx.glyph.name)
+                    : null;
+                this.commitStructuralOutlineChange(options.label, {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets
+                });
+                if (affectedGlyphNames) {
+                    this.refreshKeyedMetricsAfterStructuralEdit(
+                        affectedGlyphNames,
+                        bboxCenterAnchorScreen
+                    );
+                }
+            },
+            options.transactionOptions
         );
+
+        if (!result) return false;
+        this._finalizeSelectedPointAfterPathEdit(
+            ctx.glyph,
+            options.getSelectedPoint(ctx, pathIndex, result),
+            options.suppressCommandSeed
+                ? { suppressCommandSeed: true }
+                : undefined
+        );
+        return true;
     }
 
     private openClosedPathAtNode(point: Point): boolean {
-        const ctx = this.getActiveDrawingContext();
-        if (!ctx) return false;
-        const currentDrawingModel = ctx.drawing;
-        const currentGlyphModel = ctx.glyph;
-        const linkedDrawings = ctx.linkedDrawings;
-
-        const pathIndex = this.getPathIndexForShapeIndex(point.contourIndex);
-        if (pathIndex === null) return false;
-
-        const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || !activePath.closed) return false;
-
-        const allLinkedPathsSupportOpening = linkedDrawings.every(
-            (linkedDrawing: Drawing) => {
-                const linkedPath = linkedDrawing.paths?.[pathIndex];
-                const linkedNode = linkedPath?.nodes?.[point.nodeIndex];
-                return Boolean(
-                    linkedPath?.closed &&
-                    linkedPath.nodes.length >= 3 &&
-                    linkedNode &&
-                    isOnCurveNode(linkedNode) &&
-                    linkedNode.nodetype !== 'Move'
-                );
-            }
-        );
-        if (!allLinkedPathsSupportOpening) {
-            console.warn(
-                'Cannot open a path because a linked drawing has no matching node.'
-            );
-            return false;
-        }
-        const structuralDrawingTargets =
-            this.getCurrentGlyphStructuralDrawingTargets();
-        let changed = false;
-        if (!this.checkOutlineWriteAllowed('Open path')) {
-            return false;
-        }
-        this.withSyncTransaction(
-            'Open path',
-            () => {
-                withSuppressedModelRecording(() => {
-                    changed = activePath._openClosedPathAtNode(point.nodeIndex);
-                    if (!changed) {
-                        return;
-                    }
-
-                    for (const linkedDrawing of linkedDrawings) {
-                        const linkedPath = linkedDrawing.paths?.[pathIndex];
-                        linkedPath?._openClosedPathAtNode(point.nodeIndex);
-                    }
-                });
-
-                if (!changed) {
-                    return;
-                }
-
-                this.syncCurrentContourDataFromModel(
-                    pathIndex,
-                    point.contourIndex
-                );
-                this.commitStructuralOutlineChange('Open path', {
-                    reuseTransaction: true,
-                    layerTargets: structuralDrawingTargets
-                });
-            },
-            { onlyIfNotInTransaction: true }
-        );
-
-        if (!changed) {
-            return false;
-        }
-
-        const newPath = currentDrawingModel.paths?.[pathIndex];
-        const lastNodeIndex = newPath ? newPath.nodes.length - 1 : 0;
-        this._finalizePathCutOrSplitEdit(currentGlyphModel, {
+        return this.runStructuralPathMutation<true>({
             contourIndex: point.contourIndex,
-            nodeIndex: lastNodeIndex
+            expectClosed: true,
+            label: 'Open path',
+            transactionOptions: { onlyIfNotInTransaction: true },
+            syncContourBeforeCommit: true,
+            suppressCommandSeed: true,
+            canMutate: (ctx, pathIndex) => {
+                const supported = ctx.linkedDrawings.every(
+                    (linkedDrawing: Drawing) => {
+                        const linkedPath = linkedDrawing.paths?.[pathIndex];
+                        const linkedNode = linkedPath?.nodes?.[point.nodeIndex];
+                        return Boolean(
+                            linkedPath?.closed &&
+                            linkedPath.nodes.length >= 3 &&
+                            linkedNode &&
+                            isOnCurveNode(linkedNode) &&
+                            linkedNode.nodetype !== 'Move'
+                        );
+                    }
+                );
+                if (!supported) {
+                    console.warn(
+                        'Cannot open a path because a linked drawing has no matching node.'
+                    );
+                }
+                return supported;
+            },
+            mutate: (ctx, activePath, pathIndex) => {
+                if (!activePath._openClosedPathAtNode(point.nodeIndex)) {
+                    return false;
+                }
+                for (const linkedDrawing of ctx.linkedDrawings) {
+                    linkedDrawing.paths?.[pathIndex]?._openClosedPathAtNode(
+                        point.nodeIndex
+                    );
+                }
+                return true;
+            },
+            getSelectedPoint: (ctx, pathIndex) => {
+                const newPath = ctx.drawing.paths?.[pathIndex];
+                return {
+                    contourIndex: point.contourIndex,
+                    nodeIndex: newPath ? newPath.nodes.length - 1 : 0
+                };
+            }
         });
-        return true;
     }
 
     private splitOpenPathAtNode(point: Point): boolean {
-        const ctx = this.getActiveDrawingContext();
-        if (!ctx) return false;
-        const currentDrawingModel = ctx.drawing;
-        const currentGlyphModel = ctx.glyph;
-        const linkedDrawings = ctx.linkedDrawings;
-
-        const pathIndex = this.getPathIndexForShapeIndex(point.contourIndex);
-        if (pathIndex === null) return false;
-
-        const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || activePath.closed) return false;
-
-        const structuralDrawingTargets =
-            this.getCurrentGlyphStructuralDrawingTargets();
-        let splitResult: {
+        return this.runStructuralPathMutation<{
             shapeIndex: number;
             insertedShapeIndex: number;
-        } | null = null;
-
-        if (!this.checkOutlineWriteAllowed('Split path')) {
-            return false;
-        }
-
-        this.withSyncTransaction(
-            'Split path',
-            () => {
-                withSuppressedModelRecording(() => {
-                    splitResult = currentDrawingModel.splitOpenPathAtNode(
+        }>({
+            contourIndex: point.contourIndex,
+            expectClosed: false,
+            label: 'Split path',
+            transactionOptions: { onlyIfNotInTransaction: true },
+            suppressCommandSeed: true,
+            mutate: (ctx, _activePath, pathIndex) => {
+                const splitResult = ctx.drawing.splitOpenPathAtNode(
+                    pathIndex,
+                    point.nodeIndex
+                );
+                if (!splitResult) {
+                    return null;
+                }
+                for (const linkedDrawing of ctx.linkedDrawings) {
+                    linkedDrawing.splitOpenPathAtNode(
                         pathIndex,
                         point.nodeIndex
                     );
-                    if (!splitResult) {
-                        return;
-                    }
-
-                    for (const linkedDrawing of linkedDrawings) {
-                        linkedDrawing.splitOpenPathAtNode(
-                            pathIndex,
-                            point.nodeIndex
-                        );
-                    }
-                });
-
-                if (!splitResult) {
-                    return;
                 }
-
-                this.commitStructuralOutlineChange('Split path', {
-                    reuseTransaction: true,
-                    layerTargets: structuralDrawingTargets
-                });
+                return splitResult;
             },
-            { onlyIfNotInTransaction: true }
-        );
-
-        if (!splitResult) {
-            return false;
-        }
-
-        const finalizedSplitResult = splitResult as {
-            shapeIndex: number;
-            insertedShapeIndex: number;
-        };
-        this._finalizePathCutOrSplitEdit(currentGlyphModel, {
-            contourIndex: finalizedSplitResult.insertedShapeIndex,
-            nodeIndex: 0
+            getSelectedPoint: (_ctx, _pathIndex, splitResult) => ({
+                contourIndex: splitResult.insertedShapeIndex,
+                nodeIndex: 0
+            })
         });
-        return true;
     }
 
     private completeOpenPathEndpointConnection(
@@ -19173,74 +19183,24 @@ export class OutlineEditor {
         contourIndex: number,
         reuseTransaction: boolean = false
     ): boolean {
-        const ctx = this.getActiveDrawingContext();
-        if (!ctx) return false;
-        const currentDrawingModel = ctx.drawing;
-        const currentGlyphModel = ctx.glyph;
-        const linkedDrawings = ctx.linkedDrawings;
-
-        const pathIndex = this.getPathIndexForShapeIndex(contourIndex);
-        if (pathIndex === null) return false;
-
-        const activePath = currentDrawingModel.paths?.[pathIndex];
-        if (!activePath || activePath.closed) return false;
-
-        const structuralDrawingTargets =
-            this.getCurrentGlyphStructuralDrawingTargets();
-        let changed = false;
-
-        if (!this.checkOutlineWriteAllowed('Close path')) {
-            return false;
-        }
-
-        this.withSyncTransaction(
-            'Close path',
-            () => {
-                withSuppressedModelRecording(() => {
-                    changed = activePath._closeOpenPathByMerge();
-                    if (!changed) {
-                        return;
-                    }
-
-                    for (const linkedDrawing of linkedDrawings) {
-                        const linkedPath = linkedDrawing.paths?.[pathIndex];
-                        linkedPath?._closeOpenPathByMerge();
-                    }
-                });
-
-                if (!changed) {
-                    return;
-                }
-
-                this.syncCurrentContourDataFromModel(pathIndex, contourIndex);
-                const bboxCenterAnchorScreen =
-                    this.getBoundingBoxCenterScreenPosition();
-                const affectedGlyphNames = this.recomputeMetricsKeysForGlyph(
-                    currentGlyphModel.name
-                );
-
-                this.commitStructuralOutlineChange('Close path', {
-                    reuseTransaction: true,
-                    layerTargets: structuralDrawingTargets
-                });
-
-                this.refreshKeyedMetricsAfterStructuralEdit(
-                    affectedGlyphNames,
-                    bboxCenterAnchorScreen
-                );
-            },
-            { reuseTransaction }
-        );
-
-        if (!changed) {
-            return false;
-        }
-
-        this._finalizeSelectedPointAfterPathEdit(currentGlyphModel, {
+        return this.runStructuralPathMutation<true>({
             contourIndex,
-            nodeIndex: 0
+            expectClosed: false,
+            label: 'Close path',
+            transactionOptions: { reuseTransaction },
+            syncContourBeforeCommit: true,
+            recomputeKeyedMetrics: true,
+            mutate: (ctx, activePath, pathIndex) => {
+                if (!activePath._closeOpenPathByMerge()) {
+                    return false;
+                }
+                for (const linkedDrawing of ctx.linkedDrawings) {
+                    linkedDrawing.paths?.[pathIndex]?._closeOpenPathByMerge();
+                }
+                return true;
+            },
+            getSelectedPoint: () => ({ contourIndex, nodeIndex: 0 })
         });
-        return true;
     }
 
     private notePendingCommandPathEdit(kind: 'draw' | 'convert'): void {
@@ -23013,29 +22973,13 @@ export class OutlineEditor {
             `[EnterComponent] Entering component: ${componentShape.reference}, index: ${componentIndex}`
         );
 
-        const previousDrawing = this.getCurrentDrawingModel();
-        const previousGlyphName = this.getActiveSelectionScopeGlyphName();
-        if (previousDrawing) {
-            this.storeSelectionStateForDrawing(
-                previousDrawing,
-                this.getCurrentSelectionState(),
-                previousGlyphName
-            );
-        }
+        this.saveCurrentDrawingSelectionState();
 
-        // Get component transform
-        const transform = componentShape.transform || [1, 0, 0, 1, 0, 0];
-
-        // Get current glyph name (for breadcrumb trail)
-        let currentGlyphName: string;
         const parsed = this.parseGlyphStack();
-        if (parsed.length > 0) {
-            // Get the last glyph name from the stack
-            currentGlyphName = parsed[parsed.length - 1].glyphName;
-        } else {
-            currentGlyphName = this.glyphCanvas.getCurrentGlyphName();
-        }
-
+        const currentGlyphName =
+            parsed.length > 0
+                ? parsed[parsed.length - 1].glyphName
+                : this.glyphCanvas.getCurrentGlyphName();
         const editingGlyphName = componentShape.reference;
 
         // Clear selections when entering component
@@ -23046,17 +22990,11 @@ export class OutlineEditor {
         );
 
         // Update glyph_stack by adding this component to the navigation path
-        const componentPath: number[] = [];
-        // Extract existing component path
-        for (let i = 0; i < parsed.length; i++) {
-            if (parsed[i].componentIndex !== undefined) {
-                componentPath.push(parsed[i].componentIndex!);
-            }
-        }
-        // Add the new component index
+        const componentPath = parsed
+            .map((entry) => entry.componentIndex)
+            .filter((idx): idx is number => idx !== undefined);
         componentPath.push(componentIndex);
         const rootDrawingToken = this.getRootDrawingStackToken();
-        // Rebuild with updated path
         const rootGlyphName =
             parsed[0]?.glyphName ?? this.glyphCanvas.getCurrentGlyphName();
         this.buildGlyphStack(rootGlyphName, rootDrawingToken, componentPath);
@@ -23071,18 +23009,7 @@ export class OutlineEditor {
 
         // DON'T set drawingData to component data - keep it as root!
         // The renderer will use getCurrentDrawingDataFromStack() to get the right data
-
-        const nextDrawing = this.getCurrentDrawingModel();
-        if (nextDrawing) {
-            this.applySelectionStateForDrawing(
-                this.getStoredSelectionStateForDrawing(
-                    nextDrawing,
-                    editingGlyphName
-                ),
-                nextDrawing,
-                editingGlyphName
-            );
-        }
+        this.restoreCurrentDrawingSelectionState(editingGlyphName);
 
         console.log(
             `[EnterComponent] Entered component: ${editingGlyphName}, stack depth: ${this.getComponentDepth()}`
@@ -23090,16 +23017,42 @@ export class OutlineEditor {
         console.log(`[EnterComponent] Updated glyph_stack: ${this.glyphStack}`);
 
         if (!skipUIUpdate) {
-            // Update UI and perform hit detection to update hover states
-            this.glyphCanvas.updateComponentBreadcrumb();
-            this.glyphCanvas.updatePropertiesUI();
-            this.glyphCanvas.render();
+            this.refreshComponentStackUI(mouseEvent);
+        }
+    }
 
-            // Perform hit detection immediately if we have a mouse event
-            if (mouseEvent) {
-                this.performHitDetection(mouseEvent);
-                this.glyphCanvas.render();
-            }
+    private saveCurrentDrawingSelectionState(): void {
+        const drawing = this.getCurrentDrawingModel();
+        if (drawing) {
+            this.storeSelectionStateForDrawing(
+                drawing,
+                this.getCurrentSelectionState(),
+                this.getActiveSelectionScopeGlyphName()
+            );
+        }
+    }
+
+    private restoreCurrentDrawingSelectionState(glyphName?: string): void {
+        const drawing = this.getCurrentDrawingModel();
+        if (!drawing) {
+            return;
+        }
+        const scopeGlyphName =
+            glyphName ?? this.getActiveSelectionScopeGlyphName();
+        this.applySelectionStateForDrawing(
+            this.getStoredSelectionStateForDrawing(drawing, scopeGlyphName),
+            drawing,
+            scopeGlyphName
+        );
+    }
+
+    private refreshComponentStackUI(mouseEvent?: MouseEvent | null): void {
+        this.glyphCanvas.updateComponentBreadcrumb();
+        this.glyphCanvas.updatePropertiesUI();
+        this.glyphCanvas.render();
+        if (mouseEvent) {
+            this.performHitDetection(mouseEvent);
+            this.glyphCanvas.render();
         }
     }
 
@@ -23117,33 +23070,21 @@ export class OutlineEditor {
             return false; // Not in component mode
         }
 
-        const previousDrawing = this.getCurrentDrawingModel();
-        const previousGlyphName = this.getActiveSelectionScopeGlyphName();
-        if (previousDrawing) {
-            this.storeSelectionStateForDrawing(
-                previousDrawing,
-                this.getCurrentSelectionState(),
-                previousGlyphName
-            );
-        }
+        this.saveCurrentDrawingSelectionState();
 
         // Update glyph_stack by removing the last component
         const parsed = this.parseGlyphStack();
-        const componentPath: number[] = [];
-        // Extract component path (excluding the last one we're exiting)
-        for (let i = 0; i < parsed.length; i++) {
-            if (
-                parsed[i].componentIndex !== undefined &&
-                i < parsed.length - 1
-            ) {
-                componentPath.push(parsed[i].componentIndex!);
-            }
-        }
-        // Rebuild with reduced path
+        const componentPath = parsed
+            .slice(0, -1)
+            .map((entry) => entry.componentIndex)
+            .filter((idx): idx is number => idx !== undefined);
         const rootGlyphName =
             parsed[0]?.glyphName ?? this.glyphCanvas.getCurrentGlyphName();
-        const rootDrawingToken = this.getRootDrawingStackToken();
-        this.buildGlyphStack(rootGlyphName, rootDrawingToken, componentPath);
+        this.buildGlyphStack(
+            rootGlyphName,
+            this.getRootDrawingStackToken(),
+            componentPath
+        );
         this.selectedDrawingId = this.getCurrentDrawingId();
 
         // Clear selections when exiting (selection tracking will be added separately)
@@ -23151,26 +23092,12 @@ export class OutlineEditor {
 
         // Update currentGlyphName based on new stack position
         const newParsed = this.parseGlyphStack();
-        if (newParsed.length > 1) {
-            // Still in a nested component
-            this.currentGlyphName = newParsed[newParsed.length - 1].glyphName;
-        } else {
-            // Back to root level
-            this.currentGlyphName = this.glyphCanvas.getCurrentGlyphName();
-        }
+        this.currentGlyphName =
+            newParsed.length > 1
+                ? newParsed[newParsed.length - 1].glyphName
+                : this.glyphCanvas.getCurrentGlyphName();
 
-        const nextDrawing = this.getCurrentDrawingModel();
-        const nextGlyphName = this.getActiveSelectionScopeGlyphName();
-        if (nextDrawing) {
-            this.applySelectionStateForDrawing(
-                this.getStoredSelectionStateForDrawing(
-                    nextDrawing,
-                    nextGlyphName
-                ),
-                nextDrawing,
-                nextGlyphName
-            );
-        }
+        this.restoreCurrentDrawingSelectionState();
 
         console.log(
             `[EXIT] Exited component editing, stack depth: ${this.getComponentDepth()}`
@@ -23178,9 +23105,7 @@ export class OutlineEditor {
         console.log(`[EXIT] Updated glyph_stack: ${this.glyphStack}`);
 
         if (!skipUIUpdate) {
-            this.glyphCanvas.updateComponentBreadcrumb();
-            this.glyphCanvas.updatePropertiesUI();
-            this.glyphCanvas.render();
+            this.refreshComponentStackUI();
         }
 
         return true;
