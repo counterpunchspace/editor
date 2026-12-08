@@ -615,7 +615,8 @@ test.describe('cloud collaboration fuzz', () => {
             };
             const openCloudWindow = async (
                 context: BrowserContext,
-                href: string
+                href: string,
+                options?: { allowSyncing?: boolean }
             ) => {
                 const page = await context.newPage();
                 captureConsole(page);
@@ -627,10 +628,19 @@ test.describe('cloud collaboration fuzz', () => {
                 await waitForBridgeReady(page);
                 try {
                     await page.waitForFunction(
-                        () =>
-                            (window as any).cloudPlugin?.connectionStatus ===
-                            'connected',
-                        undefined,
+                        (allowSyncing) => {
+                            const cp = (window as any).cloudPlugin;
+                            if (allowSyncing) {
+                                return (
+                                    (cp?.connectionStatus === 'connected' ||
+                                        cp?.connectionStatus === 'syncing') &&
+                                    cp?._liveSession?.coreAdapter?.status ===
+                                        'connected'
+                                );
+                            }
+                            return cp?.connectionStatus === 'connected';
+                        },
+                        options?.allowSyncing === true,
                         { timeout: 60000 }
                     );
                 } catch (err) {
@@ -690,12 +700,6 @@ test.describe('cloud collaboration fuzz', () => {
                                         `  #${e.sequence} ${e.at}ms ${e.kind} [${(e.glyphs ?? []).join(' ')}] ${JSON.stringify(e.detail)}`
                                 )
                                 .join('\n')}`
-                        );
-                    }
-                    const pageConsole = consoles.get(page);
-                    if (pageConsole?.length) {
-                        console.log(
-                            `[fuzz] openCloudWindow timeout console:\n${pageConsole.map((l) => `  ${l}`).join('\n')}`
                         );
                     }
                     throw err;
@@ -10239,7 +10243,8 @@ test.describe('cloud collaboration fuzz', () => {
 
                         const reopenedPartedO2 = await openCloudWindow(
                             ownerSecondContext,
-                            editorHref
+                            editorHref,
+                            { allowSyncing: true }
                         );
                         await openEditor(reopenedPartedO2.page);
                         windows[2].page = reopenedPartedO2.page;
@@ -10249,49 +10254,38 @@ test.describe('cloud collaboration fuzz', () => {
                             `multipart split (FG-1): O2 reopened with POST /live held for ${partedGlyph}`
                         );
 
-                        await expect
-                            .poll(
-                                () =>
-                                    reopenedPartedO2.page.evaluate(
-                                        (docId) =>
-                                            (
-                                                window as any
-                                            ).cloudPlugin?._liveSession
-                                                ?.walRowsAwaitingState?.()
-                                                ?.get(docId) ?? 0,
-                                        partedDocId
-                                    ),
-                                {
-                                    timeout: 15000,
-                                    intervals: [25, 50, 100, 200],
-                                    message:
-                                        'multipart split (FG-1): reopened O2 queued >1 MiB WAL row in _walRowsAwaitingState before loadCatalogGlyphs'
-                                }
-                            )
-                            .toBeGreaterThanOrEqual(1);
-
                         await loadCatalogGlyphs(reopenedPartedO2.page);
 
                         await expect
                             .poll(
                                 () =>
-                                    reopenedPartedO2.page.evaluate(
-                                        (docId) =>
-                                            (
-                                                window as any
-                                            ).cloudPlugin?._liveSession
-                                                ?.walRowsAwaitingState?.()
-                                                ?.get(docId) ?? 0,
-                                        partedDocId
-                                    ),
+                                    reopenedPartedO2.page.evaluate((docId) => {
+                                        const ls = (window as any).cloudPlugin
+                                            ?._liveSession;
+                                        const records =
+                                            ls?._wal?.recordsFor?.(docId) ?? [];
+                                        return {
+                                            awaiting:
+                                                ls
+                                                    ?.walRowsAwaitingState?.()
+                                                    ?.get(docId) ?? 0,
+                                            appliedWalCount: records.filter(
+                                                (r: any) =>
+                                                    r.state === 'applied'
+                                            ).length
+                                        };
+                                    }, partedDocId),
                                 {
                                     timeout: 15000,
                                     intervals: [25, 50, 100, 200],
                                     message:
-                                        'multipart split (FG-1): _walRowsAwaitingState drained for fuzz.parted after loadCatalogGlyphs'
+                                        'multipart split (FG-1): reopened O2 applied >1 MiB WAL row locally and drained _walRowsAwaitingState while POST /live is held'
                                 }
                             )
-                            .toBe(0);
+                            .toEqual({
+                                awaiting: 0,
+                                appliedWalCount: 1
+                            });
 
                         const o2LocalAfterHydrate =
                             await reopenedPartedO2.page.evaluate((name) => {
