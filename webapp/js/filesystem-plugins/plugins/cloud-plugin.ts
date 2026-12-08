@@ -4820,6 +4820,10 @@ export class CloudPlugin extends FilesystemPlugin {
                     if (this._liveSession !== session) {
                         return;
                     }
+                    await session.waitForLiveRoomsSynced(60_000);
+                    if (this._liveSession !== session) {
+                        return;
+                    }
                     await this._forwardRetiredLayoutAndScheduleRelease(
                         options.bridge,
                         session,

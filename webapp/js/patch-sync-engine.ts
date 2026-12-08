@@ -3999,9 +3999,8 @@ export class PatchSyncEngine {
                 compileEditType: null
             })
         );
-        this._emitLocalUpdate(update, [], FONT_CORE_DOCUMENT_ID, {
-            skipCollaborationLog: true,
-            envelopeEntries: entries
+        this._emitLocalUpdate(update, entries, FONT_CORE_DOCUMENT_ID, {
+            skipCollaborationLog: true
         });
         return true;
     }

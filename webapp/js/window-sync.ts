@@ -1119,6 +1119,7 @@ export class WindowSync {
         if (!items.length) {
             return;
         }
+        this._flushOutboundBroadcast();
         if (items.length === 1) {
             this.broadcastDocumentCatchUp(items[0].documentId, items[0].update);
             return;
@@ -1148,6 +1149,7 @@ export class WindowSync {
         collaborationMessage: CollaborationMessageEnvelope,
         documentId?: string
     ): void {
+        this._flushOutboundBroadcast();
         this._sendYjsUpdate([
             {
                 update,
