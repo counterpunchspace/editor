@@ -4795,42 +4795,57 @@ export class CloudPlugin extends FilesystemPlugin {
         // A peer that upgrades the font to room layout 2 points core at the
         // new rooms; join them.
         this._roomLayoutUnsubscribe?.();
-        this._roomLayoutUnsubscribe =
-            options.bridge.onRoomLayoutChange?.(() => {
+        const handleRoomLayoutChange = (): void => {
+            if (this._liveSession !== session) {
+                return;
+            }
+            const warn = (error: unknown) => {
+                console.warn(
+                    'Cloud: joining the room layout 2 rooms failed:',
+                    error
+                );
+            };
+            // Joining the new layout rooms bootstraps each room's /state
+            // once before opening its socket (`loadRoomState: true`).
+            const joined = this._syncLiveEditorDocuments(
+                options.bridge,
+                session
+            );
+            // A rebase: once the new rooms hold the copy here, carry
+            // over edits that reached the old rooms after it (this
+            // window's own included).
+            void (async () => {
+                await joined;
                 if (this._liveSession !== session) {
                     return;
                 }
-                const warn = (error: unknown) => {
-                    console.warn(
-                        'Cloud: joining the room layout 2 rooms failed:',
-                        error
-                    );
-                };
-                // Joining the new layout rooms bootstraps each room's /state
-                // once before opening its socket (`loadRoomState: true`).
-                const joined = this._syncLiveEditorDocuments(
+                await session.waitForLiveRoomsSynced(60_000);
+                if (this._liveSession !== session) {
+                    return;
+                }
+                await this._forwardRetiredLayoutAndScheduleRelease(
                     options.bridge,
-                    session
+                    session,
+                    { catchUp: true }
                 );
-                // A rebase: once the new rooms hold the copy here, carry
-                // over edits that reached the old rooms after it (this
-                // window's own included).
-                void (async () => {
-                    await joined;
-                    if (this._liveSession !== session) {
-                        return;
-                    }
-                    await session.waitForLiveRoomsSynced(60_000);
-                    if (this._liveSession !== session) {
-                        return;
-                    }
-                    await this._forwardRetiredLayoutAndScheduleRelease(
-                        options.bridge,
-                        session,
-                        { catchUp: true }
-                    );
-                })().catch(warn);
-            }) ?? null;
+            })().catch(warn);
+        };
+        this._roomLayoutUnsubscribe =
+            options.bridge.onRoomLayoutChange?.(handleRoomLayoutChange) ?? null;
+        // A remote layout upgrade or rebase can arrive in font-core during
+        // initial sync or sparse hydration, before the listener above is
+        // attached; reconcile immediately if any layout room is not yet live.
+        const layoutDocIds = [
+            ...(options.bridge.layoutDocumentIds?.() ?? []),
+            ...(options.bridge.retiredLayoutDocumentIds?.() ?? [])
+        ];
+        if (
+            layoutDocIds.some(
+                (documentId) => !session.hasLiveDocument(documentId)
+            )
+        ) {
+            handleRoomLayoutChange();
+        }
         // Do not HTTP-catch-up the core revision map on attach. After save or
         // R2 hydrate the in-memory glyph docs are already the published
         // snapshots; a dirty revision map would fan GET /live across the
