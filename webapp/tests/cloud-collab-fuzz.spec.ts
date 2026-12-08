@@ -26464,27 +26464,35 @@ test.describe('cloud collaboration fuzz', () => {
                                     const w = window as any;
                                     const gc = w.glyphCanvas;
                                     const oe = gc?.outlineEditor;
-                                    const vm = gc?.viewportManager;
                                     const node =
                                         oe?.drawingData?.shapes?.[0]
                                             ?.nodes?.[0];
-                                    if (!gc?.canvas || !oe || !vm || !node) {
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !node ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
                                         return null;
                                     }
-                                    const origin =
-                                        oe.getActiveGlyphRunOrigin?.() ?? {
-                                            x: 0,
-                                            y: 0
-                                        };
-                                    const sc = vm.fontToScreenCoordinates(
-                                        origin.x + node.x,
-                                        (origin.y || 0) + node.y
-                                    );
+                                    // Invert gc.toGlyphLocal directly so the
+                                    // pointer lands on the exact pixel that
+                                    // updateHoveredPointAndAnchor hit-tests.
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((node.x - p0.glyphX) / dx) * 100;
+                                    const canvasY =
+                                        ((node.y - p0.glyphY) / dy) * 100;
                                     const rect =
                                         gc.canvas.getBoundingClientRect();
                                     return {
-                                        clientX: rect.left + sc.x,
-                                        clientY: rect.top + sc.y
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
                                     };
                                 });
                                 if (!livePt) return false;
