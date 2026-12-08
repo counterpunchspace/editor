@@ -9973,6 +9973,458 @@ test.describe('cloud collaboration fuzz', () => {
                         mainPartedAfterDelete.shapes,
                         'multipart split: M contour count matches after multipart delete+add'
                     ).toBe(partedDeleteResult.contours);
+
+                    // FG-1 (Cycle 93): Partial-ACKed multipart deletion WAL
+                    // crash/reload recovery (`isRangeDeletedInStore` +
+                    // `_walRowsAwaitingState` + room DO part-1 dedup).
+                    // Let all leading `#part-` parts of a >1 MiB deletion+
+                    // replacement edit receive real 200 OK ACKs from the room
+                    // DO while holding the final part (carrying DeleteSet +
+                    // glyphRevision), abruptly close O2, reopen O2 with a
+                    // context-level POST /live hold so `fuzz.parted` hydrates
+                    // `/state` (with leading structs, without deletions) before
+                    // part 2 lands, verify `_walRowsAwaitingState` queues and
+                    // drains on `loadCatalogGlyphs` and applies deletions
+                    // locally, then release the hold and converge M/O2/I.
+                    record(
+                        `multipart split (FG-1): O2 commits >1 MiB deletion+replacement update on ${partedGlyph} with partial-ACK crash/reload`
+                    );
+                    const preCloseO2Page = windows[2].page;
+                    let fg1Part1Acked = 0;
+                    let fg1LeadingPartsAcked = 0;
+                    let fg1Part2Held = 0;
+                    let fg1ReopenPostHeld = 0;
+                    let resolveFg1Part2Held: (() => void) | null = null;
+                    const fg1Part2HeldPromise = new Promise<void>((resolve) => {
+                        resolveFg1Part2Held = resolve;
+                    });
+                    let releaseFg1PreClosePart2: (() => void) | null = null;
+                    const fg1ReleasePreClosePart2Promise = new Promise<void>(
+                        (resolve) => {
+                            releaseFg1PreClosePart2 = resolve;
+                        }
+                    );
+                    let releaseFg1ReopenPost: (() => void) | null = null;
+                    const fg1ReleaseReopenPostPromise = new Promise<void>(
+                        (resolve) => {
+                            releaseFg1ReopenPost = resolve;
+                        }
+                    );
+                    const fg1PreCloseHandler = async (route: any) => {
+                        try {
+                            if (
+                                route.request().method() === 'POST' &&
+                                matchesPartedUrl(route.request().url())
+                            ) {
+                                let txId = '';
+                                try {
+                                    const body = route
+                                        .request()
+                                        .postDataJSON() as {
+                                        clientTransactionId?: unknown;
+                                    } | null;
+                                    if (
+                                        typeof body?.clientTransactionId ===
+                                        'string'
+                                    ) {
+                                        txId = body.clientTransactionId;
+                                    }
+                                } catch {
+                                    // Non-JSON payload; treat as final part.
+                                }
+                                if (txId.includes('#part-')) {
+                                    const response = await route.fetch();
+                                    if (response.ok()) {
+                                        fg1LeadingPartsAcked += 1;
+                                        if (txId.includes('#part-1/')) {
+                                            fg1Part1Acked += 1;
+                                        }
+                                    }
+                                    await route.fulfill({ response });
+                                    return;
+                                }
+                                fg1Part2Held += 1;
+                                resolveFg1Part2Held?.();
+                                await fg1ReleasePreClosePart2Promise;
+                                await route.abort('failed');
+                                return;
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPartedRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    const fg1ReopenHoldHandler = async (route: any) => {
+                        try {
+                            if (
+                                route.request().method() === 'POST' &&
+                                matchesPartedUrl(route.request().url())
+                            ) {
+                                fg1ReopenPostHeld += 1;
+                                await fg1ReleaseReopenPostPromise;
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignPartedRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    try {
+                        await preCloseO2Page.route(
+                            '**/live*',
+                            fg1PreCloseHandler
+                        );
+                        const fg1DeleteResult = await preCloseO2Page.evaluate(
+                            (name) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                const glyph = font?.findGlyph?.(name);
+                                const drawings = glyph?.drawings ?? [];
+                                const m1Drawing =
+                                    glyph?.findDrawingById?.('M1');
+                                if (!m1Drawing || !drawings.length) {
+                                    return { sent: false, contours: 0 };
+                                }
+                                const payloadChunk = 'z'.repeat(2048);
+                                bridge.beginTransaction(
+                                    'Large parted deletion+replacement update for partial-ACK WAL recovery',
+                                    null,
+                                    {
+                                        compileChangeSource: 'outline-edit',
+                                        compileEditType: 'outline'
+                                    }
+                                );
+                                try {
+                                    for (const drawing of drawings) {
+                                        for (let i = 0; i < 10; i += 1) {
+                                            drawing.removeShape(0);
+                                        }
+                                    }
+                                    const nextFs: Record<string, string> = {
+                                        ...(m1Drawing.format_specific ?? {})
+                                    };
+                                    for (let i = 0; i < 300; i += 1) {
+                                        delete nextFs[
+                                            `com.counterpunch.fuzzPartedNext.${i}`
+                                        ];
+                                    }
+                                    for (let i = 0; i < 600; i += 1) {
+                                        nextFs[
+                                            `com.counterpunch.fuzzPartedRecovery.${i}`
+                                        ] = `${i}:${payloadChunk}`;
+                                    }
+                                    m1Drawing.format_specific = nextFs;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                return {
+                                    sent: true,
+                                    contours: m1Drawing.shapes?.length ?? 0
+                                };
+                            },
+                            partedGlyph
+                        );
+                        expect(
+                            fg1DeleteResult.sent,
+                            'multipart split (FG-1): >1 MiB deletion+replacement update committed on O2'
+                        ).toBe(true);
+                        expect(
+                            fg1DeleteResult.contours,
+                            'multipart split (FG-1): O2 local contour count dropped by 10'
+                        ).toBe(partedDeleteResult.contours - 10);
+
+                        await withinTime(
+                            fg1Part2HeldPromise,
+                            60000,
+                            'multipart split (FG-1): waiting for O2 final part to be held after part-1 ACK'
+                        );
+                        expect(
+                            fg1Part1Acked,
+                            'multipart split (FG-1): part 1 (#part-1/N) received real 200 OK ACK from room DO'
+                        ).toBeGreaterThanOrEqual(1);
+                        expect(
+                            fg1LeadingPartsAcked,
+                            'multipart split (FG-1): at least one leading part ACKed before final part hold'
+                        ).toBeGreaterThanOrEqual(1);
+                        expect(
+                            fg1Part2Held,
+                            'multipart split (FG-1): final part (DeleteSet + glyphRevision) held before O2 close'
+                        ).toBeGreaterThanOrEqual(1);
+
+                        await expect
+                            .poll(
+                                () =>
+                                    preCloseO2Page.evaluate((docId) => {
+                                        const wal = (window as any).cloudPlugin
+                                            ?._liveSession?._wal;
+                                        if (!wal) {
+                                            return {
+                                                ready: false,
+                                                count: 0,
+                                                maxBytes: 0
+                                            };
+                                        }
+                                        const recs =
+                                            wal.recordsFor?.(docId) ?? [];
+                                        let maxBytes = 0;
+                                        for (const rec of recs) {
+                                            const len =
+                                                rec?.updateBytes?.byteLength ??
+                                                0;
+                                            if (len > maxBytes) {
+                                                maxBytes = len;
+                                            }
+                                        }
+                                        return {
+                                            ready:
+                                                (wal._unpersisted?.size ??
+                                                    0) === 0 &&
+                                                (wal._activeDbOps ?? 0) === 0 &&
+                                                recs.length >= 1 &&
+                                                maxBytes > 1024 * 1024,
+                                            count: recs.length,
+                                            maxBytes
+                                        };
+                                    }, partedDocId),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'multipart split (FG-1): O2 WAL finished persisting >1 MiB parted record before close'
+                                }
+                            )
+                            .toMatchObject({ ready: true });
+
+                        const mainPartedBeforeReopen = await mainPage.evaluate(
+                            (name) => {
+                                const drawing = (window as any).currentFontModel
+                                    ?.findGlyph?.(name)
+                                    ?.findDrawingById?.('M1');
+                                const fs = drawing?.format_specific ?? {};
+                                return {
+                                    next0StillPresent:
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedNext.0'
+                                        ] === 'string',
+                                    shapes: drawing?.shapes?.length ?? 0
+                                };
+                            },
+                            partedGlyph
+                        );
+                        expect(
+                            mainPartedBeforeReopen.next0StillPresent,
+                            'multipart split (FG-1): M has not applied deletions while final part is held'
+                        ).toBe(true);
+                        expect(
+                            mainPartedBeforeReopen.shapes,
+                            'multipart split (FG-1): M still holds pre-deletion contour count before O2 close'
+                        ).toBe(partedDeleteResult.contours);
+
+                        // Hold POST /live for partedDocId on ownerSecondContext
+                        // across reopen + loadCatalogGlyphs so fuzz.parted
+                        // hydrates `/state` (leading structs, no deletions)
+                        // before the re-sent final part lands on the room DO.
+                        await ownerSecondContext.route(
+                            '**/live*',
+                            fg1ReopenHoldHandler
+                        );
+                        record(
+                            `multipart split (FG-1): abruptly closing O2 while final part is held`
+                        );
+                        await windows[2].page.close();
+
+                        const reopenedPartedO2 = await openCloudWindow(
+                            ownerSecondContext,
+                            editorHref
+                        );
+                        await openEditor(reopenedPartedO2.page);
+                        windows[2].page = reopenedPartedO2.page;
+                        windows[2].errors = reopenedPartedO2.errors;
+                        trafficNames.set(reopenedPartedO2.page, 'O2');
+                        record(
+                            `multipart split (FG-1): O2 reopened with POST /live held for ${partedGlyph}`
+                        );
+
+                        await expect
+                            .poll(
+                                () =>
+                                    reopenedPartedO2.page.evaluate(
+                                        (docId) =>
+                                            (
+                                                window as any
+                                            ).cloudPlugin?._liveSession
+                                                ?.walRowsAwaitingState?.()
+                                                ?.get(docId) ?? 0,
+                                        partedDocId
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'multipart split (FG-1): reopened O2 queued >1 MiB WAL row in _walRowsAwaitingState before loadCatalogGlyphs'
+                                }
+                            )
+                            .toBeGreaterThanOrEqual(1);
+
+                        await loadCatalogGlyphs(reopenedPartedO2.page);
+
+                        await expect
+                            .poll(
+                                () =>
+                                    reopenedPartedO2.page.evaluate(
+                                        (docId) =>
+                                            (
+                                                window as any
+                                            ).cloudPlugin?._liveSession
+                                                ?.walRowsAwaitingState?.()
+                                                ?.get(docId) ?? 0,
+                                        partedDocId
+                                    ),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'multipart split (FG-1): _walRowsAwaitingState drained for fuzz.parted after loadCatalogGlyphs'
+                                }
+                            )
+                            .toBe(0);
+
+                        const o2LocalAfterHydrate =
+                            await reopenedPartedO2.page.evaluate((name) => {
+                                const drawing = (window as any).currentFontModel
+                                    ?.findGlyph?.(name)
+                                    ?.findDrawingById?.('M1');
+                                const fs = drawing?.format_specific ?? {};
+                                return {
+                                    deletedKeysGone:
+                                        fs[
+                                            'com.counterpunch.fuzzPartedNext.0'
+                                        ] === undefined &&
+                                        fs[
+                                            'com.counterpunch.fuzzPartedNext.299'
+                                        ] === undefined,
+                                    survivingKeyPresent:
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedNext.599'
+                                        ] === 'string',
+                                    replacementKeysPresent:
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedRecovery.0'
+                                        ] === 'string' &&
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedRecovery.599'
+                                        ] === 'string',
+                                    shapes: drawing?.shapes?.length ?? 0
+                                };
+                            }, partedGlyph);
+                        expect(
+                            o2LocalAfterHydrate.deletedKeysGone &&
+                                o2LocalAfterHydrate.survivingKeyPresent &&
+                                o2LocalAfterHydrate.replacementKeysPresent,
+                            'multipart split (FG-1): reopened O2 applied WAL DeleteSet locally after /state hydrate (isRangeDeletedInStore returned false)'
+                        ).toBe(true);
+                        expect(
+                            o2LocalAfterHydrate.shapes,
+                            'multipart split (FG-1): reopened O2 local contour count matches post-deletion state before final part lands'
+                        ).toBe(fg1DeleteResult.contours);
+
+                        // Release the context-level POST /live hold so O2
+                        // re-sends part 1 (idempotently deduped by room DO)
+                        // and delivers the final part with DeleteSet +
+                        // glyphRevision to all peers.
+                        releaseFg1ReopenPost?.();
+                        await ownerSecondContext
+                            .unroute('**/live*', fg1ReopenHoldHandler)
+                            .catch(() => {});
+                        await waitForCloudLiveIdle(
+                            reopenedPartedO2.page,
+                            120000
+                        );
+                        await converge(
+                            'after partial-ACKed multipart deletion WAL recovery',
+                            120000
+                        );
+
+                        const readPartedRecoveryState = (page: Page) =>
+                            page.evaluate((name) => {
+                                const drawing = (window as any).currentFontModel
+                                    ?.findGlyph?.(name)
+                                    ?.findDrawingById?.('M1');
+                                const fs = drawing?.format_specific ?? {};
+                                return {
+                                    deletedKeysGone:
+                                        fs[
+                                            'com.counterpunch.fuzzPartedNext.0'
+                                        ] === undefined &&
+                                        fs[
+                                            'com.counterpunch.fuzzPartedNext.299'
+                                        ] === undefined,
+                                    survivingKeyPresent:
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedNext.599'
+                                        ] === 'string',
+                                    replacementKeysPresent:
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedRecovery.0'
+                                        ] === 'string' &&
+                                        typeof fs[
+                                            'com.counterpunch.fuzzPartedRecovery.599'
+                                        ] === 'string',
+                                    shapes: drawing?.shapes?.length ?? 0
+                                };
+                            }, partedGlyph);
+                        const [mState, o2State, iState] = await Promise.all([
+                            readPartedRecoveryState(mainPage),
+                            readPartedRecoveryState(windows[2].page),
+                            readPartedRecoveryState(inviteePage)
+                        ]);
+                        for (const [label, st] of [
+                            ['M', mState],
+                            ['O2', o2State],
+                            ['I', iState]
+                        ] as const) {
+                            expect(
+                                st.deletedKeysGone &&
+                                    st.survivingKeyPresent &&
+                                    st.replacementKeysPresent,
+                                `multipart split (FG-1): ${label} converged deleted/surviving/replacement keys after partial-ACK WAL recovery`
+                            ).toBe(true);
+                            expect(
+                                st.shapes,
+                                `multipart split (FG-1): ${label} converged exact post-deletion contour count after partial-ACK WAL recovery`
+                            ).toBe(fg1DeleteResult.contours);
+                        }
+                        const o2PendingAfterRecovery =
+                            await windows[2].page.evaluate(
+                                (docId) =>
+                                    (
+                                        window as any
+                                    ).cloudPlugin?._liveSession?._wal?.pendingCountFor?.(
+                                        docId
+                                    ) ?? -1,
+                                partedDocId
+                            );
+                        expect(
+                            o2PendingAfterRecovery,
+                            'multipart split (FG-1): O2 WAL pendingCountFor(partedDocId) drained to 0 after recovery'
+                        ).toBe(0);
+                        record(
+                            `multipart split (FG-1): partial-ACKed multipart deletion WAL recovery converged cleanly (part1Acked=${fg1Part1Acked}, leadingAcked=${fg1LeadingPartsAcked}, reopenPostHeld=${fg1ReopenPostHeld})`
+                        );
+                    } finally {
+                        releaseFg1PreClosePart2?.();
+                        releaseFg1ReopenPost?.();
+                        await preCloseO2Page
+                            .unroute('**/live*', fg1PreCloseHandler)
+                            .catch(() => {});
+                        await ownerSecondContext
+                            .unroute('**/live*', fg1ReopenHoldHandler)
+                            .catch(() => {});
+                    }
                 } finally {
                     await Promise.all([
                         releaseLivePartedPin(windows[2].page),
