@@ -1507,14 +1507,23 @@ export class WindowSync {
         if (!options.unload) {
             return;
         }
-        this._bridge.unloadCleanGlyphDocuments?.(residency.residentGlyphIds, {
-            ignorePeers: true
-        });
-        this._scheduleMissingWorkingGlyphHydration(
-            residency.sparse
-                ? residency.workingGlyphIds
-                : residency.residentGlyphIds
-        );
+        if (residency.sparse) {
+            this._bridge.unloadCleanGlyphDocuments?.(
+                residency.residentGlyphIds,
+                {
+                    ignorePeers: true
+                }
+            );
+        }
+        const hydrateIds = residency.sparse
+            ? residency.workingGlyphIds
+            : [
+                  ...new Set([
+                      ...residency.residentGlyphIds,
+                      ...(this._bridge.listLiveCatalogGlyphIds?.() ?? [])
+                  ])
+              ];
+        this._scheduleMissingWorkingGlyphHydration(hydrateIds);
     }
 
     private _isGlyphStillMissingForHydration(glyphId: string): boolean {

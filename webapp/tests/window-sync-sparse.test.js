@@ -1377,4 +1377,65 @@ describe('linked window collaborator relay', () => {
             jest.useRealTimers();
         }
     });
+
+    test('full-mode sparse-residency relay does not evict resident glyphs and hydrates missing catalog glyphs (CT-330)', async () => {
+        jest.useFakeTimers();
+        window.windowRole = {
+            sessionId: 'test',
+            isMainWindow: () => false,
+            isLinkedWindow: () => true
+        };
+        const ensureSparseHydration = jest.fn(async () => ['fuzz.swapB']);
+        const prevCloudPlugin = window.cloudPlugin;
+        const prevFontManager = window.fontManager;
+        window.cloudPlugin = {
+            ensureSparseHydration,
+            applyRelayedSparseResidency: jest.fn()
+        };
+        window.fontManager = undefined;
+
+        const idA = '11111111-1111-4111-8111-111111111111';
+        const idB = '22222222-2222-4222-8222-222222222222';
+        const bridge = {
+            windowId: 'linked',
+            onLocalUpdate: () => {},
+            setSparseResidency: jest.fn(),
+            unloadCleanGlyphDocuments: jest.fn(),
+            hasSparseWorkingSet: () => false,
+            listLiveCatalogGlyphIds: () => [idA, idB],
+            hasResidentGlyphDocument: (docId) => docId === `glyph:${idA}`,
+            isDeletedGlyphDocument: () => false,
+            getFontJsonSnapshot: () => ({
+                glyphCatalog: {
+                    [idA]: { glyphId: idA, name: 'fuzz.swapA' },
+                    [idB]: { glyphId: idB, name: 'fuzz.swapB' }
+                }
+            })
+        };
+        const sync = new WindowSync(bridge, 'test-ct330-full-residency');
+        try {
+            // Host transiently omits idB during split-catalog cyclic rename undo.
+            sync._applySparseResidency(
+                {
+                    sparse: false,
+                    workingGlyphIds: [],
+                    residentGlyphIds: [idA],
+                    previewOnly: false
+                },
+                { unload: true }
+            );
+            expect(bridge.unloadCleanGlyphDocuments).not.toHaveBeenCalled();
+            jest.advanceTimersByTime(250);
+            await Promise.resolve();
+            expect(ensureSparseHydration).toHaveBeenCalledWith({
+                glyphNames: ['fuzz.swapB'],
+                purpose: 'ui'
+            });
+        } finally {
+            sync.destroy();
+            window.fontManager = prevFontManager;
+            window.cloudPlugin = prevCloudPlugin;
+            jest.useRealTimers();
+        }
+    });
 });
