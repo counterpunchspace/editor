@@ -7014,7 +7014,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         drawing.addAnchor(
                                             10 + (i % 400),
                                             100 + Math.floor(i / 400) * 10,
-                                            `fuzz_mb_${pad}_${i}`
+                                            `fuzzMb${pad}a${i}`
                                         );
                                     }
                                 } finally {
