@@ -3,7 +3,6 @@
 // Uses a shared offscreen canvas for path building, then draws to target canvases
 
 import type { Babelfont } from './babelfont';
-import { pathHasSubtractionFlag } from './path-boolean-flag';
 import {
     collectPunchFillContours,
     fillPunchFillContoursOnContext,
@@ -12,8 +11,7 @@ import {
 } from './punch-fill-contours';
 import {
     buildGlyphPathFromNodes,
-    calculateGlyphShapeBounds,
-    normalizeAffineTransform
+    calculateGlyphShapeBounds
 } from './glyph-path-geometry';
 import { Logger } from './logger';
 import {
@@ -253,6 +251,65 @@ export function isCompiledTileGlyph(
     );
 }
 
+function computeTileVerticalLayout(
+    metrics: RenderMetrics | undefined,
+    height: number,
+    sample: boolean
+): { scale: number; offsetY: number } | null {
+    const labelHeight = sample ? 0 : Math.max(8, height * 0.16);
+    const drawHeight = height - labelHeight;
+    const padding = 2;
+
+    const upm = metrics?.upm || 1000;
+    const ascender = metrics?.ascender ?? upm * 0.75;
+    const descender = metrics?.descender ?? -(upm * 0.25);
+    const metricsHeight = ascender - descender;
+    if (metricsHeight === 0) {
+        return null;
+    }
+
+    const scale =
+        ((drawHeight - padding * 2) / metricsHeight) * (sample ? 1 : 0.7);
+    if (!Number.isFinite(scale) || scale <= 0) {
+        return null;
+    }
+
+    const offsetY = padding + ascender * scale + (sample ? 0 : height * 0.2);
+    return { scale, offsetY };
+}
+
+function appendClosedContourNodes(
+    target: CanvasRenderingContext2D | Path2D,
+    nodes: any[]
+): void {
+    buildGlyphPathFromNodes(nodes as Babelfont.Node[], target);
+    target.closePath();
+}
+
+function fillStyleForKind(
+    fm: OverviewFrameMetrics,
+    kind: 'path' | 'auto' | 'manual'
+): string {
+    return kind === 'auto'
+        ? fm.autoComponentColor
+        : kind === 'manual'
+          ? fm.manualComponentColor
+          : fm.pathColor;
+}
+
+function fillCompiledContour(
+    ctx: CanvasRenderingContext2D,
+    contour: CompiledTileContour
+): void {
+    if (contour.path) {
+        ctx.fill(contour.path);
+    } else if (contour.nodes) {
+        ctx.beginPath();
+        appendClosedContourNodes(ctx, contour.nodes);
+        ctx.fill();
+    }
+}
+
 function shapesIncludeComponent(
     shapes: Array<{ reference?: string; Component?: object } | null>
 ): boolean {
@@ -422,28 +479,15 @@ class FastGlyphTileRenderer {
 
         // Overview tiles keep a label band and draw smaller. Sample tiles
         // fill the square and use the caller's ink.
-        const labelHeight = options?.sample ? 0 : Math.max(8, height * 0.16);
-        const drawHeight = height - labelHeight;
-        const drawWidth = width;
-        const padding = 2;
-
-        // Use provided metrics or calculate defaults
-        const upm = metrics?.upm || 1000;
-        const ascender = metrics?.ascender ?? upm * 0.75;
-        const descender = metrics?.descender ?? -(upm * 0.25);
-        const metricsHeight = ascender - descender;
-
-        if (metricsHeight === 0) {
+        const layout = computeTileVerticalLayout(
+            metrics,
+            height,
+            Boolean(options?.sample)
+        );
+        if (!layout) {
             return canvas;
         }
-
-        // Scale to fit metrics height in drawing area (0.7 factor to draw 30% smaller)
-        const scale =
-            ((drawHeight - padding * 2) / metricsHeight) *
-            (options?.sample ? 1 : 0.7);
-        if (!Number.isFinite(scale) || scale <= 0) {
-            return canvas;
-        }
+        const { scale, offsetY } = layout;
 
         // Center horizontally based on glyph visual bounds. Empty glyphs
         // have no ink yet, so center the placeholder on its sample or advance.
@@ -452,12 +496,7 @@ class FastGlyphTileRenderer {
         const glyphVisualCenterX = degenerate
             ? placeholderCenteringX(glyphData.name, glyphData.width || 0)
             : (bounds.xMin + bounds.xMax) / 2;
-        const tileCenterX = drawWidth / 2;
-        const offsetX = tileCenterX - glyphVisualCenterX * scale;
-
-        // Y offset: position so ascender is at top of drawing area, shifted down 20% of tile height
-        const offsetY =
-            padding + ascender * scale + (options?.sample ? 0 : height * 0.2);
+        const offsetX = width / 2 - glyphVisualCenterX * scale;
 
         ctx.save();
         ctx.translate(offsetX, offsetY);
@@ -467,24 +506,11 @@ class FastGlyphTileRenderer {
         const shapes = Array.isArray(glyphData?.shapes) ? glyphData.shapes : [];
         this.drawShapes(ctx, shapes, options?.fill);
         if (!options?.sample) {
-            let paintedLeaf = false;
-            if (glyphData.name && !shapesIncludeComponent(shapes)) {
-                if (!this.paintModelComponents(ctx, glyphData.name)) {
-                    paintPlaceholderGlyph(ctx, glyphData.name);
-                    paintedLeaf = true;
-                }
-            }
-            if (glyphData.name && !paintedLeaf) {
-                const stroked = this.strokePlaceholderContours(
-                    ctx,
-                    glyphData.name
-                );
-                if (!stroked) {
-                    paintPlaceholderGlyph(ctx, glyphData.name, {
-                        appearance: 'text'
-                    });
-                }
-            }
+            this.paintFallbackPlaceholders(
+                ctx,
+                glyphData.name,
+                shapesIncludeComponent(shapes)
+            );
         }
 
         ctx.restore();
@@ -501,28 +527,15 @@ class FastGlyphTileRenderer {
         if (height <= 0) {
             return null;
         }
-        const labelHeight = Math.max(8, height * 0.16);
-        const drawHeight = height - labelHeight;
-        const padding = 2;
-
-        const upm = metrics?.upm || 1000;
-        const ascender = metrics?.ascender ?? upm * 0.75;
-        const descender = metrics?.descender ?? -(upm * 0.25);
-        const metricsHeight = ascender - descender;
-        if (metricsHeight === 0) {
+        const layout = computeTileVerticalLayout(metrics, height, false);
+        if (!layout) {
             return null;
         }
 
-        const scale = ((drawHeight - padding * 2) / metricsHeight) * 0.7;
-        if (!Number.isFinite(scale) || scale <= 0) {
-            return null;
-        }
-
-        const offsetY = padding + ascender * scale + height * 0.2;
         return {
             dpr,
-            scale,
-            offsetY,
+            scale: layout.scale,
+            offsetY: layout.offsetY,
             pathColor: this.pathColor,
             autoComponentColor: this.autoComponentColor,
             manualComponentColor: this.manualComponentColor,
@@ -592,21 +605,13 @@ class FastGlyphTileRenderer {
                 last.fillKind === fillKind &&
                 last.path
             ) {
-                buildGlyphPathFromNodes(
-                    contour.nodes as Babelfont.Node[],
-                    last.path
-                );
-                last.path.closePath();
+                appendClosedContourNodes(last.path, contour.nodes);
                 continue;
             }
             let path: Path2D | null = null;
             if (hasPath2D) {
                 path = new Path2D();
-                buildGlyphPathFromNodes(
-                    contour.nodes as Babelfont.Node[],
-                    path
-                );
-                path.closePath();
+                appendClosedContourNodes(path, contour.nodes);
             }
             contours.push({
                 path,
@@ -718,34 +723,15 @@ class FastGlyphTileRenderer {
             const contours = compiled.contours;
             for (let i = 0; i < contours.length; i++) {
                 const contour = contours[i];
-                const fill =
-                    contour.fillKind === 'auto'
-                        ? fm.autoComponentColor
-                        : contour.fillKind === 'manual'
-                          ? fm.manualComponentColor
-                          : fm.pathColor;
+                const fill = fillStyleForKind(fm, contour.fillKind);
                 if (fm.lastFillStyle !== fill) {
                     ctx.fillStyle = fill;
                     fm.lastFillStyle = fill;
                 }
-                if (contour.path) {
-                    ctx.fill(contour.path);
-                } else if (contour.nodes) {
-                    ctx.beginPath();
-                    buildGlyphPathFromNodes(contour.nodes, ctx);
-                    ctx.closePath();
-                    ctx.fill();
-                }
+                fillCompiledContour(ctx, contour);
             }
             return;
         }
-
-        const fillForKind = (kind: 'path' | 'auto' | 'manual'): string =>
-            kind === 'auto'
-                ? fm.autoComponentColor
-                : kind === 'manual'
-                  ? fm.manualComponentColor
-                  : fm.pathColor;
 
         const drawInto = (targetCtx: CanvasRenderingContext2D): void => {
             targetCtx.save();
@@ -757,47 +743,23 @@ class FastGlyphTileRenderer {
                     targetCtx.save();
                     targetCtx.globalCompositeOperation = 'destination-out';
                     targetCtx.fillStyle = '#000';
-                    if (contour.path) {
-                        targetCtx.fill(contour.path);
-                    } else if (contour.nodes) {
-                        targetCtx.beginPath();
-                        buildGlyphPathFromNodes(contour.nodes, targetCtx);
-                        targetCtx.closePath();
-                        targetCtx.fill();
-                    }
+                    fillCompiledContour(targetCtx, contour);
                     targetCtx.restore();
                 } else {
-                    targetCtx.fillStyle = fillForKind(contour.fillKind);
-                    if (contour.path) {
-                        targetCtx.fill(contour.path);
-                    } else if (contour.nodes) {
-                        targetCtx.beginPath();
-                        buildGlyphPathFromNodes(contour.nodes, targetCtx);
-                        targetCtx.closePath();
-                        targetCtx.fill();
-                    }
+                    targetCtx.fillStyle = fillStyleForKind(
+                        fm,
+                        contour.fillKind
+                    );
+                    fillCompiledContour(targetCtx, contour);
                 }
             }
 
             if (!skipPlaceholders) {
-                let paintedLeaf = false;
-                if (compiled.name && !compiled.hasComponents) {
-                    if (!this.paintModelComponents(targetCtx, compiled.name)) {
-                        paintPlaceholderGlyph(targetCtx, compiled.name);
-                        paintedLeaf = true;
-                    }
-                }
-                if (compiled.name && !paintedLeaf) {
-                    const stroked = this.strokePlaceholderContours(
-                        targetCtx,
-                        compiled.name
-                    );
-                    if (!stroked) {
-                        paintPlaceholderGlyph(targetCtx, compiled.name, {
-                            appearance: 'text'
-                        });
-                    }
-                }
+                this.paintFallbackPlaceholders(
+                    targetCtx,
+                    compiled.name,
+                    compiled.hasComponents
+                );
             }
 
             targetCtx.restore();
@@ -846,6 +808,26 @@ class FastGlyphTileRenderer {
         if (this.tilePunchScratch) {
             this.tilePunchScratch.width = 0;
             this.tilePunchScratch.height = 0;
+        }
+    }
+
+    private paintFallbackPlaceholders(
+        ctx: CanvasRenderingContext2D,
+        name: string,
+        hasComponents: boolean
+    ): void {
+        if (!name) {
+            return;
+        }
+        let paintedLeaf = false;
+        if (!hasComponents) {
+            if (!this.paintModelComponents(ctx, name)) {
+                paintPlaceholderGlyph(ctx, name);
+                paintedLeaf = true;
+            }
+        }
+        if (!paintedLeaf && !this.strokePlaceholderContours(ctx, name)) {
+            paintPlaceholderGlyph(ctx, name, { appearance: 'text' });
         }
     }
 
@@ -925,10 +907,11 @@ class FastGlyphTileRenderer {
             }
         }
         if (contours.length) {
-            fillPunchFillContoursOnContext(ctx, contours, (target, nodes) => {
-                buildGlyphPathFromNodes(nodes as Babelfont.Node[], target);
-                target.closePath();
-            });
+            fillPunchFillContoursOnContext(
+                ctx,
+                contours,
+                appendClosedContourNodes
+            );
         }
         return true;
     }
@@ -957,10 +940,7 @@ class FastGlyphTileRenderer {
                           ? this.autoComponentColor
                           : this.manualComponentColor
         );
-        fillPunchFillContoursOnContext(ctx, contours, (target, nodes) => {
-            buildGlyphPathFromNodes(nodes as any[], target);
-            target.closePath();
-        });
+        fillPunchFillContoursOnContext(ctx, contours, appendClosedContourNodes);
     }
 
     private isAutomaticallyAlignedComponent(component: any): boolean {

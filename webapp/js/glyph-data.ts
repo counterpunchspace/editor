@@ -95,6 +95,76 @@ type SparseGlyphDataExtras = Partial<
     >
 >;
 
+type OptionalInternedField =
+    | 'block'
+    | 'age'
+    | 'bidi_class'
+    | 'combining_class'
+    | 'mirrored'
+    | 'joining_type'
+    | 'joining_group';
+
+const INTERNED_COLUMNS = [
+    [
+        'category',
+        Uint8Array,
+        (r: GlyphData) => r.general_category || r.category
+    ],
+    ['script', Uint8Array, (r: GlyphData) => r.script],
+    ['block', Uint16Array, (r: GlyphData) => r.block, 'block'],
+    ['age', Uint8Array, (r: GlyphData) => r.age, 'age'],
+    ['bidi', Uint8Array, (r: GlyphData) => r.bidi_class, 'bidi_class'],
+    [
+        'combining',
+        Uint8Array,
+        (r: GlyphData) => r.combining_class,
+        'combining_class'
+    ],
+    ['mirrored', Uint8Array, (r: GlyphData) => r.mirrored, 'mirrored'],
+    [
+        'joiningType',
+        Uint8Array,
+        (r: GlyphData) => r.joining_type,
+        'joining_type'
+    ],
+    [
+        'joiningGroup',
+        Uint8Array,
+        (r: GlyphData) => r.joining_group,
+        'joining_group'
+    ]
+] as const;
+
+type InternedColumnKey = (typeof INTERNED_COLUMNS)[number][0];
+
+interface InternedColumn {
+    table: string[];
+    ids: Uint8Array | Uint16Array;
+}
+
+const SPARSE_STRING_EXTRA_KEYS = [
+    'decomposition',
+    'decimal',
+    'digit',
+    'numeric',
+    'unicode_1_name',
+    'iso_comment',
+    'uppercase',
+    'lowercase',
+    'titlecase'
+] as const;
+
+function createEmptyInternedColumns(): Record<
+    InternedColumnKey,
+    InternedColumn
+> {
+    const columns = {} as Record<InternedColumnKey, InternedColumn>;
+    for (const [key, ArrayCtor] of INTERNED_COLUMNS) {
+        columns[key] = { table: [''], ids: new ArrayCtor(0) };
+    }
+    return columns;
+}
+
 /**
  * Loads the build-time Glyph Data JSON once and keeps a compact columnar
  * JavaScript search index for Add Glyphs and Glyph.glyphData lookups.
@@ -105,24 +175,7 @@ export class GlyphDataIndex {
     private glyphNames: string[] = [];
     private unicodeNamesBlob = '';
     private unicodeNameOffsets = new Uint32Array(0);
-    private categoryTable: string[] = [''];
-    private categoryIds = new Uint8Array(0);
-    private scriptTable: string[] = [''];
-    private scriptIds = new Uint8Array(0);
-    private blockTable: string[] = [''];
-    private blockIds = new Uint16Array(0);
-    private ageTable: string[] = [''];
-    private ageIds = new Uint8Array(0);
-    private bidiTable: string[] = [''];
-    private bidiIds = new Uint8Array(0);
-    private combiningTable: string[] = [''];
-    private combiningIds = new Uint8Array(0);
-    private mirroredTable: string[] = [''];
-    private mirroredIds = new Uint8Array(0);
-    private joiningTypeTable: string[] = [''];
-    private joiningTypeIds = new Uint8Array(0);
-    private joiningGroupTable: string[] = [''];
-    private joiningGroupIds = new Uint8Array(0);
+    private interned = createEmptyInternedColumns();
     private sparseExtrasBlob = '';
     private sparseExtraStarts = new Int32Array(0);
     private sparseExtraLengths = new Uint16Array(0);
@@ -173,7 +226,7 @@ export class GlyphDataIndex {
         if (!this.scriptBySuffix) {
             const counts = new Map<string, Map<string, number>>();
             for (let i = 0; i < this.count; i++) {
-                const script = this.scriptTable[this.scriptIds[i]!] || '';
+                const script = this.internedValue('script', i);
                 if (!script || script === 'Common' || script === 'Inherited') {
                     continue;
                 }
@@ -291,41 +344,17 @@ export class GlyphDataIndex {
 
     /** Test helper: clear the index so ensureReady() reloads. */
     resetForTests(): void {
-        this.count = 0;
-        this.codepoints = new Int32Array(0);
-        this.glyphNames = [];
-        this.unicodeNamesBlob = '';
-        this.unicodeNameOffsets = new Uint32Array(0);
-        this.categoryTable = [''];
-        this.categoryIds = new Uint8Array(0);
-        this.scriptTable = [''];
-        this.scriptIds = new Uint8Array(0);
-        this.blockTable = [''];
-        this.blockIds = new Uint16Array(0);
-        this.ageTable = [''];
-        this.ageIds = new Uint8Array(0);
-        this.bidiTable = [''];
-        this.bidiIds = new Uint8Array(0);
-        this.combiningTable = [''];
-        this.combiningIds = new Uint8Array(0);
-        this.mirroredTable = [''];
-        this.mirroredIds = new Uint8Array(0);
-        this.joiningTypeTable = [''];
-        this.joiningTypeIds = new Uint8Array(0);
-        this.joiningGroupTable = [''];
-        this.joiningGroupIds = new Uint8Array(0);
-        this.sparseExtrasBlob = '';
-        this.sparseExtraStarts = new Int32Array(0);
-        this.sparseExtraLengths = new Uint16Array(0);
-        this.byCodepoint = new Map();
-        this.byName = new Map();
-        this.scriptBySuffix = null;
+        this.applyRecords([]);
         this.readyPromise = null;
+    }
+
+    private internedValue(key: InternedColumnKey, index: number): string {
+        const col = this.interned[key];
+        return col.table[col.ids[index]!]!;
     }
 
     private materialize(index: number): GlyphDataSearchResult {
         const codepoint = this.codepoints[index]!;
-        const generalCategory = this.categoryTable[this.categoryIds[index]!]!;
         const record: GlyphDataSearchResult = {
             codepoint,
             glyph_name: this.glyphNames[index]!,
@@ -333,25 +362,16 @@ export class GlyphDataIndex {
                 this.unicodeNameOffsets[index]!,
                 this.unicodeNameOffsets[index + 1]!
             ),
-            general_category: generalCategory,
-            script: this.scriptTable[this.scriptIds[index]!]!,
+            general_category: this.internedValue('category', index),
+            script: this.internedValue('script', index),
             character: characterForCodepoint(codepoint)
         };
-        const block = this.blockTable[this.blockIds[index]!];
-        if (block) record.block = block;
-        const age = this.ageTable[this.ageIds[index]!];
-        if (age) record.age = age;
-        const bidiClass = this.bidiTable[this.bidiIds[index]!];
-        if (bidiClass) record.bidi_class = bidiClass;
-        const combiningClass = this.combiningTable[this.combiningIds[index]!];
-        if (combiningClass) record.combining_class = combiningClass;
-        const mirrored = this.mirroredTable[this.mirroredIds[index]!];
-        if (mirrored) record.mirrored = mirrored;
-        const joiningType = this.joiningTypeTable[this.joiningTypeIds[index]!];
-        if (joiningType) record.joining_type = joiningType;
-        const joiningGroup =
-            this.joiningGroupTable[this.joiningGroupIds[index]!];
-        if (joiningGroup) record.joining_group = joiningGroup;
+        for (const spec of INTERNED_COLUMNS) {
+            const optionalField: OptionalInternedField | undefined = spec[3];
+            if (!optionalField) continue;
+            const value = this.internedValue(spec[0], index);
+            if (value) record[optionalField] = value;
+        }
         const extraLen = this.sparseExtraLengths[index]!;
         if (extraLen > 0) {
             const extraStart = this.sparseExtraStarts[index]!;
@@ -393,41 +413,13 @@ export class GlyphDataIndex {
         const unicodeNameOffsets = new Uint32Array(n + 1);
         let unicodeNameCursor = 0;
 
-        const makeInterner = () => {
-            const table: string[] = [''];
-            const map = new Map<string, number>([['', 0]]);
-            const intern = (value: string | undefined): number => {
-                const normalized = value || '';
-                let id = map.get(normalized);
-                if (id === undefined) {
-                    id = table.length;
-                    table.push(normalized);
-                    map.set(normalized, id);
-                }
-                return id;
-            };
-            return { table, intern };
-        };
-
-        const cat = makeInterner();
-        const script = makeInterner();
-        const block = makeInterner();
-        const age = makeInterner();
-        const bidi = makeInterner();
-        const combining = makeInterner();
-        const mirrored = makeInterner();
-        const joiningType = makeInterner();
-        const joiningGroup = makeInterner();
-
-        const categoryIds = new Uint8Array(n);
-        const scriptIds = new Uint8Array(n);
-        const blockIds = new Uint16Array(n);
-        const ageIds = new Uint8Array(n);
-        const bidiIds = new Uint8Array(n);
-        const combiningIds = new Uint8Array(n);
-        const mirroredIds = new Uint8Array(n);
-        const joiningTypeIds = new Uint8Array(n);
-        const joiningGroupIds = new Uint8Array(n);
+        const builders = INTERNED_COLUMNS.map(([key, ArrayCtor, read]) => ({
+            key,
+            read,
+            table: [''],
+            map: new Map<string, number>([['', 0]]),
+            ids: new ArrayCtor(n)
+        }));
         const sparseExtraParts: string[] = [];
         const sparseExtraStarts = new Int32Array(n);
         const sparseExtraLengths = new Uint16Array(n);
@@ -443,55 +435,25 @@ export class GlyphDataIndex {
             unicodeNameParts[i] = uname;
             unicodeNameOffsets[i] = unicodeNameCursor;
             unicodeNameCursor += uname.length;
-            categoryIds[i] = cat.intern(
-                record.general_category || record.category
-            );
-            scriptIds[i] = script.intern(record.script);
-            blockIds[i] = block.intern(record.block);
-            ageIds[i] = age.intern(record.age);
-            bidiIds[i] = bidi.intern(record.bidi_class);
-            combiningIds[i] = combining.intern(record.combining_class);
-            mirroredIds[i] = mirrored.intern(record.mirrored);
-            joiningTypeIds[i] = joiningType.intern(record.joining_type);
-            joiningGroupIds[i] = joiningGroup.intern(record.joining_group);
+            for (const b of builders) {
+                const value = b.read(record) || '';
+                let id = b.map.get(value);
+                if (id === undefined) {
+                    id = b.table.length;
+                    b.table.push(value);
+                    b.map.set(value, id);
+                }
+                b.ids[i] = id;
+            }
 
             const extra: SparseGlyphDataExtras = {};
             let hasExtra = false;
-            if (record.decomposition) {
-                extra.decomposition = record.decomposition;
-                hasExtra = true;
-            }
-            if (record.decimal) {
-                extra.decimal = record.decimal;
-                hasExtra = true;
-            }
-            if (record.digit) {
-                extra.digit = record.digit;
-                hasExtra = true;
-            }
-            if (record.numeric) {
-                extra.numeric = record.numeric;
-                hasExtra = true;
-            }
-            if (record.unicode_1_name) {
-                extra.unicode_1_name = record.unicode_1_name;
-                hasExtra = true;
-            }
-            if (record.iso_comment) {
-                extra.iso_comment = record.iso_comment;
-                hasExtra = true;
-            }
-            if (record.uppercase) {
-                extra.uppercase = record.uppercase;
-                hasExtra = true;
-            }
-            if (record.lowercase) {
-                extra.lowercase = record.lowercase;
-                hasExtra = true;
-            }
-            if (record.titlecase) {
-                extra.titlecase = record.titlecase;
-                hasExtra = true;
+            for (const key of SPARSE_STRING_EXTRA_KEYS) {
+                const value = record[key];
+                if (value) {
+                    extra[key] = value;
+                    hasExtra = true;
+                }
             }
             if (
                 Array.isArray(record.script_extensions)
@@ -518,29 +480,17 @@ export class GlyphDataIndex {
         }
         unicodeNameOffsets[n] = unicodeNameCursor;
 
+        const interned = {} as Record<InternedColumnKey, InternedColumn>;
+        for (const b of builders) {
+            interned[b.key] = { table: b.table, ids: b.ids };
+        }
+
         this.count = n;
         this.codepoints = codepoints;
         this.glyphNames = glyphNames;
         this.unicodeNamesBlob = unicodeNameParts.join('');
         this.unicodeNameOffsets = unicodeNameOffsets;
-        this.categoryTable = cat.table;
-        this.categoryIds = categoryIds;
-        this.scriptTable = script.table;
-        this.scriptIds = scriptIds;
-        this.blockTable = block.table;
-        this.blockIds = blockIds;
-        this.ageTable = age.table;
-        this.ageIds = ageIds;
-        this.bidiTable = bidi.table;
-        this.bidiIds = bidiIds;
-        this.combiningTable = combining.table;
-        this.combiningIds = combiningIds;
-        this.mirroredTable = mirrored.table;
-        this.mirroredIds = mirroredIds;
-        this.joiningTypeTable = joiningType.table;
-        this.joiningTypeIds = joiningTypeIds;
-        this.joiningGroupTable = joiningGroup.table;
-        this.joiningGroupIds = joiningGroupIds;
+        this.interned = interned;
         this.sparseExtrasBlob = sparseExtraParts.join('');
         this.sparseExtraStarts = sparseExtraStarts;
         this.sparseExtraLengths = sparseExtraLengths;

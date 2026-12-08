@@ -187,36 +187,23 @@ export function collectClipboardPayloads(
     const payloads: ClipboardPayload[] = [];
     const seen = new Set<string>();
 
-    const types = Array.from(clipboardData.types || []);
-    for (const type of types) {
-        try {
-            const data = clipboardData.getData(type);
-            if (data) {
-                pushClipboardPayload(payloads, seen, type, data);
-            }
-        } catch {
-            // Some browsers throw for non-text types.
-        }
-    }
-
-    for (const type of [
+    const candidateTypes = new Set<string>([
+        ...Array.from(clipboardData.types || []),
         COUNTERPUNCH_CLIPBOARD_MIME,
         `web ${COUNTERPUNCH_CLIPBOARD_MIME}`,
         ...FONTRA_CLIPBOARD_MIME_TYPES,
         ...SVG_MIME_TYPES,
         'text/plain',
         'text/html'
-    ]) {
-        if (types.includes(type)) {
-            continue;
-        }
+    ]);
+    for (const type of candidateTypes) {
         try {
             const data = clipboardData.getData(type);
             if (data) {
                 pushClipboardPayload(payloads, seen, type, data);
             }
         } catch {
-            // Ignore unavailable types.
+            // Some browsers throw for non-text or unavailable types.
         }
     }
 
@@ -687,23 +674,22 @@ export function applyReplaceSelectedPaths(
 ): ApplyReplaceSelectedPathsResult {
     const { activeDrawing, selectedPaths, selectedAnchorNames, fragment } =
         options;
+    const fail = (error: string): ApplyReplaceSelectedPathsResult => ({
+        replacedPathCount: 0,
+        updatedAnchorCount: 0,
+        error
+    });
 
     if (!selectedPaths.length) {
-        return {
-            replacedPathCount: 0,
-            updatedAnchorCount: 0,
-            error: 'Select one or more paths to replace in place.'
-        };
+        return fail('Select one or more paths to replace in place.');
     }
 
     // Paths only — ignore clipboard components/anchors/guides for matching.
     const clipboardPaths = fragment.paths || [];
     if (clipboardPaths.length !== selectedPaths.length) {
-        return {
-            replacedPathCount: 0,
-            updatedAnchorCount: 0,
-            error: `Clipboard has ${clipboardPaths.length} path(s) but ${selectedPaths.length} path(s) are selected. Counts must match.`
-        };
+        return fail(
+            `Clipboard has ${clipboardPaths.length} path(s) but ${selectedPaths.length} path(s) are selected. Counts must match.`
+        );
     }
 
     const alignedSources: PastePath[] = [];
@@ -713,11 +699,9 @@ export function applyReplaceSelectedPaths(
             clipboardPaths[i]
         );
         if (!aligned) {
-            return {
-                replacedPathCount: 0,
-                updatedAnchorCount: 0,
-                error: `Selected path ${i + 1} is not structurally compatible with clipboard path ${i + 1}.`
-            };
+            return fail(
+                `Selected path ${i + 1} is not structurally compatible with clipboard path ${i + 1}.`
+            );
         }
         alignedSources.push(aligned);
     }
@@ -725,12 +709,7 @@ export function applyReplaceSelectedPaths(
     for (let i = 0; i < selectedPaths.length; i++) {
         const target = selectedPaths[i];
         const source = alignedSources[i];
-        target.nodes = source.nodes.map((node) => ({
-            x: node.x,
-            y: node.y,
-            nodetype: node.nodetype as Babelfont.NodeType,
-            ...(node.smooth ? { smooth: true } : {})
-        }));
+        target.nodes = toBabelfontNodes(source.nodes);
         if (typeof source.closed === 'boolean') {
             target.closed = source.closed;
         }
@@ -783,31 +762,31 @@ export function applyPasteGlyphsDocument(
         warnings: []
     });
 
+    const fail = (error: string): ApplyPasteGlyphsResult => ({
+        ...empty(),
+        error
+    });
+
     if (!document.glyphs.length) {
-        return { ...empty(), error: 'Clipboard has no glyphs to paste.' };
+        return fail('Clipboard has no glyphs to paste.');
     }
 
     const targetStations = options.font.stations || [];
     const stationCount = targetStations.length;
     if (stationCount < 1) {
-        return {
-            ...empty(),
-            error: 'Font has no stations to receive whole-glyph paste.'
-        };
+        return fail('Font has no stations to receive whole-glyph paste.');
     }
 
     if (!document.masters?.length) {
-        return {
-            ...empty(),
-            error: 'Clipboard is missing station metadata. Re-copy with the current Counterpunch / Glyphs script.'
-        };
+        return fail(
+            'Clipboard is missing station metadata. Re-copy with the current Counterpunch / Glyphs script.'
+        );
     }
 
     if (document.masters.length !== stationCount) {
-        return {
-            ...empty(),
-            error: `Clipboard has ${document.masters.length} stations, font has ${stationCount}. Station counts must match.`
-        };
+        return fail(
+            `Clipboard has ${document.masters.length} stations, font has ${stationCount}. Station counts must match.`
+        );
     }
 
     const targetAxisKeys = collectTargetAxisKeys(options.font);
@@ -931,17 +910,21 @@ function createAssociatedOrFreeDrawing(
     return targetDrawing;
 }
 
-function pasteDrawingsOntoGlyph(
+function pasteSourceDrawingsOntoGlyph(
     sourceDrawings: PasteGlyphDrawing[],
-    context: PasteOntoGlyphContext
+    context: PasteOntoGlyphContext,
+    onCreated?: (drawing: Drawing) => void
 ): number {
     let skippedBraces = 0;
     for (const sourceDrawing of sourceDrawings) {
         const station = sourceDrawing.master;
-        if (station.type === 'DefaultForMaster') {
+        if (
+            context.defaultDrawingsByStationIndex &&
+            station.type === 'DefaultForMaster'
+        ) {
             const targetStation = context.targetStations[station.masterIndex];
             const targetDrawing = targetStation?.id
-                ? context.defaultDrawingsByStationIndex?.[station.masterIndex]
+                ? context.defaultDrawingsByStationIndex[station.masterIndex]
                 : undefined;
             if (targetDrawing) {
                 pasteDrawingContent(sourceDrawing, targetDrawing, context);
@@ -954,38 +937,39 @@ function pasteDrawingsOntoGlyph(
             skippedBraces += 1;
             continue;
         }
-        if (created) {
-            pasteDrawingContent(sourceDrawing, created, context);
+        if (!created) {
+            continue;
         }
+        onCreated?.(created);
+        pasteDrawingContent(sourceDrawing, created, context);
     }
     return skippedBraces;
+}
+
+function pasteDrawingsOntoGlyph(
+    sourceDrawings: PasteGlyphDrawing[],
+    context: PasteOntoGlyphContext
+): number {
+    return pasteSourceDrawingsOntoGlyph(sourceDrawings, context);
 }
 
 function pasteFeatureVariationOntoGlyph(
     featureVariation: PasteFeatureVariation,
     context: Omit<PasteOntoGlyphContext, 'defaultDrawingsByStationIndex'>
 ): number {
-    let skippedBraces = 0;
     const GLYPHS_ATTR_KEY = 'com.schriftgestalt.Glyphs.attr';
-
-    for (const sourceDrawing of featureVariation.layers) {
-        const created = createAssociatedOrFreeDrawing(sourceDrawing, context);
-        if (created === 'skipped-brace') {
-            skippedBraces += 1;
-            continue;
+    return pasteSourceDrawingsOntoGlyph(
+        featureVariation.layers,
+        context,
+        (created) => {
+            created.format_specific = {
+                ...(created.format_specific || {}),
+                [GLYPHS_ATTR_KEY]: {
+                    axisRules: featureVariation.axisRules
+                }
+            };
         }
-        if (!created) {
-            continue;
-        }
-        created.format_specific = {
-            ...(created.format_specific || {}),
-            [GLYPHS_ATTR_KEY]: {
-                axisRules: featureVariation.axisRules
-            }
-        };
-        pasteDrawingContent(sourceDrawing, created, context);
-    }
-    return skippedBraces;
+    );
 }
 
 function pasteDrawingContent(
@@ -1223,14 +1207,18 @@ function emptyResult(fragment: PasteFragment): ApplyPasteResult {
     };
 }
 
-function appendPathToDrawing(drawing: Drawing, path: PastePath): void {
-    const added = drawing.addPath(path.closed);
-    added.nodes = path.nodes.map((node) => ({
+function toBabelfontNodes(nodes: PastePath['nodes']): Babelfont.Node[] {
+    return nodes.map((node) => ({
         x: node.x,
         y: node.y,
         nodetype: node.nodetype as Babelfont.NodeType,
         ...(node.smooth ? { smooth: true } : {})
     }));
+}
+
+function appendPathToDrawing(drawing: Drawing, path: PastePath): void {
+    const added = drawing.addPath(path.closed);
+    added.nodes = toBabelfontNodes(path.nodes);
     if (path.closed && !added.closed) {
         added.closed = true;
     }

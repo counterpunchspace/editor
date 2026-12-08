@@ -16,10 +16,7 @@
  */
 
 import { recordCollabTrace } from './collab-trace';
-import {
-    isLayoutDocumentId,
-    ROOM_LAYOUT_VERSION
-} from './filesystem-plugins/cloud-room-layout';
+import { isLayoutDocumentId } from './filesystem-plugins/cloud-room-layout';
 import {
     EnvelopeTooLargeError,
     fitEnvelopeForWire
@@ -262,6 +259,17 @@ function isPermanentUpdateRejection(
         PERMANENT_UPDATE_REJECTIONS.has(code ?? '') ||
         PERMANENT_UPDATE_REJECTIONS.has(detail)
     );
+}
+
+function clearTimerUnlessKept(
+    prevTimer: ReturnType<typeof setTimeout> | null,
+    nextTimer: ReturnType<typeof setTimeout> | null = null
+): boolean {
+    if (prevTimer !== null && prevTimer !== nextTimer) {
+        clearTimeout(prevTimer);
+        return true;
+    }
+    return false;
 }
 
 function finiteNumberOrNull(value: unknown): number | null {
@@ -729,12 +737,14 @@ export class CloudAdapter {
         if (prev === next) {
             return;
         }
-        if (prev.kind === 'active' && prev.timer !== null) {
-            const kept = next.kind === 'active' && next.timer === prev.timer;
-            if (!kept) {
-                clearTimeout(prev.timer);
-                prev.timer = null;
-            }
+        if (
+            prev.kind === 'active' &&
+            clearTimerUnlessKept(
+                prev.timer,
+                next.kind === 'active' ? next.timer : null
+            )
+        ) {
+            prev.timer = null;
         }
         this._transferActivityState = next;
     }
@@ -751,16 +761,14 @@ export class CloudAdapter {
         if (
             (prev.kind === 'awaiting-pages' ||
                 prev.kind === 'receiving-page') &&
-            prev.timer !== null
+            clearTimerUnlessKept(
+                prev.timer,
+                next.kind === 'awaiting-pages' || next.kind === 'receiving-page'
+                    ? next.timer
+                    : null
+            )
         ) {
-            const keptTimer =
-                (next.kind === 'awaiting-pages' ||
-                    next.kind === 'receiving-page') &&
-                next.timer === prev.timer;
-            if (!keptTimer) {
-                clearTimeout(prev.timer);
-                prev.timer = null;
-            }
+            prev.timer = null;
         }
         this._initialSyncState = next;
     }
@@ -809,15 +817,30 @@ export class CloudAdapter {
         if (prev === next) {
             return;
         }
-        if (prev.kind === 'transient-hold' && prev.timer !== null) {
-            clearTimeout(prev.timer);
+        if (
+            prev.kind === 'transient-hold' &&
+            clearTimerUnlessKept(prev.timer)
+        ) {
             prev.timer = null;
         }
-        if (prev.kind === 'sending-parted' && prev.parted.retryTimer !== null) {
-            clearTimeout(prev.parted.retryTimer);
+        if (
+            prev.kind === 'sending-parted' &&
+            clearTimerUnlessKept(prev.parted.retryTimer)
+        ) {
             prev.parted.retryTimer = null;
         }
         this._outboundQueueState = next;
+    }
+
+    private _transitionOutboundToRemaining(
+        inFlight: CloudOutboundUpdatePacket[] | undefined
+    ): void {
+        const remaining = inFlight ?? [];
+        this._transitionOutboundQueue(
+            remaining.length > 0
+                ? { kind: 'sending', inFlight: remaining }
+                : { kind: 'idle' }
+        );
     }
 
     private get _wal(): CloudDurableWal {
@@ -836,22 +859,23 @@ export class CloudAdapter {
         if (prev === next) {
             return;
         }
-        if (prev.kind === 'reconnecting' && prev.timer !== null) {
-            const keptTimer =
-                next.kind === 'reconnecting' && next.timer === prev.timer;
-            if (!keptTimer) {
-                clearTimeout(prev.timer);
-                prev.timer = null;
-            }
+        if (
+            prev.kind === 'reconnecting' &&
+            clearTimerUnlessKept(
+                prev.timer,
+                next.kind === 'reconnecting' ? next.timer : null
+            )
+        ) {
+            prev.timer = null;
         }
-        if (prev.kind === 'authenticating' && prev.authTimer !== null) {
-            const keptAuthTimer =
-                next.kind === 'authenticating' &&
-                next.authTimer === prev.authTimer;
-            if (!keptAuthTimer) {
-                clearTimeout(prev.authTimer);
-                prev.authTimer = null;
-            }
+        if (
+            prev.kind === 'authenticating' &&
+            clearTimerUnlessKept(
+                prev.authTimer,
+                next.kind === 'authenticating' ? next.authTimer : null
+            )
+        ) {
+            prev.authTimer = null;
         }
         if (prev.kind !== 'stopped') {
             if (next.kind === 'stopped') {
@@ -3091,6 +3115,33 @@ export class CloudAdapter {
             };
 
             let blobQueue: Promise<void> | null = null;
+            const enqueueSocketBlobStep = (
+                step: () => void | Promise<void>,
+                checkStopped: boolean
+            ): void => {
+                const prev = blobQueue ?? Promise.resolve();
+                let next: Promise<void>;
+                next = prev
+                    .then(step)
+                    .catch((err) => {
+                        if (
+                            this._ws !== ws ||
+                            (checkStopped && this._isStopped())
+                        ) {
+                            return;
+                        }
+                        this._failDocument(
+                            err instanceof Error ? err : new Error(String(err)),
+                            'protocol-error'
+                        );
+                    })
+                    .finally(() => {
+                        if (blobQueue === next) {
+                            blobQueue = null;
+                        }
+                    });
+                blobQueue = next;
+            };
             const dispatchSocketMessage = (data: unknown): void => {
                 if (this._ws !== ws || this._isStopped()) return;
                 if (data instanceof ArrayBuffer) {
@@ -3098,29 +3149,11 @@ export class CloudAdapter {
                     return;
                 }
                 if (typeof Blob !== 'undefined' && data instanceof Blob) {
-                    const prev = blobQueue ?? Promise.resolve();
-                    let next: Promise<void>;
-                    next = prev
-                        .then(() => data.arrayBuffer())
-                        .then((buffer) => {
-                            if (this._ws !== ws || this._isStopped()) return;
-                            this._handleBinaryFanout(new Uint8Array(buffer));
-                        })
-                        .catch((err) => {
-                            if (this._ws !== ws || this._isStopped()) return;
-                            this._failDocument(
-                                err instanceof Error
-                                    ? err
-                                    : new Error(String(err)),
-                                'protocol-error'
-                            );
-                        })
-                        .finally(() => {
-                            if (blobQueue === next) {
-                                blobQueue = null;
-                            }
-                        });
-                    blobQueue = next;
+                    enqueueSocketBlobStep(async () => {
+                        const buffer = await data.arrayBuffer();
+                        if (this._ws !== ws || this._isStopped()) return;
+                        this._handleBinaryFanout(new Uint8Array(buffer));
+                    }, true);
                     return;
                 }
                 this._handleMessage(data as string);
@@ -3134,26 +3167,10 @@ export class CloudAdapter {
                         dispatchSocketMessage(data);
                         return;
                     }
-                    let next: Promise<void>;
-                    next = blobQueue
-                        .then(() => {
-                            dispatchSocketMessage(data);
-                        })
-                        .catch((err) => {
-                            if (this._ws !== ws) return;
-                            this._failDocument(
-                                err instanceof Error
-                                    ? err
-                                    : new Error(String(err)),
-                                'protocol-error'
-                            );
-                        })
-                        .finally(() => {
-                            if (blobQueue === next) {
-                                blobQueue = null;
-                            }
-                        });
-                    blobQueue = next;
+                    enqueueSocketBlobStep(
+                        () => dispatchSocketMessage(data),
+                        false
+                    );
                     return;
                 }
                 dispatchSocketMessage(event.data);
@@ -5096,12 +5113,8 @@ export class CloudAdapter {
         if (this._outboundQueueState.kind !== 'sending-parted') {
             return;
         }
-        const preceding =
-            this._outboundQueueState.parted.precedingInFlight ?? [];
-        this._transitionOutboundQueue(
-            preceding.length > 0
-                ? { kind: 'sending', inFlight: preceding }
-                : { kind: 'idle' }
+        this._transitionOutboundToRemaining(
+            this._outboundQueueState.parted.precedingInFlight
         );
     }
 
@@ -5645,12 +5658,7 @@ export class CloudAdapter {
             if (this._outboundQueueState !== next) {
                 return;
             }
-            const remaining = next.inFlight ?? [];
-            this._transitionOutboundQueue(
-                remaining.length > 0
-                    ? { kind: 'sending', inFlight: remaining }
-                    : { kind: 'idle' }
-            );
+            this._transitionOutboundToRemaining(next.inFlight);
             this._outboundFlushScheduled = true;
             this._flushPendingOutboundUpdates();
         }, delayMs);
@@ -5662,12 +5670,7 @@ export class CloudAdapter {
         if (this._outboundQueueState.kind !== 'transient-hold') {
             return;
         }
-        const remainingInFlight = this._outboundQueueState.inFlight ?? [];
-        this._transitionOutboundQueue(
-            remainingInFlight.length > 0
-                ? { kind: 'sending', inFlight: remainingInFlight }
-                : { kind: 'idle' }
-        );
+        this._transitionOutboundToRemaining(this._outboundQueueState.inFlight);
     }
 
     /**

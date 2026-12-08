@@ -451,6 +451,20 @@ export function filterResultGroups(result: FilterResult): string[] {
     return typeof result.group === 'string' ? [result.group] : [];
 }
 
+function readFiniteMetric(
+    metrics: Record<string, unknown> | undefined,
+    ...keys: string[]
+): number | undefined {
+    if (!metrics) return undefined;
+    for (const key of keys) {
+        const value = metrics[key];
+        if (typeof value === 'number' && Number.isFinite(value)) {
+            return value;
+        }
+    }
+    return undefined;
+}
+
 /** `cssColorToRgba` results for colours that do not depend on context. */
 const cssColorRgbaCache = new Map<string, string>();
 
@@ -976,6 +990,14 @@ export class GlyphOverviewView {
                       dpr
                   )
                 : null;
+        const paintTile = (
+            tile: GlyphTile,
+            x: number,
+            y: number,
+            width: number,
+            height: number,
+            fm: OverviewFrameMetrics | null
+        ) => this.paintViewportTileAt(ctx, tile, x, y, width, height, dpr, fm);
 
         if (isLinesMode) {
             const total = this.visibleGlyphIds.length;
@@ -1086,14 +1108,12 @@ export class GlyphOverviewView {
                     ) {
                         continue;
                     }
-                    this.paintViewportTileAt(
-                        ctx,
+                    paintTile(
                         tile,
                         x,
                         y,
                         filledWidth,
                         tileHeight,
-                        dpr,
                         frameMetrics
                     );
                     if (options?.clearDirty) {
@@ -1154,14 +1174,12 @@ export class GlyphOverviewView {
                             Math.ceil(tileHeight * dpr) + 1
                         );
                         if (isTilePaintable(tile)) {
-                            this.paintViewportTileAt(
-                                ctx,
+                            paintTile(
                                 tile,
                                 x,
                                 y,
                                 filledWidth,
                                 tileHeight,
-                                dpr,
                                 frameMetrics
                             );
                         }
@@ -1226,14 +1244,12 @@ export class GlyphOverviewView {
                 continue;
             }
 
-            this.paintViewportTileAt(
-                ctx,
+            paintTile(
                 tile,
                 x,
                 y,
                 tileRect.width,
                 tileRect.height,
-                dpr,
                 frameMetrics
             );
         }
@@ -1380,22 +1396,16 @@ export class GlyphOverviewView {
 
     protected updateViewModeButtonState(): void {
         const isLines = this.viewMode === 'lines';
-
-        if (this.linesModeButton) {
-            this.linesModeButton.classList.toggle('active', isLines);
-            this.linesModeButton.setAttribute(
-                'aria-pressed',
-                isLines ? 'true' : 'false'
-            );
-        }
-
-        if (this.gridModeButton) {
-            this.gridModeButton.classList.toggle('active', !isLines);
-            this.gridModeButton.setAttribute(
-                'aria-pressed',
-                isLines ? 'false' : 'true'
-            );
-        }
+        const syncButton = (
+            button: HTMLButtonElement | null,
+            active: boolean
+        ) => {
+            if (!button) return;
+            button.classList.toggle('active', active);
+            button.setAttribute('aria-pressed', active ? 'true' : 'false');
+        };
+        syncButton(this.linesModeButton, isLines);
+        syncButton(this.gridModeButton, !isLines);
     }
 
     protected applySearchFilter(): void {
@@ -1685,6 +1695,39 @@ export class GlyphOverviewView {
         });
     }
 
+    private queueTileIfUncached(
+        tile: GlyphTile,
+        sharedLookup?: { fontKey: string; locationKey: string }
+    ): 'queued' | 'restored' | 'skip' {
+        this.touchTileViewed(tile);
+
+        if (isCcmpShellGlyph(tile.glyphName)) {
+            this.syncCcmpTile(tile);
+            return 'skip';
+        }
+
+        if (tile.cachedData || this.pendingGlyphIds.has(tile.glyphId)) {
+            return 'skip';
+        }
+
+        if (sharedLookup) {
+            // Instant synchronous restore if already compiled in sharedOutlines
+            const shared = getSharedOutline(
+                sharedLookup.fontKey,
+                sharedLookup.locationKey,
+                tile.glyphName
+            );
+            if (shared !== undefined) {
+                tile.cachedData = shared;
+                this.markViewportTileDirty(tile.glyphId);
+                return 'restored';
+            }
+        }
+
+        this.pendingGlyphIds.add(tile.glyphId);
+        return 'queued';
+    }
+
     protected queueVisibleUncachedTiles(): number {
         if (!this.container) {
             return 0;
@@ -1719,49 +1762,22 @@ export class GlyphOverviewView {
                 const startIndex = startRow * columns;
                 const endIndex = Math.min(total, (endRow + 1) * columns);
 
-                const fontKey = this.overviewFontIdentityKey();
-                const locationKey = sharedOutlineLocationKey(
-                    this.currentLocation
-                );
+                const sharedLookup = {
+                    fontKey: this.overviewFontIdentityKey(),
+                    locationKey: sharedOutlineLocationKey(this.currentLocation)
+                };
                 let queuedCount = 0;
                 let restoredCount = 0;
 
                 for (let index = startIndex; index < endIndex; index++) {
-                    const glyphId = this.visibleGlyphIds[index];
-                    const tile = this.tiles.get(glyphId);
-                    if (!tile) {
-                        continue;
-                    }
-
-                    this.touchTileViewed(tile);
-
-                    if (isCcmpShellGlyph(tile.glyphName)) {
-                        this.syncCcmpTile(tile);
-                        continue;
-                    }
-
-                    if (
-                        tile.cachedData ||
-                        this.pendingGlyphIds.has(tile.glyphId)
-                    ) {
-                        continue;
-                    }
-
-                    // Instant synchronous restore if already compiled in sharedOutlines
-                    const shared = getSharedOutline(
-                        fontKey,
-                        locationKey,
-                        tile.glyphName
+                    const tile = this.tiles.get(this.visibleGlyphIds[index]);
+                    if (!tile) continue;
+                    const outcome = this.queueTileIfUncached(
+                        tile,
+                        sharedLookup
                     );
-                    if (shared !== undefined) {
-                        tile.cachedData = shared;
-                        this.markViewportTileDirty(tile.glyphId);
-                        restoredCount += 1;
-                        continue;
-                    }
-
-                    this.pendingGlyphIds.add(tile.glyphId);
-                    queuedCount += 1;
+                    if (outcome === 'queued') queuedCount += 1;
+                    else if (outcome === 'restored') restoredCount += 1;
                 }
 
                 if (restoredCount > 0) {
@@ -1778,25 +1794,13 @@ export class GlyphOverviewView {
         }
 
         let queuedCount = 0;
-
         for (const tile of this.tiles.values()) {
             if (!this.isTileInOverscan(tile, containerRect)) {
                 continue;
             }
-
-            this.touchTileViewed(tile);
-
-            if (isCcmpShellGlyph(tile.glyphName)) {
-                this.syncCcmpTile(tile);
-                continue;
+            if (this.queueTileIfUncached(tile) === 'queued') {
+                queuedCount += 1;
             }
-
-            if (tile.cachedData || this.pendingGlyphIds.has(tile.glyphId)) {
-                continue;
-            }
-
-            this.pendingGlyphIds.add(tile.glyphId);
-            queuedCount += 1;
         }
 
         return queuedCount;
@@ -2395,16 +2399,10 @@ export class GlyphOverviewView {
             return;
         }
 
-        if (this.container.clientHeight <= 0) {
-            if (allowLayoutRetry) {
-                requestAnimationFrame(() => {
-                    this.ensureGlyphIdsInView(glyphIds, false);
-                });
-            }
-            return;
-        }
-
-        const bounds = this.getVisibleGlyphIdsContentBounds(glyphIds);
+        const bounds =
+            this.container.clientHeight > 0
+                ? this.getVisibleGlyphIdsContentBounds(glyphIds)
+                : null;
         if (!bounds) {
             if (allowLayoutRetry) {
                 requestAnimationFrame(() => {
@@ -3004,37 +3002,13 @@ export class GlyphOverviewView {
             }
         }
 
-        let ascender = fallbackAscender;
-        let descender = fallbackDescender;
-
-        // Try to get metrics from first station
-        const station = font.stations?.[0];
-        if (station?.metrics) {
-            // Look for Ascender/Descender in metrics (case may vary)
-            const metrics = station.metrics;
-            if (
-                metrics.Ascender !== undefined &&
-                Number.isFinite(metrics.Ascender)
-            ) {
-                ascender = metrics.Ascender;
-            } else if (
-                metrics.ascender !== undefined &&
-                Number.isFinite(metrics.ascender)
-            ) {
-                ascender = metrics.ascender;
-            }
-            if (
-                metrics.Descender !== undefined &&
-                Number.isFinite(metrics.Descender)
-            ) {
-                descender = metrics.Descender;
-            } else if (
-                metrics.descender !== undefined &&
-                Number.isFinite(metrics.descender)
-            ) {
-                descender = metrics.descender;
-            }
-        }
+        const stationMetrics = font.stations?.[0]?.metrics;
+        let ascender =
+            readFiniteMetric(stationMetrics, 'Ascender', 'ascender') ??
+            fallbackAscender;
+        let descender =
+            readFiniteMetric(stationMetrics, 'Descender', 'descender') ??
+            fallbackDescender;
 
         const metricsHeight = ascender - descender;
         const minExpectedHeight = upm * 0.5;
@@ -3185,25 +3159,31 @@ export class GlyphOverviewView {
         this.scheduleViewportPaint();
     }
 
-    protected isTileFullyVisible(element: HTMLElement): boolean {
+    private measureTileViewportRects(element: HTMLElement): {
+        containerRect: DOMRect;
+        elementRect: DOMRect;
+    } | null {
         if (!this.container || !element.isConnected) {
-            return false;
+            return null;
         }
-
         const containerRect = this.container.getBoundingClientRect();
         const elementRect = element.getBoundingClientRect();
-
         if (
             containerRect.height <= 0 ||
             elementRect.height <= 0 ||
             elementRect.width <= 0
         ) {
-            return false;
+            return null;
         }
+        return { containerRect, elementRect };
+    }
 
+    protected isTileFullyVisible(element: HTMLElement): boolean {
+        const rects = this.measureTileViewportRects(element);
         return (
-            elementRect.top >= containerRect.top &&
-            elementRect.bottom <= containerRect.bottom
+            rects !== null &&
+            rects.elementRect.top >= rects.containerRect.top &&
+            rects.elementRect.bottom <= rects.containerRect.bottom
         );
     }
 
@@ -3231,27 +3211,20 @@ export class GlyphOverviewView {
             return;
         }
 
-        if (this.linesVirtualizationActive) {
-            if (glyphId) {
-                this.scrollToGlyphId(glyphId);
-                return;
-            }
+        if (this.linesVirtualizationActive && glyphId) {
+            this.scrollToGlyphId(glyphId);
+            return;
         }
 
-        const containerRect = this.container.getBoundingClientRect();
-        const elementRect = element.getBoundingClientRect();
-
-        if (
-            containerRect.height <= 0 ||
-            elementRect.height <= 0 ||
-            elementRect.width <= 0
-        ) {
+        const rects = this.measureTileViewportRects(element);
+        if (!rects) {
             if (glyphId) {
                 this.scrollToGlyphId(glyphId);
             }
             return;
         }
 
+        const { containerRect, elementRect } = rects;
         // Check if element is already fully visible
         if (
             elementRect.top >= containerRect.top &&
@@ -3872,39 +3845,40 @@ export class GlyphOverviewView {
         return this.getCatalogCodepointsMap().get(glyphName) || [];
     }
 
-    protected applyUnhydratedTileAppearance(tile: GlyphTile): void {
-        this.evictTileCache(tile);
-        tile.element.classList.add('glyph-tile-unhydrated');
-        tile.element.classList.remove('glyph-tile-hidden-support');
-        const icon = tile.element.querySelector('.glyph-tile-cloud-icon');
-        if (!icon) {
-            return;
+    private setTileHydrationAppearance(
+        tile: GlyphTile,
+        state: 'unhydrated' | 'hidden-support' | 'hydrated'
+    ): void {
+        if (state === 'unhydrated') {
+            this.evictTileCache(tile);
         }
-        if (this.isCloudSourceFont()) {
+        tile.element.classList.toggle(
+            'glyph-tile-unhydrated',
+            state === 'unhydrated'
+        );
+        tile.element.classList.toggle(
+            'glyph-tile-hidden-support',
+            state === 'hidden-support'
+        );
+        const icon = tile.element.querySelector('.glyph-tile-cloud-icon');
+        if (!icon) return;
+        if (state === 'unhydrated' && this.isCloudSourceFont()) {
             icon.removeAttribute('hidden');
         } else {
             icon.setAttribute('hidden', '');
         }
     }
 
+    protected applyUnhydratedTileAppearance(tile: GlyphTile): void {
+        this.setTileHydrationAppearance(tile, 'unhydrated');
+    }
+
     protected applyHiddenSupportTileAppearance(tile: GlyphTile): void {
-        tile.element.classList.remove('glyph-tile-unhydrated');
-        tile.element.classList.add('glyph-tile-hidden-support');
-        const icon = tile.element.querySelector('.glyph-tile-cloud-icon');
-        if (icon) {
-            icon.setAttribute('hidden', '');
-        }
+        this.setTileHydrationAppearance(tile, 'hidden-support');
     }
 
     protected applyHydratedTileAppearance(tile: GlyphTile): void {
-        tile.element.classList.remove(
-            'glyph-tile-unhydrated',
-            'glyph-tile-hidden-support'
-        );
-        const icon = tile.element.querySelector('.glyph-tile-cloud-icon');
-        if (icon) {
-            icon.setAttribute('hidden', '');
-        }
+        this.setTileHydrationAppearance(tile, 'hydrated');
     }
 
     protected reconcileTileHydration(): void {
