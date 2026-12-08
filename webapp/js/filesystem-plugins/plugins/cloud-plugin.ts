@@ -4913,7 +4913,7 @@ export class CloudPlugin extends FilesystemPlugin {
         if (isStale()) {
             return;
         }
-        if (bridge.roomLayout) {
+        if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             const layoutBatch: Array<{
                 documentId: string;
                 update: Uint8Array;
@@ -4927,8 +4927,6 @@ export class CloudPlugin extends FilesystemPlugin {
             if (layoutBatch.length > 0) {
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(layoutBatch);
             }
-        }
-        if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             void this._reportLayoutRooms(assetId, bridge);
             // Edits that reached the old rooms while the copy was stored,
             // and any that still arrive, go to the new rooms.

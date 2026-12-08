@@ -2257,6 +2257,7 @@ export class PatchSyncEngine {
         this._bindDocUpdates(this.depsDoc, FONT_DEPS_DOCUMENT_ID);
         // Rooms a rebase moved away from stay readable while listed.
         this.yDoc.getMap(LAYOUT_MOVED_FROM_KEY).observe(() => {
+            this._roomLayoutCache = undefined;
             const layout = this.roomLayout;
             if (layout) {
                 this._dropLayoutDocsOutside(layout);
@@ -2977,9 +2978,8 @@ export class PatchSyncEngine {
                 compileChangeSource: 'cloud-room-layout',
                 compileEditType: null
             });
-            this._emitLocalUpdate(this._takeOutbox(target), [], target, {
-                skipCollaborationLog: true,
-                envelopeEntries: [entry]
+            this._emitLocalUpdate(this._takeOutbox(target), [entry], target, {
+                skipCollaborationLog: true
             });
             if (layoutDocumentKind(target) === 'kerning') {
                 this._workerDocumentReplaceCallback?.(
