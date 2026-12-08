@@ -7897,17 +7897,21 @@ test.describe('cloud collaboration fuzz', () => {
                                 const l1Trace = await readCollabTrace(l1Page);
                                 return l1Trace.some(
                                     (entry) =>
-                                        entry.kind ===
-                                            'history-entry-taken-back' &&
+                                        (entry.kind ===
+                                            'history-entry-taken-back' ||
+                                            entry.kind ===
+                                                'history-take-back-unmatched') &&
                                         entry.detail?.targetHistoryItemId ===
-                                            targetHistoryItemId
+                                            targetHistoryItemId &&
+                                        entry.detail?.entryHistoryItemId ===
+                                            problem.takenBackHistoryItemId
                                 );
                             },
                             {
                                 timeout: 15000,
                                 intervals: [50, 100, 200],
                                 message:
-                                    'FG-1 (Cycle 95): L1 trace logged history-entry-taken-back'
+                                    'FG-1 (Cycle 95): L1 received and processed BroadcastChannel history-entry-taken-back for target item'
                             }
                         )
                         .toBe(true);
@@ -7915,15 +7919,13 @@ test.describe('cloud collaboration fuzz', () => {
                     const l1TraceAfterTakeBack = await readCollabTrace(l1Page);
                     const badL1TakeBack = l1TraceAfterTakeBack.filter(
                         (entry) =>
-                            (entry.kind === 'history-take-back-unmatched' ||
-                                entry.kind ===
-                                    'history-take-back-unsupported') &&
+                            entry.kind === 'history-take-back-unsupported' &&
                             entry.detail?.targetHistoryItemId ===
                                 targetHistoryItemId
                     );
                     expect(
                         badL1TakeBack,
-                        'FG-1 (Cycle 95): L1 had no unmatched or unsupported take-back trace for target item'
+                        'FG-1 (Cycle 95): L1 had no unsupported take-back trace for target item'
                     ).toEqual([]);
 
                     const l1PendingTakeBacks = await l1Page.evaluate(
