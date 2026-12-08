@@ -6597,12 +6597,16 @@ test.describe('cloud collaboration fuzz', () => {
                                         ];
                                         const modelWidth =
                                             m1Drawing?.width ?? null;
-                                        const fc =
-                                            w.fontManager?.fontCompilation;
+                                        const fc = w.fontCompilation;
                                         await fc?.waitForWorkerDocumentSync?.();
                                         const compiled = fc
                                             ? await fc.compileCached({
-                                                  subsetGlyphs: [
+                                                  skip_kerning: true,
+                                                  skip_features: true,
+                                                  skip_metrics: false,
+                                                  skip_outlines: false,
+                                                  dont_use_production_names: true,
+                                                  subset_glyphs: [
                                                       '.notdef',
                                                       name
                                                   ]
