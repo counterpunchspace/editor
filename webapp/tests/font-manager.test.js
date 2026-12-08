@@ -6845,3 +6845,221 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
         }
     });
 });
+
+describe('CC-1: compileEditingFontUnqueued and recompileEditingFont session-epoch guards', () => {
+    let originalOpenedFonts;
+    let originalCurrentFontId;
+    let originalEditingFont;
+    let originalFontSessionEpoch;
+    let originalLastAppliedEditingRevision;
+    let originalFontCompilationInitialized;
+
+    function makeOpenedFont(name, pathName) {
+        const json = fontManager.generateEmptyFontJson();
+        const fontData = JSON.parse(json);
+        return {
+            babelfontJson: json,
+            babelfontData: fontData,
+            fontModel: Font.fromData(fontData),
+            name,
+            path: pathName,
+            changeVersion: 1,
+            compileRequestVersion: 1,
+            needsRecompile: true,
+            hasUnsavedChanges: false,
+            isCloudBacked: () => false,
+            syncJsonFromModel: () => {},
+            serializedFontData: () => fontData,
+            serializationEpoch: 1
+        };
+    }
+
+    beforeEach(() => {
+        originalOpenedFonts = fontManager.openedFonts;
+        originalCurrentFontId = fontManager.currentFontId;
+        originalEditingFont = fontManager.editingFont;
+        originalFontSessionEpoch = fontManager.fontSessionEpoch;
+        originalLastAppliedEditingRevision =
+            fontManager.lastAppliedEditingRevision;
+        originalFontCompilationInitialized = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+    });
+
+    afterEach(() => {
+        const { cancelActiveOpenSession } = require('../js/font-manager');
+        cancelActiveOpenSession();
+        fontManager.openedFonts = originalOpenedFonts;
+        fontManager.currentFontId = originalCurrentFontId;
+        fontManager.editingFont = originalEditingFont;
+        fontManager.fontSessionEpoch = originalFontSessionEpoch;
+        fontManager.lastAppliedEditingRevision =
+            originalLastAppliedEditingRevision;
+        fontCompilation.isInitialized = originalFontCompilationInitialized;
+        jest.restoreAllMocks();
+    });
+
+    test('font switch from Font A (v1) to Font B (v1) during in-flight compile does not overwrite Font B or clear needsRecompile', async () => {
+        const fontA = makeOpenedFont('FontA', '/fonts/a.babelfont');
+        const fontB = makeOpenedFont('FontB', '/fonts/b.babelfont');
+        const fontBBytes = new Uint8Array([9, 9, 9, 9]);
+        const fontABytes = new Uint8Array([1, 2, 3, 4]);
+
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+        fontManager.editingFont = null;
+        fontManager.lastAppliedEditingRevision = 0;
+        fontManager.recordEditingCompileRequestContext('1', {
+            changeSource: 'change-bridge-local',
+            editType: null,
+            dataFreshnessMode: 'authoritative-worker-yjs'
+        });
+
+        let resolveCompileA;
+        let markCompileAStarted;
+        const compileAStarted = new Promise((resolve) => {
+            markCompileAStarted = resolve;
+        });
+        const compileAPromise = new Promise((resolve) => {
+            resolveCompileA = resolve;
+        });
+
+        jest.spyOn(fontManager, 'awaitWorkerCacheUpdate').mockResolvedValue();
+        jest.spyOn(
+            fontManager,
+            'ensureSparseHydrationForCompile'
+        ).mockResolvedValue();
+        jest.spyOn(
+            fontManager,
+            'saveEditingFontToFileSystem'
+        ).mockImplementation(() => undefined);
+        jest.spyOn(fontManager, 'getEditingSubsetSnapshot').mockReturnValue([
+            'A'
+        ]);
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockImplementationOnce(() => {
+                markCompileAStarted();
+                return compileAPromise;
+            });
+
+        const compiledEvents = [];
+        const onCompiled = (event) => compiledEvents.push(event.detail);
+        window.addEventListener('editingFontCompiled', onCompiled);
+
+        try {
+            const recompilePromise = fontManager.recompileEditingFont();
+            await compileAStarted;
+            expect(compileSpy).toHaveBeenCalledTimes(1);
+
+            // Switch to Font B (also at compileRequestVersion = 1) with its own editingFont.
+            fontManager.currentFontId = 'font-b';
+            fontManager.fontSessionEpoch += 1;
+            fontManager.editingFont = fontBBytes;
+            fontB.needsRecompile = true;
+
+            // Font A's compile finishes after the switch.
+            resolveCompileA({
+                result: fontABytes,
+                filename: 'editing-font.ttf',
+                time_taken: 1,
+                fontRevisionKey: '1'
+            });
+
+            const needsMore = await recompilePromise;
+
+            expect(fontManager.editingFont).toBe(fontBBytes);
+            expect(compiledEvents).toHaveLength(0);
+            expect(fontB.needsRecompile).toBe(true);
+            expect(needsMore).toBe(true);
+            expect(fontManager.lastAppliedEditingRevision).toBe(0);
+        } finally {
+            window.removeEventListener('editingFontCompiled', onCompiled);
+        }
+    });
+
+    test('font switch while Font A compile rejects does not show error or mutate Font B state', async () => {
+        const {
+            getFontOpenSessionState,
+            setStartupEditingCompileGateForTests
+        } = require('../js/font-manager');
+
+        const fontA = makeOpenedFont('FontA', '/fonts/a.babelfont');
+        const fontB = makeOpenedFont('FontB', '/fonts/b.babelfont');
+        const fontBBytes = new Uint8Array([7, 7, 7, 7]);
+
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+        fontManager.editingFont = null;
+        fontManager.recordEditingCompileRequestContext('1', {
+            changeSource: 'change-bridge-local',
+            editType: null,
+            dataFreshnessMode: 'authoritative-worker-yjs'
+        });
+
+        let rejectCompileA;
+        let markCompileAStarted;
+        const compileAStarted = new Promise((resolve) => {
+            markCompileAStarted = resolve;
+        });
+        const compileAPromise = new Promise((_resolve, reject) => {
+            rejectCompileA = reject;
+        });
+
+        jest.spyOn(
+            fontManager,
+            'ensureSparseHydrationForCompile'
+        ).mockResolvedValue();
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockImplementationOnce(() => {
+                markCompileAStarted();
+                return compileAPromise;
+            });
+        const showErrorSpy = jest
+            .spyOn(sidebarErrorDisplay, 'showError')
+            .mockImplementation(() => undefined);
+
+        // Start Font A's compile while startup session is active so it consumes a slot.
+        setStartupEditingCompileGateForTests({
+            active: true,
+            compileCount: 0,
+            compiledSubsetKey: null
+        });
+
+        const compilePromise = fontManager.compileEditingFont('A', [], ['A']);
+        await compileAStarted;
+        expect(compileSpy).toHaveBeenCalledTimes(1);
+
+        // Switch to Font B with its own startup session state and editingFont.
+        fontManager.currentFontId = 'font-b';
+        fontManager.fontSessionEpoch += 1;
+        fontManager.editingFont = fontBBytes;
+        fontB.needsRecompile = true;
+        setStartupEditingCompileGateForTests({
+            active: true,
+            compileCount: 1,
+            compiledSubsetKey: '1\0B'
+        });
+
+        // Font A's compile rejects after switching to Font B.
+        rejectCompileA(new Error('Font A compile failure'));
+
+        const result = await compilePromise;
+
+        expect(result).toBe(fontBBytes);
+        expect(fontManager.editingFont).toBe(fontBBytes);
+        expect(showErrorSpy).not.toHaveBeenCalled();
+        expect(fontB.needsRecompile).toBe(true);
+        expect(getFontOpenSessionState()).toMatchObject({
+            kind: 'loading',
+            editingCompileCount: 1,
+            compiledSubsetKey: '1\0B'
+        });
+    });
+});

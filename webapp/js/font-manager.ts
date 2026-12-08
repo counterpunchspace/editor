@@ -5030,6 +5030,12 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        const isSupersededSession = () =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
+
         this._editingCompileRunnerState = {
             ...this._editingCompileRunnerState,
             lastSkippedNotReady: false
@@ -5202,6 +5208,9 @@ class FontManager {
                     resolvedText,
                     subsetGlyphs
                 );
+                if (isSupersededSession()) {
+                    return this.editingFont;
+                }
             }
             // Compute layout closure subset
             let glyphsToInclude = subsetGlyphs;
@@ -5376,6 +5385,9 @@ class FontManager {
                               dataFreshnessModeAtRequest ===
                                   'live-drag-worker-preview'
                       });
+                if (isSupersededSession()) {
+                    return this.editingFont;
+                }
                 if (!optionOverrides?.skip_features) {
                     fontCompilation.setCompileFeatureOverlay(
                         compileFilters.features || ''
@@ -5470,6 +5482,9 @@ class FontManager {
                             : undefined)
                     }
                 );
+                if (isSupersededSession()) {
+                    return this.editingFont;
+                }
 
                 timelineMark(
                     'font.compileEditing.closureToCompileBridge.compileResultReceived'
@@ -5616,6 +5631,9 @@ class FontManager {
 
             return this.editingFont;
         } catch (error) {
+            if (isSupersededSession()) {
+                return this.editingFont;
+            }
             this.clearEditingCompileContextIfCurrentRequest(
                 incrementalChangeSource,
                 editTypeAtRequest,
@@ -5807,10 +5825,19 @@ class FontManager {
     async recompileEditingFont(): Promise<boolean> {
         if (!this.currentFont) return false;
 
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        const isSupersededSession = () =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
+
         // Multi-drawing structural edits can enqueue an explicit worker cache
         // refresh before requesting recompilation. Wait for that refresh so the
         // editing-font compile never races against stale Rust cache contents.
         await this.awaitWorkerCacheUpdate();
+        if (isSupersededSession()) {
+            return Boolean(this.currentFont?.needsRecompile);
+        }
 
         // Capture change version at start of compilation
         const startChangeVersion = this.currentFont.changeVersion;
@@ -5836,6 +5863,9 @@ class FontManager {
             this.currentText || ''
         );
         await this.ensureSparseHydrationForCompile();
+        if (isSupersededSession()) {
+            return Boolean(this.currentFont?.needsRecompile);
+        }
         subsetGlyphs = this.normalizeSubsetGlyphs([
             ...subsetGlyphs,
             ...this.getLiveVisibleGlyphNames()
@@ -5867,6 +5897,9 @@ class FontManager {
             this.selectedFeatures,
             subsetGlyphs.length > 0 ? subsetGlyphs : undefined
         );
+        if (isSupersededSession()) {
+            return Boolean(this.currentFont?.needsRecompile);
+        }
 
         if (this._editingCompileRunnerState.lastSkippedNotReady) {
             // Worker was not ready for this compile; keep needsRecompile set
