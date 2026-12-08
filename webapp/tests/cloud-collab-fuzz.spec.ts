@@ -6552,6 +6552,356 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(snapshot.kerning.M1?.[`${swapB}:o`]).toBeUndefined();
                 }
 
+                // FG-1 (Cycle 96): mixed glyph-level (`codepoints`) +
+                // drawing-level (`width`) single-transaction edit + Undo/Redo
+                // on an already-known glyph (`fuzz.mix`) across all 5 cloud
+                // windows. End-to-end regression guard for C95 `CW-246` so
+                // incremental `FONT_CACHE` updates keep both `cmap` and `hmtx`
+                // in sync with the model.
+                {
+                    const mixGlyph = `${FUZZ_NEW_GLYPH_PREFIX}mix`;
+                    const mixCp0 = 0xe071;
+                    const mixCp1 = 0xe072;
+                    const mixLocation = { wght: FUZZ_STATIONS[0].wght };
+                    const assertMixState = async (
+                        snap: FuzzSnapshot,
+                        expectedCp: number,
+                        unmappedCp: number,
+                        expectedWidth: number,
+                        phaseLabel: string
+                    ) => {
+                        expect(
+                            snap.catalog[mixGlyph],
+                            `${phaseLabel}: snapshot catalog codepoints for ${mixGlyph}`
+                        ).toEqual([expectedCp]);
+                        expect(
+                            (snap.glyphs[mixGlyph] as any)?.M1?.width,
+                            `${phaseLabel}: snapshot M1 width for ${mixGlyph}`
+                        ).toBe(expectedWidth);
+                        const perWindow = await Promise.all(
+                            windows.map((win) =>
+                                win.page.evaluate(
+                                    ({
+                                        name,
+                                        mappedCp,
+                                        absentCp,
+                                        location
+                                    }) => {
+                                        const w = window as any;
+                                        const font = w.currentFontModel;
+                                        const glyph = font?.findGlyph?.(name);
+                                        const m1Drawing =
+                                            glyph?.findDrawingById?.('M1');
+                                        const modelCodepoints = [
+                                            ...(glyph?.codepoints ?? [])
+                                        ];
+                                        const modelWidth =
+                                            m1Drawing?.width ?? null;
+                                        const bytes: Uint8Array | null =
+                                            w.fontManager?.editingFont ?? null;
+                                        const hb =
+                                            w.glyphCanvas?.textRunEditor?.hb;
+                                        if (
+                                            !(bytes instanceof Uint8Array) ||
+                                            !hb
+                                        ) {
+                                            return {
+                                                error: 'missing editingFont or HarfBuzz',
+                                                modelCodepoints,
+                                                modelWidth,
+                                                mappedGid: 0,
+                                                unmappedGid: 0,
+                                                mappedAdvance: null as
+                                                    number | null,
+                                                hasMappedUnicode: false,
+                                                hasUnmappedUnicode: false
+                                            };
+                                        }
+                                        const blob = hb.createBlob(
+                                            new Uint8Array(bytes)
+                                        );
+                                        const face = hb.createFace(blob, 0);
+                                        const hbFont = hb.createFont(face);
+                                        try {
+                                            hbFont.setVariations?.(location);
+                                            const unicodes = new Set<number>(
+                                                [...face.collectUnicodes()].map(
+                                                    Number
+                                                )
+                                            );
+                                            const probe = (cp: number) => {
+                                                const buf = hb.createBuffer();
+                                                try {
+                                                    buf.addText(
+                                                        String.fromCodePoint(cp)
+                                                    );
+                                                    buf.guessSegmentProperties();
+                                                    hb.shape(hbFont, buf);
+                                                    const shaped = buf.json();
+                                                    const gid = shaped.length
+                                                        ? Number(shaped[0].g)
+                                                        : 0;
+                                                    const advance =
+                                                        gid > 0 && shaped.length
+                                                            ? Math.round(
+                                                                  Number(
+                                                                      shaped[0]
+                                                                          .ax
+                                                                  )
+                                                              )
+                                                            : null;
+                                                    return { gid, advance };
+                                                } finally {
+                                                    buf.destroy();
+                                                }
+                                            };
+                                            const mapped = probe(mappedCp);
+                                            const absent = probe(absentCp);
+                                            return {
+                                                error: null as string | null,
+                                                modelCodepoints,
+                                                modelWidth,
+                                                mappedGid: mapped.gid,
+                                                unmappedGid: absent.gid,
+                                                mappedAdvance: mapped.advance,
+                                                hasMappedUnicode:
+                                                    unicodes.has(mappedCp),
+                                                hasUnmappedUnicode:
+                                                    unicodes.has(absentCp)
+                                            };
+                                        } finally {
+                                            hbFont.destroy();
+                                            face.destroy();
+                                            blob.destroy();
+                                        }
+                                    },
+                                    {
+                                        name: mixGlyph,
+                                        mappedCp: expectedCp,
+                                        absentCp: unmappedCp,
+                                        location: mixLocation
+                                    }
+                                )
+                            )
+                        );
+                        for (let i = 0; i < windows.length; i += 1) {
+                            const r = perWindow[i];
+                            const label = `${phaseLabel} [${windows[i].name}]`;
+                            expect(r.error, `${label}: editing binary`).toBe(
+                                null
+                            );
+                            expect(
+                                r.modelCodepoints,
+                                `${label}: model codepoints`
+                            ).toEqual([expectedCp]);
+                            expect(
+                                r.modelWidth,
+                                `${label}: model M1 width`
+                            ).toBe(expectedWidth);
+                            expect(
+                                r.hasMappedUnicode,
+                                `${label}: cmap unicode set contains 0x${expectedCp.toString(16)}`
+                            ).toBe(true);
+                            expect(
+                                r.hasUnmappedUnicode,
+                                `${label}: cmap unicode set excludes 0x${unmappedCp.toString(16)}`
+                            ).toBe(false);
+                            expect(
+                                r.mappedGid,
+                                `${label}: cmap[0x${expectedCp.toString(16)}] > 0`
+                            ).toBeGreaterThan(0);
+                            expect(
+                                r.unmappedGid,
+                                `${label}: !cmap[0x${unmappedCp.toString(16)}]`
+                            ).toBe(0);
+                            expect(
+                                r.mappedAdvance,
+                                `${label}: hmtx advance for 0x${expectedCp.toString(16)}`
+                            ).toBe(expectedWidth);
+                        }
+                    };
+
+                    let mixCompleted = false;
+                    try {
+                        record(
+                            `glyph lifecycle (FG-1): M adds ${mixGlyph} (U+E071) for mixed glyph+drawing tx`
+                        );
+                        await mainPage.evaluate(
+                            async ({ name, cp }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                font.addGlyph(name, 'Base');
+                                bridge.beginTransaction(
+                                    'Fuzz FG-1 mixed glyph+drawing setup',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const glyph = font.findGlyph(name);
+                                    if (glyph) {
+                                        glyph.exported = true;
+                                        glyph.codepoints = [cp];
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                            },
+                            { name: mixGlyph, cp: mixCp0 }
+                        );
+                        await expectPresence(
+                            'fuzz.mix baseline',
+                            [true],
+                            [mixGlyph]
+                        );
+                        snapshot = await checkAll(
+                            'glyph lifecycle (FG-1): initial fuzz.mix baseline'
+                        );
+                        const w0 = (snapshot.glyphs[mixGlyph] as any)?.M1
+                            ?.width;
+                        expect(
+                            typeof w0,
+                            `glyph lifecycle (FG-1): baseline ${mixGlyph}/M1 width`
+                        ).toBe('number');
+                        await assertMixState(
+                            snapshot,
+                            mixCp0,
+                            mixCp1,
+                            w0,
+                            'glyph lifecycle (FG-1): initial fuzz.mix baseline'
+                        );
+
+                        const w1 = w0 + 19;
+                        record(
+                            `glyph lifecycle (FG-1): M commits mixed tx on ${mixGlyph} (codepoints U+E071->U+E072, M1.width ${w0}->${w1})`
+                        );
+                        await mainPage.evaluate(
+                            async ({ name, cp, nextWidth }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                bridge.beginTransaction(
+                                    'Fuzz FG-1 mixed glyph+drawing edit',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const glyph = font.findGlyph(name);
+                                    const m1Drawing =
+                                        glyph?.findDrawingById?.('M1');
+                                    if (!glyph || !m1Drawing) {
+                                        throw new Error(
+                                            `Missing ${name} or its M1 drawing before mixed tx`
+                                        );
+                                    }
+                                    glyph.codepoints = [cp];
+                                    m1Drawing.width = nextWidth;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                            },
+                            { name: mixGlyph, cp: mixCp1, nextWidth: w1 }
+                        );
+                        snapshot = await checkAll(
+                            'glyph lifecycle (FG-1): mixed glyph+drawing tx'
+                        );
+                        await assertMixState(
+                            snapshot,
+                            mixCp1,
+                            mixCp0,
+                            w1,
+                            'glyph lifecycle (FG-1): mixed glyph+drawing tx'
+                        );
+
+                        record(
+                            `glyph lifecycle (FG-1): M undoes mixed tx on ${mixGlyph}`
+                        );
+                        const mixUndone = await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const ok = Boolean(bridge.undo());
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                            return ok;
+                        });
+                        expect(
+                            mixUndone,
+                            'glyph lifecycle (FG-1): M undid mixed glyph+drawing tx'
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'glyph lifecycle (FG-1): mixed glyph+drawing undo'
+                        );
+                        await assertMixState(
+                            snapshot,
+                            mixCp0,
+                            mixCp1,
+                            w0,
+                            'glyph lifecycle (FG-1): mixed glyph+drawing undo'
+                        );
+
+                        record(
+                            `glyph lifecycle (FG-1): M redoes mixed tx on ${mixGlyph}`
+                        );
+                        const mixRedone = await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const ok = Boolean(bridge.redo());
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                            return ok;
+                        });
+                        expect(
+                            mixRedone,
+                            'glyph lifecycle (FG-1): M redid mixed glyph+drawing tx'
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'glyph lifecycle (FG-1): mixed glyph+drawing redo'
+                        );
+                        await assertMixState(
+                            snapshot,
+                            mixCp1,
+                            mixCp0,
+                            w1,
+                            'glyph lifecycle (FG-1): mixed glyph+drawing redo'
+                        );
+                        mixCompleted = true;
+                    } finally {
+                        record(
+                            `glyph lifecycle (FG-1): M cleans up ${mixGlyph}`
+                        );
+                        await mainPage.evaluate(async (name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            if (font?.findGlyph?.(name)) {
+                                font.deleteGlyphs([name]);
+                                bridge?._cloudHold?.flushAll?.();
+                                await bridge?.waitForPendingCloudCommits?.();
+                            }
+                        }, mixGlyph);
+                        if (mixCompleted) {
+                            await expectPresence(
+                                'fuzz.mix cleaned up',
+                                [false],
+                                [mixGlyph]
+                            );
+                            snapshot = await checkAll(
+                                'glyph lifecycle (FG-1): fuzz.mix cleanup'
+                            );
+                        }
+                    }
+                }
+
                 step++;
             }
 
