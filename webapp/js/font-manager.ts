@@ -681,6 +681,14 @@ type SerializableDrawingRecord = {
     width?: number | null;
 };
 
+type ForwardWorkerYjsUpdateOptions = {
+    invalidateLayoutClosure?: boolean;
+    layerTargets?: WorkerReplayTarget[];
+    nonGlyphChangeHints?: string[];
+    glyphRenames?: Array<{ oldName: string; newName: string }>;
+    documentId?: string;
+};
+
 type SerializableGlyphRecord = {
     name?: string;
     layers?: SerializableDrawingRecord[];
@@ -3451,6 +3459,38 @@ class FontManager {
         }
     }
 
+    private installOpenedFont(
+        newFont: OpenedFont,
+        path: string,
+        extraReadyDetail?: Record<string, unknown>,
+        beforeTitleUpdate?: () => void
+    ): void {
+        const newid = `font-${Date.now()}`;
+        this.openedFonts.set(newid, newFont);
+        this.currentFontId = newid;
+        window.currentFontModel = newFont.fontModel;
+        beforeTitleUpdate?.();
+
+        // Reset initialFontLoaded flag in glyphCanvas when new font is loaded
+        if (window.glyphCanvas) {
+            window.glyphCanvas.initialFontLoaded = false;
+        }
+
+        this.updateWindowTitle();
+
+        // Notify the patch sync engine bootstrap pipeline that the font model is ready
+        const readyDetail: FontModelReadyDetail = {
+            path,
+            babelfontData: newFont.babelfontData,
+            ...extraReadyDetail
+        };
+        window.dispatchEvent(
+            new CustomEvent('fontModelReady', { detail: readyDetail })
+        );
+        // The bridge could not load the font: the open stops here.
+        this.abandonOpenWithoutBridge(readyDetail);
+    }
+
     /**
      * Initialize the font manager when a font is loaded.
      *
@@ -3472,7 +3512,7 @@ class FontManager {
         const canonicalizeSpanId = timelineSpanStart(
             'font.loadFont.canonicalize'
         );
-        let newFont = new OpenedFont(
+        const newFont = new OpenedFont(
             babelfontJson,
             path,
             sourcePlugin,
@@ -3480,28 +3520,7 @@ class FontManager {
             directoryHandle
         );
         timelineSpanEnd(canonicalizeSpanId);
-        let newid = `font-${Date.now()}`;
-        this.openedFonts.set(newid, newFont);
-        this.currentFontId = newid;
-        window.currentFontModel = newFont.fontModel;
-
-        // Reset initialFontLoaded flag in glyphCanvas when new font is loaded
-        if (window.glyphCanvas) {
-            window.glyphCanvas.initialFontLoaded = false;
-        }
-
-        this.updateWindowTitle();
-
-        // Notify the patch sync engine bootstrap pipeline that the font model is ready
-        const readyDetail: FontModelReadyDetail = {
-            path,
-            babelfontData: newFont.babelfontData
-        };
-        window.dispatchEvent(
-            new CustomEvent('fontModelReady', { detail: readyDetail })
-        );
-        // The bridge could not load the font: the open stops here.
-        this.abandonOpenWithoutBridge(readyDetail);
+        this.installOpenedFont(newFont, path);
     }
 
     /**
@@ -3526,24 +3545,9 @@ class FontManager {
             fileHandle,
             directoryHandle
         );
-        const newid = `font-${Date.now()}`;
-        this.openedFonts.set(newid, newFont);
-        this.currentFontId = newid;
-        window.currentFontModel = newFont.fontModel;
-        this.pendingBabelfontJsonSyncAfterDrag = true;
-        if (window.glyphCanvas) {
-            window.glyphCanvas.initialFontLoaded = false;
-        }
-        this.updateWindowTitle();
-        const readyDetail: FontModelReadyDetail = {
-            path,
-            babelfontData: newFont.babelfontData,
-            linkedSnapshot: true
-        };
-        window.dispatchEvent(
-            new CustomEvent('fontModelReady', { detail: readyDetail })
-        );
-        this.abandonOpenWithoutBridge(readyDetail);
+        this.installOpenedFont(newFont, path, { linkedSnapshot: true }, () => {
+            this.pendingBabelfontJsonSyncAfterDrag = true;
+        });
     }
 
     /**
@@ -3586,45 +3590,27 @@ class FontManager {
         );
         timelineSpanEnd(canonicalizeSpanId);
 
-        const newid = `font-${Date.now()}`;
-        this.openedFonts.set(newid, newFont);
-        this.currentFontId = newid;
-        window.currentFontModel = newFont.fontModel;
-        this.localSparseHydrator?.dispose();
-        this.localSparseHydrator = bootstrap.isSparse
-            ? new LocalSparseHydrator(bootstrap)
-            : null;
-
-        if (window.glyphCanvas) {
-            window.glyphCanvas.initialFontLoaded = false;
-        }
-
-        this.updateWindowTitle();
-
         const workingGlyphIds = preparedGlyphs
             .map((g) => (typeof g.id === 'string' ? g.id : ''))
             .filter(Boolean);
-        const readyDetail: FontModelReadyDetail & {
-            localSparseBootstrap?: {
-                workingGlyphIds: string[];
-                fontDeps: LocalSparseBootstrapPayload['fontDeps'];
-            };
-        } = {
+        this.installOpenedFont(
+            newFont,
             path,
-            babelfontData: newFont.babelfontData,
-            ...(bootstrap.isSparse
+            bootstrap.isSparse
                 ? {
                       localSparseBootstrap: {
                           workingGlyphIds,
                           fontDeps: bootstrap.fontDeps
                       }
                   }
-                : undefined)
-        };
-        window.dispatchEvent(
-            new CustomEvent('fontModelReady', { detail: readyDetail })
+                : undefined,
+            () => {
+                this.localSparseHydrator?.dispose();
+                this.localSparseHydrator = bootstrap.isSparse
+                    ? new LocalSparseHydrator(bootstrap)
+                    : null;
+            }
         );
-        this.abandonOpenWithoutBridge(readyDetail);
     }
 
     /**
@@ -6991,13 +6977,7 @@ class FontManager {
     async forwardWorkerYjsUpdate(
         update: Uint8Array,
         changedGlyphs: string[],
-        options?: {
-            invalidateLayoutClosure?: boolean;
-            layerTargets?: WorkerReplayTarget[];
-            nonGlyphChangeHints?: string[];
-            glyphRenames?: Array<{ oldName: string; newName: string }>;
-            documentId?: string;
-        }
+        options?: ForwardWorkerYjsUpdateOptions
     ): Promise<boolean> {
         // Keep JS-side fused preview staging in lockstep with Rust's
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
@@ -7016,13 +6996,7 @@ class FontManager {
     private async forwardWorkerYjsUpdateInternal(
         update: Uint8Array,
         changedGlyphs: string[],
-        options?: {
-            invalidateLayoutClosure?: boolean;
-            layerTargets?: WorkerReplayTarget[];
-            nonGlyphChangeHints?: string[];
-            glyphRenames?: Array<{ oldName: string; newName: string }>;
-            documentId?: string;
-        }
+        options?: ForwardWorkerYjsUpdateOptions
     ): Promise<boolean> {
         const normalizedChangedGlyphs = Array.from(
             new Set(changedGlyphs.filter((glyphName) => !!glyphName))

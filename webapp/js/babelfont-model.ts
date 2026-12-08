@@ -5713,27 +5713,30 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
         return this.data.nodetype;
     }
 
-    set nodetype(value: Babelfont.NodeType) {
+    private _setPathNodeField<K extends 'nodetype' | 'smooth'>(
+        field: K,
+        value: Babelfont.Node[K]
+    ): void {
         assertModelMutationAllowed();
-        if (this.data.nodetype === value) {
+        if (this.data[field] === value) {
             return;
         }
         const path = this.parent();
         if (path instanceof Path) {
             if (suppressModelRecordingDepth > 0) {
-                this.data.nodetype = value;
+                this.data[field] = value;
                 return;
             }
             if (!bridgeHasRecording(getPatchSyncEngine())) {
-                this.data.nodetype = value;
+                this.data[field] = value;
                 markFontDirty();
                 return;
             }
-            const oldNodetype = this.data.nodetype;
+            const oldValue = this.data[field];
             const oldNodes = path
                 .toJSON()
                 .nodes.map((node) => cloneNodeData(node));
-            this.data.nodetype = value;
+            this.data[field] = value;
             try {
                 recordGranularNodesChange(
                     path.getPath(),
@@ -5741,13 +5744,17 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                     path.toJSON().nodes
                 );
             } catch (error) {
-                this.data.nodetype = oldNodetype;
+                this.data[field] = oldValue;
                 throw error;
             }
         } else {
-            this.data.nodetype = value;
+            this.data[field] = value;
             markFontDirty();
         }
+    }
+
+    set nodetype(value: Babelfont.NodeType) {
+        this._setPathNodeField('nodetype', value);
     }
 
     get smooth(): boolean | undefined {
@@ -5755,40 +5762,7 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
     }
 
     set smooth(value: boolean | undefined) {
-        assertModelMutationAllowed();
-        if (this.data.smooth === value) {
-            return;
-        }
-        const path = this.parent();
-        if (path instanceof Path) {
-            if (suppressModelRecordingDepth > 0) {
-                this.data.smooth = value;
-                return;
-            }
-            if (!bridgeHasRecording(getPatchSyncEngine())) {
-                this.data.smooth = value;
-                markFontDirty();
-                return;
-            }
-            const oldSmooth = this.data.smooth;
-            const oldNodes = path
-                .toJSON()
-                .nodes.map((node) => cloneNodeData(node));
-            this.data.smooth = value;
-            try {
-                recordGranularNodesChange(
-                    path.getPath(),
-                    oldNodes,
-                    path.toJSON().nodes
-                );
-            } catch (error) {
-                this.data.smooth = oldSmooth;
-                throw error;
-            }
-        } else {
-            this.data.smooth = value;
-            markFontDirty();
-        }
+        this._setPathNodeField('smooth', value);
     }
 
     // Every model class names itself here: the bundle is minified, so
@@ -7258,38 +7232,30 @@ export class Guide extends ArrayElementBase<GuideData, Drawing | Station> {
             );
         }
 
+        let scope: 'drawing' | 'station' | null = null;
         if (parent instanceof Drawing) {
             if (!isDrawingActiveInOutlineEditor(parent, outlineEditor)) {
                 throw new Error(
                     'Cannot update selection on a drawing that is not the active outline-editor drawing.'
                 );
             }
-
-            outlineEditor.selectedPoints = [];
-            outlineEditor.selectedAnchors = [];
-            outlineEditor.selectedComponents = [];
-            outlineEditor.selectedSidebearingHandle = null;
-            outlineEditor.selectedGuideHandle = {
-                scope: 'drawing',
-                index: guideIndex
-            };
-            refreshOutlineEditorSelectionUi(outlineEditor);
-            return;
-        }
-
-        if (parent instanceof Station) {
+            scope = 'drawing';
+        } else if (parent instanceof Station) {
             if (!isStationActiveInOutlineEditor(parent, outlineEditor)) {
                 throw new Error(
                     'Cannot update selection on a station guide that is not active in the outline editor.'
                 );
             }
+            scope = 'station';
+        }
 
+        if (scope) {
             outlineEditor.selectedPoints = [];
             outlineEditor.selectedAnchors = [];
             outlineEditor.selectedComponents = [];
             outlineEditor.selectedSidebearingHandle = null;
             outlineEditor.selectedGuideHandle = {
-                scope: 'station',
+                scope,
                 index: guideIndex
             };
             refreshOutlineEditorSelectionUi(outlineEditor);
@@ -9342,36 +9308,38 @@ export class Drawing extends ArrayElementBase {
         stack: Set<string> = new Set()
     ): MetricsKeyResolution {
         const input = this.getEffectiveSidebearingKey(side);
+        const makeResult = (
+            value: number | null,
+            error: string | null,
+            referencedGlyphNames: string[] = [],
+            isLocal = this.hasLocalSidebearingKey(side),
+            resultInput = input ?? ''
+        ): MetricsKeyResolution => ({
+            input: resultInput,
+            value,
+            error,
+            referencedGlyphNames,
+            isLocal
+        });
+
         if (!input) {
-            return {
-                input: '',
-                value: this.getDirectSidebearing(side),
-                error: null,
-                referencedGlyphNames: [],
-                isLocal: false
-            };
+            return makeResult(
+                this.getDirectSidebearing(side),
+                null,
+                [],
+                false,
+                ''
+            );
         }
 
         const font = this.getFont();
         if (!font) {
-            return {
-                input,
-                value: null,
-                error: 'Drawing is not attached to a font',
-                referencedGlyphNames: [],
-                isLocal: this.hasLocalSidebearingKey(side)
-            };
+            return makeResult(null, 'Drawing is not attached to a font');
         }
 
         const cycleKey = `${(this.parent() as Glyph)?.name || ''}:${this.id || ''}:${side}`;
         if (stack.has(cycleKey)) {
-            return {
-                input,
-                value: null,
-                error: 'Metrics key cycle detected',
-                referencedGlyphNames: [],
-                isLocal: this.hasLocalSidebearingKey(side)
-            };
+            return makeResult(null, 'Metrics key cycle detected');
         }
 
         stack.add(cycleKey);
@@ -9379,13 +9347,7 @@ export class Drawing extends ArrayElementBase {
         try {
             const parsed = parseMetricsKey(font, input);
             if ('error' in parsed) {
-                return {
-                    input,
-                    value: null,
-                    error: parsed.error,
-                    referencedGlyphNames: [],
-                    isLocal: this.hasLocalSidebearingKey(side)
-                };
+                return makeResult(null, parsed.error);
             }
 
             const automaticDerivedSidebearing =
@@ -9393,37 +9355,30 @@ export class Drawing extends ArrayElementBase {
                 !isAutomaticSidebearingOverrideKey(input)
                     ? this.getAutomaticDerivedSidebearing(side)
                     : null;
+            const makeResolvedOrAuto = (
+                resolvedValue: number
+            ): MetricsKeyResolution =>
+                automaticDerivedSidebearing === resolvedValue
+                    ? makeResult(
+                          automaticDerivedSidebearing,
+                          null,
+                          parsed.referencedGlyphNames,
+                          false,
+                          ''
+                      )
+                    : makeResult(
+                          resolvedValue,
+                          null,
+                          parsed.referencedGlyphNames
+                      );
 
             if (parsed.kind === 'constant') {
-                const resolvedValue = roundMetricValue(parsed.value);
-                if (automaticDerivedSidebearing === resolvedValue) {
-                    return {
-                        input: '',
-                        value: automaticDerivedSidebearing,
-                        error: null,
-                        referencedGlyphNames: parsed.referencedGlyphNames,
-                        isLocal: false
-                    };
-                }
-
-                return {
-                    input,
-                    value: resolvedValue,
-                    error: null,
-                    referencedGlyphNames: parsed.referencedGlyphNames,
-                    isLocal: this.hasLocalSidebearingKey(side)
-                };
+                return makeResolvedOrAuto(roundMetricValue(parsed.value));
             }
 
             if (parsed.kind === 'automatic-offset') {
                 if (!this.isAutomaticAlignedDrawing()) {
-                    return {
-                        input,
-                        value: roundMetricValue(parsed.delta),
-                        error: null,
-                        referencedGlyphNames: [],
-                        isLocal: this.hasLocalSidebearingKey(side)
-                    };
+                    return makeResult(roundMetricValue(parsed.delta), null);
                 }
 
                 const baseSidebearing =
@@ -9443,13 +9398,10 @@ export class Drawing extends ArrayElementBase {
                             : componentResolution.value;
                     })();
 
-                return {
-                    input,
-                    value: roundMetricValue(baseSidebearing + parsed.delta),
-                    error: null,
-                    referencedGlyphNames: [],
-                    isLocal: this.hasLocalSidebearingKey(side)
-                };
+                return makeResult(
+                    roundMetricValue(baseSidebearing + parsed.delta),
+                    null
+                );
             }
 
             let targetDrawing: Drawing | undefined;
@@ -9463,13 +9415,11 @@ export class Drawing extends ArrayElementBase {
                 }
 
                 if (!targetDrawing) {
-                    return {
-                        input,
-                        value: null,
-                        error: `Could not resolve glyph ${parsed.glyphName}`,
-                        referencedGlyphNames: parsed.referencedGlyphNames,
-                        isLocal: this.hasLocalSidebearingKey(side)
-                    };
+                    return makeResult(
+                        null,
+                        `Could not resolve glyph ${parsed.glyphName}`,
+                        parsed.referencedGlyphNames
+                    );
                 }
             } else {
                 targetDrawing = this;
@@ -9487,13 +9437,11 @@ export class Drawing extends ArrayElementBase {
                     parsed.offsetY
                 );
                 if (!measured) {
-                    return {
-                        input,
-                        value: null,
-                        error: `Could not measure sidebearings at height ${parsed.offsetY}`,
-                        referencedGlyphNames: parsed.referencedGlyphNames,
-                        isLocal: this.hasLocalSidebearingKey(side)
-                    };
+                    return makeResult(
+                        null,
+                        `Could not measure sidebearings at height ${parsed.offsetY}`,
+                        parsed.referencedGlyphNames
+                    );
                 }
                 baseValue =
                     targetSide === 'left' ? measured.left : measured.right;
@@ -9508,13 +9456,11 @@ export class Drawing extends ArrayElementBase {
                         stack
                     );
                     if (nested.error || nested.value === null) {
-                        return {
-                            input,
-                            value: null,
-                            error: nested.error,
-                            referencedGlyphNames: parsed.referencedGlyphNames,
-                            isLocal: this.hasLocalSidebearingKey(side)
-                        };
+                        return makeResult(
+                            null,
+                            nested.error,
+                            parsed.referencedGlyphNames
+                        );
                     }
                     baseValue = nested.value;
                 } else {
@@ -9527,33 +9473,14 @@ export class Drawing extends ArrayElementBase {
                 parsed.operation
             );
             if (resolvedValue === null || !Number.isFinite(resolvedValue)) {
-                return {
-                    input,
-                    value: null,
-                    error: 'Invalid metrics-key calculation',
-                    referencedGlyphNames: parsed.referencedGlyphNames,
-                    isLocal: this.hasLocalSidebearingKey(side)
-                };
+                return makeResult(
+                    null,
+                    'Invalid metrics-key calculation',
+                    parsed.referencedGlyphNames
+                );
             }
 
-            const roundedResolvedValue = roundMetricValue(resolvedValue);
-            if (automaticDerivedSidebearing === roundedResolvedValue) {
-                return {
-                    input: '',
-                    value: automaticDerivedSidebearing,
-                    error: null,
-                    referencedGlyphNames: parsed.referencedGlyphNames,
-                    isLocal: false
-                };
-            }
-
-            return {
-                input,
-                value: roundedResolvedValue,
-                error: null,
-                referencedGlyphNames: parsed.referencedGlyphNames,
-                isLocal: this.hasLocalSidebearingKey(side)
-            };
+            return makeResolvedOrAuto(roundMetricValue(resolvedValue));
         } finally {
             stack.delete(cycleKey);
         }
@@ -15523,17 +15450,26 @@ export class Font extends ModelBase {
         return this._getLiveProp('first_kern_groups');
     }
 
-    set first_kern_groups(value: Record<string, string[]> | undefined) {
-        const old = this._setDataProp('first_kern_groups', value);
+    private _setKernGroups(
+        side: 'first' | 'second',
+        value: Record<string, string[]> | undefined
+    ): void {
+        const prop =
+            side === 'first' ? 'first_kern_groups' : 'second_kern_groups';
+        const old = this._setDataProp(prop, value);
         if (suppressModelRecordingDepth === 0) {
             const changed = collectChangedKerningGroupMembers(old, value);
             if (changed.size > 0) {
                 this.rebuildAutomaticCompositesForKerningGroupMembership(
-                    'first',
+                    side,
                     changed
                 );
             }
         }
+    }
+
+    set first_kern_groups(value: Record<string, string[]> | undefined) {
+        this._setKernGroups('first', value);
     }
 
     /**
@@ -15545,16 +15481,7 @@ export class Font extends ModelBase {
     }
 
     set second_kern_groups(value: Record<string, string[]> | undefined) {
-        const old = this._setDataProp('second_kern_groups', value);
-        if (suppressModelRecordingDepth === 0) {
-            const changed = collectChangedKerningGroupMembers(old, value);
-            if (changed.size > 0) {
-                this.rebuildAutomaticCompositesForKerningGroupMembership(
-                    'second',
-                    changed
-                );
-            }
-        }
+        this._setKernGroups('second', value);
     }
 
     /**

@@ -947,15 +947,34 @@ export class CloudLiveSession {
         outbox.phase = next;
     }
 
+    private _preserveOutboxRetryFields(outbox: HttpDocumentOutbox): {
+        attempts: number;
+        refreshed: boolean;
+        lastRefreshedToken: string | null;
+    } {
+        return {
+            attempts: outbox.phase.attempts,
+            refreshed: outbox.phase.refreshed,
+            lastRefreshedToken: outbox.phase.lastRefreshedToken
+        };
+    }
+
+    private _resetHttpOutboxToIdle(outbox: HttpDocumentOutbox): void {
+        this._transitionHttpOutboxPhase(outbox, {
+            kind: 'idle',
+            attempts: 0,
+            refreshed: false,
+            lastRefreshedToken: null
+        });
+    }
+
     private _cancelOutboxRetryTimer(
         outbox: HttpDocumentOutbox | undefined
     ): void {
         if (outbox?.phase.kind === 'retry-waiting') {
             this._transitionHttpOutboxPhase(outbox, {
                 kind: 'idle',
-                attempts: outbox.phase.attempts,
-                refreshed: outbox.phase.refreshed,
-                lastRefreshedToken: outbox.phase.lastRefreshedToken
+                ...this._preserveOutboxRetryFields(outbox)
             });
         }
     }
@@ -1292,14 +1311,13 @@ export class CloudLiveSession {
         return liveAdapterCount;
     }
 
-    get accessRevoked(): boolean {
-        if (this._isAccessRevoked()) {
-            return true;
-        }
+    private _someActiveSocketAdapter(
+        predicate: (adapter: CloudAdapter) => boolean
+    ): boolean {
         for (const state of this._transportStates.values()) {
             if (
                 (state.kind === 'socket' || state.kind === 'draining') &&
-                state.adapter.accessRevoked
+                predicate(state.adapter)
             ) {
                 return true;
             }
@@ -1307,16 +1325,17 @@ export class CloudLiveSession {
         return false;
     }
 
+    get accessRevoked(): boolean {
+        return (
+            this._isAccessRevoked() ||
+            this._someActiveSocketAdapter((adapter) => adapter.accessRevoked)
+        );
+    }
+
     get reconnectForbidden(): boolean {
-        for (const state of this._transportStates.values()) {
-            if (
-                (state.kind === 'socket' || state.kind === 'draining') &&
-                state.adapter.reconnectForbidden
-            ) {
-                return true;
-            }
-        }
-        return false;
+        return this._someActiveSocketAdapter(
+            (adapter) => adapter.reconnectForbidden
+        );
     }
 
     getAccessSnapshot(): {
@@ -1565,12 +1584,7 @@ export class CloudLiveSession {
                 }
             }
             if (outbox.phase.kind === 'retry-waiting') {
-                this._transitionHttpOutboxPhase(outbox, {
-                    kind: 'idle',
-                    attempts: 0,
-                    refreshed: false,
-                    lastRefreshedToken: null
-                });
+                this._resetHttpOutboxToIdle(outbox);
                 wokeAny = true;
             } else {
                 outbox.phase.attempts = 0;
@@ -2048,6 +2062,37 @@ export class CloudLiveSession {
      * exist, so the row written next releases it.
      * Resolves false when the row is kept only in memory (storage failed).
      */
+    private _writeOutgoingRowInWalOrder(
+        update: Uint8Array,
+        collaborationMessage: CollaborationMessageEnvelope,
+        documentId: string,
+        dependsOn: string[] | undefined,
+        options: { handToHttpIfSocketClosed?: boolean } | undefined,
+        onDone: (durable: boolean) => void
+    ): Promise<boolean> {
+        return this._inWalOrder(documentId, dependsOn, async () => {
+            let durable = true;
+            try {
+                durable = await this._writeOutgoingRow(
+                    update,
+                    collaborationMessage,
+                    documentId,
+                    dependsOn,
+                    options
+                );
+            } catch (error) {
+                if (!(error instanceof CloudWalPersistError)) {
+                    throw error;
+                }
+                // The WAL keeps the row in memory and retries the write; it
+                // is sendable in its place. Only durability is reported.
+                durable = false;
+            }
+            onDone(durable);
+            return durable;
+        });
+    }
+
     relayForwardedUpdate(
         update: Uint8Array,
         collaborationMessage?: CollaborationMessageEnvelope | null,
@@ -2064,24 +2109,16 @@ export class CloudLiveSession {
             // sent, so it is kept in the write-ahead log with this window's
             // own unsent edits, in arrival order: never sent, never dropped,
             // and no broken mark.
-            return this._inWalOrder(resolvedId, dependsOn, async () => {
-                let durable = true;
-                try {
-                    durable = await this._writeOutgoingRow(
-                        update,
-                        collaborationMessage,
-                        resolvedId,
-                        dependsOn
-                    );
-                } catch (error) {
-                    if (!(error instanceof CloudWalPersistError)) {
-                        throw error;
-                    }
-                    durable = false;
+            return this._writeOutgoingRowInWalOrder(
+                update,
+                collaborationMessage,
+                resolvedId,
+                dependsOn,
+                undefined,
+                () => {
+                    this._reportKeptEdits(this._keptEditCount());
                 }
-                this._reportKeptEdits(this._keptEditCount());
-                return durable;
-            });
+            );
         }
         let httpRow: Promise<boolean> | null;
         try {
@@ -2107,31 +2144,20 @@ export class CloudLiveSession {
         }
         // The row takes its place in the document's write chain now, among
         // this window's own rows, so the WAL keeps arrival order.
-        return this._inWalOrder(resolvedId, dependsOn, async () => {
-            let durable = true;
-            try {
-                durable = await this._writeOutgoingRow(
-                    update,
-                    collaborationMessage,
-                    resolvedId,
-                    dependsOn,
-                    { handToHttpIfSocketClosed: true }
-                );
-            } catch (error) {
-                if (!(error instanceof CloudWalPersistError)) {
-                    throw error;
-                }
-                // The WAL keeps the row in memory and retries the write; it
-                // is sendable in its place. Only durability is reported.
-                durable = false;
+        return this._writeOutgoingRowInWalOrder(
+            update,
+            collaborationMessage,
+            resolvedId,
+            dependsOn,
+            { handToHttpIfSocketClosed: true },
+            (durable) => {
+                recordCollabTrace('relay-sent', [], {
+                    document: resolvedId,
+                    socket: true,
+                    durable
+                });
             }
-            recordCollabTrace('relay-sent', [], {
-                document: resolvedId,
-                socket: true,
-                durable
-            });
-            return durable;
-        });
+        );
     }
 
     /**
@@ -3491,24 +3517,14 @@ export class CloudLiveSession {
             }
             outbox.packets.length = writeIndex;
             if (outbox.packets.length === 0) {
-                this._transitionHttpOutboxPhase(outbox, {
-                    kind: 'idle',
-                    attempts: 0,
-                    refreshed: false,
-                    lastRefreshedToken: null
-                });
+                this._resetHttpOutboxToIdle(outbox);
                 this._retireEmptyOutbox(documentId, outbox);
             } else if (
                 startIndex === 0 &&
                 outbox.packets[0] !== previousHead &&
                 outbox.phase.kind === 'retry-waiting'
             ) {
-                this._transitionHttpOutboxPhase(outbox, {
-                    kind: 'idle',
-                    attempts: 0,
-                    refreshed: false,
-                    lastRefreshedToken: null
-                });
+                this._resetHttpOutboxToIdle(outbox);
                 needsPump = true;
             }
         }
@@ -3547,9 +3563,7 @@ export class CloudLiveSession {
             }
             this._transitionHttpOutboxPhase(outbox, {
                 kind: 'sending',
-                attempts: outbox.phase.attempts,
-                refreshed: outbox.phase.refreshed,
-                lastRefreshedToken: outbox.phase.lastRefreshedToken
+                ...this._preserveOutboxRetryFields(outbox)
             });
             this._httpPublishActive += 1;
             let running: Promise<void>;
@@ -3567,9 +3581,7 @@ export class CloudLiveSession {
                     if (outbox.phase.kind === 'sending') {
                         this._transitionHttpOutboxPhase(outbox, {
                             kind: 'idle',
-                            attempts: outbox.phase.attempts,
-                            refreshed: outbox.phase.refreshed,
-                            lastRefreshedToken: outbox.phase.lastRefreshedToken
+                            ...this._preserveOutboxRetryFields(outbox)
                         });
                     }
                     this._httpPublishInFlight.delete(running);
@@ -3808,9 +3820,8 @@ export class CloudLiveSession {
                 }
                 this._transitionHttpOutboxPhase(outbox, {
                     kind: 'idle',
-                    attempts: outbox.phase.attempts,
-                    refreshed: false,
-                    lastRefreshedToken: outbox.phase.lastRefreshedToken
+                    ...this._preserveOutboxRetryFields(outbox),
+                    refreshed: false
                 });
                 this._pumpHttpPublishQueue();
                 this._notifyHttpFlushWaiters();
@@ -3818,9 +3829,7 @@ export class CloudLiveSession {
             if (retryTimer !== null && outbox.phase.kind !== 'halted') {
                 this._transitionHttpOutboxPhase(outbox, {
                     kind: 'retry-waiting',
-                    attempts: outbox.phase.attempts,
-                    refreshed: outbox.phase.refreshed,
-                    lastRefreshedToken: outbox.phase.lastRefreshedToken,
+                    ...this._preserveOutboxRetryFields(outbox),
                     timer: retryTimer
                 });
             }
@@ -3873,9 +3882,7 @@ export class CloudLiveSession {
         this._transitionHttpOutboxPhase(outbox, {
             kind: 'halted',
             error,
-            attempts: outbox.phase.attempts,
-            refreshed: outbox.phase.refreshed,
-            lastRefreshedToken: outbox.phase.lastRefreshedToken
+            ...this._preserveOutboxRetryFields(outbox)
         });
         this._notifyHttpFlushWaiters();
         this._emitTransferActivity();
@@ -4260,12 +4267,7 @@ export class CloudLiveSession {
                     documentId.startsWith('glyph:')
                         ? (adapter.unacknowledgedOutboundPackets?.() ?? [])
                         : [];
-                adapter.disconnect();
-                if (this._transportStates.get(documentId) === connectingState) {
-                    connectingState.adapter = null;
-                    connectingState.connectPromise = null;
-                }
-                if (isCore) {
+                const dropConnectingState = () => {
                     if (
                         this._transportStates.get(documentId) ===
                         connectingState
@@ -4275,6 +4277,14 @@ export class CloudLiveSession {
                             connectingState.pendingOutbox
                         );
                     }
+                };
+                adapter.disconnect();
+                if (this._transportStates.get(documentId) === connectingState) {
+                    connectingState.adapter = null;
+                    connectingState.connectPromise = null;
+                }
+                if (isCore) {
+                    dropConnectingState();
                     throw error;
                 }
                 console.warn(
@@ -4316,15 +4326,7 @@ export class CloudLiveSession {
                         handOffToHttp = true;
                     }
                 } else {
-                    if (
-                        this._transportStates.get(documentId) ===
-                        connectingState
-                    ) {
-                        this._dropSocketToHttpOrIdle(
-                            documentId,
-                            connectingState.pendingOutbox
-                        );
-                    }
+                    dropConnectingState();
                     if (
                         !this._isDisconnected() &&
                         documentId.startsWith('glyph:')
@@ -4532,10 +4534,7 @@ export class CloudLiveSession {
             }
             this._wakeRetryWaitingHttpOutboxes();
             await this.flushPendingHttpPublishes();
-            if (this._isSessionHalted()) {
-                return;
-            }
-            if (runningState?.rerunRequested) {
+            if (runningState?.rerunRequested || this._isSessionHalted()) {
                 // A newer reconnect arrived while this pass was finishing:
                 // loop immediately without clearing the new reconnect's
                 // rebaseline flag or falsely reporting connected.
@@ -4580,10 +4579,10 @@ export class CloudLiveSession {
                     this.coreAdapter?.clearVisibleRebaselineNeeded?.();
                     this._clearNonCoreRebaselineFlags();
                 } catch (error) {
-                    if (this._isSessionHalted()) {
-                        return;
-                    }
-                    if (runningState?.rerunRequested) {
+                    if (
+                        runningState?.rerunRequested ||
+                        this._isSessionHalted()
+                    ) {
                         return;
                     }
                     console.warn(
@@ -4601,10 +4600,7 @@ export class CloudLiveSession {
                 }
             }
         } catch (error) {
-            if (this._isSessionHalted()) {
-                return;
-            }
-            if (runningState?.rerunRequested) {
+            if (runningState?.rerunRequested || this._isSessionHalted()) {
                 return;
             }
             const detail =

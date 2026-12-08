@@ -392,6 +392,20 @@ type SharedLocalEmission = {
     entriesByDocument: Map<string, ChangeLogEntry[]> | null;
 };
 
+interface LocalUpdateEmissionOptions {
+    dependsOn?: string[];
+    skipCollaborationLog?: boolean;
+    uiBatch?: CommittedUiBatch;
+    renameBatch?: WorkerRenameBatchPart;
+    sharedEmission?: SharedLocalEmission;
+    /**
+     * Entries that describe the packet on the wire only. This
+     * window's worker and committed-change listeners still see
+     * `changeLogEntries` (derived data such as font-deps).
+     */
+    envelopeEntries?: ChangeLogEntry[];
+}
+
 export type YjsWorkerCallback = (
     update: YjsUpdate,
     changeLogEntries: ChangeLogEntry[],
@@ -8205,19 +8219,7 @@ export class PatchSyncEngine {
         update: YjsUpdate,
         changeLogEntries: ChangeLogEntry[],
         documentId: string = FONT_CORE_DOCUMENT_ID,
-        options?: {
-            dependsOn?: string[];
-            skipCollaborationLog?: boolean;
-            uiBatch?: CommittedUiBatch;
-            renameBatch?: WorkerRenameBatchPart;
-            sharedEmission?: SharedLocalEmission;
-            /**
-             * Entries that describe the packet on the wire only. This
-             * window's worker and committed-change listeners still see
-             * `changeLogEntries` (derived data such as font-deps).
-             */
-            envelopeEntries?: ChangeLogEntry[];
-        }
+        options?: LocalUpdateEmissionOptions
     ): void {
         let handedOff = false;
         try {
@@ -8243,21 +8245,7 @@ export class PatchSyncEngine {
         update: YjsUpdate,
         changeLogEntries: ChangeLogEntry[],
         documentId: string,
-        options:
-            | {
-                  dependsOn?: string[];
-                  skipCollaborationLog?: boolean;
-                  uiBatch?: CommittedUiBatch;
-                  renameBatch?: WorkerRenameBatchPart;
-                  sharedEmission?: SharedLocalEmission;
-                  /**
-                   * Entries that describe the packet on the wire only. This
-                   * window's worker and committed-change listeners still see
-                   * `changeLogEntries` (derived data such as font-deps).
-                   */
-                  envelopeEntries?: ChangeLogEntry[];
-              }
-            | undefined,
+        options: LocalUpdateEmissionOptions | undefined,
         onHandedOff: () => void
     ): void {
         const shared = options?.sharedEmission;
@@ -10218,42 +10206,56 @@ export class PatchSyncEngine {
         );
     }
 
-    /**
-     * Record an add operation (new glyph, drawing, shape, etc.).
-     * Glyph-root adds also sync `glyphOrder` from the model array when the
-     * glyph is already spliced there (addGlyph / duplicate / paste), so
-     * `_syncAllGlyphsFromYDoc` does not append the new name at the end.
-     */
-    recordAdd(path: (string | number)[], value: unknown): void {
+    private _recordSinglePathOp(
+        op: 'add' | 'remove',
+        path: (string | number)[],
+        oldValue: unknown,
+        newValue: unknown
+    ): void {
         if (this._suppressRecording || this._isSyncing) return;
         this._assertLocalWriteAllowed('edit');
         assertCloudAssetMutable();
-        this._assertSparseWriteClosureResident(path, undefined, value);
+        this._assertSparseWriteClosureResident(path, oldValue, newValue);
 
-        const isObjectValue =
-            !!value && typeof value === 'object' && !Array.isArray(value);
-        const isDrawingRoot =
-            path.length === 4 && path[0] === 'glyphs' && path[2] === 'layers';
-        const operations: TransactionBufferedOperation[] = [
-            {
-                op: 'add',
-                path,
-                oldValue: undefined,
-                newValue: cloneHistoryValue(value),
-                applyMode:
-                    isObjectValue && this._isGlyphRootPath(path)
-                        ? 'glyph-snapshot'
-                        : isObjectValue && isDrawingRoot
-                          ? 'drawing-snapshot'
-                          : 'default'
-            }
-        ];
+        const primaryOp: TransactionBufferedOperation =
+            op === 'add'
+                ? (() => {
+                      const isObjectValue =
+                          !!newValue &&
+                          typeof newValue === 'object' &&
+                          !Array.isArray(newValue);
+                      const isDrawingRoot =
+                          path.length === 4 &&
+                          path[0] === 'glyphs' &&
+                          path[2] === 'layers';
+                      return {
+                          op: 'add',
+                          path,
+                          oldValue: undefined,
+                          newValue: cloneHistoryValue(newValue),
+                          applyMode:
+                              isObjectValue && this._isGlyphRootPath(path)
+                                  ? 'glyph-snapshot'
+                                  : isObjectValue && isDrawingRoot
+                                    ? 'drawing-snapshot'
+                                    : 'default'
+                      };
+                  })()
+                : {
+                      op: 'remove',
+                      path,
+                      oldValue: cloneHistoryValue(oldValue),
+                      newValue: undefined
+                  };
+        const operations: TransactionBufferedOperation[] = [primaryOp];
 
         if (this._isGlyphRootPath(path)) {
-            const glyphOrderOp = this._createModelGlyphOrderSyncOperation(
-                String(path[1]),
-                'add'
-            );
+            const glyphName = String(path[1]);
+            const glyphOrderOp =
+                this._createModelGlyphOrderSyncOperation(glyphName, op) ||
+                (op === 'remove'
+                    ? this._createGlyphOrderRemoveOperation(glyphName)
+                    : null);
             if (glyphOrderOp) {
                 operations.push(glyphOrderOp);
             }
@@ -10269,41 +10271,20 @@ export class PatchSyncEngine {
     }
 
     /**
+     * Record an add operation (new glyph, drawing, shape, etc.).
+     * Glyph-root adds also sync `glyphOrder` from the model array when the
+     * glyph is already spliced there (addGlyph / duplicate / paste), so
+     * `_syncAllGlyphsFromYDoc` does not append the new name at the end.
+     */
+    recordAdd(path: (string | number)[], value: unknown): void {
+        this._recordSinglePathOp('add', path, undefined, value);
+    }
+
+    /**
      * Record a remove operation.
      */
     recordRemove(path: (string | number)[], oldValue: unknown): void {
-        if (this._suppressRecording || this._isSyncing) return;
-        this._assertLocalWriteAllowed('edit');
-        assertCloudAssetMutable();
-        this._assertSparseWriteClosureResident(path, oldValue, undefined);
-
-        const operations: TransactionBufferedOperation[] = [
-            {
-                op: 'remove',
-                path,
-                oldValue: cloneHistoryValue(oldValue),
-                newValue: undefined
-            }
-        ];
-
-        if (this._isGlyphRootPath(path)) {
-            const glyphOrderOp =
-                this._createModelGlyphOrderSyncOperation(
-                    String(path[1]),
-                    'remove'
-                ) || this._createGlyphOrderRemoveOperation(String(path[1]));
-            if (glyphOrderOp) {
-                operations.push(glyphOrderOp);
-            }
-        }
-
-        this._queueOrCommitOperations(
-            operations,
-            undefined,
-            false,
-            false,
-            true
-        );
+        this._recordSinglePathOp('remove', path, oldValue, undefined);
     }
 
     /**
@@ -11166,20 +11147,24 @@ export class PatchSyncEngine {
             }
         }
 
+        const notifyNoop = () => {
+            this._notifyLocalDrawingSnapshotNoop(
+                resolvedTargets,
+                label,
+                options.oldValue,
+                options.newValue,
+                options.visualAnchorSide,
+                options.workerReplayTargets,
+                options.editSource,
+                options.compileChangeSource,
+                options.compileEditType
+            );
+        };
+
         if (!operations.length) {
             if (options.notifyOnNoop) {
                 // Nothing to write: no packet goes to any room.
-                this._notifyLocalDrawingSnapshotNoop(
-                    resolvedTargets,
-                    label,
-                    options.oldValue,
-                    options.newValue,
-                    options.visualAnchorSide,
-                    options.workerReplayTargets,
-                    options.editSource,
-                    options.compileChangeSource,
-                    options.compileEditType
-                );
+                notifyNoop();
             }
             return;
         }
@@ -11214,17 +11199,7 @@ export class PatchSyncEngine {
                 }
             }
             if (!wasInTransaction && !commitResult) {
-                this._notifyLocalDrawingSnapshotNoop(
-                    resolvedTargets,
-                    label,
-                    options.oldValue,
-                    options.newValue,
-                    options.visualAnchorSide,
-                    options.workerReplayTargets,
-                    options.editSource,
-                    options.compileChangeSource,
-                    options.compileEditType
-                );
+                notifyNoop();
                 return;
             }
         }
@@ -11720,18 +11695,19 @@ export class PatchSyncEngine {
         nextArray: unknown[],
         metadata: DrawingSyncMetadata
     ): TransactionBufferedOperation[] {
+        const replaceWholeArray = (): TransactionBufferedOperation[] => [
+            this._createGranularDrawingOperation(
+                'set',
+                path,
+                previousArray,
+                nextArray,
+                metadata
+            )
+        ];
         const previousById = this._mapArrayItemsById(previousArray);
         const nextById = this._mapArrayItemsById(nextArray);
         if (!previousById || !nextById) {
-            return [
-                this._createGranularDrawingOperation(
-                    'set',
-                    path,
-                    previousArray,
-                    nextArray,
-                    metadata
-                )
-            ];
+            return replaceWholeArray();
         }
 
         const operations: TransactionBufferedOperation[] = [];
@@ -11746,15 +11722,7 @@ export class PatchSyncEngine {
         // Replace the collection as one ordered Yjs value so undo and redo
         // restore the same IDs and order rather than replaying shifted indices.
         if (!this._isDeepEqual(previousIds, nextIds)) {
-            return [
-                this._createGranularDrawingOperation(
-                    'set',
-                    path,
-                    previousArray,
-                    nextArray,
-                    metadata
-                )
-            ];
+            return replaceWholeArray();
         }
 
         nextIds.forEach((id) => {
@@ -13297,16 +13265,7 @@ export class PatchSyncEngine {
                 didChange ||=
                     PatchSyncEngine._transactionDidChange(transaction);
             };
-            targetDoc.on('afterTransaction', observeRemoteTransaction);
-            try {
-                applyUpdateWithIntegrity(
-                    targetDoc,
-                    update,
-                    resolvedDocumentId,
-                    captureInUndo ? PEER_REMOTE_ORIGIN : CLOUD_REMOTE_ORIGIN,
-                    this._brokenScope
-                );
-            } catch (error) {
+            const rollbackCreatedDocs = () => {
                 if (createdGlyphRollback) {
                     this._rollbackCreatedGlyphDoc(
                         createdGlyphRollback.glyphId,
@@ -13317,6 +13276,18 @@ export class PatchSyncEngine {
                 if (createdLayoutDocId) {
                     this._rollbackCreatedLayoutDoc(createdLayoutDocId);
                 }
+            };
+            targetDoc.on('afterTransaction', observeRemoteTransaction);
+            try {
+                applyUpdateWithIntegrity(
+                    targetDoc,
+                    update,
+                    resolvedDocumentId,
+                    captureInUndo ? PEER_REMOTE_ORIGIN : CLOUD_REMOTE_ORIGIN,
+                    this._brokenScope
+                );
+            } catch (error) {
+                rollbackCreatedDocs();
                 throw error;
             } finally {
                 targetDoc.off('afterTransaction', observeRemoteTransaction);
@@ -13334,16 +13305,7 @@ export class PatchSyncEngine {
                 // If we created a fresh placeholder glyph or layout doc for
                 // this update, roll it back so we never leave a ghost empty
                 // doc or clobber `_glyphIdByName`.
-                if (createdGlyphRollback) {
-                    this._rollbackCreatedGlyphDoc(
-                        createdGlyphRollback.glyphId,
-                        createdGlyphRollback.glyphName,
-                        createdGlyphRollback.previousOwnerId
-                    );
-                }
-                if (createdLayoutDocId) {
-                    this._rollbackCreatedLayoutDoc(createdLayoutDocId);
-                }
+                rollbackCreatedDocs();
                 if (isCollabTraceOn()) {
                     this._traceRemoteUpdate(
                         'remote-noop',
@@ -19548,10 +19510,13 @@ export class PatchSyncEngine {
                 glyphName
             });
         }
-        if (this._collaboratorTouches.length > MAX_COLLABORATOR_TOUCHES) {
-            const dropped = this._collaboratorTouches.splice(
+        const trimTouchLog = (list: Array<{ seq: number }>) => {
+            if (list.length <= MAX_COLLABORATOR_TOUCHES) {
+                return;
+            }
+            const dropped = list.splice(
                 0,
-                this._collaboratorTouches.length - MAX_COLLABORATOR_TOUCHES
+                list.length - MAX_COLLABORATOR_TOUCHES
             );
             for (const touch of dropped) {
                 this._droppedCollaboratorTouchMaxSeq =
@@ -19562,26 +19527,9 @@ export class PatchSyncEngine {
                               touch.seq
                           );
             }
-        }
-        if (
-            this._collaboratorDrawingSetTouches.length >
-            MAX_COLLABORATOR_TOUCHES
-        ) {
-            const dropped = this._collaboratorDrawingSetTouches.splice(
-                0,
-                this._collaboratorDrawingSetTouches.length -
-                    MAX_COLLABORATOR_TOUCHES
-            );
-            for (const touch of dropped) {
-                this._droppedCollaboratorTouchMaxSeq =
-                    this._droppedCollaboratorTouchMaxSeq === null
-                        ? touch.seq
-                        : Math.max(
-                              this._droppedCollaboratorTouchMaxSeq,
-                              touch.seq
-                          );
-            }
-        }
+        };
+        trimTouchLog(this._collaboratorTouches);
+        trimTouchLog(this._collaboratorDrawingSetTouches);
     }
 
     private _isBackgroundDrawing(
