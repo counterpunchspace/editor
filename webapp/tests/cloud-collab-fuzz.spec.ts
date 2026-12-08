@@ -9306,102 +9306,264 @@ test.describe('cloud collaboration fuzz', () => {
                     pPropsBefore.layers?.M1?.[4] ||
                     pPropsBefore.layers?.M1?.[5]
                 );
-                record('O2 offline (deep divergent queue)');
-                await ownerSecondContext.setOffline(true);
-                try {
-                    const offlineEdits: FuzzEdit[] = [
-                        ...(canCheckP
-                            ? [
-                                  {
-                                      kind: 'outline' as const,
-                                      glyph: P,
-                                      master: 'M1' as const,
-                                      shape: pContour,
-                                      node: 0,
-                                      dx: 0,
-                                      dy: 7
-                                  }
-                              ]
-                            : []),
-                        outlineEdit('o'),
-                        { kind: 'undo', glyph: 'o', master: 'M1' },
-                        { kind: 'redo', glyph: 'o', master: 'M1' },
-                        anchorEdit('o'),
-                        anchorEdit('a'),
-                        featureEdit()
-                    ];
-                    for (const edit of offlineEdits) {
-                        record(`offline: O2 ${describeFuzzEdit(edit)}`);
-                        await applyFuzzEdit(ownerSecondPage, edit, {
-                            awaitCloud: false
-                        });
+                // FH-205 (Cycle 109 / CT-324): record beh-ar/M1 drawing
+                // rightMetricsKey before Phase 3 so we can set `==l` offline on
+                // O2 while M edits l/M1 width (+17) online, verify stale
+                // metrics-key repair on reconnect, and restore cleanly in
+                // finally.
+                const behArGlyph = 'beh-ar';
+                const behArRightKeyBefore =
+                    ((snapshot.props[behArGlyph] as any)?.layers?.M1?.[5] as
+                        string | null | undefined) ?? null;
+                let behArKeySet = false;
+                const contourRsbFromSnapshot = (
+                    snap: FuzzSnapshot,
+                    glyph: string,
+                    station: FuzzStationId
+                ): number | null => {
+                    const drawing = (snap.glyphs[glyph] as any)?.[station];
+                    const shapes = drawing?.shapes ?? [];
+                    if (!drawing || shapes.some((s: any) => s.reference)) {
+                        return null;
                     }
-                    const onlineEdits: Array<[Page, string, FuzzEdit]> = [
-                        ...(canCheckP
-                            ? [
-                                  [
-                                      mainPage,
-                                      'M',
+                    let maxX = -Infinity;
+                    const addX = (x: number) => {
+                        if (x > maxX) maxX = x;
+                    };
+                    for (const shape of shapes) {
+                        const nodes: any[] = shape?.nodes ?? [];
+                        const n = nodes.length;
+                        if (!n) continue;
+                        const firstOn = nodes.findIndex(
+                            (node) => node[2] !== 'O'
+                        );
+                        if (firstOn < 0) continue;
+                        let prev = nodes[firstOn];
+                        addX(prev[0]);
+                        let offs: any[] = [];
+                        const steps = shape.closed !== false ? n : n - 1;
+                        for (let s = 1; s <= steps; s += 1) {
+                            const cur = nodes[(firstOn + s) % n];
+                            if (cur[2] === 'O') {
+                                offs.push(cur);
+                                continue;
+                            }
+                            addX(cur[0]);
+                            if (offs.length === 2) {
+                                const p0 = prev[0];
+                                const c0 = offs[0][0];
+                                const c1 = offs[1][0];
+                                const p1 = cur[0];
+                                const a = -p0 + 3 * c0 - 3 * c1 + p1;
+                                const b = 2 * (p0 - 2 * c0 + c1);
+                                const c = c0 - p0;
+                                const ts: number[] = [];
+                                if (Math.abs(a) < 1e-12) {
+                                    if (Math.abs(b) > 1e-12) ts.push(-c / b);
+                                } else {
+                                    const disc = b * b - 4 * a * c;
+                                    if (disc >= 0) {
+                                        const sq = Math.sqrt(disc);
+                                        ts.push(
+                                            (-b + sq) / (2 * a),
+                                            (-b - sq) / (2 * a)
+                                        );
+                                    }
+                                }
+                                for (const t of ts) {
+                                    if (t > 0 && t < 1) {
+                                        const u = 1 - t;
+                                        addX(
+                                            u * u * u * p0 +
+                                                3 * u * u * t * c0 +
+                                                3 * u * t * t * c1 +
+                                                t * t * t * p1
+                                        );
+                                    }
+                                }
+                            } else if (offs.length === 1) {
+                                const p0 = prev[0];
+                                const c0 = offs[0][0];
+                                const p1 = cur[0];
+                                const denom = p0 - 2 * c0 + p1;
+                                if (Math.abs(denom) > 1e-12) {
+                                    const t = (p0 - c0) / denom;
+                                    if (t > 0 && t < 1) {
+                                        const u = 1 - t;
+                                        addX(
+                                            u * u * p0 +
+                                                2 * u * t * c0 +
+                                                t * t * p1
+                                        );
+                                    }
+                                }
+                            }
+                            prev = cur;
+                            offs = [];
+                        }
+                    }
+                    return Number.isFinite(maxX) ? drawing.width - maxX : null;
+                };
+                try {
+                    record('O2 offline (deep divergent queue)');
+                    await ownerSecondContext.setOffline(true);
+                    try {
+                        const offlineEdits: FuzzEdit[] = [
+                            ...(canCheckP
+                                ? [
                                       {
                                           kind: 'outline' as const,
                                           glyph: P,
                                           master: 'M1' as const,
                                           shape: pContour,
-                                          node: 2,
+                                          node: 0,
                                           dx: 0,
-                                          dy: -5
+                                          dy: 7
                                       }
-                                  ] as [Page, string, FuzzEdit]
-                              ]
-                            : []),
-                        [mainPage, 'M', widthEdit('l')],
-                        [inviteePage, 'I', kernEdit()],
-                        [inviteeLinkedPage, 'L2', anchorEdit('a')]
-                    ];
-                    for (const [page, name, edit] of onlineEdits) {
-                        record(
-                            `while O2 is offline: ${name} ${describeFuzzEdit(edit)}`
-                        );
-                        await applyFuzzEdit(page, edit);
+                                  ]
+                                : []),
+                            {
+                                kind: 'metrics-key' as const,
+                                glyph: behArGlyph,
+                                master: 'M1' as const,
+                                side: 'right' as const,
+                                scope: 'drawing' as const,
+                                value: '==l'
+                            },
+                            outlineEdit('o'),
+                            { kind: 'undo', glyph: 'o', master: 'M1' },
+                            { kind: 'redo', glyph: 'o', master: 'M1' },
+                            anchorEdit('o'),
+                            anchorEdit('a'),
+                            featureEdit()
+                        ];
+                        for (const edit of offlineEdits) {
+                            record(`offline: O2 ${describeFuzzEdit(edit)}`);
+                            await applyFuzzEdit(ownerSecondPage, edit, {
+                                awaitCloud: false
+                            });
+                            if (
+                                edit.kind === 'metrics-key' &&
+                                edit.glyph === behArGlyph
+                            ) {
+                                behArKeySet = true;
+                            }
+                        }
+                        const onlineEdits: Array<[Page, string, FuzzEdit]> = [
+                            ...(canCheckP
+                                ? [
+                                      [
+                                          mainPage,
+                                          'M',
+                                          {
+                                              kind: 'outline' as const,
+                                              glyph: P,
+                                              master: 'M1' as const,
+                                              shape: pContour,
+                                              node: 2,
+                                              dx: 0,
+                                              dy: -5
+                                          }
+                                      ] as [Page, string, FuzzEdit]
+                                  ]
+                                : []),
+                            [
+                                mainPage,
+                                'M',
+                                {
+                                    kind: 'width' as const,
+                                    glyph: 'l',
+                                    master: 'M1' as const,
+                                    dw: 17
+                                }
+                            ],
+                            [inviteePage, 'I', kernEdit()],
+                            [inviteeLinkedPage, 'L2', anchorEdit('a')]
+                        ];
+                        for (const [page, name, edit] of onlineEdits) {
+                            record(
+                                `while O2 is offline: ${name} ${describeFuzzEdit(edit)}`
+                            );
+                            await applyFuzzEdit(page, edit);
+                        }
+                    } finally {
+                        await ownerSecondContext.setOffline(false);
+                        record('O2 online');
+                    }
+                    snapshot = await checkAll('after O2 reconnects', {
+                        convergeTimeout: 180000
+                    });
+                    expect(
+                        (snapshot.props[behArGlyph] as any)?.layers?.M1?.[5],
+                        'FH-205 (CT-324): beh-ar/M1 drawing rightMetricsKey ==l survived O2 reconnect'
+                    ).toBe('==l');
+                    const behArRsb = contourRsbFromSnapshot(
+                        snapshot,
+                        behArGlyph,
+                        'M1'
+                    );
+                    const lRsb = contourRsbFromSnapshot(snapshot, 'l', 'M1');
+                    expect(
+                        behArRsb,
+                        'FH-205 (CT-324): beh-ar/M1 has measurable contour RSB'
+                    ).not.toBeNull();
+                    expect(
+                        lRsb,
+                        'FH-205 (CT-324): l/M1 has measurable contour RSB'
+                    ).not.toBeNull();
+                    expect(
+                        Math.abs(behArRsb! - lRsb!),
+                        `FH-205 (CT-324): beh-ar/M1 RSB (${behArRsb}) matches l/M1 RSB (${lRsb}) after O2 reconnect`
+                    ).toBeLessThanOrEqual(0.5);
+                    const o2PendingAfter = await ownerSecondPage.evaluate(
+                        () =>
+                            (window as any).cloudPlugin?._liveSession
+                                ?.pendingSyncCount ?? 0
+                    );
+                    expect(
+                        o2PendingAfter,
+                        'deep offline queue: O2 WAL drained cleanly'
+                    ).toBe(0);
+                    if (canCheckP) {
+                        const pNodesAfter = (snapshot.glyphs[P] as any).M1
+                            .shapes[pContour].nodes;
+                        expect(
+                            pNodesAfter[0][1],
+                            'deep offline queue: O2 node 0 Y survived'
+                        ).toBe(pN0YBefore + 7);
+                        if (pDependsOnO) {
+                            // When p has a metrics key or dependency on o, O2's
+                            // offline o outline/undo/redo cascades a horizontal
+                            // shift across all nodes of p/M1, creating a genuine
+                            // LWW race on node 2 against M's online -5 move.
+                            expect(
+                                [pN2YBefore - 5, pN2YBefore],
+                                'deep offline queue: M node 2 Y settled on one of the two LWW values'
+                            ).toContain(pNodesAfter[2][1]);
+                        } else {
+                            expect(
+                                pNodesAfter[2][1],
+                                'deep offline queue: M node 2 Y survived'
+                            ).toBe(pN2YBefore - 5);
+                        }
                     }
                 } finally {
-                    await ownerSecondContext.setOffline(false);
-                    record('O2 online');
-                }
-                snapshot = await checkAll('after O2 reconnects', {
-                    convergeTimeout: 180000
-                });
-                const o2PendingAfter = await ownerSecondPage.evaluate(
-                    () =>
-                        (window as any).cloudPlugin?._liveSession
-                            ?.pendingSyncCount ?? 0
-                );
-                expect(
-                    o2PendingAfter,
-                    'deep offline queue: O2 WAL drained cleanly'
-                ).toBe(0);
-                if (canCheckP) {
-                    const pNodesAfter = (snapshot.glyphs[P] as any).M1.shapes[
-                        pContour
-                    ].nodes;
-                    expect(
-                        pNodesAfter[0][1],
-                        'deep offline queue: O2 node 0 Y survived'
-                    ).toBe(pN0YBefore + 7);
-                    if (pDependsOnO) {
-                        // When p has a metrics key or dependency on o, O2's
-                        // offline o outline/undo/redo cascades a horizontal
-                        // shift across all nodes of p/M1, creating a genuine
-                        // LWW race on node 2 against M's online -5 move.
-                        expect(
-                            [pN2YBefore - 5, pN2YBefore],
-                            'deep offline queue: M node 2 Y settled on one of the two LWW values'
-                        ).toContain(pNodesAfter[2][1]);
-                    } else {
-                        expect(
-                            pNodesAfter[2][1],
-                            'deep offline queue: M node 2 Y survived'
-                        ).toBe(pN2YBefore - 5);
+                    if (behArKeySet) {
+                        record(
+                            `FH-205 cleanup: restore ${behArGlyph}/M1 drawing rightMetricsKey to ${behArRightKeyBefore}`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'metrics-key',
+                            glyph: behArGlyph,
+                            master: 'M1',
+                            side: 'right',
+                            scope: 'drawing',
+                            value: behArRightKeyBefore
+                        });
+                        snapshot = await converge(
+                            'after FH-205 metrics-key cleanup',
+                            90000
+                        );
                     }
                 }
             }
