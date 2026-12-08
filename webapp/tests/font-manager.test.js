@@ -7443,4 +7443,113 @@ describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
             );
         }
     );
+
+    test('sendWorkerPreviewDrawingOverlay skips posting when session switches while queued (P2)', async () => {
+        let releasePriorPreview;
+        fontManager.workerPreviewSendQueue = new Promise((resolve) => {
+            releasePriorPreview = resolve;
+        });
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ success: true });
+
+        const previewPromise = fontManager.sendWorkerPreviewDrawingOverlay(
+            [
+                {
+                    glyphName: 'A',
+                    layerId: 'master-1',
+                    layerData: { width: 500, shapes: [] }
+                }
+            ],
+            ['A'],
+            false
+        );
+
+        // Switch to Font B before the queued preview send starts.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releasePriorPreview();
+        const result = await previewPromise;
+
+        expect(result).toBe(false);
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+    });
+
+    test('enqueueClearPreviewOverlay skips clearPreviewDrawingOverlay when session switches while queued (P2)', async () => {
+        let releasePriorPreview;
+        fontManager.workerPreviewSendQueue = new Promise((resolve) => {
+            releasePriorPreview = resolve;
+        });
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ success: true });
+
+        const clearPromise = fontManager.clearRemoteCascadePreviewOverlay();
+
+        // Switch to Font B before the queued clear starts.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releasePriorPreview();
+        await clearPromise;
+
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+    });
+
+    test('stageRemoteCascadePreview aborts without submitting when session switches during drain (P2)', async () => {
+        let releaseCacheUpdate;
+        fontManager.workerCacheUpdatePromise = new Promise((resolve) => {
+            releaseCacheUpdate = resolve;
+        });
+        const submitSpy = jest
+            .spyOn(fontManager, 'submitDrawingUpdatesToWorkerPreview')
+            .mockResolvedValue(true);
+
+        const stagePromise = fontManager.stageRemoteCascadePreview([
+            { glyphName: 'A', layerId: 'master-1' }
+        ]);
+
+        // Switch to Font B while awaiting pending worker cache updates.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releaseCacheUpdate();
+        const result = await stagePromise;
+
+        expect(result).toBe(false);
+        expect(submitSpy).not.toHaveBeenCalled();
+    });
+
+    test('stageLinkedLivePreviewOverlay aborts without submitting when session switches during drain (P2)', async () => {
+        let releaseCacheUpdate;
+        fontManager.workerCacheUpdatePromise = new Promise((resolve) => {
+            releaseCacheUpdate = resolve;
+        });
+        const submitSpy = jest
+            .spyOn(fontManager, 'submitDrawingUpdatesToWorkerPreview')
+            .mockResolvedValue(true);
+
+        const stagePromise = fontManager.stageLinkedLivePreviewOverlay([
+            {
+                glyphName: 'A',
+                layerId: 'master-1',
+                layerData: { width: 500, shapes: [] }
+            }
+        ]);
+
+        // Switch to Font B while awaiting pending worker cache updates.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releaseCacheUpdate();
+        const result = await stagePromise;
+
+        expect(result).toBe(false);
+        expect(submitSpy).not.toHaveBeenCalled();
+    });
 });

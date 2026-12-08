@@ -237,4 +237,120 @@ describe('FontCompilation.replaceWorkerDocuments epoch/replaceEpoch fence', () =
         expect(poisonSpy).toHaveBeenCalledWith('corrupt shard');
         expect(fc.workerDocCacheState.kind).toBe('poisoned');
     });
+
+    describe('ensureWorkerHoldsDocument flushes queued scheduleReplaceWorkerDocument (P1)', () => {
+        test('flushes queued replace for an already-loaded glyph shard before returning', async () => {
+            const { fc, posted, replySuccess } = createHarness({
+                initialized: true
+            });
+
+            const seedPromise = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            replySuccess(0);
+            await seedPromise;
+            expect(fc.workerHoldsDocument('glyph:a')).toBe(true);
+
+            const checkpointBytes = new Uint8Array([10, 11, 12]);
+            const liveBytes = new Uint8Array([20, 21, 22]);
+            fc.scheduleReplaceWorkerDocument(
+                'glyph:a',
+                checkpointBytes,
+                () => liveBytes
+            );
+            expect(fc.hasQueuedWorkerDocumentReplace('glyph:a')).toBe(true);
+
+            const ensurePromise = fc.ensureWorkerHoldsDocument('glyph:a');
+            // Wait a microtask for ensureInitialized() inside replaceWorkerDocuments.
+            await Promise.resolve();
+            expect(posted).toHaveLength(2);
+            expect(posted[1].type).toBe('replaceYdocDocuments');
+            expect(posted[1].documents).toEqual([
+                { documentId: 'glyph:a', state: liveBytes }
+            ]);
+            expect(fc.hasQueuedWorkerDocumentReplace('glyph:a')).toBe(false);
+
+            replySuccess(1);
+            await ensurePromise;
+            await fc.awaitWorkerDocumentReadyForCompile();
+            // No duplicate replaceYdocDocuments was posted by the background flush.
+            expect(posted).toHaveLength(2);
+        });
+
+        test.each([['font-core'], [undefined]])(
+            'flushes queued font-core replace when called with documentId=%p',
+            async (documentId) => {
+                const { fc, posted, replySuccess } = createHarness({
+                    initialized: true
+                });
+
+                const seedPromise = fc.seedWorkerDocumentSet([
+                    {
+                        documentId: 'font-core',
+                        bytes: new Uint8Array([1, 2, 3])
+                    }
+                ]);
+                replySuccess(0);
+                await seedPromise;
+
+                const checkpointBytes = new Uint8Array([30, 31, 32]);
+                fc.scheduleReplaceWorkerDocument('font-core', checkpointBytes);
+                expect(fc.hasQueuedWorkerDocumentReplace('font-core')).toBe(
+                    true
+                );
+
+                const ensurePromise = fc.ensureWorkerHoldsDocument(documentId);
+                await Promise.resolve();
+                expect(posted).toHaveLength(2);
+                expect(posted[1].type).toBe('replaceYdocDocuments');
+                expect(posted[1].documents).toEqual([
+                    { documentId: 'font-core', state: checkpointBytes }
+                ]);
+                expect(fc.hasQueuedWorkerDocumentReplace('font-core')).toBe(
+                    false
+                );
+
+                replySuccess(1);
+                await ensurePromise;
+                await fc.awaitWorkerDocumentReadyForCompile();
+                expect(posted).toHaveLength(2);
+            }
+        );
+
+        test('flushes queued replace for an unloaded glyph shard without sending a second replace', async () => {
+            const { fc, posted, replySuccess } = createHarness({
+                initialized: true
+            });
+
+            const seedPromise = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) }
+            ]);
+            replySuccess(0);
+            await seedPromise;
+            expect(fc.workerHoldsDocument('glyph:new')).toBe(false);
+
+            const queuedBytes = new Uint8Array([40, 41, 42]);
+            fc.scheduleReplaceWorkerDocument('glyph:new', queuedBytes);
+            const fallbackReader = jest.fn(() => new Uint8Array([99, 99]));
+
+            const ensurePromise = fc.ensureWorkerHoldsDocument(
+                'glyph:new',
+                fallbackReader
+            );
+            await Promise.resolve();
+            expect(posted).toHaveLength(2);
+            expect(posted[1].type).toBe('replaceYdocDocuments');
+            expect(posted[1].documents).toEqual([
+                { documentId: 'glyph:new', state: queuedBytes }
+            ]);
+            expect(fallbackReader).not.toHaveBeenCalled();
+
+            replySuccess(1);
+            await ensurePromise;
+            expect(fc.workerHoldsDocument('glyph:new')).toBe(true);
+            await fc.awaitWorkerDocumentReadyForCompile();
+            expect(posted).toHaveLength(2);
+        });
+    });
 });

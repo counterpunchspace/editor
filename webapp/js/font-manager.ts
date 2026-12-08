@@ -2246,46 +2246,48 @@ class FontManager {
                       typeof glyphName === 'string' && glyphName.length > 0
               )
             : [];
+        const parseDrawingEntry = (
+            raw: unknown,
+            missingMessage: string
+        ): {
+            glyphName: string;
+            layerId: string;
+            record: Record<string, unknown>;
+        } => {
+            const record =
+                raw && typeof raw === 'object'
+                    ? (raw as Record<string, unknown>)
+                    : {};
+            const glyphName = record.glyphName;
+            const drawingId = record.layerId;
+            if (
+                typeof glyphName !== 'string' ||
+                typeof drawingId !== 'string'
+            ) {
+                throw new TypeError(missingMessage);
+            }
+            return { glyphName, layerId: drawingId, record };
+        };
         const drawingTargets = Array.isArray(rawMetadata.layerTargets)
             ? rawMetadata.layerTargets.map((target) => {
-                  const record =
-                      target && typeof target === 'object'
-                          ? (target as Record<string, unknown>)
-                          : {};
-                  const glyphName = record.glyphName;
-                  const drawingId = record.layerId;
-                  if (
-                      typeof glyphName !== 'string' ||
-                      typeof drawingId !== 'string'
-                  ) {
-                      throw new TypeError(
-                          'The worker batch named a drawing target without its glyph or drawing.'
-                      );
-                  }
-                  return { glyphName, layerId: drawingId };
+                  const { glyphName, layerId } = parseDrawingEntry(
+                      target,
+                      'The worker batch named a drawing target without its glyph or drawing.'
+                  );
+                  return { glyphName, layerId };
               })
             : [];
         const drawingOperations = Array.isArray(rawMetadata.layerOperations)
             ? rawMetadata.layerOperations.map((operation) => {
-                  const record =
-                      operation && typeof operation === 'object'
-                          ? (operation as Record<string, unknown>)
-                          : {};
-                  const glyphName = record.glyphName;
-                  const drawingId = record.layerId;
-                  if (
-                      typeof glyphName !== 'string' ||
-                      typeof drawingId !== 'string'
-                  ) {
-                      // Dropping it would apply the packet without the
-                      // drawing's model update.
-                      throw new TypeError(
-                          'The worker batch returned a drawing operation without its glyph or drawing.'
-                      );
-                  }
+                  // Dropping it would apply the packet without the
+                  // drawing's model update.
+                  const { glyphName, layerId, record } = parseDrawingEntry(
+                      operation,
+                      'The worker batch returned a drawing operation without its glyph or drawing.'
+                  );
                   return {
                       glyphName,
-                      layerId: drawingId,
+                      layerId,
                       oldValue: record.oldValue,
                       newValue: record.newValue
                   };
@@ -4491,8 +4493,7 @@ class FontManager {
             // edited. Cloud sparse rooms keep `ui` to match sparse open.
             purpose: (isLocal ? 'compile' : 'ui') as 'compile' | 'ui'
         };
-        const sessionEpoch = this.fontSessionEpoch;
-        const fontBefore = this.currentFont;
+        const isSupersededSession = this.createSessionFence();
         let completedCoverage: SparseHydrationCoverage | null = null;
         const run = (async () => {
             if (typeof this.ensureSparseHydration === 'function') {
@@ -4504,10 +4505,7 @@ class FontManager {
             }
             // A font switch while hydration was in flight invalidates this run;
             // never stamp the old font's coverage onto the newly opened font.
-            if (
-                this.fontSessionEpoch !== sessionEpoch ||
-                this.currentFont !== fontBefore
-            ) {
+            if (isSupersededSession()) {
                 return;
             }
             const prior =
@@ -4535,7 +4533,7 @@ class FontManager {
         })();
         this._sparseHydrationState = {
             kind: 'hydrating',
-            sessionEpoch,
+            sessionEpoch: this.fontSessionEpoch,
             key: coverageKey,
             promise: run,
             covered: existingCoverage
@@ -4902,9 +4900,6 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
-        const sessionEpoch = this.fontSessionEpoch;
-        const fontBefore = this.currentFont;
-
         if (this._editingCompileRunnerState.kind === 'running') {
             if (
                 typeof this.currentFont.requestRecompileWithoutDataChange ===
@@ -4948,22 +4943,15 @@ class FontManager {
             return nextPromise;
         }
 
-        return this.launchEditingCompileRun(
-            sessionEpoch,
-            fontBefore,
-            text,
-            features,
-            subsetGlyphs
-        );
+        return this.launchEditingCompileRun(text, features, subsetGlyphs);
     }
 
     private launchEditingCompileRun(
-        sessionEpoch: number,
-        fontBefore: OpenedFont,
         text: string,
         features: string[],
         subsetGlyphs?: string[]
     ): Promise<unknown> {
+        const isSupersededSession = this.createSessionFence();
         const run = this.compileEditingFontUnqueued(
             text,
             features,
@@ -4971,7 +4959,7 @@ class FontManager {
         );
         this._editingCompileRunnerState = {
             kind: 'running',
-            sessionEpoch,
+            sessionEpoch: this.fontSessionEpoch,
             run,
             next: null,
             lastSkippedNotReady: false
@@ -4982,14 +4970,8 @@ class FontManager {
                 return;
             }
             const queued = state.next;
-            if (
-                queued &&
-                this.fontSessionEpoch === state.sessionEpoch &&
-                this.currentFont === fontBefore
-            ) {
+            if (queued && !isSupersededSession()) {
                 const nextRun = this.launchEditingCompileRun(
-                    sessionEpoch,
-                    fontBefore,
                     queued.text,
                     queued.features,
                     queued.subsetGlyphs
@@ -5030,11 +5012,7 @@ class FontManager {
             throw new Error('Font compilation system not initialized');
         }
 
-        const startSessionEpoch = this.fontSessionEpoch;
-        const startedFont = this.currentFont;
-        const isSupersededSession = () =>
-            this.fontSessionEpoch !== startSessionEpoch ||
-            this.currentFont !== startedFont;
+        const isSupersededSession = this.createSessionFence();
 
         this._editingCompileRunnerState = {
             ...this._editingCompileRunnerState,
@@ -5825,11 +5803,7 @@ class FontManager {
     async recompileEditingFont(): Promise<boolean> {
         if (!this.currentFont) return false;
 
-        const startSessionEpoch = this.fontSessionEpoch;
-        const startedFont = this.currentFont;
-        const isSupersededSession = () =>
-            this.fontSessionEpoch !== startSessionEpoch ||
-            this.currentFont !== startedFont;
+        const isSupersededSession = this.createSessionFence();
 
         // Multi-drawing structural edits can enqueue an explicit worker cache
         // refresh before requesting recompilation. Wait for that refresh so the
@@ -6608,11 +6582,7 @@ class FontManager {
         glyphRenames: Array<{ oldName: string; newName: string }> = [],
         documentId?: string
     ): Promise<boolean> {
-        const startSessionEpoch = this.fontSessionEpoch;
-        const startedFont = this.currentFont;
-        const isSupersededSession = (): boolean =>
-            this.fontSessionEpoch !== startSessionEpoch ||
-            this.currentFont !== startedFont;
+        const isSupersededSession = this.createSessionFence();
         const runSend = async (): Promise<boolean> => {
             if (isSupersededSession() || !fontCompilation) {
                 return false;
@@ -6843,11 +6813,7 @@ class FontManager {
      * after any incremental packets already queued.
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
-        const startSessionEpoch = this.fontSessionEpoch;
-        const startedFont = this.currentFont;
-        const isSupersededSession = (): boolean =>
-            this.fontSessionEpoch !== startSessionEpoch ||
-            this.currentFont !== startedFont;
+        const isSupersededSession = this.createSessionFence();
         this._fusedPreviewOverlay = null;
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
@@ -6893,10 +6859,26 @@ class FontManager {
         return tracked;
     }
 
-    private enqueueWorkerPreviewSend<T>(runSend: () => Promise<T>): Promise<T> {
+    private createSessionFence(): () => boolean {
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        return () =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
+    }
+
+    private enqueueWorkerPreviewSend<T>(
+        runSend: (isSupersededSession: () => boolean) => Promise<T>,
+        supersededValue: T
+    ): Promise<T> {
+        const isSupersededSession = this.createSessionFence();
         const queuedSend = this.workerPreviewSendQueue
             .catch(() => undefined)
-            .then(runSend);
+            .then(() =>
+                isSupersededSession()
+                    ? supersededValue
+                    : runSend(isSupersededSession)
+            );
         this.workerPreviewSendQueue = queuedSend.catch(() => undefined);
         return queuedSend;
     }
@@ -6912,7 +6894,9 @@ class FontManager {
         nonGlyphChangeHints: string[] = [],
         drawingTargets: WorkerReplayTarget[] = []
     ): Promise<boolean> {
-        const runSend = async (): Promise<boolean> => {
+        const runSend = async (
+            isSupersededSession: () => boolean
+        ): Promise<boolean> => {
             if (!fontCompilation?.isInitialized) {
                 return false;
             }
@@ -6935,7 +6919,11 @@ class FontManager {
                     invalidateLayoutClosure
                 });
 
-                if (response?.success === false || response?.error) {
+                if (
+                    isSupersededSession() ||
+                    response?.success === false ||
+                    response?.error
+                ) {
                     return false;
                 }
 
@@ -6953,18 +6941,14 @@ class FontManager {
             }
         };
 
-        return this.enqueueWorkerPreviewSend(runSend);
+        return this.enqueueWorkerPreviewSend(runSend, false);
     }
 
     private async recoverWorkerCacheFromAuthoritativeState(
         reason: string,
         options?: { quiet?: boolean }
     ): Promise<boolean> {
-        const startSessionEpoch = this.fontSessionEpoch;
-        const startedFont = this.currentFont;
-        const isSupersededSession = (): boolean =>
-            this.fontSessionEpoch !== startSessionEpoch ||
-            this.currentFont !== startedFont;
+        const isSupersededSession = this.createSessionFence();
         // A reseed would clear the worker's record of a document that lost
         // an update; that document stays broken until the font is opened
         // again.
@@ -7986,20 +7970,19 @@ class FontManager {
         if (!this.currentFont || !fontCompilation?.isInitialized) {
             return false;
         }
+        const isSupersededSession = this.createSessionFence();
         // A remote cascade preview uses applyPreviewDrawingOverlay directly
         // and triggers a live-drag-worker-preview compile; never let it sweep
         // up a stale local fused preview overlay.
         this._fusedPreviewOverlay = null;
-        if (
-            !(await this.drainPendingWorkerCacheUpdates(options?.shouldCommit))
-        ) {
+        const shouldContinue = () =>
+            !isSupersededSession() &&
+            (!options?.shouldCommit || options.shouldCommit());
+        if (!(await this.drainPendingWorkerCacheUpdates(shouldContinue))) {
             return false;
         }
         const updates = this.collectChangedDrawingUpdatesFromTargets(targets);
-        if (!updates?.length) {
-            return false;
-        }
-        if (options?.shouldCommit && !options.shouldCommit()) {
+        if (!updates?.length || !shouldContinue()) {
             return false;
         }
         return this.submitDrawingUpdatesToWorkerPreview(updates);
@@ -8009,8 +7992,15 @@ class FontManager {
     async stageLinkedLivePreviewOverlay(
         records: LivePreviewDrawingRecord[]
     ): Promise<boolean> {
+        const isSupersededSession = this.createSessionFence();
         this._fusedPreviewOverlay = null;
-        await this.drainPendingWorkerCacheUpdates();
+        if (
+            !(await this.drainPendingWorkerCacheUpdates(
+                () => !isSupersededSession()
+            ))
+        ) {
+            return false;
+        }
         return this.submitDrawingUpdatesToWorkerPreview(records);
     }
 
@@ -8066,7 +8056,7 @@ class FontManager {
             } catch (error) {
                 console.warn(warnMessage, error);
             }
-        });
+        }, undefined);
     }
 
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {

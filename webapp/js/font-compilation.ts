@@ -984,15 +984,22 @@ export class FontCompilation {
         }
     }
 
+    private isWorkerDocCacheEpochCurrent(
+        epoch: number,
+        replaceEpoch: number
+    ): boolean {
+        return (
+            this._workerDocCacheState.epoch === epoch &&
+            this._workerDocCacheState.replaceEpoch === replaceEpoch
+        );
+    }
+
     private decrementQueuedMirrorCount(
         startEpoch: number,
         startReplaceEpoch: number
     ): void {
         const state = this._workerDocCacheState;
-        if (
-            state.epoch !== startEpoch ||
-            state.replaceEpoch !== startReplaceEpoch
-        ) {
+        if (!this.isWorkerDocCacheEpochCurrent(startEpoch, startReplaceEpoch)) {
             return;
         }
         if (state.kind === 'seeding') {
@@ -1076,16 +1083,13 @@ export class FontCompilation {
 
     private completeWorkerDocumentMutation(
         messageType: WorkerDocumentMutationType,
-        mutationEpoch: number,
-        mutationReplaceEpoch: number,
+        epoch: number,
+        replaceEpoch: number,
         data: Record<string, unknown>,
         value: Record<string, unknown> | undefined
     ): void {
         const state = this._workerDocCacheState;
-        if (
-            state.epoch !== mutationEpoch ||
-            state.replaceEpoch !== mutationReplaceEpoch
-        ) {
+        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) {
             return;
         }
 
@@ -1155,15 +1159,11 @@ export class FontCompilation {
     }
 
     private failWorkerDocumentMutation(
-        mutationEpoch: number,
-        mutationReplaceEpoch: number,
+        epoch: number,
+        replaceEpoch: number,
         reason: unknown
     ): void {
-        const state = this._workerDocCacheState;
-        if (
-            state.epoch !== mutationEpoch ||
-            state.replaceEpoch !== mutationReplaceEpoch
-        ) {
+        if (!this.isWorkerDocCacheEpochCurrent(epoch, replaceEpoch)) {
             return;
         }
         const nextInFlight = Math.max(0, this.getInFlightMutationCount() - 1);
@@ -1241,38 +1241,32 @@ export class FontCompilation {
             releaseQueuedMirror: () => void;
         }) => Promise<void>
     ): Promise<void> {
-        const startEpoch = this._workerDocCacheState.epoch;
-        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const previous = this._docSyncTail ?? Promise.resolve();
         this.incrementQueuedMirrorCount();
         let handedOffToSend = false;
         const releaseQueuedMirror = () => {
             if (!handedOffToSend) {
                 handedOffToSend = true;
-                this.decrementQueuedMirrorCount(startEpoch, startReplaceEpoch);
+                this.decrementQueuedMirrorCount(epoch, rep);
             }
         };
         const work = (async () => {
             try {
                 await previous.catch(() => undefined);
                 if (
-                    this._workerDocCacheState.epoch !== startEpoch ||
-                    this._workerDocCacheState.replaceEpoch !==
-                        startReplaceEpoch ||
+                    !this.isWorkerDocCacheEpochCurrent(epoch, rep) ||
                     !this.hasSeededWorkerDocuments()
                 ) {
                     return;
                 }
                 await run({
-                    startEpoch,
-                    startReplaceEpoch,
+                    startEpoch: epoch,
+                    startReplaceEpoch: rep,
                     releaseQueuedMirror
                 });
             } catch (error) {
-                if (
-                    this._workerDocCacheState.epoch === startEpoch &&
-                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
-                ) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                     this.poisonWorkerDocCache(error);
                 }
                 throw error;
@@ -1305,41 +1299,36 @@ export class FontCompilation {
             return Promise.resolve();
         }
         return this.enqueueSerializedWorkerDocumentMutation(
-            async ({ startEpoch, startReplaceEpoch, releaseQueuedMirror }) => {
+            async ({
+                startEpoch: epoch,
+                startReplaceEpoch: rep,
+                releaseQueuedMirror
+            }) => {
                 // CM-1: If a catch-up whole-document replace is queued for this
                 // documentId, flush it BEFORE posting applyYjsUpdate so deltas
                 // whose clocks depend on the catch-up checkpoint cannot trigger
                 // a terminal ClockGapError in Rust.
-                if (
-                    documentId &&
-                    this.hasQueuedWorkerDocumentReplace(documentId)
-                ) {
-                    const queued =
-                        this._queuedWorkerDocumentReplaces.get(documentId)!;
-                    this._queuedWorkerDocumentReplaces.delete(documentId);
-                    const current = queued.reader?.();
-                    const replaceBytes = current?.length
-                        ? current
-                        : message.update instanceof Uint8Array
-                          ? Y.mergeUpdates([queued.bytes, message.update])
-                          : queued.bytes;
-                    await this.replaceWorkerDocuments(
-                        [{ documentId, bytes: replaceBytes }],
-                        { skipSyncTracking: true }
+                const effectiveDocumentId = documentId ?? 'font-core';
+                if (this.hasQueuedWorkerDocumentReplace(effectiveDocumentId)) {
+                    await this.flushQueuedWorkerDocumentReplace(
+                        effectiveDocumentId,
+                        {
+                            skipSyncTracking: true,
+                            mergeUpdate:
+                                message.update instanceof Uint8Array
+                                    ? message.update
+                                    : undefined
+                        }
                     );
                 } else {
                     await this.ensureWorkerHoldsDocument(
                         documentId,
                         undefined,
-                        {
-                            skipSyncTracking: true
-                        }
+                        { skipSyncTracking: true }
                     );
                 }
                 if (
-                    this._workerDocCacheState.epoch !== startEpoch ||
-                    this._workerDocCacheState.replaceEpoch !==
-                        startReplaceEpoch ||
+                    !this.isWorkerDocCacheEpochCurrent(epoch, rep) ||
                     !this.hasSeededWorkerDocuments()
                 ) {
                     return;
@@ -1388,6 +1377,36 @@ export class FontCompilation {
     }
 
     /**
+     * Flush a single queued catch-up replace for `documentId` ahead of an
+     * imminent `applyYjsUpdate`, so deltas whose clocks depend on the catch-up
+     * checkpoint cannot trigger a terminal `ClockGapError` in Rust (CM-1).
+     */
+    async flushQueuedWorkerDocumentReplace(
+        documentId: string,
+        options?: {
+            skipSyncTracking?: boolean;
+            mergeUpdate?: Uint8Array;
+        }
+    ): Promise<boolean> {
+        const queued = this._queuedWorkerDocumentReplaces.get(documentId);
+        if (!queued) {
+            return false;
+        }
+        this._queuedWorkerDocumentReplaces.delete(documentId);
+        const current = queued.reader?.();
+        const replaceBytes = current?.length
+            ? current
+            : options?.mergeUpdate
+              ? Y.mergeUpdates([queued.bytes, options.mergeUpdate])
+              : queued.bytes;
+        await this.replaceWorkerDocuments(
+            [{ documentId, bytes: replaceBytes }],
+            options?.skipSyncTracking ? { skipSyncTracking: true } : undefined
+        );
+        return true;
+    }
+
+    /**
      * Send a glyph document's whole state before the first Yjs update for
      * it. The worker refuses an update for a glyph document it does not
      * hold; the whole state comes from the bridge, which already contains
@@ -1404,6 +1423,14 @@ export class FontCompilation {
                 : undefined,
         options?: { skipSyncTracking?: boolean }
     ): Promise<void> {
+        const effectiveDocumentId = documentId || 'font-core';
+        if (this.hasQueuedWorkerDocumentReplace(effectiveDocumentId)) {
+            await this.flushQueuedWorkerDocumentReplace(
+                effectiveDocumentId,
+                options
+            );
+            return;
+        }
         if (
             !documentId ||
             !documentId.startsWith('glyph:') ||
@@ -1438,9 +1465,8 @@ export class FontCompilation {
     }
 
     trackWorkerDocumentSync(syncPromise: Promise<unknown>): Promise<unknown> {
-        const startEpoch = this._workerDocCacheState.epoch;
-        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        const sameEpoch = this._docSyncEpoch === startEpoch;
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
+        const sameEpoch = this._docSyncEpoch === epoch;
         const sameEpochPrev =
             sameEpoch && this._docSyncTail
                 ? this._docSyncTail.catch(() => undefined)
@@ -1452,10 +1478,7 @@ export class FontCompilation {
             .then(() => undefined)
             .catch((error) => {
                 failureReason = error;
-                if (
-                    this._workerDocCacheState.epoch === startEpoch &&
-                    this._workerDocCacheState.replaceEpoch === startReplaceEpoch
-                ) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                     this.poisonWorkerDocCache(error);
                 }
                 throw error;
@@ -1467,14 +1490,14 @@ export class FontCompilation {
         // waits on it (the failed sender recovers by reseeding).
         nextTail.catch(() => undefined);
 
-        this._docSyncEpoch = startEpoch;
+        this._docSyncEpoch = epoch;
         this._docSyncPendingCount = nextCount;
         this._docSyncTail = nextTail;
         this._docSyncFailedReason = undefined;
 
         const finishSync = (failed: boolean) => {
             if (
-                this._docSyncEpoch !== startEpoch ||
+                this._docSyncEpoch !== epoch ||
                 this._docSyncPendingCount === 0
             ) {
                 return;
@@ -1526,8 +1549,7 @@ export class FontCompilation {
         const flush = this._replaceFlush;
         if (
             !flush ||
-            flush.epoch !== this._workerDocCacheState.epoch ||
-            flush.replaceEpoch !== this._workerDocCacheState.replaceEpoch
+            !this.isWorkerDocCacheEpochCurrent(flush.epoch, flush.replaceEpoch)
         ) {
             return null;
         }
@@ -1593,16 +1615,14 @@ export class FontCompilation {
         // dropped or overwritten by the stale snapshot, causing a terminal
         // ClockGapError on the next update.
         this.beginWorkerDocumentMutation('seedYdoc');
-        const seedEpoch = this._workerDocCacheState.epoch;
-        const seedReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const seedWork = (async () => {
             let sendStarted = false;
             try {
-                await this.ensureInitialized();
-                if (
-                    this._workerDocCacheState.epoch !== seedEpoch ||
-                    this._workerDocCacheState.replaceEpoch !== seedReplaceEpoch
-                ) {
+                if (!this.isInitialized) {
+                    await this.ensureInitialized();
+                }
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                     return;
                 }
                 if (!this.worker) {
@@ -1622,11 +1642,7 @@ export class FontCompilation {
                 }
             } catch (error) {
                 if (!sendStarted) {
-                    this.failWorkerDocumentMutation(
-                        seedEpoch,
-                        seedReplaceEpoch,
-                        error
-                    );
+                    this.failWorkerDocumentMutation(epoch, rep, error);
                 }
                 throw error;
             }
@@ -1704,14 +1720,10 @@ export class FontCompilation {
                 );
             }
         }
-        const startEpoch = this._workerDocCacheState.epoch;
-        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        const isSuperseded = (): boolean =>
-            this._workerDocCacheState.epoch !== startEpoch ||
-            this._workerDocCacheState.replaceEpoch !== startReplaceEpoch;
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const replaceWork = (async () => {
             await this.ensureInitialized();
-            if (isSuperseded()) {
+            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                 return;
             }
 
@@ -1725,7 +1737,7 @@ export class FontCompilation {
                 { skipSyncTracking: true }
             );
             if (result?.error) {
-                if (!isSuperseded()) {
+                if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                     this.poisonWorkerDocCache(result.error);
                 }
                 throw new Error(
@@ -1881,18 +1893,10 @@ export class FontCompilation {
     }
 
     private _ensureWorkerDocumentReplaceFlush(): void {
-        const flushEpoch = this._workerDocCacheState.epoch;
-        const flushReplaceEpoch = this._workerDocCacheState.replaceEpoch;
-        if (
-            this._replaceFlush &&
-            this._replaceFlush.epoch === flushEpoch &&
-            this._replaceFlush.replaceEpoch === flushReplaceEpoch
-        ) {
+        if (this.getCurrentEpochReplaceFlush()) {
             return;
         }
-        const isCurrentFlush = () =>
-            this._workerDocCacheState.epoch === flushEpoch &&
-            this._workerDocCacheState.replaceEpoch === flushReplaceEpoch;
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         let flush!: Promise<unknown>;
         flush = (async () => {
             await Promise.resolve();
@@ -1902,11 +1906,11 @@ export class FontCompilation {
                 // so it still goes: waiting on a failed sync would hold every
                 // later replace back, and rerunning on it would never end.
                 await this.awaitWorkerDocumentSync().catch(() => undefined);
-                if (!isCurrentFlush()) {
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                     return;
                 }
                 while (this._queuedWorkerDocumentReplaces.size > 0) {
-                    if (!isCurrentFlush()) {
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                         return;
                     }
                     // Take the batch before reading it: an entry left queued
@@ -1947,7 +1951,7 @@ export class FontCompilation {
                             bytes: current?.length ? current : bytes
                         });
                     }
-                    if (!isCurrentFlush()) {
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                         return;
                     }
                     if (documents.length) {
@@ -1962,7 +1966,7 @@ export class FontCompilation {
                     this._replaceFlush = null;
                 }
                 if (
-                    isCurrentFlush() &&
+                    this.isWorkerDocCacheEpochCurrent(epoch, rep) &&
                     this._queuedWorkerDocumentReplaces.size > 0
                 ) {
                     this._ensureWorkerDocumentReplaceFlush();
@@ -1970,12 +1974,12 @@ export class FontCompilation {
             }
         })();
         this._replaceFlush = {
-            epoch: flushEpoch,
-            replaceEpoch: flushReplaceEpoch,
+            epoch,
+            replaceEpoch: rep,
             promise: flush
         };
         void flush.catch((error) => {
-            if (isCurrentFlush()) {
+            if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
                 // The worker kept its old documents: compiles stop on them
                 // (awaitWorkerDocumentReadyForCompile rethrows this failure, and
                 // readiness stays off). Nothing reseeds behind the failure.
@@ -2627,8 +2631,8 @@ export class FontCompilation {
             traceContext
         );
 
-        const mutationEpoch = this._workerDocCacheState.epoch;
-        const mutationReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        const { epoch: mutationEpoch, replaceEpoch: mutationRep } =
+            this._workerDocCacheState;
         let resolveRequest!: (value: any) => void;
         let rejectRequest!: (reason?: any) => void;
         const requestPromise = new Promise((resolve, reject) => {
@@ -2647,9 +2651,7 @@ export class FontCompilation {
 
         const settleStoreFontJsonState = (succeeded: boolean) => {
             if (
-                mutationEpoch === this._workerDocCacheState.epoch &&
-                mutationReplaceEpoch ===
-                    this._workerDocCacheState.replaceEpoch &&
+                this.isWorkerDocCacheEpochCurrent(mutationEpoch, mutationRep) &&
                 messageType === 'storeFontJson' &&
                 this._storeFontJsonInFlight?.requestId === requestId
             ) {
@@ -2667,15 +2669,13 @@ export class FontCompilation {
                 this.completeWorkerDocumentMutation(
                     documentMutationType,
                     mutationEpoch,
-                    mutationReplaceEpoch,
+                    mutationRep,
                     data as Record<string, unknown>,
                     value as Record<string, unknown> | undefined
                 );
             } else if (
                 messageType === 'clearCache' &&
-                mutationEpoch === this._workerDocCacheState.epoch &&
-                mutationReplaceEpoch ===
-                    this._workerDocCacheState.replaceEpoch &&
+                this.isWorkerDocCacheEpochCurrent(mutationEpoch, mutationRep) &&
                 this._workerDocCacheState.kind === 'poisoned'
             ) {
                 this._workerDocCacheState = {
@@ -2693,7 +2693,7 @@ export class FontCompilation {
             if (documentMutationType) {
                 this.failWorkerDocumentMutation(
                     mutationEpoch,
-                    mutationReplaceEpoch,
+                    mutationRep,
                     reason
                 );
             }
