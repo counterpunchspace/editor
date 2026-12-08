@@ -4562,7 +4562,8 @@ export class PatchSyncEngine {
         this._pendingDestroyedGlyphIds.delete(glyphId);
         const unblockedNames = this._syncSingleGlyphNameIndexFromDoc(
             glyphId,
-            doc!
+            doc!,
+            { ignoreCatalogTombstone: true }
         );
         const boundName = this._glyphNameById.get(glyphId);
         const glyphs = Array.isArray(this._fontJson?.glyphs)
@@ -7491,7 +7492,8 @@ export class PatchSyncEngine {
      */
     private _syncSingleGlyphNameIndexFromDoc(
         glyphId: string,
-        doc: Y.Doc
+        doc: Y.Doc,
+        options?: { ignoreCatalogTombstone?: boolean }
     ): string[] {
         const fontJsonCatalog = this._fontJson
             ? catalogFromCoreJson(this._fontJson as Record<string, unknown>)
@@ -7509,7 +7511,8 @@ export class PatchSyncEngine {
                 : undefined;
         }
         if (
-            isCatalogTombstone(catalog, glyphId) ||
+            (!options?.ignoreCatalogTombstone &&
+                isCatalogTombstone(catalog, glyphId)) ||
             this._pendingDestroyedGlyphIds.has(glyphId)
         ) {
             this._forgetGlyphNameForId(glyphId);
@@ -7562,6 +7565,7 @@ export class PatchSyncEngine {
                 holderDocName.length > 0 &&
                 holderDocName !== name;
             const catalogPrefersIncoming =
+                catalog?.[glyphId]?.deleted !== true &&
                 catalog?.[glyphId]?.name === name &&
                 catalog?.[holder]?.name !== name;
             if (!holderMovedAway && !catalogPrefersIncoming) {

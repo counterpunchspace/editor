@@ -15508,4 +15508,100 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             receiver.destroy();
         }
     });
+
+    test('Cycle 105 CT-316b: live applyRemoteUpdate resurrects a glyph shard even while catalog still holds a pre-redo tombstone', () => {
+        const makeFont = () => ({
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        });
+        const sender = new ChangeBridge('sender-resurrect');
+        const receiver = new ChangeBridge('receiver-resurrect');
+        const senderFont = makeFont();
+        const receiverFont = makeFont();
+        try {
+            sender.initFromJson(senderFont);
+            receiver.setFontJson(receiverFont);
+            receiver.applyDocumentSetState(sender.encodeDocumentSet());
+            const packets = [];
+            sender.onLocalUpdate((update, msg, entries, documentId) => {
+                packets.push({ update, msg, entries, documentId });
+            });
+            const deliverAll = () => {
+                for (const p of packets.splice(0)) {
+                    receiver.applyRemoteUpdate(
+                        p.update,
+                        p.entries,
+                        p.msg ? [p.msg] : undefined,
+                        p.documentId,
+                        { captureInUndo: false, fromCollaborator: true }
+                    );
+                }
+            };
+
+            // 1. Add glyph 'B', sync to receiver
+            const glyphB = {
+                name: 'B',
+                category: 'Base',
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 400,
+                        shapes: [],
+                        anchors: []
+                    }
+                ]
+            };
+            sender.beginTransaction('Duplicate glyphs', null, {
+                compileChangeSource: 'overview-duplicate',
+                compileEditType: null
+            });
+            senderFont.glyphs.push(glyphB);
+            sender.recordAdd(['glyphs', 'B'], glyphB);
+            sender.endTransaction();
+            const idB = sender
+                .glyphDocumentIdForName('B')
+                .slice('glyph:'.length);
+            deliverAll();
+            expect(receiverFont.glyphs.some((g) => g.name === 'B')).toBe(true);
+
+            // 2. Undo addGlyph on sender and sync to receiver; receiver also
+            //    receives a catalog tombstone for idB.
+            sender.undo(undefined, null, null, 'overview');
+            deliverAll();
+            receiver.syncCloudOwnedProjection({
+                glyphCatalog: {
+                    [idB]: { deleted: true, name: 'B', codepoints: [] }
+                },
+                codepointIndex: {},
+                componentUses: {},
+                kerningIndex: {}
+            });
+            expect(receiverFont.glyphs.some((g) => g.name === 'B')).toBe(false);
+
+            // 3. Redo addGlyph on sender and deliver font-core + glyph:idB to
+            //    receiver BEFORE catalog clears the tombstone.
+            sender.redo(undefined, null, null, 'overview');
+            deliverAll();
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idB}`);
+            expect(receiverFont.glyphs.some((g) => g.name === 'B')).toBe(true);
+        } finally {
+            sender.destroy();
+            receiver.destroy();
+        }
+    });
 });
