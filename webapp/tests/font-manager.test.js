@@ -7063,3 +7063,384 @@ describe('CC-1: compileEditingFontUnqueued and recompileEditingFont session-epoc
         });
     });
 });
+
+describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
+    let originalOpenedFonts;
+    let originalCurrentFontId;
+    let originalFontSessionEpoch;
+    let originalWorkerMirrorState;
+    let originalWorkerYjsSendQueue;
+    let originalWorkerPreviewSendQueue;
+    let originalFontCompilationInitialized;
+    let originalWorkerDocCacheState;
+    let originalPatchSyncEngine;
+
+    function makeSimpleFont(name) {
+        return { name, path: `/fonts/${name}.babelfont` };
+    }
+
+    beforeEach(() => {
+        originalOpenedFonts = fontManager.openedFonts;
+        originalCurrentFontId = fontManager.currentFontId;
+        originalFontSessionEpoch = fontManager.fontSessionEpoch;
+        originalWorkerMirrorState = fontManager._workerMirrorState;
+        originalWorkerYjsSendQueue = fontManager.workerYjsSendQueue;
+        originalWorkerPreviewSendQueue = fontManager.workerPreviewSendQueue;
+        originalFontCompilationInitialized = fontCompilation.isInitialized;
+        originalWorkerDocCacheState = fontCompilation._workerDocCacheState;
+        originalPatchSyncEngine = window.patchSyncEngine;
+
+        fontManager.openedFonts = new Map([['font-a', makeSimpleFont('A')]]);
+        fontManager.currentFontId = 'font-a';
+        fontManager.resetWorkerMirrorState();
+        fontManager.workerYjsSendQueue = Promise.resolve();
+        fontManager.workerPreviewSendQueue = Promise.resolve();
+        fontCompilation.isInitialized = true;
+    });
+
+    afterEach(() => {
+        fontManager.openedFonts = originalOpenedFonts;
+        fontManager.currentFontId = originalCurrentFontId;
+        fontManager.fontSessionEpoch = originalFontSessionEpoch;
+        fontManager._workerMirrorState = originalWorkerMirrorState;
+        fontManager.workerYjsSendQueue = originalWorkerYjsSendQueue;
+        fontManager.workerPreviewSendQueue = originalWorkerPreviewSendQueue;
+        fontCompilation.isInitialized = originalFontCompilationInitialized;
+        fontCompilation._workerDocCacheState = originalWorkerDocCacheState;
+        window.patchSyncEngine = originalPatchSyncEngine;
+        jest.restoreAllMocks();
+    });
+
+    test('sendWorkerYjsUpdate superseded before runSend does not sync or post Font A delta to Font B', async () => {
+        let releasePriorQueue;
+        fontManager.workerYjsSendQueue = new Promise((resolve) => {
+            releasePriorQueue = resolve;
+        });
+
+        const awaitSyncSpy = jest
+            .spyOn(fontCompilation, 'awaitWorkerDocumentSync')
+            .mockResolvedValue();
+        const ensureHoldsSpy = jest
+            .spyOn(fontCompilation, 'ensureWorkerHoldsDocument')
+            .mockResolvedValue();
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ workerCacheStatus: makeWorkerCacheStatus() });
+
+        const sendPromise = fontManager.sendWorkerYjsUpdate(
+            new Uint8Array([1, 2, 3]),
+            ['A'],
+            false
+        );
+
+        // Switch to Font B before runSend starts.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releasePriorQueue();
+        const result = await sendPromise;
+
+        expect(result).toBe(false);
+        expect(awaitSyncSpy).not.toHaveBeenCalled();
+        expect(ensureHoldsSpy).not.toHaveBeenCalled();
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+        expect(fontManager.workerMirrorState.kind).toBe('synced');
+    });
+
+    test('sendWorkerYjsUpdate superseded across await does not post Font A delta to Font B worker', async () => {
+        let releaseEnsure;
+        let markEnsureStarted;
+        const ensureStarted = new Promise((resolve) => {
+            markEnsureStarted = resolve;
+        });
+
+        jest.spyOn(
+            fontCompilation,
+            'awaitWorkerDocumentSync'
+        ).mockResolvedValue();
+        jest.spyOn(
+            fontCompilation,
+            'ensureWorkerHoldsDocument'
+        ).mockImplementationOnce(() => {
+            markEnsureStarted();
+            return new Promise((resolve) => {
+                releaseEnsure = resolve;
+            });
+        });
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ workerCacheStatus: makeWorkerCacheStatus() });
+
+        const sendPromise = fontManager.sendWorkerYjsUpdate(
+            new Uint8Array([1, 2, 3]),
+            ['A'],
+            false
+        );
+        await ensureStarted;
+
+        // Switch to Font B while ensureWorkerHoldsDocument is in flight.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releaseEnsure();
+        const result = await sendPromise;
+
+        expect(result).toBe(false);
+        expect(sendMessageSpy).not.toHaveBeenCalled();
+        expect(fontManager.workerMirrorState.kind).toBe('synced');
+    });
+
+    test('sendWorkerYjsUpdate error after font switch does not mark Font B bridge broken or quarantined', async () => {
+        let rejectSendMessage;
+        let markSendStarted;
+        const sendStarted = new Promise((resolve) => {
+            markSendStarted = resolve;
+        });
+
+        jest.spyOn(
+            fontCompilation,
+            'awaitWorkerDocumentSync'
+        ).mockResolvedValue();
+        jest.spyOn(
+            fontCompilation,
+            'ensureWorkerHoldsDocument'
+        ).mockResolvedValue();
+        jest.spyOn(fontCompilation, 'sendMessage').mockImplementationOnce(
+            () => {
+                markSendStarted();
+                return new Promise((_resolve, reject) => {
+                    rejectSendMessage = reject;
+                });
+            }
+        );
+
+        const sendPromise = fontManager.sendWorkerYjsUpdate(
+            new Uint8Array([1, 2, 3]),
+            ['A'],
+            false
+        );
+        await sendStarted;
+
+        // Switch to Font B before Font A's sendMessage rejects with a terminal error.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        const terminalError = new Error('Document is out of sync');
+        terminalError.terminalWorkerDocumentError = true;
+        terminalError.documentId = 'font-core';
+        rejectSendMessage(terminalError);
+
+        const result = await sendPromise;
+
+        expect(result).toBe(false);
+        expect(fontManager.workerMirrorState.kind).toBe('synced');
+    });
+
+    test('reseedWorkerFromBridge superseded by font switch returns false without reseeding Font B', async () => {
+        let releaseSync;
+        let markSyncStarted;
+        const syncStarted = new Promise((resolve) => {
+            markSyncStarted = resolve;
+        });
+
+        jest.spyOn(
+            fontCompilation,
+            'awaitWorkerDocumentSync'
+        ).mockImplementationOnce(() => {
+            markSyncStarted();
+            return new Promise((resolve) => {
+                releaseSync = resolve;
+            });
+        });
+        const seedDocSetSpy = jest
+            .spyOn(fontCompilation, 'seedWorkerDocumentSet')
+            .mockResolvedValue();
+        const seedYDocSpy = jest
+            .spyOn(fontCompilation, 'seedWorkerYDocFromState')
+            .mockResolvedValue();
+
+        window.patchSyncEngine = {
+            encodeDocumentSet: () => [
+                { documentId: 'font-core', bytes: new Uint8Array([1]) }
+            ]
+        };
+
+        const reseedPromise = fontManager.reseedWorkerFromBridge(
+            'test reseed supersede'
+        );
+        await syncStarted;
+
+        // Switch to Font B while awaiting worker sync.
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        releaseSync();
+        const result = await reseedPromise;
+
+        expect(result).toBe(false);
+        expect(seedDocSetSpy).not.toHaveBeenCalled();
+        expect(seedYDocSpy).not.toHaveBeenCalled();
+    });
+
+    test('recoverWorkerCacheFromAuthoritativeState superseded by replaceEpoch bump does not force new epoch to ready', async () => {
+        let releaseRecovery;
+        const recoveryPromise = new Promise((resolve) => {
+            releaseRecovery = resolve;
+        });
+
+        window.patchSyncEngine = {
+            encodeDocumentSet: () => [
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) }
+            ]
+        };
+
+        fontCompilation._workerDocCacheState = {
+            kind: 'seeding',
+            epoch: 3,
+            replaceEpoch: 10,
+            inFlight: 1,
+            queuedMirrors: 0,
+            loadedIds: new Set()
+        };
+
+        jest.spyOn(
+            fontCompilation,
+            'seedWorkerDocumentSet'
+        ).mockImplementationOnce(() => {
+            // Simulate seedWorkerDocumentSet synchronously bumping replaceEpoch.
+            fontCompilation._workerDocCacheState = {
+                kind: 'seeding',
+                epoch: 3,
+                replaceEpoch: 11,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: new Set()
+            };
+            return recoveryPromise;
+        });
+        jest.spyOn(
+            fontCompilation,
+            'trackWorkerDocumentSync'
+        ).mockImplementationOnce((promise) => promise);
+        const setReadySpy = jest.spyOn(
+            fontCompilation,
+            'setWorkerCacheDocumentReady'
+        );
+
+        const recoverPromise =
+            fontManager.recoverWorkerCacheFromAuthoritativeState(
+                'stale recovery'
+            );
+
+        // A newer seed starts and bumps replaceEpoch before the older recovery finishes.
+        fontCompilation._workerDocCacheState = {
+            kind: 'seeding',
+            epoch: 3,
+            replaceEpoch: 12,
+            inFlight: 1,
+            queuedMirrors: 0,
+            loadedIds: new Set()
+        };
+
+        releaseRecovery();
+        const result = await recoverPromise;
+
+        expect(result).toBe(false);
+        expect(setReadySpy).not.toHaveBeenCalled();
+        expect(fontCompilation.workerDocCacheState).toMatchObject({
+            kind: 'seeding',
+            epoch: 3,
+            replaceEpoch: 12
+        });
+    });
+
+    test('recoverWorkerCacheFromAuthoritativeState error after font switch skips broken/quarantine mutations', async () => {
+        let rejectRecovery;
+        const recoveryPromise = new Promise((_resolve, reject) => {
+            rejectRecovery = reject;
+        });
+
+        window.patchSyncEngine = {
+            encodeDocumentSet: () => [
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) }
+            ]
+        };
+
+        jest.spyOn(
+            fontCompilation,
+            'seedWorkerDocumentSet'
+        ).mockReturnValueOnce(recoveryPromise);
+        jest.spyOn(
+            fontCompilation,
+            'trackWorkerDocumentSync'
+        ).mockImplementationOnce((promise) => promise);
+
+        const recoverPromise =
+            fontManager.recoverWorkerCacheFromAuthoritativeState(
+                'stale recovery error'
+            );
+
+        fontManager.resetStateForNewFont();
+        fontManager.openedFonts = new Map([['font-b', makeSimpleFont('B')]]);
+        fontManager.currentFontId = 'font-b';
+
+        const terminalError = new Error('Worker seed rejected');
+        terminalError.terminalWorkerDocumentError = true;
+        terminalError.documentId = 'font-core';
+        rejectRecovery(terminalError);
+
+        const result = await recoverPromise;
+
+        expect(result).toBe(false);
+        expect(fontManager.workerMirrorState.kind).toBe('synced');
+    });
+
+    test.each([
+        ['unseeded', { kind: 'unseeded', epoch: 1, replaceEpoch: 1 }],
+        [
+            'seeding',
+            {
+                kind: 'seeding',
+                epoch: 2,
+                replaceEpoch: 2,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: new Set()
+            }
+        ],
+        [
+            'mutating',
+            {
+                kind: 'mutating',
+                epoch: 2,
+                replaceEpoch: 2,
+                seeded: true,
+                inFlight: 1,
+                queuedMirrors: 0,
+                loadedIds: new Set(['font-core'])
+            }
+        ]
+    ])(
+        'acknowledgeWorkerBridgeReseed does not clobber workerDocCacheState when kind is %s',
+        (_kind, cacheState) => {
+            fontManager.quarantineWorkerMirror('test');
+            fontCompilation._workerDocCacheState = cacheState;
+            const setReadySpy = jest.spyOn(
+                fontCompilation,
+                'setWorkerCacheDocumentReady'
+            );
+
+            fontManager.acknowledgeWorkerBridgeReseed();
+
+            expect(fontManager.workerMirrorState.kind).toBe('synced');
+            expect(setReadySpy).not.toHaveBeenCalled();
+            expect(fontCompilation.workerDocCacheState.kind).toBe(
+                cacheState.kind
+            );
+        }
+    );
+});

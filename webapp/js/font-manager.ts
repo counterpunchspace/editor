@@ -6608,8 +6608,13 @@ class FontManager {
         glyphRenames: Array<{ oldName: string; newName: string }> = [],
         documentId?: string
     ): Promise<boolean> {
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        const isSupersededSession = (): boolean =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
         const runSend = async (): Promise<boolean> => {
-            if (!fontCompilation) {
+            if (isSupersededSession() || !fontCompilation) {
                 return false;
             }
 
@@ -6620,7 +6625,7 @@ class FontManager {
             // already settled for the steady-state hot path.
             await fontCompilation.awaitWorkerDocumentSync();
 
-            if (!fontCompilation?.isInitialized) {
+            if (isSupersededSession() || !fontCompilation?.isInitialized) {
                 return false;
             }
 
@@ -6646,7 +6651,11 @@ class FontManager {
                     await this.recoverWorkerCacheFromAuthoritativeState(
                         'sendWorkerYjsUpdate while quarantined'
                     );
-                if (!recovered || this.workerMirrorState.kind !== 'synced') {
+                if (
+                    isSupersededSession() ||
+                    !recovered ||
+                    this.workerMirrorState.kind !== 'synced'
+                ) {
                     return false;
                 }
             }
@@ -6703,6 +6712,9 @@ class FontManager {
                 // glyph, or one loaded since the seed) gets its whole state
                 // first; the worker refuses an update for it otherwise.
                 await fontCompilation.ensureWorkerHoldsDocument(documentId);
+                if (isSupersededSession()) {
+                    return false;
+                }
                 const response = await fontCompilation.sendMessage({
                     type: 'applyYjsUpdate',
                     update: updateToSend,
@@ -6715,6 +6727,9 @@ class FontManager {
                     invalidateLayoutClosure,
                     documentId
                 });
+                if (isSupersededSession()) {
+                    return false;
+                }
 
                 // Keep incremental worker updates strictly serialized.
                 // Overlapping applyYjsUpdate calls can otherwise race the
@@ -6773,6 +6788,9 @@ class FontManager {
 
                 return true;
             } catch (error) {
+                if (isSupersededSession()) {
+                    return false;
+                }
                 if (isTerminalWorkerDocumentError(error)) {
                     // The worker's copy lost an update or is broken. Mark the
                     // document broken and surface the error; nothing retries
@@ -6825,17 +6843,28 @@ class FontManager {
      * after any incremental packets already queued.
      */
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        const isSupersededSession = (): boolean =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
         this._fusedPreviewOverlay = null;
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
             .then(async () => {
                 await this.workerPreviewSendQueue.catch(() => undefined);
+                if (isSupersededSession()) {
+                    return false;
+                }
                 // A failed sync is what a reseed repairs: wait for it to
                 // settle, not to succeed.
                 await fontCompilation
                     ?.awaitWorkerDocumentSync()
                     .catch(() => undefined);
+                if (isSupersededSession()) {
+                    return false;
+                }
                 this._fusedPreviewOverlay = null;
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
@@ -6931,6 +6960,11 @@ class FontManager {
         reason: string,
         options?: { quiet?: boolean }
     ): Promise<boolean> {
+        const startSessionEpoch = this.fontSessionEpoch;
+        const startedFont = this.currentFont;
+        const isSupersededSession = (): boolean =>
+            this.fontSessionEpoch !== startSessionEpoch ||
+            this.currentFont !== startedFont;
         // A reseed would clear the worker's record of a document that lost
         // an update; that document stays broken until the font is opened
         // again.
@@ -6961,7 +6995,17 @@ class FontManager {
                 : fontCompilation.seedWorkerYDocFromState(
                       bridgeState as Uint8Array
                   );
+            const { epoch: seedEpoch, replaceEpoch: seedReplaceEpoch } =
+                fontCompilation.workerDocCacheState;
             await fontCompilation.trackWorkerDocumentSync(recovery);
+            if (
+                isSupersededSession() ||
+                fontCompilation.workerDocCacheState.epoch !== seedEpoch ||
+                fontCompilation.workerDocCacheState.replaceEpoch !==
+                    seedReplaceEpoch
+            ) {
+                return false;
+            }
             this.acknowledgeWorkerBridgeReseed();
             if (!options?.quiet) {
                 console.warn(
@@ -6971,6 +7015,9 @@ class FontManager {
             }
             return true;
         } catch (error) {
+            if (isSupersededSession()) {
+                return false;
+            }
             console.error(
                 '[FontManager] Failed to recover worker cache from bridge state:',
                 reason,
@@ -7004,7 +7051,14 @@ class FontManager {
             return;
         }
         this.resetWorkerMirrorState();
-        fontCompilation?.setWorkerCacheDocumentReady(true);
+        const cacheKind = fontCompilation?.workerDocCacheState?.kind;
+        if (
+            cacheKind !== 'unseeded' &&
+            cacheKind !== 'seeding' &&
+            cacheKind !== 'mutating'
+        ) {
+            fontCompilation?.setWorkerCacheDocumentReady(true);
+        }
     }
 
     async forwardWorkerYjsUpdate(
