@@ -21702,6 +21702,322 @@ test.describe('cloud collaboration fuzz', () => {
                     'author-only feature redo: O2 restored own ss01 edit'
                 ).toBe(o2FeatureCode);
                 step++;
+
+                // FG-1 (Cycle 98): 5-window AutoCompileManager `failed-latched` →
+                // mid-latch peer edit re-latch & FONT_CACHE preservation →
+                // cross-window `#feature` undo recovery.
+                {
+                    const rawBehWidth = (snapshot.glyphs['beh-ar'] as any)?.M1
+                        ?.width;
+                    expect(
+                        rawBehWidth,
+                        'compile-failure latch (FG-1): beh-ar/M1 width present'
+                    ).not.toBeUndefined();
+                    const beforeBehWidth = Number(rawBehWidth);
+                    expect(
+                        Number.isFinite(beforeBehWidth),
+                        'compile-failure latch (FG-1): beh-ar/M1 width is finite'
+                    ).toBe(true);
+                    const preTestSs01Code = await mainPage.evaluate(() => {
+                        const font = (window as any).currentFontModel;
+                        const entry = (font?.features?.features ?? []).find(
+                            (e: any) => e?.[0] === 'ss01'
+                        );
+                        return typeof entry?.[1]?.code === 'string'
+                            ? entry[1].code
+                            : '';
+                    });
+                    const invalidFea = 'sub a by ;';
+                    const readWindowCompileLatchState = () =>
+                        Promise.all(
+                            windows.map(async (win) => {
+                                const state = await win.page.evaluate(() => {
+                                    const w = window as any;
+                                    const status =
+                                        w.autoCompileManager?.getStatus?.() ??
+                                        null;
+                                    return {
+                                        isCurrentRequestFailureLatched:
+                                            status?.isCurrentRequestFailureLatched ===
+                                            true,
+                                        isCompiling:
+                                            status?.isCompiling === true,
+                                        loopRunning:
+                                            status?.loopRunning === true,
+                                        cacheKind:
+                                            w.fontCompilation
+                                                ?.workerDocCacheState?.kind ??
+                                            null,
+                                        compileRequestVersion: Number(
+                                            w.fontManager?.currentFont
+                                                ?.compileRequestVersion ?? -1
+                                        )
+                                    };
+                                });
+                                return [win.name, state] as const;
+                            })
+                        );
+                    const expectedLatched = Object.fromEntries(
+                        windows.map((win) => [
+                            win.name,
+                            {
+                                isCurrentRequestFailureLatched: true,
+                                isCompiling: false,
+                                loopRunning: false,
+                                cacheKind: 'ready'
+                            }
+                        ])
+                    );
+
+                    try {
+                        record(
+                            'compile-failure latch (FG-1): M commits invalid OpenType FEA into ss01'
+                        );
+                        await mainPage.evaluate(async (badCode) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            bridge.beginTransaction(
+                                'Inject invalid FEA into ss01',
+                                {
+                                    type: 'feature',
+                                    key: 'feature:ss01:1',
+                                    label: 'ss01'
+                                },
+                                {
+                                    compileChangeSource: 'feature-code',
+                                    compileEditType: 'feature'
+                                }
+                            );
+                            try {
+                                const features = JSON.parse(
+                                    JSON.stringify(font.features)
+                                );
+                                const target = (features.features ?? []).find(
+                                    (e: any) => e?.[0] === 'ss01'
+                                );
+                                if (!target?.[1]) {
+                                    throw new Error(
+                                        'ss01 feature entry not found on M'
+                                    );
+                                }
+                                target[1].code = badCode;
+                                font.features = features;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        }, invalidFea);
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const entries =
+                                        await readWindowCompileLatchState();
+                                    return Object.fromEntries(
+                                        entries.map(([name, s]) => [
+                                            name,
+                                            {
+                                                isCurrentRequestFailureLatched:
+                                                    s.isCurrentRequestFailureLatched,
+                                                isCompiling: s.isCompiling,
+                                                loopRunning: s.loopRunning,
+                                                cacheKind: s.cacheKind
+                                            }
+                                        ])
+                                    );
+                                },
+                                {
+                                    timeout: 90000,
+                                    message:
+                                        'compile-failure latch (FG-1): all 5 windows latched on invalid ss01 FEA with workerDocCacheState ready'
+                                }
+                            )
+                            .toEqual(expectedLatched);
+
+                        const latchedVersions = Object.fromEntries(
+                            (await readWindowCompileLatchState()).map(
+                                ([name, s]) => [name, s.compileRequestVersion]
+                            )
+                        );
+
+                        record(
+                            'compile-failure latch (FG-1): O2 commits beh-ar/M1.width +5 while all 5 windows are latched'
+                        );
+                        await windows[2].page.evaluate(async (targetWidth) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = font
+                                ?.findGlyph?.('beh-ar')
+                                ?.findDrawingById?.('M1');
+                            if (!drawing) {
+                                throw new Error(
+                                    'beh-ar/M1 drawing not found on O2'
+                                );
+                            }
+                            bridge.beginTransaction(
+                                'Set beh-ar width during compile-failure latch',
+                                null,
+                                {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                drawing.width = targetWidth;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                        }, beforeBehWidth + 5);
+
+                        const expectedRelatched = Object.fromEntries(
+                            windows.map((win) => [
+                                win.name,
+                                {
+                                    versionAdvanced: true,
+                                    isCurrentRequestFailureLatched: true,
+                                    isCompiling: false,
+                                    loopRunning: false,
+                                    cacheKind: 'ready'
+                                }
+                            ])
+                        );
+                        await expect
+                            .poll(
+                                async () => {
+                                    const entries =
+                                        await readWindowCompileLatchState();
+                                    return Object.fromEntries(
+                                        entries.map(([name, s]) => [
+                                            name,
+                                            {
+                                                versionAdvanced:
+                                                    s.compileRequestVersion >
+                                                    latchedVersions[name],
+                                                isCurrentRequestFailureLatched:
+                                                    s.isCurrentRequestFailureLatched,
+                                                isCompiling: s.isCompiling,
+                                                loopRunning: s.loopRunning,
+                                                cacheKind: s.cacheKind
+                                            }
+                                        ])
+                                    );
+                                },
+                                {
+                                    timeout: 90000,
+                                    message:
+                                        'compile-failure latch (FG-1): all 5 windows re-latched on newer compileRequestVersion without poisoning FONT_CACHE'
+                                }
+                            )
+                            .toEqual(expectedRelatched);
+
+                        record(
+                            'compile-failure latch (FG-1): M undoes invalid ss01 FEA via feature:ss01:1'
+                        );
+                        await mainPage.evaluate(async () => {
+                            const w = window as any;
+                            w.patchSyncEngine.undo(
+                                undefined,
+                                undefined,
+                                'feature:ss01:1',
+                                'feature'
+                            );
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        });
+
+                        const expectedUnlatched = Object.fromEntries(
+                            windows.map((win) => [win.name, false])
+                        );
+                        await expect
+                            .poll(
+                                async () => {
+                                    const entries =
+                                        await readWindowCompileLatchState();
+                                    return Object.fromEntries(
+                                        entries.map(([name, s]) => [
+                                            name,
+                                            s.isCurrentRequestFailureLatched
+                                        ])
+                                    );
+                                },
+                                {
+                                    timeout: 90000,
+                                    message:
+                                        'compile-failure latch (FG-1): all 5 windows cleared failure latch after M feature undo'
+                                }
+                            )
+                            .toEqual(expectedUnlatched);
+
+                        snapshot = await checkAll(
+                            'after compile-failure-latch recovery',
+                            { convergeTimeout: 90000 }
+                        );
+                        expect(
+                            snapshot.features,
+                            'compile-failure latch (FG-1): ss01 features restored to o2FeatureCode after undo'
+                        ).toBe(o2FeatureCode);
+                        expect(
+                            Number(
+                                (snapshot.glyphs['beh-ar'] as any)?.M1?.width
+                            ),
+                            'compile-failure latch (FG-1): mid-latch O2 beh-ar/M1.width +5 preserved across recovery'
+                        ).toBe(beforeBehWidth + 5);
+                        step++;
+                    } finally {
+                        await mainPage
+                            .evaluate(
+                                async ({ badCode, fallbackCode }) => {
+                                    const w = window as any;
+                                    const font = w.currentFontModel;
+                                    const bridge = w.patchSyncEngine;
+                                    const entry = (
+                                        font?.features?.features ?? []
+                                    ).find((e: any) => e?.[0] === 'ss01');
+                                    const currentCode =
+                                        typeof entry?.[1]?.code === 'string'
+                                            ? entry[1].code
+                                            : '';
+                                    if (!currentCode.includes(badCode)) {
+                                        return;
+                                    }
+                                    bridge.beginTransaction(
+                                        'Restore ss01 feature code after compile-failure latch test',
+                                        {
+                                            type: 'feature',
+                                            key: 'feature:ss01:1',
+                                            label: 'ss01'
+                                        },
+                                        {
+                                            compileChangeSource: 'feature-code',
+                                            compileEditType: 'feature'
+                                        }
+                                    );
+                                    try {
+                                        const features = JSON.parse(
+                                            JSON.stringify(font.features)
+                                        );
+                                        const target = (
+                                            features.features ?? []
+                                        ).find((e: any) => e?.[0] === 'ss01');
+                                        if (target?.[1]) {
+                                            target[1].code = fallbackCode;
+                                        }
+                                        font.features = features;
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    await bridge.waitForPendingCloudCommits?.();
+                                },
+                                {
+                                    badCode: invalidFea,
+                                    fallbackCode: preTestSs01Code
+                                }
+                            )
+                            .catch(() => {});
+                    }
+                }
             }
 
             // ── Phase 4d: linked live preview cross-glyph station-layerId isolation ─
