@@ -4410,7 +4410,7 @@ describe('sparse hydration integrity regressions', () => {
             `glyph:${idB}`
         );
 
-        // 2. Late font-core update arrives carrying the cyclic glyphRenames.
+        // 2. Late remote font-core update arrives carrying the cyclic glyphRenames.
         bridge._applyGlyphNameRemapsFromEntries(
             [
                 {
@@ -4420,7 +4420,8 @@ describe('sparse hydration integrity regressions', () => {
                     ]
                 }
             ],
-            'redo'
+            'redo',
+            { skipLandedShardRenames: true }
         );
 
         // Must stay mapped to the authoritative post-swap shards (no double-swap).
@@ -4428,6 +4429,25 @@ describe('sparse hydration integrity regressions', () => {
             `glyph:${idA}`
         );
         expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+
+        // 3. Subsequent local undo MUST still apply the inverse permutation.
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [
+                        { oldName: 'fuzz.swapA', newName: 'fuzz.swapB' },
+                        { oldName: 'fuzz.swapB', newName: 'fuzz.swapA' }
+                    ]
+                }
+            ],
+            'undo'
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
             `glyph:${idB}`
         );
 

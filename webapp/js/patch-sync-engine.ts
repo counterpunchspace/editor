@@ -1800,6 +1800,8 @@ export class PatchSyncEngine {
     private static readonly INITIAL_LIVE_GLYPH_DOCS = 16;
     /** The name each deleted glyph had, to describe its document's last packet. */
     private _removedGlyphNameById = new Map<string, string>();
+    private _recentShardRenames = new Map<string, string>();
+    private _blockedShardPreviousName = new Map<string, string>();
     private _glyphIdByName = new Map<string, string>();
     private _glyphNameById = new Map<string, string>();
     private _fontJsonGlyphIndexSource: Unsafe[] | null = null;
@@ -4620,6 +4622,8 @@ export class PatchSyncEngine {
         this._glyphIdByName.clear();
         this._glyphNameById.clear();
         this._removedGlyphNameById.clear();
+        this._recentShardRenames.clear();
+        this._blockedShardPreviousName.clear();
     }
 
     /** The name the index gives a glyph id, or null. */
@@ -7536,8 +7540,24 @@ export class PatchSyncEngine {
             }
         }
         if (!blocked) {
+            const effectivePrev =
+                previousName ?? this._blockedShardPreviousName.get(glyphId);
+            this._blockedShardPreviousName.delete(glyphId);
             this._glyphIdByName.set(name, glyphId);
             this._glyphNameById.set(glyphId, name);
+            if (
+                effectivePrev &&
+                effectivePrev !== name &&
+                effectivePrev !== glyphId
+            ) {
+                this._recentShardRenames.set(effectivePrev, name);
+            }
+        } else if (
+            previousName &&
+            previousName !== name &&
+            previousName !== glyphId
+        ) {
+            this._blockedShardPreviousName.set(glyphId, previousName);
         }
         // If `glyphId` just released one or more names (e.g. the second half
         // of a cyclic rename `A <-> B` arriving after the first half was
@@ -7562,8 +7582,18 @@ export class PatchSyncEngine {
                     continue;
                 }
                 if (candidateMap.get('name') === freedName) {
+                    const candidatePrev =
+                        this._blockedShardPreviousName.get(candidateId);
+                    this._blockedShardPreviousName.delete(candidateId);
                     this._glyphIdByName.set(freedName, candidateId);
                     this._glyphNameById.set(candidateId, freedName);
+                    if (
+                        candidatePrev &&
+                        candidatePrev !== freedName &&
+                        candidatePrev !== candidateId
+                    ) {
+                        this._recentShardRenames.set(candidatePrev, freedName);
+                    }
                     unblockedNames.push(freedName);
                     break;
                 }
@@ -8070,7 +8100,8 @@ export class PatchSyncEngine {
 
     private _applyGlyphNameRemapsFromEntries(
         entries: ChangeLogEntry[],
-        direction: 'undo' | 'redo'
+        direction: 'undo' | 'redo',
+        options?: { skipLandedShardRenames?: boolean }
     ): void {
         const remaps: Array<{ oldName: string; newName: string }> = [];
         for (const entry of entries) {
@@ -8091,17 +8122,23 @@ export class PatchSyncEngine {
         if (!remaps.length) {
             return;
         }
+        if (
+            options?.skipLandedShardRenames &&
+            remaps.every(
+                (remap) =>
+                    this._recentShardRenames.get(remap.oldName) ===
+                    remap.newName
+            )
+        ) {
+            for (const remap of remaps) {
+                this._recentShardRenames.delete(remap.oldName);
+            }
+            return;
+        }
         const resolved = remaps.flatMap((remap) => {
-            // If the target name is already held by a live shard whose stored
-            // `name` equals `remap.newName`, the shard-level rename already
-            // landed ahead of `font-core` (CT-310): keep that authoritative
-            // owner instead of applying the cyclic permutation a second time.
-            const existingNewId = this._glyphIdByName.get(remap.newName);
             let glyphId =
-                existingNewId &&
-                this._readGlyphStoredName(existingNewId) === remap.newName
-                    ? existingNewId
-                    : this._glyphIdByName.get(remap.oldName) || existingNewId;
+                this._glyphIdByName.get(remap.oldName) ||
+                this._glyphIdByName.get(remap.newName);
             if (!glyphId) {
                 for (const [id, glyphName] of this._glyphNameById) {
                     if (glyphName === remap.oldName) {
@@ -8116,7 +8153,7 @@ export class PatchSyncEngine {
             return [{ ...remap, glyphId }];
         });
         for (const remap of resolved) {
-            this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
+            this._glyphIdByName.delete(remap.oldName);
         }
         for (const remap of resolved) {
             this._glyphIdByName.set(remap.newName, remap.glyphId);
@@ -13670,7 +13707,9 @@ export class PatchSyncEngine {
             (entry) => normalizeGlyphRenames(entry.glyphRenames).length > 0
         );
         if (hadGlyphRenames) {
-            this._applyGlyphNameRemapsFromEntries(remoteEntries, 'redo');
+            this._applyGlyphNameRemapsFromEntries(remoteEntries, 'redo', {
+                skipLandedShardRenames: true
+            });
         }
         if (glyphOrderTouched || glyphRootRemoved) {
             if (glyphOrderTouched) {
