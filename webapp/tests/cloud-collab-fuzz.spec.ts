@@ -12737,6 +12737,343 @@ test.describe('cloud collaboration fuzz', () => {
                     iStaggerTokenCalls,
                     'FG-3: staggered 401s triggered at least 1 /api/room-token refresh'
                 ).toBeGreaterThanOrEqual(1);
+
+                // FG-1 (Cycle 94): Active-socket HTTP-backlog ordering &
+                // linked-window forwardUpdate routing (`routesOutboundOverHttp`
+                // / `routesOutboundElsewhere`) on unkeyed `beh-ar`.
+                {
+                    const l1Page = windows[1].page;
+                    record(
+                        'active-socket HTTP-backlog ordering & linked forwardUpdate routing (FG-1): M + L1 on beh-ar'
+                    );
+                    const fg1Baseline = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const docId: string | null =
+                            w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                'beh-ar'
+                            ) ?? null;
+                        const width: number | null =
+                            w.currentFontModel
+                                ?.findGlyph?.('beh-ar')
+                                ?.findDrawingById?.('M1')?.width ?? null;
+                        return { docId, width };
+                    });
+                    expect(
+                        typeof fg1Baseline.docId === 'string' &&
+                            fg1Baseline.docId.startsWith('glyph:'),
+                        'FG-1 (Cycle 94): resolved beh-ar document id on M'
+                    ).toBe(true);
+                    expect(
+                        typeof fg1Baseline.width === 'number',
+                        'FG-1 (Cycle 94): resolved baseline beh-ar/M1 width on M'
+                    ).toBe(true);
+                    const behDocId = fg1Baseline.docId as string;
+                    const behGlyphId = behDocId.slice('glyph:'.length);
+                    const beforeWidth = fg1Baseline.width as number;
+
+                    const commitBehArWidth = async (
+                        page: Page,
+                        deltaWidth: number,
+                        label: string
+                    ) => {
+                        const committed = await page.evaluate(
+                            ({ dw, txLabel }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const drawing = w.currentFontModel
+                                    ?.findGlyph?.('beh-ar')
+                                    ?.findDrawingById?.('M1');
+                                if (!bridge || !drawing) {
+                                    return false;
+                                }
+                                bridge.beginTransaction(txLabel, null, {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                });
+                                try {
+                                    drawing.width = (drawing.width ?? 0) + dw;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge._cloudHold?.flushAll?.();
+                                return true;
+                            },
+                            { dw: deltaWidth, txLabel: label }
+                        );
+                        expect(
+                            committed,
+                            `FG-1 (Cycle 94): committed ${label} (${deltaWidth > 0 ? `+${deltaWidth}` : deltaWidth})`
+                        ).toBe(true);
+                    };
+
+                    // Ensure beh-ar is not a live socket on M before installing
+                    // the POST /live hold gate.
+                    await openFuzzGlyph(mainPage, 'p', FUZZ_STATIONS[0].id);
+                    await expect
+                        .poll(
+                            async () =>
+                                mainPage.evaluate((docId) => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const st =
+                                        session?.getGlyphTransportState?.(
+                                            docId
+                                        );
+                                    return st?.kind ?? 'idle';
+                                }, behDocId),
+                            {
+                                timeout: 30000,
+                                message:
+                                    'FG-1 (Cycle 94): beh-ar transport on M is idle (not a live socket) before HTTP backlog setup'
+                            }
+                        )
+                        .toBe('idle');
+
+                    let holdPostLive = true;
+                    let countingAfterDrain = false;
+                    let postLiveCount = 0;
+                    let postLiveCountAfterDrain = 0;
+                    let markFirstPostEntered!: () => void;
+                    const firstPostEntered = new Promise<void>((resolve) => {
+                        markFirstPostEntered = resolve;
+                    });
+                    const heldPostResolvers: Array<() => void> = [];
+                    const releaseHeldPosts = () => {
+                        holdPostLive = false;
+                        while (heldPostResolvers.length > 0) {
+                            heldPostResolvers.shift()?.();
+                        }
+                    };
+                    const fg1LiveRouteHandler = async (route: any) => {
+                        try {
+                            const req = route.request();
+                            const url = req.url();
+                            const isBehArPost =
+                                req.method() === 'POST' &&
+                                (url.includes(behGlyphId) ||
+                                    url.includes(encodeURIComponent(behDocId)));
+                            if (isBehArPost) {
+                                if (countingAfterDrain) {
+                                    postLiveCountAfterDrain += 1;
+                                } else {
+                                    postLiveCount += 1;
+                                }
+                                if (holdPostLive) {
+                                    markFirstPostEntered();
+                                    await new Promise<void>((resolve) => {
+                                        heldPostResolvers.push(resolve);
+                                    });
+                                }
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+
+                    try {
+                        await mainPage.route('**/live*', fg1LiveRouteHandler);
+
+                        // 3. Commit +2 width on beh-ar/M1 on M as a non-active
+                        //    HTTP edit and wait until POST /live enters hold.
+                        await commitBehArWidth(
+                            mainPage,
+                            2,
+                            'FG-1 non-active HTTP edit (+2)'
+                        );
+                        await withinTime(
+                            firstPostEntered,
+                            30000,
+                            'FG-1 (Cycle 94): beh-ar POST /live (+2) entered hold gate'
+                        );
+
+                        // 4. Open beh-ar on M so a live WS promotes and syncs
+                        //    while the HTTP pendingOutbox still holds +2.
+                        await openFuzzGlyph(
+                            mainPage,
+                            'beh-ar',
+                            FUZZ_STATIONS[0].id
+                        );
+                        await expect
+                            .poll(
+                                async () =>
+                                    mainPage.evaluate((docId) => {
+                                        const session = (window as any)
+                                            .cloudPlugin?._liveSession;
+                                        const st =
+                                            session?.getGlyphTransportState?.(
+                                                docId
+                                            );
+                                        return {
+                                            kind: st?.kind ?? null,
+                                            synced:
+                                                st?.adapter?.isTransportSynced?.() ===
+                                                true,
+                                            pendingOutboxLen:
+                                                st?.pendingOutbox?.packets
+                                                    ?.length ?? -1,
+                                            routesOverHttp:
+                                                session?.routesOutboundOverHttp?.(
+                                                    docId
+                                                ) === true
+                                        };
+                                    }, behDocId),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'FG-1 (Cycle 94): beh-ar socket synced on M with pendingOutbox length 1 and routesOutboundOverHttp === true'
+                                }
+                            )
+                            .toEqual({
+                                kind: 'socket',
+                                synced: true,
+                                pendingOutboxLen: 1,
+                                routesOverHttp: true
+                            });
+
+                        // 5. While POST /live is still held on that synced WS:
+                        //    commit +3 locally on M and +4 from linked L1.
+                        await commitBehArWidth(
+                            mainPage,
+                            3,
+                            'FG-1 active-socket local edit behind HTTP backlog (+3)'
+                        );
+                        await expect
+                            .poll(
+                                async () =>
+                                    mainPage.evaluate((docId) => {
+                                        const session = (window as any)
+                                            .cloudPlugin?._liveSession;
+                                        const st =
+                                            session?.getGlyphTransportState?.(
+                                                docId
+                                            );
+                                        return (
+                                            st?.pendingOutbox?.packets
+                                                ?.length ?? -1
+                                        );
+                                    }, behDocId),
+                                {
+                                    timeout: 15000,
+                                    message:
+                                        'FG-1 (Cycle 94): local +3 edit queued behind +2 in pendingOutbox (length 2)'
+                                }
+                            )
+                            .toBe(2);
+
+                        await commitBehArWidth(
+                            l1Page,
+                            4,
+                            'FG-1 linked-window forwarded edit behind HTTP backlog (+4)'
+                        );
+                        await expect
+                            .poll(
+                                async () =>
+                                    mainPage.evaluate((docId) => {
+                                        const session = (window as any)
+                                            .cloudPlugin?._liveSession;
+                                        const st =
+                                            session?.getGlyphTransportState?.(
+                                                docId
+                                            );
+                                        return {
+                                            pendingOutboxLen:
+                                                st?.pendingOutbox?.packets
+                                                    ?.length ?? -1,
+                                            wsPendingOutboundLen:
+                                                st?.adapter
+                                                    ?._pendingOutboundPackets
+                                                    ?.length ?? -1
+                                        };
+                                    }, behDocId),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'FG-1 (Cycle 94): local +3 and linked L1 +4 queued in pendingOutbox (length 3) with 0 WS _pendingOutboundPackets'
+                                }
+                            )
+                            .toEqual({
+                                pendingOutboxLen: 3,
+                                wsPendingOutboundLen: 0
+                            });
+
+                        const o2WidthWhileHeld = await o2Page.evaluate(
+                            () =>
+                                (window as any).currentFontModel
+                                    ?.findGlyph?.('beh-ar')
+                                    ?.findDrawingById?.('M1')?.width ?? null
+                        );
+                        expect(
+                            o2WidthWhileHeld,
+                            'FG-1 (Cycle 94): remote peer O2 still sees beforeWidth while POST /live is held (neither +3 nor +4 overtook +2 over WS)'
+                        ).toBe(beforeWidth);
+
+                        // 6. Release the POST /live hold gate and verify all 3
+                        //    queued packets drain over HTTP and clear the backlog.
+                        releaseHeldPosts();
+                        await waitForCloudLiveIdle(mainPage, 60000);
+                        expect(
+                            postLiveCount,
+                            'FG-1 (Cycle 94): all 3 ordered edits (+2, +3, +4) drained via HTTP POST /live'
+                        ).toBe(3);
+
+                        const postDrainState = await mainPage.evaluate(
+                            (docId) => {
+                                const session = (window as any).cloudPlugin
+                                    ?._liveSession;
+                                const st =
+                                    session?.getGlyphTransportState?.(docId);
+                                return {
+                                    kind: st?.kind ?? null,
+                                    routesOverHttp:
+                                        session?.routesOutboundOverHttp?.(
+                                            docId
+                                        ) === true,
+                                    pendingOutbox: st?.pendingOutbox ?? null
+                                };
+                            },
+                            behDocId
+                        );
+                        expect(
+                            postDrainState,
+                            'FG-1 (Cycle 94): after HTTP backlog drain, beh-ar stays on live socket with pendingOutbox cleared and routesOutboundOverHttp === false'
+                        ).toEqual({
+                            kind: 'socket',
+                            routesOverHttp: false,
+                            pendingOutbox: null
+                        });
+
+                        // 7. Post-drain WS return: linked L1 +5 must go over WS
+                        //    (adapter.sendForwardedUpdate), NOT HTTP POST /live.
+                        countingAfterDrain = true;
+                        await commitBehArWidth(
+                            l1Page,
+                            5,
+                            'FG-1 post-drain linked-window WS return edit (+5)'
+                        );
+                        snapshot = await checkAll(
+                            'after FG-1 active-socket HTTP backlog & linked forwardUpdate return to WS'
+                        );
+                        expect(
+                            postLiveCountAfterDrain,
+                            'FG-1 (Cycle 94): post-drain linked L1 +5 routed over WS (0 HTTP POST /live calls)'
+                        ).toBe(0);
+                        expect(
+                            (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                            'FG-1 (Cycle 94): all 4 beh-ar edits (+2, +3, +4, +5 = +14) converged across all 5 windows'
+                        ).toBe(beforeWidth + 14);
+                    } finally {
+                        releaseHeldPosts();
+                        await mainPage
+                            .unroute('**/live*', fg1LiveRouteHandler)
+                            .catch(() => {});
+                    }
+
+                    // 8. Leave M on 'a' cleanly before Phase 3f.
+                    await openFuzzGlyph(mainPage, 'a', FUZZ_STATIONS[0].id);
+                }
                 step++;
             }
 
