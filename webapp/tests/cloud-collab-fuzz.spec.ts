@@ -22717,6 +22717,39 @@ test.describe('cloud collaboration fuzz', () => {
                     beforeCascadeCompiled.editing
                 );
 
+                await expect
+                    .poll(
+                        () =>
+                            o2Page.evaluate(() => {
+                                const state = (window as any)
+                                    .remoteCascadePreview?.lifecycleState;
+                                if (
+                                    state?.kind !== 'active' ||
+                                    !state.sources
+                                ) {
+                                    return true;
+                                }
+                                const now = Date.now();
+                                for (const entry of state.sources.values()) {
+                                    if (
+                                        entry?.source?.glyphName ===
+                                            'adieresis' &&
+                                        entry.expiresAt > now
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                                return true;
+                            }),
+                        {
+                            timeout: 15000,
+                            intervals: [100, 250, 500],
+                            message:
+                                'remote cascade preview (FG-2): wait for any recent adieresis collaborator source TTL to expire on O2 before editing a/M1'
+                        }
+                    )
+                    .toBe(true);
+
                 record(
                     `remote cascade preview (FG-2): M edits a/M1 width (+13) while O2 holds adieresis HTTP catch-up (${beforeWidth} -> ${beforeWidth + 13})`
                 );
