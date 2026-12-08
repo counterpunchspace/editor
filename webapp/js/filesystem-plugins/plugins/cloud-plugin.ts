@@ -14,6 +14,7 @@ import {
     catalogRoomIds,
     chooseRoomLayout,
     kerningRoomIds,
+    layoutDocumentIds,
     layoutDocumentKind,
     rebasedRoomLayout,
     roomLayoutCounts
@@ -4911,6 +4912,21 @@ export class CloudPlugin extends FilesystemPlugin {
         await session.waitForLayoutRoomsStored(60_000);
         if (isStale()) {
             return;
+        }
+        if (bridge.roomLayout) {
+            const layoutBatch: Array<{
+                documentId: string;
+                update: Uint8Array;
+            }> = [];
+            for (const documentId of layoutDocumentIds(bridge.roomLayout)) {
+                const update = bridge.encodeDocumentState?.(documentId);
+                if (update?.byteLength) {
+                    layoutBatch.push({ documentId, update });
+                }
+            }
+            if (layoutBatch.length > 0) {
+                window.windowSync?.broadcastDocumentCatchUpBatch?.(layoutBatch);
+            }
         }
         if (bridge.publishAdoptedRoomLayout() && bridge.roomLayout) {
             void this._reportLayoutRooms(assetId, bridge);
