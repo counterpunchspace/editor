@@ -26,6 +26,7 @@ const {
     save_font_as_glyphs
 } = require('../wasm-dist/babelfont_fontc_web');
 const { sidebarErrorDisplay } = require('../js/sidebar-error-display');
+const sourceWasmOps = require('../js/source-wasm-ops');
 const {
     buildFontDepsIndex,
     writeFontDepsYMap
@@ -6224,6 +6225,317 @@ describe('FontManager external source reload', () => {
             workerCacheSpy.mockRestore();
             compileSpy.mockRestore();
             bridge.destroy();
+        }
+    });
+
+    test('reloadCurrentFontFromSource hydrates local sparse glyphs before capturing bridgeStateVector and calling applyExternalSourceReload', async () => {
+        const originalData = loadFontFile(
+            path.join(
+                __dirname,
+                '..',
+                'examples',
+                'intermediate_layer_on_a.glyphs'
+            )
+        );
+        const fontA = {
+            babelfontJson: JSON.stringify(originalData),
+            babelfontData: originalData,
+            path: '/fonts/font-a.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const events = [];
+        let hydrated = false;
+        const preHydrationVector = new Uint8Array([1]);
+        const postHydrationVector = new Uint8Array([2]);
+        const bridge = {
+            encodeBridgeStateVector: jest.fn(() => {
+                events.push('encodeBridgeStateVector');
+                return hydrated ? postHydrationVector : preHydrationVector;
+            }),
+            applyExternalSourceReload: jest.fn((_fontData, stateVector) => {
+                events.push('applyExternalSourceReload');
+                expect(stateVector).toBe(postHydrationVector);
+                return { status: 'committed', commit: null };
+            })
+        };
+        const previousBridge = window.patchSyncEngine;
+        const previousHydrator = fontManager.localSparseHydrator;
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([['font-a', fontA]]);
+        fontManager.currentFontId = 'font-a';
+        fontManager.localSparseHydrator = {
+            isActive: () => true,
+            hydrateAll: jest.fn(async () => {
+                events.push('hydrateAllLocalGlyphs');
+                hydrated = true;
+            }),
+            dispose: jest.fn()
+        };
+
+        const loadSourceSpy = jest
+            .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+            .mockImplementation(async () => {
+                events.push('loadBabelfontJsonFromSource');
+                return JSON.stringify(cloneJson(originalData));
+            });
+        const workerCacheSpy = jest
+            .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+            .mockResolvedValue();
+        const compileSpy = jest
+            .spyOn(fontManager, 'compileEditingFont')
+            .mockResolvedValue();
+        const displaySpy = jest
+            .spyOn(fontManager, 'updateFontDisplay')
+            .mockResolvedValue();
+        const dirtySpy = jest
+            .spyOn(fontManager, 'updateDirtyIndicator')
+            .mockResolvedValue();
+
+        try {
+            await expect(
+                fontManager.reloadCurrentFontFromSource({
+                    preserveUiState: false
+                })
+            ).resolves.toBe(true);
+
+            expect(events).toEqual([
+                'hydrateAllLocalGlyphs',
+                'encodeBridgeStateVector',
+                'loadBabelfontJsonFromSource',
+                'applyExternalSourceReload'
+            ]);
+            expect(bridge.applyExternalSourceReload).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = previousBridge;
+            fontManager.localSparseHydrator = previousHydrator;
+            loadSourceSpy.mockRestore();
+            workerCacheSpy.mockRestore();
+            compileSpy.mockRestore();
+            displaySpy.mockRestore();
+            dirtySpy.mockRestore();
+        }
+    });
+
+    test('reloadCurrentFontFromSource aborts cleanly when the session is superseded during hydrateAllLocalGlyphs', async () => {
+        const originalData = loadFontFile(
+            path.join(
+                __dirname,
+                '..',
+                'examples',
+                'intermediate_layer_on_a.glyphs'
+            )
+        );
+        const fontA = {
+            babelfontJson: JSON.stringify(originalData),
+            babelfontData: originalData,
+            path: '/fonts/font-a.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const fontB = {
+            babelfontJson: JSON.stringify(cloneJson(originalData)),
+            babelfontData: cloneJson(originalData),
+            path: '/fonts/font-b.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const bridge = {
+            encodeBridgeStateVector: jest.fn(() => new Uint8Array([1])),
+            applyExternalSourceReload: jest.fn()
+        };
+        let resolveHydration;
+        const previousBridge = window.patchSyncEngine;
+        const previousHydrator = fontManager.localSparseHydrator;
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+        fontManager.localSparseHydrator = {
+            isActive: () => true,
+            hydrateAll: jest.fn(
+                () =>
+                    new Promise((resolve) => {
+                        resolveHydration = resolve;
+                    })
+            ),
+            dispose: jest.fn()
+        };
+
+        const loadSourceSpy = jest
+            .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+            .mockResolvedValue(JSON.stringify(cloneJson(originalData)));
+
+        try {
+            const reloadPromise = fontManager.reloadCurrentFontFromSource({
+                preserveUiState: false
+            });
+
+            // Switch fonts while sparse local glyphs are hydrating.
+            fontManager.currentFontId = 'font-b';
+            resolveHydration();
+
+            await expect(reloadPromise).resolves.toBe(false);
+            expect(bridge.encodeBridgeStateVector).not.toHaveBeenCalled();
+            expect(loadSourceSpy).not.toHaveBeenCalled();
+            expect(bridge.applyExternalSourceReload).not.toHaveBeenCalled();
+            expect(fontManager.currentFontId).toBe('font-b');
+            expect(fontManager.currentFont).toBe(fontB);
+        } finally {
+            window.patchSyncEngine = previousBridge;
+            fontManager.localSparseHydrator = previousHydrator;
+            loadSourceSpy.mockRestore();
+        }
+    });
+
+    test('reloadGlyphFiles hydrates requested local sparse glyphs before applyExternalGlyphReload', async () => {
+        const events = [];
+        const record = jest.fn();
+        const font = {
+            path: '/fonts/test.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker(),
+            folderSource: {
+                fontinfoText: () => '{}',
+                record
+            },
+            babelfontData: {
+                masters: [{ id: 'm1', name: 'Regular' }],
+                glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                first_kern_groups: {},
+                second_kern_groups: {}
+            }
+        };
+        const bridge = {
+            applyExternalGlyphReload: jest.fn(() => {
+                events.push('applyExternalGlyphReload');
+                return { status: 'committed', commit: null };
+            })
+        };
+        const previousBridge = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([['font-a', font]]);
+        fontManager.currentFontId = 'font-a';
+
+        const wasmSpy = jest
+            .spyOn(sourceWasmOps, 'callSourceWasmOp')
+            .mockResolvedValue(
+                JSON.stringify({
+                    glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                    kernGroups: { A: [null, null] }
+                })
+            );
+        const hydrateSpy = jest
+            .spyOn(fontManager, 'ensureLocalGlyphsHydrated')
+            .mockImplementation(async (names) => {
+                events.push(`ensureLocalGlyphsHydrated:${names.join(',')}`);
+            });
+        const dirtySpy = jest
+            .spyOn(fontManager, 'updateDirtyIndicator')
+            .mockResolvedValue();
+
+        try {
+            const handled = await fontManager.reloadGlyphFiles(
+                font,
+                'glyphspackage',
+                [{ path: 'glyphs/A_.glyph', bytes: new Uint8Array([1, 2, 3]) }]
+            );
+
+            expect(handled).toBe(true);
+            expect(hydrateSpy).toHaveBeenCalledWith(['A']);
+            expect(events).toEqual([
+                'ensureLocalGlyphsHydrated:A',
+                'applyExternalGlyphReload'
+            ]);
+            expect(bridge.applyExternalGlyphReload).toHaveBeenCalledTimes(1);
+            expect(record).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = previousBridge;
+            wasmSpy.mockRestore();
+            hydrateSpy.mockRestore();
+            dirtySpy.mockRestore();
+        }
+    });
+
+    test('reloadGlyphFiles aborts without applying reload when session is superseded during ensureLocalGlyphsHydrated', async () => {
+        const record = jest.fn();
+        const fontA = {
+            path: '/fonts/test-a.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker(),
+            folderSource: {
+                fontinfoText: () => '{}',
+                record
+            },
+            babelfontData: {
+                masters: [{ id: 'm1', name: 'Regular' }],
+                glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                first_kern_groups: {},
+                second_kern_groups: {}
+            }
+        };
+        const fontB = {
+            path: '/fonts/test-b.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const bridge = {
+            applyExternalGlyphReload: jest.fn(() => ({
+                status: 'committed',
+                commit: null
+            }))
+        };
+        const previousBridge = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+
+        const wasmSpy = jest
+            .spyOn(sourceWasmOps, 'callSourceWasmOp')
+            .mockResolvedValue(
+                JSON.stringify({
+                    glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                    kernGroups: { A: [null, null] }
+                })
+            );
+        let resolveHydration;
+        const hydrateSpy = jest
+            .spyOn(fontManager, 'ensureLocalGlyphsHydrated')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        resolveHydration = resolve;
+                    })
+            );
+
+        try {
+            const reloadPromise = fontManager.reloadGlyphFiles(
+                fontA,
+                'glyphspackage',
+                [{ path: 'glyphs/A_.glyph', bytes: new Uint8Array([1, 2, 3]) }]
+            );
+
+            // Wait for callSourceWasmOp to resolve and enter ensureLocalGlyphsHydrated.
+            await Promise.resolve();
+            await Promise.resolve();
+            fontManager.currentFontId = 'font-b';
+            resolveHydration();
+
+            await expect(reloadPromise).resolves.toBe(true);
+            expect(bridge.applyExternalGlyphReload).not.toHaveBeenCalled();
+            expect(record).not.toHaveBeenCalled();
+        } finally {
+            window.patchSyncEngine = previousBridge;
+            wasmSpy.mockRestore();
+            hydrateSpy.mockRestore();
         }
     });
 });

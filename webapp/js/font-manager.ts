@@ -3149,6 +3149,7 @@ class FontManager {
         format: FolderSourceFormat,
         changed: Array<{ path: string; bytes: Uint8Array }>
     ): Promise<boolean> {
+        const isSupersededSession = this.createSessionFence();
         const state = font.folderSource!;
         const sourceRoot = folderSourceRoot(font.path, format);
         const bridge = window.patchSyncEngine;
@@ -3184,6 +3185,9 @@ class FontManager {
                           changedPaths
                       ])
             ) as { glyphs: Record<string, string[]>; unknown: string[] };
+            if (isSupersededSession()) {
+                return true;
+            }
             if (located.unknown.length > 0) {
                 return false;
             }
@@ -3198,6 +3202,9 @@ class FontManager {
                         font.sourcePlugin,
                         joinSourcePath(sourceRoot, path)
                     ).then((bytes) => (bytes ? decoder.decode(bytes) : null)));
+                if (isSupersededSession()) {
+                    return true;
+                }
                 if (text === null || text === undefined) {
                     return false;
                 }
@@ -3219,6 +3226,9 @@ class FontManager {
                           stationId!
                       ])
             ) as Babelfont.Glyph[];
+            if (isSupersededSession()) {
+                return true;
+            }
             glyphs = [];
             for (const diskGlyph of fromDisk) {
                 const live = liveGlyph(diskGlyph.name);
@@ -3254,6 +3264,9 @@ class FontManager {
                 glyphs: Babelfont.Glyph[];
                 kernGroups: Record<string, [string | null, string | null]>;
             };
+            if (isSupersededSession()) {
+                return true;
+            }
             const groupOf = (
                 groups: Record<string, string[]> | undefined,
                 name: string
@@ -3277,9 +3290,8 @@ class FontManager {
         const locallyEdited = glyphs
             .map((glyph) => glyph.name)
             .filter((name) => font.folderSaveTracker.isGlyphDirty(name));
-        if (
-            locallyEdited.length > 0 &&
-            !(await showProceedDialog(
+        if (locallyEdited.length > 0) {
+            const takeDisk = await showProceedDialog(
                 'Glyphs changed on disk',
                 `${locallyEdited.join(', ')} changed on disk, and you have unsaved changes to ${locallyEdited.length === 1 ? 'it' : 'them'}. Take the version on disk, or keep yours?`,
                 {
@@ -3287,12 +3299,21 @@ class FontManager {
                     cancelLabel: 'Keep mine',
                     danger: true
                 }
-            ))
-        ) {
-            // Keeping the local glyphs: the next save writes them over these.
-            for (const { path, bytes } of changed) {
-                state.record(path, bytes);
+            );
+            if (isSupersededSession()) {
+                return true;
             }
+            if (!takeDisk) {
+                // Keeping the local glyphs: the next save writes them over these.
+                for (const { path, bytes } of changed) {
+                    state.record(path, bytes);
+                }
+                return true;
+            }
+        }
+
+        await this.ensureLocalGlyphsHydrated(glyphs.map((g) => g.name));
+        if (isSupersededSession()) {
             return true;
         }
 
@@ -3324,6 +3345,9 @@ class FontManager {
         if (wasClean) {
             font.hasUnsavedChanges = false;
             await this.updateDirtyIndicator();
+            if (isSupersededSession()) {
+                return true;
+            }
             window.saveButton?.updateButtonState();
         }
         console.log(
@@ -3354,12 +3378,19 @@ class FontManager {
         const previousEditingFont = this.editingFont;
         const previousGlyphOrderCache = this.glyphOrderCache;
         const bridge = window.patchSyncEngine;
-        const bridgeStateVector = bridge?.encodeBridgeStateVector();
 
         this._externalReloadInProgress = true;
         beginLoadingCursor();
 
         try {
+            if (this.isLocalSparseFont()) {
+                await this.hydrateAllLocalGlyphs();
+                if (isSupersededSession()) {
+                    return false;
+                }
+            }
+            const bridgeStateVector = bridge?.encodeBridgeStateVector();
+
             const snapshot: SourceSnapshot = {};
             const babelfontJson = await this.loadBabelfontJsonFromSource(
                 previousOpenedFont,
