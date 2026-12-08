@@ -296,11 +296,15 @@ export class TextRunEditor {
         }
     }
 
+    private hasValidSelectedGlyph(): boolean {
+        return (
+            this.selectedGlyphIndex >= 0 &&
+            this.selectedGlyphIndex < this.shapedGlyphs.length
+        );
+    }
+
     async _navigateGlyphLogical(direction: number) {
-        if (
-            this.selectedGlyphIndex < 0 ||
-            this.selectedGlyphIndex >= this.shapedGlyphs.length
-        ) {
+        if (!this.hasValidSelectedGlyph()) {
             return;
         }
 
@@ -1081,6 +1085,13 @@ export class TextRunEditor {
         this.call('cursormoved');
     }
 
+    private setCollapsedCursor(clamped: number): void {
+        this.selectionEnd = clamped;
+        this.cursorPosition = clamped;
+        this.updateCursorVisualPosition();
+        this.call('cursormoved');
+    }
+
     /**
      * Begin a mouse-driven text selection at `position`.
      * When `extendExisting` is true (Shift-click), keep the current selection
@@ -1095,10 +1106,7 @@ export class TextRunEditor {
         } else {
             this.selectionStart = clamped;
         }
-        this.selectionEnd = clamped;
-        this.cursorPosition = clamped;
-        this.updateCursorVisualPosition();
-        this.call('cursormoved');
+        this.setCollapsedCursor(clamped);
     }
 
     /** Extend the active end of a mouse-driven selection to `position`. */
@@ -1110,10 +1118,7 @@ export class TextRunEditor {
         if (this.selectionEnd === clamped && this.cursorPosition === clamped) {
             return;
         }
-        this.selectionEnd = clamped;
-        this.cursorPosition = clamped;
-        this.updateCursorVisualPosition();
-        this.call('cursormoved');
+        this.setCollapsedCursor(clamped);
     }
 
     /**
@@ -1164,10 +1169,7 @@ export class TextRunEditor {
         if (!this.hasSelection() && this.selectionStart === null) {
             this.selectionStart = this.cursorPosition;
         }
-        this.cursorPosition = clamped;
-        this.selectionEnd = clamped;
-        this.updateCursorVisualPosition();
-        this.call('cursormoved');
+        this.setCollapsedCursor(clamped);
         this.call('render');
     }
 
@@ -1288,10 +1290,7 @@ export class TextRunEditor {
     }
 
     async insertTextAfterSelectedGlyph(text: string) {
-        if (
-            this.selectedGlyphIndex < 0 ||
-            this.selectedGlyphIndex >= this.shapedGlyphs.length
-        ) {
+        if (!this.hasValidSelectedGlyph()) {
             this.insertText(text);
             return;
         }
@@ -1322,10 +1321,7 @@ export class TextRunEditor {
      * temporarily replace the active edit target with a `.notdef` glyph.
      */
     insertTextPreservingSelectedGlyph(text: string): void {
-        if (
-            this.selectedGlyphIndex < 0 ||
-            this.selectedGlyphIndex >= this.shapedGlyphs.length
-        ) {
+        if (!this.hasValidSelectedGlyph()) {
             this.insertText(text);
             return;
         }
@@ -1954,6 +1950,26 @@ export class TextRunEditor {
         this.explicitGlyphOutlineGeneration += 1;
     }
 
+    private createHarfbuzzFont(
+        fontData: Uint8Array,
+        applyVariations: boolean
+    ): { blob: any; face: any; font: any } | null {
+        if (!this.hb) {
+            return null;
+        }
+        const blob = this.hb.createBlob(fontData);
+        const face = this.hb.createFace(blob, 0);
+        const font = this.hb.createFont(face);
+        if (
+            applyVariations &&
+            font &&
+            Object.keys(this.axesManager.variationSettings).length > 0
+        ) {
+            font.setVariations(this.axesManager.variationSettings);
+        }
+        return { blob, face, font };
+    }
+
     async setFont(fontData: Uint8Array, isInitialLoad: boolean = false) {
         console.log(
             '[TextRun]',
@@ -1975,13 +1991,13 @@ export class TextRunEditor {
 
         // Store font blob
         this.fontBlob = fontData;
-        if (!this.hb) {
+        const created = this.createHarfbuzzFont(fontData, false);
+        if (!created) {
             return;
         }
-
-        this.hbBlob = this.hb.createBlob(fontData);
-        this.hbFace = this.hb.createFace(this.hbBlob, 0); // 0 = first face
-        this.hbFont = this.hb.createFont(this.hbFace);
+        this.hbBlob = created.blob;
+        this.hbFace = created.face;
+        this.hbFont = created.font;
 
         console.log('Font loaded into HarfBuzz');
 
@@ -2002,21 +2018,13 @@ export class TextRunEditor {
     setShapingFontBlob(fontData: Uint8Array): void {
         this.destroyShapingHarfbuzz();
         this.shapingFontBlob = fontData;
-        if (!this.hb) {
+        const created = this.createHarfbuzzFont(fontData, true);
+        if (!created) {
             return;
         }
-        this.shapingHbBlob = this.hb.createBlob(fontData);
-        this.shapingHbFace = this.hb.createFace(this.shapingHbBlob, 0);
-        this.shapingHbFont = this.hb.createFont(this.shapingHbFace);
-
-        if (
-            this.shapingHbFont &&
-            Object.keys(this.axesManager.variationSettings).length > 0
-        ) {
-            this.shapingHbFont.setVariations(
-                this.axesManager.variationSettings
-            );
-        }
+        this.shapingHbBlob = created.blob;
+        this.shapingHbFace = created.face;
+        this.shapingHbFont = created.font;
     }
 
     /**
@@ -2034,20 +2042,13 @@ export class TextRunEditor {
         this.invalidateExplicitGlyphOutlineCache();
         this.fontBlob = fontData;
         // Before HarfBuzz loads, keep the bytes; loadHarfBuzz reshapes them.
-        if (!this.hb) {
+        const created = this.createHarfbuzzFont(fontData, true);
+        if (!created) {
             return;
         }
-        this.hbBlob = this.hb.createBlob(fontData);
-        this.hbFace = this.hb.createFace(this.hbBlob, 0);
-        this.hbFont = this.hb.createFont(this.hbFace);
-
-        // Restore variation settings so glyphToPath returns correct outlines
-        if (
-            this.hbFont &&
-            Object.keys(this.axesManager.variationSettings).length > 0
-        ) {
-            this.hbFont.setVariations(this.axesManager.variationSettings);
-        }
+        this.hbBlob = created.blob;
+        this.hbFace = created.face;
+        this.hbFont = created.font;
 
         if (!(
             options?.skipRebuildNameToGid && this.editingFontNameToGid.size > 0
@@ -3520,15 +3521,23 @@ export class TextRunEditor {
         return glyphs;
     }
 
+    private getDisplaySliceText(
+        displayStart: number,
+        displayEnd: number
+    ): string | null {
+        const displayText = this.displayTextBuffer.slice(
+            displayStart,
+            displayEnd
+        );
+        return displayText || null;
+    }
+
     shapeDisplaySliceSimple(
         hbFont: any,
         displayStart: number,
         displayEnd: number
     ): ShapedGlyph[] {
-        const displayText = this.displayTextBuffer.slice(
-            displayStart,
-            displayEnd
-        );
+        const displayText = this.getDisplaySliceText(displayStart, displayEnd);
         if (!displayText) {
             return [];
         }
@@ -3552,10 +3561,7 @@ export class TextRunEditor {
         displayEnd: number,
         allBidiRuns: any[]
     ): ShapedGlyph[] {
-        const displayText = this.displayTextBuffer.slice(
-            displayStart,
-            displayEnd
-        );
+        const displayText = this.getDisplaySliceText(displayStart, displayEnd);
         if (!displayText) {
             return [];
         }
@@ -3706,10 +3712,7 @@ export class TextRunEditor {
     }
 
     get selectedGlyph() {
-        if (
-            this.selectedGlyphIndex >= 0 &&
-            this.selectedGlyphIndex < this.shapedGlyphs.length
-        ) {
+        if (this.hasValidSelectedGlyph()) {
             return this.shapedGlyphs[this.selectedGlyphIndex];
         }
     }

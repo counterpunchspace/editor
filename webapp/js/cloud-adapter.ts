@@ -773,6 +773,14 @@ export class CloudAdapter {
         this._initialSyncState = next;
     }
 
+    private _resetInitialSyncToAwaitingPages(): void {
+        this._transitionInitialSync({
+            kind: 'awaiting-pages',
+            timer: null,
+            serverStateApplied: false
+        });
+    }
+
     private _currentInitialSyncTimer(): ReturnType<typeof setTimeout> | null {
         const state = this._initialSyncState;
         return state.kind === 'awaiting-pages' ||
@@ -2368,11 +2376,25 @@ export class CloudAdapter {
         this._localUpdateUnsubscribe = null;
         this._setStatus('error', error.message);
         this._flushDurableWaiters();
-        this._requestSocketClose(
-            this._ws,
-            CLIENT_RECONNECT_CLOSE_CODE,
-            closeReason
+        this._closeForReconnect(closeReason);
+    }
+
+    private _failProtocol(message: string): void {
+        this._failDocument(
+            new CloudProtocolError(this._documentId, message),
+            'protocol-error'
         );
+    }
+
+    private _closeForReconnect(
+        reason: string,
+        status?: CloudConnectionStatus,
+        detail?: string
+    ): void {
+        if (status !== undefined) {
+            this._setStatus(status, detail);
+        }
+        this._requestSocketClose(this._ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
     }
 
     /**
@@ -2860,7 +2882,7 @@ export class CloudAdapter {
         generation = this._connectGenerationCounter
     ): Promise<void> {
         const isStale = (): boolean =>
-            this._isStopped() || generation !== this._connectGenerationCounter;
+            this._isStaleConnectGeneration(generation);
         const httpUrl = this._shardHttpUrl(roomUrl);
         const signal = this._connectAbortSignal();
         this._noteTransferActivity('receiving');
@@ -3584,8 +3606,7 @@ export class CloudAdapter {
 
     private _closeTerminalAuthError(detail: string, reason: string): void {
         this._pendingTerminalCloseDetail = detail;
-        this._setStatus('error', detail);
-        this._requestSocketClose(this._ws, CLIENT_RECONNECT_CLOSE_CODE, reason);
+        this._closeForReconnect(reason, 'error', detail);
     }
 
     private _recordTransientRefusedSeqs(
@@ -3639,11 +3660,7 @@ export class CloudAdapter {
                 return;
             }
             this._checkpointLogId = seedLogId;
-            this._transitionInitialSync({
-                kind: 'awaiting-pages',
-                timer: null,
-                serverStateApplied: false
-            });
+            this._resetInitialSyncToAwaitingPages();
             this._armInitialSyncTimeout();
             this._sendInitialSyncRequest(authenticatedSocket);
         } catch (err) {
@@ -3672,18 +3689,17 @@ export class CloudAdapter {
             if (terminalSeedFailure) {
                 console.error(`CloudAdapter: HTTP seed failed (${seedErr})`);
                 this._pendingTerminalCloseDetail = seedErr;
-                this._setStatus('error', seedErr);
+                this._closeForReconnect('http-seed-failed', 'error', seedErr);
             } else {
                 console.warn(
                     `CloudAdapter: transient HTTP seed failure (${seedErr}); will reconnect`
                 );
-                this._setStatus('connecting', seedErr);
+                this._closeForReconnect(
+                    'http-seed-failed',
+                    'connecting',
+                    seedErr
+                );
             }
-            this._requestSocketClose(
-                this._ws,
-                CLIENT_RECONNECT_CLOSE_CODE,
-                'http-seed-failed'
-            );
         }
     }
 
@@ -3694,12 +3710,8 @@ export class CloudAdapter {
         } catch (error) {
             // A message we cannot read may be a row, an ack or a refusal:
             // skipping it could skip data.
-            this._failDocument(
-                new CloudProtocolError(
-                    this._documentId,
-                    `unreadable message from the room (${error instanceof Error ? error.message : String(error)})`
-                ),
-                'protocol-error'
+            this._failProtocol(
+                `unreadable message from the room (${error instanceof Error ? error.message : String(error)})`
             );
             return;
         }
@@ -3722,11 +3734,7 @@ export class CloudAdapter {
                 // reconnect cannot safely reuse the previous bootstrap.
                 this._canSkipBootstrapOnReconnect = false;
                 this._markVisibleRebaselineNeeded();
-                this._requestSocketClose(
-                    this._ws,
-                    CLIENT_RECONNECT_CLOSE_CODE,
-                    'rebaseline-required'
-                );
+                this._closeForReconnect('rebaseline-required');
                 break;
             }
 
@@ -3767,30 +3775,18 @@ export class CloudAdapter {
                     // seeds its rooms. Any other window's copy may predate
                     // the room's content; seeding from it would race the
                     // owner's seed or replace it.
-                    this._transitionInitialSync({
-                        kind: 'awaiting-pages',
-                        timer: null,
-                        serverStateApplied: false
-                    });
+                    this._resetInitialSyncToAwaitingPages();
                     console.log(
                         'CloudAdapter: layout room is empty here; waiting for its owner seed'
                     );
-                    this._requestSocketClose(
-                        this._ws,
-                        CLIENT_RECONNECT_CLOSE_CODE,
-                        'awaiting-layout-room-seed'
-                    );
+                    this._closeForReconnect('awaiting-layout-room-seed');
                 } else if (msg.seedRequired === true) {
                     console.log(
                         'CloudAdapter: room reseed required; seeding via HTTP'
                     );
                     void this._reseedRoomOnAuthOk(authenticatedSocket);
                 } else {
-                    this._transitionInitialSync({
-                        kind: 'awaiting-pages',
-                        timer: null,
-                        serverStateApplied: false
-                    });
+                    this._resetInitialSyncToAwaitingPages();
                     this._armInitialSyncTimeout();
                     this._sendInitialSyncRequest(authenticatedSocket);
                 }
@@ -3812,11 +3808,10 @@ export class CloudAdapter {
                         // Force a fresh room token on reconnect instead of
                         // reusing the rejected cached token for CREDENTIAL_REUSE_MS.
                         this._setStaleAccessPending(true);
-                        this._setStatus('error', detail);
-                        this._requestSocketClose(
-                            this._ws,
-                            CLIENT_RECONNECT_CLOSE_CODE,
-                            code || 'auth-error'
+                        this._closeForReconnect(
+                            code || 'auth-error',
+                            'error',
+                            detail
                         );
                     }
                 }
@@ -3827,11 +3822,10 @@ export class CloudAdapter {
                     msg.message ?? CLOUD_COLLAB_FORMAT_CHANGED_MESSAGE
                 );
                 this._pendingTerminalCloseDetail = detail;
-                this._setStatus('error', detail);
-                this._requestSocketClose(
-                    this._ws,
-                    CLIENT_RECONNECT_CLOSE_CODE,
-                    String(msg.code ?? 'room-closing')
+                this._closeForReconnect(
+                    String(msg.code ?? 'room-closing'),
+                    'error',
+                    detail
                 );
                 break;
             }
@@ -4041,11 +4035,10 @@ export class CloudAdapter {
                             : 0,
                         this._serverBusyCount
                     );
-                    this._setStatus('connecting', 'Cloud room is busy');
-                    this._requestSocketClose(
-                        this._ws,
-                        CLIENT_RECONNECT_CLOSE_CODE,
-                        'server-busy'
+                    this._closeForReconnect(
+                        'server-busy',
+                        'connecting',
+                        'Cloud room is busy'
                     );
                 } else if (
                     detail === 'Access epoch is stale' ||
@@ -4057,13 +4050,12 @@ export class CloudAdapter {
                     // frame already buffered on this socket does not halt the doc.
                     this._recordTransientRefusedSeqs(frameSeq, refusedSeq);
                     this._setStaleAccessPending(true);
-                    this._setStatus('connecting', detail);
-                    this._requestSocketClose(
-                        this._ws,
-                        CLIENT_RECONNECT_CLOSE_CODE,
+                    this._closeForReconnect(
                         detail === 'Room token expired'
                             ? 'room-token-expired'
-                            : 'server-access-change'
+                            : 'server-access-change',
+                        'connecting',
+                        detail
                     );
                 } else if (
                     detail === 'Write access requires owner or editor role'
@@ -4103,11 +4095,10 @@ export class CloudAdapter {
                         seq: frameSeq,
                         refusedSeq
                     });
-                    this._setStatus('connecting', detail);
-                    this._requestSocketClose(
-                        this._ws,
-                        CLIENT_RECONNECT_CLOSE_CODE,
-                        'resend-after-transient-refusal'
+                    this._closeForReconnect(
+                        'resend-after-transient-refusal',
+                        'connecting',
+                        detail
                     );
                 } else if (
                     (code !== undefined && TERMINAL_REFUSAL_CODES.has(code)) ||
@@ -4141,12 +4132,7 @@ export class CloudAdapter {
                     );
                 } else {
                     this._recordTransientRefusedSeqs(frameSeq, refusedSeq);
-                    this._setStatus('error', detail);
-                    this._requestSocketClose(
-                        this._ws,
-                        CLIENT_RECONNECT_CLOSE_CODE,
-                        'server-error'
-                    );
+                    this._closeForReconnect('server-error', 'error', detail);
                 }
                 break;
             }
@@ -5344,11 +5330,7 @@ export class CloudAdapter {
         });
         if (!this._heldFullLoadRequested) {
             this._heldFullLoadRequested = true;
-            this._requestSocketClose(
-                this._ws,
-                CLIENT_RECONNECT_CLOSE_CODE,
-                'document-not-loaded'
-            );
+            this._closeForReconnect('document-not-loaded');
         }
     }
 
@@ -5434,13 +5416,7 @@ export class CloudAdapter {
                 !Number.isInteger(logId) ||
                 logId <= 0
             ) {
-                this._failDocument(
-                    new CloudProtocolError(
-                        this._documentId,
-                        'a live row arrived without a log id'
-                    ),
-                    'protocol-error'
-                );
+                this._failProtocol('a live row arrived without a log id');
                 return;
             }
             const applied = this._appliedLogId ?? 0;
@@ -5449,12 +5425,8 @@ export class CloudAdapter {
                 continue;
             }
             if (logId !== applied + 1) {
-                this._failDocument(
-                    new CloudProtocolError(
-                        this._documentId,
-                        `live row ${logId} arrived after row ${applied}; the rows between are missing`
-                    ),
-                    'protocol-error'
+                this._failProtocol(
+                    `live row ${logId} arrived after row ${applied}; the rows between are missing`
                 );
                 return;
             }
@@ -5532,12 +5504,8 @@ export class CloudAdapter {
             Number.isInteger(firstLogId) &&
             firstLogId > applied + 1
         ) {
-            this._failDocument(
-                new CloudProtocolError(
-                    this._documentId,
-                    `own rows ${firstLogId}–${lastLogId} were acknowledged after row ${applied}; the rows between are missing`
-                ),
-                'protocol-error'
+            this._failProtocol(
+                `own rows ${firstLogId}–${lastLogId} were acknowledged after row ${applied}; the rows between are missing`
             );
             return;
         }
@@ -5762,12 +5730,7 @@ export class CloudAdapter {
 
     private _closeUndurableAck(detail: string): void {
         console.warn(`CloudAdapter: ${detail}`);
-        this._setStatus('error', detail);
-        this._requestSocketClose(
-            this._ws,
-            CLIENT_RECONNECT_CLOSE_CODE,
-            'undurable-update'
-        );
+        this._closeForReconnect('undurable-update', 'error', detail);
     }
 
     private _getTerminalCloseDetail(
@@ -5823,10 +5786,7 @@ export class CloudAdapter {
                     force: forceRefresh,
                     ...(forceRefresh && token ? { staleToken: token } : {})
                 });
-                if (
-                    this._isStopped() ||
-                    generation !== this._connectGenerationCounter
-                ) {
+                if (this._isStaleConnectGeneration(generation)) {
                     return;
                 }
                 if (next?.token && next?.roomUrl) {
@@ -5839,10 +5799,7 @@ export class CloudAdapter {
                     }
                 }
             } catch (error) {
-                if (
-                    this._isStopped() ||
-                    generation !== this._connectGenerationCounter
-                ) {
+                if (this._isStaleConnectGeneration(generation)) {
                     return;
                 }
                 if (isSignedOutCloudCredentialError(error)) {
@@ -5876,10 +5833,7 @@ export class CloudAdapter {
                 );
             }
         }
-        if (
-            this._isStopped() ||
-            generation !== this._connectGenerationCounter
-        ) {
+        if (this._isStaleConnectGeneration(generation)) {
             return;
         }
         if (this._isBrowserOffline()) {

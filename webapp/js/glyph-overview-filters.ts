@@ -799,17 +799,21 @@ export class GlyphOverviewFilterManager {
         );
     }
 
-    /**
-     * Build empty tree structure from FILTER_PATHS
-     */
-    private buildEmptyTree(): TreeNode {
-        const root: TreeNode = {
-            path: '',
-            displayName: 'Filters',
+    private createTreeNode(path: string, displayName: string): TreeNode {
+        return {
+            path,
+            displayName,
             children: new Map(),
             plugins: [],
             expanded: true
         };
+    }
+
+    /**
+     * Build empty tree structure from FILTER_PATHS
+     */
+    private buildEmptyTree(): TreeNode {
+        const root = this.createTreeNode('', 'Filters');
 
         // Build tree from path definitions
         for (const pathKey of Object.keys(FILTER_PATHS)) {
@@ -821,13 +825,13 @@ export class GlyphOverviewFilterManager {
                 const fullPath = parts.slice(0, i + 1).join('/');
 
                 if (!currentNode.children.has(part)) {
-                    currentNode.children.set(part, {
-                        path: fullPath,
-                        displayName: FILTER_PATHS[fullPath] || part,
-                        children: new Map(),
-                        plugins: [],
-                        expanded: true
-                    });
+                    currentNode.children.set(
+                        part,
+                        this.createTreeNode(
+                            fullPath,
+                            FILTER_PATHS[fullPath] || part
+                        )
+                    );
                 }
                 currentNode = currentNode.children.get(part)!;
             }
@@ -840,13 +844,7 @@ export class GlyphOverviewFilterManager {
      * Build empty tree structure for user filters
      */
     private buildUserFiltersTree(): TreeNode {
-        return {
-            path: 'user',
-            displayName: 'User Filters',
-            children: new Map(),
-            plugins: [],
-            expanded: true
-        };
+        return this.createTreeNode('user', 'User Filters');
     }
 
     /**
@@ -936,6 +934,19 @@ export class GlyphOverviewFilterManager {
         }
     }
 
+    private getFontGlyphNames(): string[] {
+        const glyphs = window.currentFontModel?.glyphs;
+        if (!Array.isArray(glyphs)) {
+            return [];
+        }
+        return glyphs
+            .map((glyph: { name?: string }) => glyph?.name)
+            .filter(
+                (name: unknown): name is string =>
+                    typeof name === 'string' && name.length > 0
+            );
+    }
+
     /**
      * Recheck outline compatibility for the given glyphs (or every glyph when
      * stations change) and emit `glyph.compatibility.changed` only when the
@@ -952,14 +963,7 @@ export class GlyphOverviewFilterManager {
         }
 
         const names = recheckAllGlyphs
-            ? Array.isArray(font.glyphs)
-                ? font.glyphs
-                      .map((glyph: { name?: string }) => glyph?.name)
-                      .filter(
-                          (name: unknown): name is string =>
-                              typeof name === 'string' && name.length > 0
-                      )
-                : []
+            ? this.getFontGlyphNames()
             : [...new Set(glyphNames)];
 
         for (const glyphName of names) {
@@ -1043,12 +1047,7 @@ export class GlyphOverviewFilterManager {
         }
         const names =
             glyphNames === 'all'
-                ? (font.glyphs || [])
-                      .map((glyph: { name?: string }) => glyph?.name)
-                      .filter(
-                          (name: unknown): name is string =>
-                              typeof name === 'string' && name.length > 0
-                      )
+                ? this.getFontGlyphNames()
                 : [...new Set(glyphNames)];
         for (const glyphName of names) {
             const glyph = font.findGlyph(glyphName);
@@ -1250,6 +1249,27 @@ export class GlyphOverviewFilterManager {
         }
     }
 
+    private async ensurePyodideLoaded(): Promise<void> {
+        if (
+            !window.pyodide &&
+            typeof window.ensurePyodideReady === 'function'
+        ) {
+            await window.ensurePyodideReady();
+        }
+    }
+
+    private selectFallbackAllGlyphsFilter(
+        fallbackToFirst = false
+    ): GlyphFilterPlugin | null {
+        const filter =
+            this.plugins.find((p) => p.keyword === ALL_GLYPHS_FILTER_KEYWORD) ??
+            (fallbackToFirst ? this.plugins[0] : undefined);
+        if (filter) {
+            this.activeFilter = filter;
+        }
+        return filter ?? null;
+    }
+
     private isBuiltinJsPlugin(plugin: GlyphFilterPlugin): boolean {
         return (
             BUILTIN_JS_FILTER_KEYWORDS.has(plugin.keyword) ||
@@ -1316,15 +1336,7 @@ export class GlyphOverviewFilterManager {
 
             // If no active filter, select "All Glyphs" as default
             if (!this.activeFilter && this.plugins.length > 0) {
-                const allGlyphsFilter = this.plugins.find(
-                    (p) => p.keyword === 'com.context.allglyphs'
-                );
-                if (allGlyphsFilter) {
-                    this.activeFilter = allGlyphsFilter;
-                } else {
-                    // Fallback to first plugin if All Glyphs not found
-                    this.activeFilter = this.plugins[0];
-                }
+                this.selectFallbackAllGlyphsFilter(true);
             }
 
             // Re-render sidebar with plugins
@@ -1688,15 +1700,14 @@ export class GlyphOverviewFilterManager {
                     }
                 } else {
                     // Filter was renamed/deleted, fall back to "All Glyphs"
-                    const allGlyphsFilter = this.plugins.find(
-                        (p) => p.keyword === 'com.context.allglyphs'
-                    );
-                    if (allGlyphsFilter) {
-                        this.activeFilter = allGlyphsFilter;
-                        // Run the filter to update glyph overview
-                        if (window.currentFontModel && isCurrentScan()) {
-                            await this.runFilter(allGlyphsFilter);
-                        }
+                    const allGlyphsFilter =
+                        this.selectFallbackAllGlyphsFilter();
+                    if (
+                        allGlyphsFilter &&
+                        window.currentFontModel &&
+                        isCurrentScan()
+                    ) {
+                        await this.runFilter(allGlyphsFilter);
                     }
                 }
             }
@@ -1950,12 +1961,7 @@ export class GlyphOverviewFilterManager {
             );
         }
 
-        if (
-            !window.pyodide &&
-            typeof window.ensurePyodideReady === 'function'
-        ) {
-            await window.ensurePyodideReady();
-        }
+        await this.ensurePyodideLoaded();
         await this.ensureLocalSparseGlyphsForPythonFilter();
 
         const plugin: GlyphFilterPlugin = {
@@ -2181,13 +2187,13 @@ export class GlyphOverviewFilterManager {
         for (let i = 0; i < parts.length; i++) {
             const part = parts[i];
             if (!currentNode.children.has(part)) {
-                currentNode.children.set(part, {
-                    path: `user/${parts.slice(0, i + 1).join('/')}`,
-                    displayName: part,
-                    children: new Map(),
-                    plugins: [],
-                    expanded: true
-                });
+                currentNode.children.set(
+                    part,
+                    this.createTreeNode(
+                        `user/${parts.slice(0, i + 1).join('/')}`,
+                        part
+                    )
+                );
             }
             currentNode = currentNode.children.get(part)!;
         }
@@ -2682,6 +2688,21 @@ export class GlyphOverviewFilterManager {
         });
     }
 
+    private reportFilterError(
+        logPrefix: string,
+        alertPrefix: string,
+        error: unknown
+    ): void {
+        console.error(logPrefix, error);
+        const message =
+            error instanceof Error
+                ? error.message
+                : typeof (error as { message?: unknown })?.message === 'string'
+                  ? (error as { message: string }).message
+                  : String(error);
+        alert(`${alertPrefix}: ${message}`);
+    }
+
     /** Open the glyph filter editor for a filter, or for a new one. */
     async openFilterEditor(filePath: string | null): Promise<void> {
         try {
@@ -2689,10 +2710,10 @@ export class GlyphOverviewFilterManager {
                 await import('./glyph-filter-editor-modal');
             await openGlyphFilterEditor({ filePath });
         } catch (error) {
-            console.error('Could not open the filter editor:', error);
-            alert(
-                'Could not open the filter editor: ' +
-                    (error instanceof Error ? error.message : String(error))
+            this.reportFilterError(
+                'Could not open the filter editor:',
+                'Could not open the filter editor',
+                error
             );
         }
     }
@@ -2709,10 +2730,10 @@ export class GlyphOverviewFilterManager {
                 );
                 console.log(`Opened ${filePath} in Script Editor`);
             } catch (error) {
-                console.error('Error opening in Script Editor:', error);
-                alert(
-                    'Failed to open file in Script Editor: ' +
-                        (error as Error).message
+                this.reportFilterError(
+                    'Error opening in Script Editor:',
+                    'Failed to open file in Script Editor',
+                    error
                 );
             }
         } else {
@@ -3003,12 +3024,7 @@ export class GlyphOverviewFilterManager {
 
     private async rebuildFilterCache(plugin: GlyphFilterPlugin): Promise<void> {
         if (!this.isBuiltinJsPlugin(plugin)) {
-            if (
-                !window.pyodide &&
-                typeof window.ensurePyodideReady === 'function'
-            ) {
-                await window.ensurePyodideReady();
-            }
+            await this.ensurePyodideLoaded();
             await this.ensureLocalSparseGlyphsForPythonFilter();
         }
         // Filters read `glyph.glyphData`; before the catalog loads it is
@@ -3088,12 +3104,9 @@ export class GlyphOverviewFilterManager {
      * Unicode data from the base glyph, so they change with its code point.
      */
     private dottedGlyphNames(baseName: string): string[] {
-        return (window.currentFontModel?.glyphs ?? [])
-            .map((glyph) => glyph.name)
-            .filter(
-                (name) =>
-                    name !== baseName && name.split('.', 1)[0] === baseName
-            );
+        return this.getFontGlyphNames().filter(
+            (name) => name !== baseName && name.split('.', 1)[0] === baseName
+        );
     }
 
     /** A Set of a plugin's string list attribute, or undefined. */
@@ -4185,16 +4198,32 @@ export class GlyphOverviewFilterManager {
         );
     }
 
-    private async writeManagedFilterFile(
-        adapter: ReturnType<typeof this.filterStore>,
-        filePath: string,
-        code: string
-    ): Promise<void> {
-        markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+    private withManagedFilterWrite<T>(
+        paths: string[],
+        work: () => Promise<T>,
+        cancelOnError = true
+    ): Promise<T> {
+        for (const path of paths) {
+            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, path);
+        }
+        const cancel = () => {
+            if (cancelOnError) {
+                for (const path of paths) {
+                    cancelManagedFileInternalWrite(
+                        SETTINGS_FOLDER_SOURCE_ID,
+                        path
+                    );
+                }
+            }
+        };
         try {
-            await adapter.writeFile(filePath, code);
+            const promise = work();
+            if (cancelOnError) {
+                promise.then(undefined, cancel);
+            }
+            return promise;
         } catch (error) {
-            cancelManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
+            cancel();
             throw error;
         }
     }
@@ -4218,7 +4247,9 @@ export class GlyphOverviewFilterManager {
             throw new Error(nameError);
         }
         const filePath = `${folder}/${normalizeFilterName(name)}.py`;
-        await this.writeManagedFilterFile(adapter, filePath, code);
+        await this.withManagedFilterWrite([filePath], () =>
+            adapter.writeFile(filePath, code)
+        );
         console.log('[GlyphOverviewFilters] Created new filter:', filePath);
 
         // FileSystemObserver echo is suppressed via the internal-write marker.
@@ -4265,9 +4296,11 @@ export class GlyphOverviewFilterManager {
             }
             const newFileName = `${normalizeFilterName(newName)}.py`;
             targetPath = `${folder}/${newFileName}`;
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, targetPath);
-            await adapter.renameItem(filePath, newFileName, false);
+            await this.withManagedFilterWrite(
+                [filePath, targetPath],
+                () => adapter.renameItem(filePath, newFileName, false),
+                false
+            );
             filterChatRegistry.rename(filePath, targetPath);
             records.push({
                 type: 'moved',
@@ -4277,7 +4310,9 @@ export class GlyphOverviewFilterManager {
             });
         }
 
-        await this.writeManagedFilterFile(adapter, targetPath, code);
+        await this.withManagedFilterWrite([targetPath], () =>
+            adapter.writeFile(targetPath, code)
+        );
 
         dispatchManagedFileChanged({
             pluginId: SETTINGS_FOLDER_SOURCE_ID,
@@ -4439,8 +4474,11 @@ export class GlyphOverviewFilterManager {
             throw new Error(nameError);
         }
         const folderPath = `${parentFolder}/${trimmed}`;
-        markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, folderPath);
-        await adapter.createFolder(folderPath);
+        await this.withManagedFilterWrite(
+            [folderPath],
+            () => adapter.createFolder(folderPath),
+            false
+        );
         await this.discoverUserFilters(true);
         return folderPath;
     }
@@ -4493,14 +4531,11 @@ export class GlyphOverviewFilterManager {
         }
 
         try {
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, folderPath);
-            for (const file of files) {
-                markManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    file.path
-                );
-            }
-            await adapter.deleteItem(folderPath, true);
+            await this.withManagedFilterWrite(
+                [folderPath, ...files.map((file) => file.path)],
+                () => adapter.deleteItem(folderPath, true),
+                false
+            );
             const inside = (path: string | undefined) =>
                 !!path && path.startsWith(`${folderPath}/`);
             for (const file of filters) {
@@ -4509,10 +4544,10 @@ export class GlyphOverviewFilterManager {
             this.removeActiveFiltersMatching((p) => inside(p.filePath));
             await this.discoverUserFilters(true);
         } catch (error) {
-            console.error('Error deleting filter folder:', error);
-            alert(
-                'Error deleting folder: ' +
-                    (error instanceof Error ? error.message : String(error))
+            this.reportFilterError(
+                'Error deleting filter folder:',
+                'Error deleting folder',
+                error
             );
         }
     }
@@ -4558,26 +4593,31 @@ export class GlyphOverviewFilterManager {
         const targetPath = `${targetFolder}/${fileName}`;
         try {
             const code = await this.readFilterFile(filePath);
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, targetPath);
-            if (existing !== undefined) {
-                const existingPath = `${targetFolder}/${existing}.py`;
-                markManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    existingPath
-                );
-                // Removed first, so a name that differs only in case does
-                // not keep the old spelling on case-insensitive disks.
-                await adapter.deleteItem(existingPath, false);
-                filterChatRegistry.remove(existingPath);
-            }
-            await adapter.writeFile(targetPath, code);
-            await adapter.deleteItem(filePath, false);
+            const existingPath =
+                existing !== undefined
+                    ? `${targetFolder}/${existing}.py`
+                    : null;
+            await this.withManagedFilterWrite(
+                existingPath
+                    ? [filePath, targetPath, existingPath]
+                    : [filePath, targetPath],
+                async () => {
+                    if (existingPath) {
+                        // Removed first, so a name that differs only in case does
+                        // not keep the old spelling on case-insensitive disks.
+                        await adapter.deleteItem(existingPath, false);
+                        filterChatRegistry.remove(existingPath);
+                    }
+                    await adapter.writeFile(targetPath, code);
+                    await adapter.deleteItem(filePath, false);
+                },
+                false
+            );
         } catch (error) {
-            console.error('Error moving filter:', error);
-            alert(
-                'Error moving filter: ' +
-                    (error instanceof Error ? error.message : String(error))
+            this.reportFilterError(
+                'Error moving filter:',
+                'Error moving filter',
+                error
             );
             await this.discoverUserFilters(true);
             return null;
@@ -4744,21 +4784,9 @@ export class GlyphOverviewFilterManager {
             }
             newName = `${normalizeFilterName(newName)}.py`;
             const targetPath = `${folder}/${newName}`;
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, targetPath);
-            try {
-                await adapter.renameItem(filePath, newName, false);
-            } catch (renameError) {
-                cancelManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    filePath
-                );
-                cancelManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    targetPath
-                );
-                throw renameError;
-            }
+            await this.withManagedFilterWrite([filePath, targetPath], () =>
+                adapter.renameItem(filePath, newName, false)
+            );
             filterChatRegistry.rename(filePath, targetPath);
             console.log(
                 '[GlyphOverviewFilters] Renamed:',
@@ -4771,12 +4799,12 @@ export class GlyphOverviewFilterManager {
             // without FileSystemObserver stay in sync while suppressing
             // duplicate FileSystemObserver echoes.
             this.dispatchUserFilterMoved(filePath, targetPath, newName);
-        } catch (error: any) {
-            console.error(
+        } catch (error) {
+            this.reportFilterError(
                 '[GlyphOverviewFilters] Error renaming filter:',
+                'Error renaming filter',
                 error
             );
-            alert(`Error renaming filter: ${error.message}`);
         }
     }
 
@@ -4799,16 +4827,9 @@ export class GlyphOverviewFilterManager {
         const adapter = this.filterStore();
 
         try {
-            markManagedFileInternalWrite(SETTINGS_FOLDER_SOURCE_ID, filePath);
-            try {
-                await adapter.deleteItem(filePath, false);
-            } catch (deleteError) {
-                cancelManagedFileInternalWrite(
-                    SETTINGS_FOLDER_SOURCE_ID,
-                    filePath
-                );
-                throw deleteError;
-            }
+            await this.withManagedFilterWrite([filePath], () =>
+                adapter.deleteItem(filePath, false)
+            );
             console.log('[GlyphOverviewFilters] Deleted:', filePath);
             filterChatRegistry.remove(filePath);
 
@@ -4819,12 +4840,12 @@ export class GlyphOverviewFilterManager {
             // remove the deleted filter immediately; internal-write suppresses
             // duplicate FileSystemObserver echoes.
             await this.discoverUserFilters(true);
-        } catch (error: any) {
-            console.error(
+        } catch (error) {
+            this.reportFilterError(
                 '[GlyphOverviewFilters] Error deleting filter:',
+                'Error deleting filter',
                 error
             );
-            alert(`Error deleting filter: ${error.message}`);
         }
     }
 

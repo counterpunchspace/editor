@@ -39,6 +39,24 @@ import {
 
 const console = new Logger('Renderer');
 
+type Bounds2D = {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+};
+
+type ComponentBounds2D = Bounds2D & { hasPoints: boolean };
+
+type ContentFrameRect = {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+};
+
 import type { ViewportManager } from './viewport';
 import type { TextRunEditor } from './textrun';
 import { sameGuideHandle } from './outline-editor';
@@ -315,17 +333,7 @@ export class GlyphCanvasRenderer {
     private _frameThemePalette: RendererThemePalette | null = null;
     private _inRenderFrame = false;
     private _frameCanvasRect: DOMRect | null | undefined = undefined;
-    private _frameContentFrame:
-        | {
-              left: number;
-              top: number;
-              right: number;
-              bottom: number;
-              width: number;
-              height: number;
-          }
-        | null
-        | undefined = undefined;
+    private _frameContentFrame: ContentFrameRect | null | undefined = undefined;
 
     private getFrameCanvasRect(): DOMRect {
         if (!this._inRenderFrame) {
@@ -337,14 +345,7 @@ export class GlyphCanvasRenderer {
         return this._frameCanvasRect!;
     }
 
-    private getFrameContentFrame(): {
-        left: number;
-        top: number;
-        right: number;
-        bottom: number;
-        width: number;
-        height: number;
-    } | null {
+    private getFrameContentFrame(): ContentFrameRect | null {
         if (!this._inRenderFrame) {
             return this.glyphCanvas.getCanvasContentFrame?.() ?? null;
         }
@@ -558,14 +559,7 @@ export class GlyphCanvasRenderer {
             // Apply transformation
             const transform = this.viewportManager.getTransformMatrix();
             this.ctx.save();
-            this.ctx.transform(
-                transform.a,
-                transform.b,
-                transform.c,
-                transform.d,
-                transform.e,
-                transform.f
-            );
+            this.applyMatrixTransform(transform, 'multiply');
 
             const isStackPreview =
                 this.glyphCanvas.stackPreviewAnimator.shouldRenderStackPreview();
@@ -704,31 +698,35 @@ export class GlyphCanvasRenderer {
         };
     }
 
-    private transformPointWithAffine(
-        x: number,
-        y: number,
-        transform: number[]
-    ): { x: number; y: number } {
-        return applyAffineToPoint(transform, x, y);
-    }
-
     private getDrawingLocalBounds(
         drawingData: Babelfont.Layer,
         parentTransform: number[] = [1, 0, 0, 1, 0, 0]
-    ): { minX: number; minY: number; maxX: number; maxY: number } | null {
-        const bounds = Drawing.calculateShapeBounds(
+    ): Bounds2D | null {
+        return Drawing.calculateShapeBounds(
             drawingData?.shapes,
             parentTransform
         );
-        if (!bounds) {
+    }
+
+    private getStackPreviewFrame(requireRenderable = true) {
+        const animator = this.glyphCanvas.stackPreviewAnimator;
+        if (
+            (requireRenderable && !animator.shouldRenderStackPreview()) ||
+            animator.drawingTree.length === 0
+        ) {
             return null;
         }
-
+        const basePosition = this.getSelectedGlyphBasePosition();
+        if (!basePosition) {
+            return null;
+        }
         return {
-            minX: bounds.minX,
-            minY: bounds.minY,
-            maxX: bounds.maxX,
-            maxY: bounds.maxY
+            animator,
+            drawingTree: animator.drawingTree,
+            basePosition,
+            easedProgress: this.getStackPreviewEasedProgress(),
+            diagonalAngleRad:
+                (animator.config.diagonalOffsetAngle * Math.PI) / 180
         };
     }
 
@@ -790,40 +788,28 @@ export class GlyphCanvasRenderer {
     }
 
     hitTestStackPreviewDrawing(mouseX: number, mouseY: number): number | null {
-        const animator = this.glyphCanvas.stackPreviewAnimator;
-        if (
-            !animator.shouldRenderStackPreview() ||
-            animator.drawingTree.length === 0
-        ) {
+        const frame = this.getStackPreviewFrame();
+        if (!frame) {
             return null;
         }
-
-        const basePosition = this.getSelectedGlyphBasePosition();
-        if (!basePosition) {
-            return null;
-        }
-
-        const easedProgress = this.getStackPreviewEasedProgress();
-        const diagonalAngleRad =
-            (animator.config.diagonalOffsetAngle * Math.PI) / 180;
+        const {
+            animator,
+            drawingTree,
+            basePosition,
+            easedProgress,
+            diagonalAngleRad
+        } = frame;
         const invScale = this.chromeInvScale();
         const viewportTransform = this.viewportManager.getTransformMatrix();
 
         let bestDrawingTreeIndex: number | null = null;
         let bestDistance = Infinity;
 
-        for (let i = 0; i < animator.drawingTree.length; i++) {
-            const node = animator.drawingTree[i];
+        for (let i = 0; i < drawingTree.length; i++) {
+            const node = drawingTree[i];
 
             this.ctx.save();
-            this.ctx.setTransform(
-                viewportTransform.a,
-                viewportTransform.b,
-                viewportTransform.c,
-                viewportTransform.d,
-                viewportTransform.e,
-                viewportTransform.f
-            );
+            this.applyMatrixTransform(viewportTransform, 'set');
 
             const slantAngle = this.getStackPreviewSlantAngleRadians();
             this.ctx.transform(1, 0, Math.tan(slantAngle), 1, 0, 0);
@@ -873,6 +859,41 @@ export class GlyphCanvasRenderer {
      * preserving the translation (position).
      * @returns {boolean} True if inverse transform was applied, false if determinant is too small
      */
+    private applyMatrixTransform(
+        matrix: {
+            a: number;
+            b: number;
+            c: number;
+            d: number;
+            e: number;
+            f: number;
+        },
+        mode: 'set' | 'multiply',
+        ctx: CanvasRenderingContext2D = this.ctx,
+        dx = 0,
+        dy = 0
+    ): void {
+        if (mode === 'set') {
+            ctx.setTransform(
+                matrix.a,
+                matrix.b,
+                matrix.c,
+                matrix.d,
+                matrix.e + dx,
+                matrix.f + dy
+            );
+        } else {
+            ctx.transform(
+                matrix.a,
+                matrix.b,
+                matrix.c,
+                matrix.d,
+                matrix.e + dx,
+                matrix.f + dy
+            );
+        }
+    }
+
     private applyAffineTransform(transform: readonly number[]): void {
         this.ctx.transform(
             transform[0],
@@ -918,12 +939,7 @@ export class GlyphCanvasRenderer {
         x: number,
         y: number,
         xAdvance: number,
-        pathBounds: {
-            minX: number;
-            minY: number;
-            maxX: number;
-            maxY: number;
-        } | null
+        pathBounds: Bounds2D | null
     ): boolean {
         const isVisuallyEmpty =
             this.glyphCanvas.isShapedGlyphVisuallyEmpty(glyphIndex);
@@ -2541,13 +2557,7 @@ export class GlyphCanvasRenderer {
     /**
      * Helper method to get bounding box of component shapes
      */
-    private getComponentBounds(shapes: any[]): {
-        minX: number;
-        minY: number;
-        maxX: number;
-        maxY: number;
-        hasPoints: boolean;
-    } {
+    private getComponentBounds(shapes: any[]): ComponentBounds2D {
         const bounds = Drawing.calculateShapeBounds(shapes);
         if (!bounds) {
             return {
@@ -2728,13 +2738,12 @@ export class GlyphCanvasRenderer {
 
         offscreenCtx.setTransform(1, 0, 0, 1, 0, 0);
         offscreenCtx.clearRect(0, 0, scratchWidth, scratchHeight);
-        offscreenCtx.setTransform(
-            transform.a,
-            transform.b,
-            transform.c,
-            transform.d,
-            transform.e - clipMinX,
-            transform.f - clipMinY
+        this.applyMatrixTransform(
+            transform,
+            'set',
+            offscreenCtx,
+            -clipMinX,
+            -clipMinY
         );
 
         const previous = this.ctx;
@@ -2878,14 +2887,7 @@ export class GlyphCanvasRenderer {
         }
         const transform = this.viewportManager.getTransformMatrix();
         this.ctx.save();
-        this.ctx.setTransform(
-            transform.a,
-            transform.b,
-            transform.c,
-            transform.d,
-            transform.e,
-            transform.f
-        );
+        this.applyMatrixTransform(transform, 'set');
         this.ctx.translate(originX, originY);
         const hit = this.hitTestPlaceholderAtTransform(name, mouseX, mouseY, 0);
         this.ctx.restore();
@@ -3384,13 +3386,7 @@ export class GlyphCanvasRenderer {
         // Collect component labels to draw at the end (on top of everything)
         const componentLabels: Array<{
             componentName: string;
-            bounds: {
-                minX: number;
-                minY: number;
-                maxX: number;
-                maxY: number;
-                hasPoints: boolean;
-            };
+            bounds: ComponentBounds2D;
             transform: number[];
         }> = [];
 
@@ -6159,30 +6155,21 @@ export class GlyphCanvasRenderer {
     drawStackPreview(): void {
         console.log('[StackPreview] Rendering stack preview');
 
-        const drawingTree = this.glyphCanvas.stackPreviewAnimator.drawingTree;
-        if (drawingTree.length === 0) return;
-
-        // Get glyph position in text run (same as normal rendering)
-        if (
-            this.textRunEditor.selectedGlyphIndex < 0 ||
-            this.textRunEditor.selectedGlyphIndex >=
-                this.textRunEditor.shapedGlyphs.length
-        ) {
+        const frame = this.getStackPreviewFrame(false);
+        if (!frame) {
             return;
         }
-
-        const basePosition = this.getSelectedGlyphBasePosition();
-        if (!basePosition) {
-            return;
-        }
-        const { baseX, baseY } = basePosition;
+        const {
+            animator,
+            drawingTree,
+            basePosition: { baseX, baseY },
+            easedProgress,
+            diagonalAngleRad
+        } = frame;
 
         // Draw debug bounds if enabled
-        if (
-            this.glyphCanvas.stackPreviewAnimator.config.debugDrawBounds &&
-            this.glyphCanvas.stackPreviewAnimator.debugBounds
-        ) {
-            const bounds = this.glyphCanvas.stackPreviewAnimator.debugBounds;
+        if (animator.config.debugDrawBounds && animator.debugBounds) {
+            const bounds = animator.debugBounds;
             const invScale = this.chromeInvScale();
 
             this.ctx.save();
@@ -6198,8 +6185,6 @@ export class GlyphCanvasRenderer {
             this.ctx.restore();
         }
 
-        const easedProgress = this.getStackPreviewEasedProgress();
-
         // Collect guide lines from ALL layers with outlines (not just max depth)
         interface PathOriginPair {
             topX: number;
@@ -6209,12 +6194,6 @@ export class GlyphCanvasRenderer {
         }
 
         const guideLines: PathOriginPair[] = [];
-
-        // Get diagonal angle from config
-        const diagonalAngleRad =
-            (this.glyphCanvas.stackPreviewAnimator.config.diagonalOffsetAngle *
-                Math.PI) /
-            180;
 
         // Get path origins from ALL layers - only outline paths, not components
         drawingTree.forEach((node) => {
@@ -6307,7 +6286,6 @@ export class GlyphCanvasRenderer {
             this.ctx.restore();
         }
 
-        const animator = this.glyphCanvas.stackPreviewAnimator;
         const activeHighlightDrawingTreeIndex =
             animator.hoveredDrawingTreeIndex ??
             animator.highlightedDrawingTreeIndex;
@@ -6462,29 +6440,28 @@ export class GlyphCanvasRenderer {
     }
 
     drawStackPreviewHoverLabel(): void {
-        const animator = this.glyphCanvas.stackPreviewAnimator;
-        if (!animator.shouldRenderStackPreview()) {
+        const frame = this.getStackPreviewFrame();
+        if (!frame) {
             return;
         }
+        const {
+            animator,
+            drawingTree,
+            basePosition,
+            easedProgress,
+            diagonalAngleRad
+        } = frame;
 
         const hoveredDrawingTreeIndex = animator.hoveredDrawingTreeIndex;
         if (hoveredDrawingTreeIndex === null) {
             return;
         }
 
-        const node = animator.drawingTree[hoveredDrawingTreeIndex];
+        const node = drawingTree[hoveredDrawingTreeIndex];
         if (!node) {
             return;
         }
 
-        const basePosition = this.getSelectedGlyphBasePosition();
-        if (!basePosition) {
-            return;
-        }
-
-        const easedProgress = this.getStackPreviewEasedProgress();
-        const diagonalAngleRad =
-            (animator.config.diagonalOffsetAngle * Math.PI) / 180;
         const offsetDistance =
             node.depth * animator.config.verticalSpacing * easedProgress;
 
@@ -6503,25 +6480,25 @@ export class GlyphCanvasRenderer {
 
         if (localBounds) {
             const corners = [
-                this.transformPointWithAffine(
+                applyAffineToPoint(
+                    node.transform,
                     localBounds.minX,
-                    localBounds.minY,
-                    node.transform
+                    localBounds.minY
                 ),
-                this.transformPointWithAffine(
+                applyAffineToPoint(
+                    node.transform,
                     localBounds.maxX,
-                    localBounds.minY,
-                    node.transform
+                    localBounds.minY
                 ),
-                this.transformPointWithAffine(
+                applyAffineToPoint(
+                    node.transform,
                     localBounds.minX,
-                    localBounds.maxY,
-                    node.transform
+                    localBounds.maxY
                 ),
-                this.transformPointWithAffine(
+                applyAffineToPoint(
+                    node.transform,
                     localBounds.maxX,
-                    localBounds.maxY,
-                    node.transform
+                    localBounds.maxY
                 )
             ];
 
@@ -6716,32 +6693,27 @@ export class GlyphCanvasRenderer {
         const placeholderStroke = this.isDarkTheme()
             ? 'rgba(230, 230, 230, 0.95)'
             : 'rgba(60, 60, 60, 0.95)';
-        outlineShapes.forEach(
-            ({ nodes, transform, closed, subtract, placeholder }) => {
-                this.ctx.save();
-                if (transform) {
-                    this.applyAffineTransform(transform);
-                }
-                this.ctx.beginPath();
-                this.buildPathFromNodes(nodes, closed);
-                if (closed) {
-                    this.ctx.closePath();
-                }
-                this.ctx.strokeStyle = placeholder
-                    ? placeholderStroke
-                    : strokeColor;
-                this.ctx.lineWidth =
-                    APP_SETTINGS.OUTLINE_EDITOR.COMPONENT_STROKE_WIDTH *
-                    invScale;
-                this.ctx.setLineDash(
-                    placeholder || subtract
-                        ? placeholderOutlineDash(this.ctx)
-                        : []
-                );
-                this.ctx.stroke();
-                this.ctx.restore();
+        outlineShapes.forEach((shape) => {
+            const { transform, subtract, placeholder } = shape;
+            this.ctx.save();
+            if (transform) {
+                this.applyAffineTransform(transform);
             }
-        );
+            if (this.buildClosedShapePath(shape) === null) {
+                this.ctx.restore();
+                return;
+            }
+            this.ctx.strokeStyle = placeholder
+                ? placeholderStroke
+                : strokeColor;
+            this.ctx.lineWidth =
+                APP_SETTINGS.OUTLINE_EDITOR.COMPONENT_STROKE_WIDTH * invScale;
+            this.ctx.setLineDash(
+                placeholder || subtract ? placeholderOutlineDash(this.ctx) : []
+            );
+            this.ctx.stroke();
+            this.ctx.restore();
+        });
         return true;
     }
 }
