@@ -27,6 +27,7 @@ const {
 } = require('../wasm-dist/babelfont_fontc_web');
 const { sidebarErrorDisplay } = require('../js/sidebar-error-display');
 const sourceWasmOps = require('../js/source-wasm-ops');
+const confirmDialog = require('../js/ui/confirm-dialog');
 const {
     buildFontDepsIndex,
     writeFontDepsYMap
@@ -6536,6 +6537,217 @@ describe('FontManager external source reload', () => {
             window.patchSyncEngine = previousBridge;
             wasmSpy.mockRestore();
             hydrateSpy.mockRestore();
+        }
+    });
+
+    test('resetStateForNewFont clears _externalReloadPendingPaths', () => {
+        fontManager._externalReloadPendingPaths.add(
+            '/fonts/test-a.glyphspackage/glyphs/A_.glyph'
+        );
+        fontManager._externalReloadPendingPaths.add('/fonts/test-a.glyphs');
+
+        fontManager.resetStateForNewFont();
+
+        expect(fontManager._externalReloadPendingPaths.size).toBe(0);
+    });
+
+    test('applyFolderSourceChanges aborts without reloading glyphs or whole source when font switches during file read', async () => {
+        let resolveReadFile;
+        const readFile = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveReadFile = resolve;
+                })
+        );
+        const fontA = {
+            path: '/fonts/test-a.glyphspackage',
+            sourcePlugin: {
+                getId: () => 'disk',
+                getAdapter: () => ({ readFile })
+            },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker(),
+            folderSource: {
+                layout: { format: 'glyphspackage' },
+                has: () => true,
+                isUnchanged: () => false,
+                fontinfoText: () => '{}',
+                record: jest.fn()
+            }
+        };
+        const fontB = {
+            path: '/fonts/test-b.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: true,
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+
+        const reloadGlyphFilesSpy = jest
+            .spyOn(fontManager, 'reloadGlyphFiles')
+            .mockResolvedValue(true);
+        const reloadWholeSpy = jest
+            .spyOn(fontManager, 'reloadWholeSourceUnlessKeepingLocal')
+            .mockResolvedValue(undefined);
+        const reloadCurrentSpy = jest
+            .spyOn(fontManager, 'reloadCurrentFontFromSource')
+            .mockResolvedValue(true);
+
+        try {
+            const pending = fontManager.processExternalSourceChanges(
+                new Set(['/fonts/test-a.glyphspackage/glyphs/A_.glyph'])
+            );
+
+            await Promise.resolve();
+            expect(readFile).toHaveBeenCalledTimes(1);
+
+            fontManager.currentFontId = 'font-b';
+            resolveReadFile(new Uint8Array([1, 2, 3]));
+            await pending;
+
+            expect(reloadGlyphFilesSpy).not.toHaveBeenCalled();
+            expect(reloadWholeSpy).not.toHaveBeenCalled();
+            expect(reloadCurrentSpy).not.toHaveBeenCalled();
+            expect(fontB.hasUnsavedChanges).toBe(true);
+        } finally {
+            reloadGlyphFilesSpy.mockRestore();
+            reloadWholeSpy.mockRestore();
+            reloadCurrentSpy.mockRestore();
+        }
+    });
+
+    test('reloadWholeSourceUnlessKeepingLocal aborts when font switches while confirmation dialog is open', async () => {
+        const fontA = {
+            path: '/fonts/test-a.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: true
+        };
+        const fontB = {
+            path: '/fonts/test-b.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: true
+        };
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+
+        let resolveDialog;
+        const dialogSpy = jest
+            .spyOn(confirmDialog, 'showProceedDialog')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        resolveDialog = resolve;
+                    })
+            );
+        const reloadCurrentSpy = jest
+            .spyOn(fontManager, 'reloadCurrentFontFromSource')
+            .mockResolvedValue(true);
+
+        try {
+            const pending =
+                fontManager.reloadWholeSourceUnlessKeepingLocal(fontA);
+
+            await Promise.resolve();
+            expect(dialogSpy).toHaveBeenCalledTimes(1);
+
+            fontManager.currentFontId = 'font-b';
+            resolveDialog(true);
+            await pending;
+
+            expect(reloadCurrentSpy).not.toHaveBeenCalled();
+            expect(fontB.hasUnsavedChanges).toBe(true);
+        } finally {
+            dialogSpy.mockRestore();
+            reloadCurrentSpy.mockRestore();
+        }
+    });
+
+    test('reloadGlyphFiles suppresses stale retry setTimeout after font switch', async () => {
+        const fontA = {
+            path: '/fonts/test-a.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker(),
+            folderSource: {
+                fontinfoText: () => '{}',
+                record: jest.fn()
+            },
+            babelfontData: {
+                masters: [{ id: 'm1', name: 'Regular' }],
+                glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                first_kern_groups: {},
+                second_kern_groups: {}
+            }
+        };
+        const fontB = {
+            path: '/fonts/test-b.glyphspackage',
+            sourcePlugin: { getId: () => 'disk' },
+            hasUnsavedChanges: false,
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const bridge = {
+            applyExternalGlyphReload: jest.fn(() => ({
+                status: 'stale',
+                commit: null
+            }))
+        };
+        const previousBridge = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+
+        const wasmSpy = jest
+            .spyOn(sourceWasmOps, 'callSourceWasmOp')
+            .mockResolvedValue(
+                JSON.stringify({
+                    glyphs: [{ name: 'A', layers: [], codepoints: [65] }],
+                    kernGroups: { A: [null, null] }
+                })
+            );
+        const hydrateSpy = jest
+            .spyOn(fontManager, 'ensureLocalGlyphsHydrated')
+            .mockResolvedValue(undefined);
+        const handleExternalSpy = jest
+            .spyOn(fontManager, 'handleExternalSourceChanges')
+            .mockResolvedValue(undefined);
+        let scheduledRetry;
+        const setTimeoutSpy = jest
+            .spyOn(window, 'setTimeout')
+            .mockImplementation((callback) => {
+                scheduledRetry = callback;
+                return 1;
+            });
+
+        try {
+            const handled = await fontManager.reloadGlyphFiles(
+                fontA,
+                'glyphspackage',
+                [{ path: 'glyphs/A_.glyph', bytes: new Uint8Array([1, 2, 3]) }]
+            );
+
+            expect(handled).toBe(true);
+            expect(typeof scheduledRetry).toBe('function');
+
+            fontManager.currentFontId = 'font-b';
+            scheduledRetry();
+
+            expect(handleExternalSpy).not.toHaveBeenCalled();
+        } finally {
+            window.patchSyncEngine = previousBridge;
+            wasmSpy.mockRestore();
+            hydrateSpy.mockRestore();
+            handleExternalSpy.mockRestore();
+            setTimeoutSpy.mockRestore();
         }
     });
 });

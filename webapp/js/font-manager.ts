@@ -2795,6 +2795,7 @@ class FontManager {
 
     private resetStateForNewFont(): void {
         this.fontSessionEpoch += 1;
+        this._externalReloadPendingPaths.clear();
         this.openedFonts.clear();
         this.currentFontId = null;
         this.editingFont = null;
@@ -3046,9 +3047,15 @@ class FontManager {
         if (!font || changedPaths.length === 0) {
             return;
         }
+        const isSupersededSession = this.createSessionFence();
         const format = folderSourceFormatForPath(font.path);
         if (format && font.folderSource) {
-            await this.applyFolderSourceChanges(font, format, changedPaths);
+            await this.applyFolderSourceChanges(
+                font,
+                format,
+                changedPaths,
+                isSupersededSession
+            );
             return;
         }
         if (font.sourceFileHash) {
@@ -3059,19 +3066,28 @@ class FontManager {
                           await (await font.fileHandle.getFile()).arrayBuffer()
                       )
                     : await readSourceFileOrNull(font.sourcePlugin, font.path);
+            if (isSupersededSession()) {
+                return;
+            }
             if (bytes && hashBytes(bytes) === font.sourceFileHash) {
                 return;
             }
         }
-        await this.reloadWholeSourceUnlessKeepingLocal(font);
+        await this.reloadWholeSourceUnlessKeepingLocal(
+            font,
+            isSupersededSession
+        );
     }
 
     private async reloadWholeSourceUnlessKeepingLocal(
-        font: OpenedFont
+        font: OpenedFont,
+        isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<void> {
-        if (
-            font.hasUnsavedChanges &&
-            !(await showProceedDialog(
+        if (isSupersededSession()) {
+            return;
+        }
+        if (font.hasUnsavedChanges) {
+            const shouldReload = await showProceedDialog(
                 'Font changed on disk',
                 `${font.path.split('/').pop()} changed on disk, and you have unsaved changes. Reload it from disk and discard them, or keep your changes?`,
                 {
@@ -3079,9 +3095,10 @@ class FontManager {
                     cancelLabel: 'Keep my changes',
                     danger: true
                 }
-            ))
-        ) {
-            return;
+            );
+            if (isSupersededSession() || !shouldReload) {
+                return;
+            }
         }
         await this.reloadCurrentFontFromSource({ preserveUiState: true });
     }
@@ -3089,7 +3106,8 @@ class FontManager {
     private async applyFolderSourceChanges(
         font: OpenedFont,
         format: FolderSourceFormat,
-        changedPaths: string[]
+        changedPaths: string[],
+        isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<void> {
         const state = font.folderSource!;
         const sourceRoot = folderSourceRoot(font.path, format);
@@ -3109,6 +3127,9 @@ class FontManager {
                 font.sourcePlugin,
                 joinSourcePath(sourceRoot, relativePath)
             );
+            if (isSupersededSession()) {
+                return;
+            }
             const unchanged =
                 bytes === null
                     ? !state.has(relativePath)
@@ -3131,12 +3152,19 @@ class FontManager {
             (await this.reloadGlyphFiles(
                 font,
                 format,
-                changed as Array<{ path: string; bytes: Uint8Array }>
+                changed as Array<{ path: string; bytes: Uint8Array }>,
+                isSupersededSession
             ))
         ) {
             return;
         }
-        await this.reloadWholeSourceUnlessKeepingLocal(font);
+        if (isSupersededSession()) {
+            return;
+        }
+        await this.reloadWholeSourceUnlessKeepingLocal(
+            font,
+            isSupersededSession
+        );
     }
 
     /**
@@ -3147,9 +3175,9 @@ class FontManager {
     private async reloadGlyphFiles(
         font: OpenedFont,
         format: FolderSourceFormat,
-        changed: Array<{ path: string; bytes: Uint8Array }>
+        changed: Array<{ path: string; bytes: Uint8Array }>,
+        isSupersededSession: () => boolean = this.createSessionFence()
     ): Promise<boolean> {
-        const isSupersededSession = this.createSessionFence();
         const state = font.folderSource!;
         const sourceRoot = folderSourceRoot(font.path, format);
         const bridge = window.patchSyncEngine;
@@ -3325,15 +3353,15 @@ class FontManager {
         );
         if (result.status === 'stale') {
             // Mid-transaction or sync: try again shortly.
-            window.setTimeout(
-                () =>
+            window.setTimeout(() => {
+                if (!isSupersededSession()) {
                     void this.handleExternalSourceChanges(
                         changed.map(({ path }) =>
                             joinSourcePath(sourceRoot, path)
                         )
-                    ),
-                250
-            );
+                    );
+                }
+            }, 250);
             return true;
         }
         for (const { path, bytes } of changed) {
