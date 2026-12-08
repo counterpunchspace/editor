@@ -4858,6 +4858,7 @@ export class CloudPlugin extends FilesystemPlugin {
         }
         const expectedSession = this._liveSession;
         const isStale = () => this._liveSession !== expectedSession;
+        let previousLayoutIds = new Set<string>();
         if (bridge.roomLayout) {
             // A bucket that outgrew its budget moves the catalog or kerning
             // to more buckets (a rebase), the same way an upgrade does; a
@@ -4892,6 +4893,7 @@ export class CloudPlugin extends FilesystemPlugin {
             const next = fill
                 ? rebasedRoomLayout(bridge.roomLayout, fill)
                 : null;
+            previousLayoutIds = new Set(layoutDocumentIds(bridge.roomLayout));
             if (!next || !bridge.rebaseRoomLayout(next)) {
                 void this._reportLayoutRooms(assetId, bridge);
                 return;
@@ -4911,9 +4913,12 @@ export class CloudPlugin extends FilesystemPlugin {
                 return;
             }
         }
+        const newLayoutIds = (bridge.layoutDocumentIds?.() ?? []).filter(
+            (documentId) => !previousLayoutIds.has(documentId)
+        );
         await this._syncLiveEditorDocuments(bridge, session);
         await session.waitForLiveRoomsSynced(60_000);
-        await session.waitForLayoutRoomsStored(60_000);
+        await session.waitForLayoutRoomsStored(60_000, newLayoutIds);
         if (isStale()) {
             return;
         }

@@ -5259,11 +5259,15 @@ export class CloudLiveSession {
      * the cloud (its seed landed). An upgrade sends the core change that
      * points peers at the rooms only then, or peers load them empty.
      */
-    async waitForLayoutRoomsStored(timeoutMs = 60_000): Promise<void> {
+    async waitForLayoutRoomsStored(
+        timeoutMs = 60_000,
+        documentIds?: readonly string[]
+    ): Promise<void> {
         const bridge = this._options.bridge;
         const deadline = Date.now() + timeoutMs;
+        const candidateIds = documentIds ?? bridge.layoutDocumentIds?.() ?? [];
         const roomsToWait: string[] = [];
-        for (const documentId of bridge.layoutDocumentIds?.() ?? []) {
+        for (const documentId of candidateIds) {
             const local = bridge.encodeDocumentState?.(documentId);
             if (local && local.length > 2) {
                 roomsToWait.push(documentId);

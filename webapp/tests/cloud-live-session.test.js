@@ -2981,4 +2981,44 @@ describe('CloudLiveSession', () => {
         ).toEqual([backlogEnv, connectingEnv]);
         session.disconnect();
     });
+
+    it('waitForLayoutRoomsStored polls only the requested new layout rooms (CT-302)', async () => {
+        const fetchedUrls = [];
+        const previousFetch = global.fetch;
+        global.fetch = jest.fn(async (url) => {
+            fetchedUrls.push(String(url));
+            if (String(url).includes('/shards/kerning/8/')) {
+                return { ok: false, status: 404 };
+            }
+            return {
+                ok: true,
+                status: 200,
+                arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+            };
+        });
+        const bridge = {
+            layoutDocumentIds: () => ['catalog:3', 'kerning:8'],
+            encodeDocumentState: () => new Uint8Array([1, 2, 3, 4])
+        };
+        const session = new CloudLiveSession({
+            assetId: 'asset-ct302',
+            roomUrl: 'wss://rooms.example.test/room/asset-ct302',
+            websiteBaseUrl: 'https://example.test',
+            token: 'token-1',
+            bridge
+        });
+        try {
+            await expect(
+                session.waitForLayoutRoomsStored(5000, ['catalog:3'])
+            ).resolves.toBeUndefined();
+            expect(fetchedUrls).toHaveLength(1);
+            expect(fetchedUrls[0]).toContain('/shards/catalog/3/state');
+            expect(
+                fetchedUrls.some((u) => u.includes('/shards/kerning/8/'))
+            ).toBe(false);
+        } finally {
+            session.disconnect();
+            global.fetch = previousFetch;
+        }
+    });
 });
