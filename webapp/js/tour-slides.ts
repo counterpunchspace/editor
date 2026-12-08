@@ -427,131 +427,66 @@ async function prepareAxisSlidersSlide(): Promise<void> {
     await delay(50);
 }
 
-function getTextRunGlyphMetrics(letter: string): {
-    minX: number;
-    maxX: number;
-    minY: number;
-    maxY: number;
-} | null {
+function computeTextRunBounds(options?: {
+    text?: string;
+    firstOnly?: boolean;
+    includeYOffset?: boolean;
+}): { minX: number; maxX: number; minY: number; maxY: number } | null {
     const canvas = window.glyphCanvas;
     const textRun = canvas?.textRunEditor;
-    const viewport = canvas?.viewportManager;
-    if (!canvas || !textRun || !viewport) {
-        return null;
-    }
-    const glyphs = textRun.shapedGlyphs || [];
-    const buffer = textRun.textBuffer || TOUR_SAMPLE_TEXT;
-    const letterIndex = buffer.indexOf(letter);
-    if (letterIndex < 0 || glyphs.length === 0) {
-        return null;
-    }
+    const glyphs = textRun?.shapedGlyphs || [];
+    if (!canvas || !textRun || glyphs.length === 0) return null;
     const band = canvas.getTextModeVerticalMetricsBand();
+    const fullRun = options?.text === undefined;
+    const start = fullRun
+        ? 0
+        : (textRun.textBuffer || TOUR_SAMPLE_TEXT).indexOf(options.text!);
+    if (start < 0) return null;
+    const end = fullRun ? Infinity : start + options.text!.length;
+    let [minX, maxX, minY, maxY] = fullRun
+        ? [0, 0, band.lowest, band.highest]
+        : [Infinity, -Infinity, Infinity, -Infinity];
     let xPosition = 0;
     for (const glyph of glyphs) {
-        const xOffset = glyph.dx || 0;
-        const yOffset = glyph.dy || 0;
         const xAdvance = glyph.ax || 0;
         const cluster = glyph.cl || 0;
-        if (cluster === letterIndex) {
-            return {
-                minX: xPosition + xOffset,
-                maxX: xPosition + xOffset + xAdvance,
-                minY: band.lowest + yOffset,
-                maxY: band.highest + yOffset
-            };
+        if (fullRun || (cluster >= start && cluster < end)) {
+            const glyphX = xPosition + (glyph.dx || 0);
+            const yOffset = options?.includeYOffset ? glyph.dy || 0 : 0;
+            minX = Math.min(minX, glyphX);
+            maxX = Math.max(maxX, glyphX + xAdvance);
+            minY = Math.min(minY, band.lowest + yOffset);
+            maxY = Math.max(maxY, band.highest + yOffset);
+            if (options?.firstOnly) return { minX, maxX, minY, maxY };
         }
         xPosition += xAdvance;
     }
-    return null;
+    return Number.isFinite(minX) ? { minX, maxX, minY, maxY } : null;
 }
 
-function getTextRunCutout(): TourCutoutRect | null {
-    const canvas = window.glyphCanvas;
-    const textRun = canvas?.textRunEditor;
-    const viewport = canvas?.viewportManager;
-    const canvasEl = canvas?.canvas;
-    if (!canvas || !textRun || !viewport || !canvasEl) {
-        return null;
-    }
-
-    const glyphs = textRun.shapedGlyphs || [];
-    if (glyphs.length === 0) {
-        return null;
-    }
-
-    const band = canvas.getTextModeVerticalMetricsBand();
-    let minX = 0;
-    let maxX = 0;
-    let minY = band.lowest;
-    let maxY = band.highest;
-    let xPosition = 0;
-
-    for (const glyph of glyphs) {
-        const xOffset = glyph.dx || 0;
-        const yOffset = glyph.dy || 0;
-        const xAdvance = glyph.ax || 0;
-        const glyphX = xPosition + xOffset;
-        minX = Math.min(minX, glyphX);
-        maxX = Math.max(maxX, glyphX + xAdvance);
-        minY = Math.min(minY, band.lowest + yOffset);
-        maxY = Math.max(maxY, band.highest + yOffset);
-        xPosition += xAdvance;
-    }
-
-    return fontRectToCutout({ minX, maxX, minY, maxY });
+function textRunBoundsToCutout(
+    options?: Parameters<typeof computeTextRunBounds>[0]
+): TourCutoutRect | null {
+    const bounds = computeTextRunBounds(options);
+    return bounds ? fontRectToCutout(bounds) : null;
 }
 
 export const TOUR_SAMPLE_TEXT_CUTOUT: TourCutout = {
     id: 'sample-text',
     padding: 28,
     radius: 12,
-    resolve: getTextRunCutout
+    resolve: () => textRunBoundsToCutout({ includeYOffset: true })
 };
 
 /** The glyphs shaped from the first `text` in the sample text. */
-function getTextRunSpanCutout(text: string): TourCutoutRect | null {
-    const canvas = window.glyphCanvas;
-    const textRun = canvas?.textRunEditor;
-    if (!canvas || !textRun) {
-        return null;
-    }
-    const buffer = textRun.textBuffer || TOUR_SAMPLE_TEXT;
-    const start = buffer.indexOf(text);
-    if (start < 0) {
-        return null;
-    }
-    const end = start + text.length;
-    const band = canvas.getTextModeVerticalMetricsBand();
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let xPosition = 0;
-    for (const glyph of textRun.shapedGlyphs || []) {
-        const cluster = glyph.cl || 0;
-        if (cluster >= start && cluster < end) {
-            const glyphX = xPosition + (glyph.dx || 0);
-            minX = Math.min(minX, glyphX);
-            maxX = Math.max(maxX, glyphX + (glyph.ax || 0));
-        }
-        xPosition += glyph.ax || 0;
-    }
-    if (!Number.isFinite(minX)) {
-        return null;
-    }
-    return fontRectToCutout({
-        minX,
-        maxX,
-        minY: band.lowest,
-        maxY: band.highest
-    });
-}
+const getTextRunSpanCutout = (text: string) => textRunBoundsToCutout({ text });
 
-function getTextRunLetterCutout(letter: string): TourCutoutRect | null {
-    const metrics = getTextRunGlyphMetrics(letter);
-    if (!metrics) {
-        return null;
-    }
-    return fontRectToCutout(metrics);
-}
+const getTextRunLetterCutout = (letter: string) =>
+    textRunBoundsToCutout({
+        text: letter,
+        firstOnly: true,
+        includeYOffset: true
+    });
 
 /** Outline bounds in edit mode; text-run `m` before that. Follows interpolation. */
 function getCurrentGlyphOutlineCutout(): TourCutoutRect | null {
@@ -896,13 +831,10 @@ function dialogCutout(id: string, selector: string): TourCutout {
     });
 }
 
-function signUpSlide(
-    id: string,
-    step: TourAiStep,
-    stage: TourStage
-): TourSlide {
+type TourSlideDef = Omit<TourSlide, 'id'>;
+
+function signUpSlide(step: TourAiStep, stage: TourStage): TourSlideDef {
     return {
-        id,
         stage,
         tooltip: {
             title: 'Assistant Usage Needs an Account',
@@ -934,7 +866,6 @@ const TOOL_CUTOUT_SPECS = {
 } as const;
 
 function drawingGuideSlide(
-    id: string,
     title: string,
     body: string,
     targetCutoutId: string,
@@ -944,10 +875,9 @@ function drawingGuideSlide(
     advanceWhen: TourAdvanceWhen,
     prepare: () => void = prepareBackgroundGuideSlide,
     areaCutout: TourCutout = drawAreaCutout()
-): TourSlide {
+): TourSlideDef {
     const [key, toolCutoutId, toolSelector] = TOOL_CUTOUT_SPECS[tool];
     return {
-        id,
         stage: EDIT_L_STATION,
         tooltip: { title, body, targetCutoutId, placement },
         allowedKeys: [key],
@@ -961,7 +891,6 @@ function drawingGuideSlide(
 }
 
 function panelShortcutSlide(
-    id: string,
     title: string,
     body: string,
     cutoutId: string,
@@ -970,9 +899,8 @@ function panelShortcutSlide(
     key: string,
     viewId: string,
     padding?: number
-): TourSlide {
+): TourSlideDef {
     return {
-        id,
         stage: { kind: 'panels' },
         tooltip: { title, body, targetCutoutId: cutoutId, placement },
         allowedViewShortcutKeys: [key],
@@ -984,14 +912,12 @@ function panelShortcutSlide(
 }
 
 function focusPanelSlide(
-    id: string,
     title: string,
     body: string,
     viewId: string,
     cutoutId: string
-): TourSlide {
+): TourSlideDef {
     return {
-        id,
         stage: { kind: 'panels' },
         tooltip: {
             title,
@@ -1005,9 +931,104 @@ function focusPanelSlide(
     };
 }
 
-export const TOUR_SLIDES: Record<string, TourSlide> = {
+function enterComponentSlide(
+    title: string,
+    body: string,
+    cutoutId: string,
+    component: string,
+    placement: TourTooltip['placement'],
+    components: string[] = []
+): TourSlideDef {
+    return {
+        stage: { kind: 'edieresis', components },
+        tooltip: { title, body, targetCutoutId: cutoutId, placement },
+        advanceOnGlyphDoubleClick: component,
+        advanceWhenComponentDepth: components.length + 1,
+        advanceDelayMs: 1000,
+        cutouts: [componentCutout(cutoutId, component)]
+    };
+}
+
+function exitComponentSlide(
+    title: string,
+    body: string,
+    components: string[],
+    cutoutId: string,
+    selector: string
+): TourSlideDef {
+    return {
+        stage: { kind: 'edieresis', components },
+        tooltip: { title, body, targetCutoutId: cutoutId, placement: 'bottom' },
+        escapePolicy: 'component-levels',
+        advanceWhenComponentDepth: 0,
+        advanceDelayMs: 500,
+        prepare: () => prepareBreadcrumbSlide(components.length + 1),
+        cutouts: [breadcrumbCutout(cutoutId, selector)]
+    };
+}
+
+function aiIntroSlide(
+    step: TourAiStep,
+    stage: TourStage,
+    title: string,
+    body: string,
+    cutout: TourCutout,
+    placement: TourTooltip['placement'],
+    afterReset?: () => Promise<void>
+): TourSlideDef {
+    return {
+        stage,
+        tooltip: {
+            title,
+            body,
+            targetCutoutId: cutout.id,
+            buttons: tryOrSkipButtons(step),
+            placement
+        },
+        prepare: afterReset
+            ? async () => {
+                  resetTourAiStep(step);
+                  await afterReset();
+              }
+            : () => resetTourAiStep(step),
+        onSkip: () => skipTourAiStep(step),
+        cutouts: [cutout]
+    };
+}
+
+function aiSkippedSlide(
+    step: TourAiStep,
+    stage: TourStage,
+    title: string,
+    summary: string,
+    cutout: TourCutout,
+    placement: TourTooltip['placement'],
+    prepare?: () => Promise<void>
+): TourSlideDef {
+    return {
+        stage,
+        tooltip: {
+            title,
+            body: () =>
+                `${tourAiOutcome(step) === 'failed' ? 'Had it worked' : 'Had you tried it'}, ${summary}`,
+            targetCutoutId: cutout.id,
+            continueLabel: 'Continue',
+            placement
+        },
+        showIf: () => isOutcome(step, 'skipped', 'failed'),
+        skipOnBack: true,
+        ...(prepare ? { prepare } : {}),
+        cutouts: [cutout]
+    };
+}
+
+function assistantPanelCutout(interactive = false): TourCutout {
+    const cutout = panelCutout('assistant-panel', '#view-assistant', 6);
+    return interactive ? { ...cutout, interactive: true } : cutout;
+}
+
+const TOUR_SLIDE_DEFS: Record<string, TourSlideDef> = {
     'text-mode': {
-        id: 'text-mode',
         stage: { kind: 'text', ss04: false, master: TOUR_REGULAR_STATION_NAME },
         tooltip: {
             title: 'Text Mode',
@@ -1027,7 +1048,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'ss04-features': {
-        id: 'ss04-features',
         stage: { kind: 'text', ss04: false, master: TOUR_REGULAR_STATION_NAME },
         tooltip: {
             title: 'Active OpenType features',
@@ -1070,7 +1090,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'stations-list': {
-        id: 'stations-list',
         stage: { kind: 'text', ss04: true, master: TOUR_REGULAR_STATION_NAME },
         tooltip: {
             title: 'Stations List',
@@ -1086,7 +1105,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [extraBoldDrawingCutout('extrabold-station')]
     },
     'axis-sliders': {
-        id: 'axis-sliders',
         stage: {
             kind: 'text',
             ss04: true,
@@ -1124,7 +1142,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'enter-edit-mode': {
-        id: 'enter-edit-mode',
         stage: { kind: 'text', ss04: true, wght: TOUR_INTERPOLATED_WGHT },
         tooltip: {
             title: 'Enter Edit Mode',
@@ -1142,7 +1159,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [enterEditLetterCutout()]
     },
     'cant-edit-interpolations': {
-        id: 'cant-edit-interpolations',
         stage: { kind: 'edit-l', layer: 'interpolated' },
         tooltip: {
             title: 'Can’t Edit Interpolations',
@@ -1168,7 +1184,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'select-tool': {
-        id: 'select-tool',
         stage: EDIT_L_STATION,
         tooltip: {
             title: 'Select Tool',
@@ -1189,7 +1204,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'select-contour': drawingGuideSlide(
-        'select-contour',
         'Select Contour',
         tourBody(
             'You can select a specific contour by double-clicking on any of the line or curve segments.',
@@ -1204,7 +1218,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         letterLCutout(true)
     ),
     'delete-objects': {
-        id: 'delete-objects',
         stage: { kind: 'edit-l', layer: 'master', selectContour: true },
         tooltip: {
             title: 'Delete Objects',
@@ -1225,7 +1238,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'draw-tool': drawingGuideSlide(
-        'draw-tool',
         'Draw Tool',
         tourBody(
             'The Draw tool (shortcut `p`) places nodes one by one to build a contour.',
@@ -1239,7 +1251,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         prepareDrawToolSlide
     ),
     'convert-tool': drawingGuideSlide(
-        'convert-tool',
         'Convert Tool',
         tourBody(
             'The Convert tool (shortcut `c`) turns a straight segment into a curve.',
@@ -1252,7 +1263,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         'segments-converted'
     ),
     'smooth-curve-toggle': drawingGuideSlide(
-        'smooth-curve-toggle',
         'Smooth Curve Toggle',
         tourBody(
             'Double-clicking an on-curve node with the **Select** tool toggles **smooth** connections so the handles stay in a line.',
@@ -1265,7 +1275,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         'nodes-smoothed'
     ),
     'place-handles': drawingGuideSlide(
-        'place-handles',
         'Curve Handles',
         tourBody(
             'Off-curve handles shape the curve between on-curve nodes.',
@@ -1279,7 +1288,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         prepareHandlesSlide
     ),
     'component-glyphs': {
-        id: 'component-glyphs',
         stage: EDIT_L_STATION,
         tooltip: {
             title: 'Component Glyphs',
@@ -1293,98 +1301,54 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         prepare: prepareEdieresisSlide,
         cutouts: [letterCutout('edieresis', TOUR_EDIERESIS_LETTER)]
     },
-    'component-e': {
-        id: 'component-e',
-        stage: { kind: 'edieresis', components: [] },
-        tooltip: {
-            title: 'Component Glyphs',
-            body: tourBody(
-                'This glyph is composed of references to other glyphs, called **components**. Manually aligned components are colored faint orange, automatically aligned components are colored faint blue.',
-                "Double-click on the 'e' component to edit it in place."
-            ),
-            targetCutoutId: 'component-e',
-            placement: 'right'
-        },
-        advanceOnGlyphDoubleClick: TOUR_COMPONENT_E,
-        advanceWhenComponentDepth: 1,
-        advanceDelayMs: 1000,
-        cutouts: [componentCutout('component-e', TOUR_COMPONENT_E)]
-    },
-    'exit-components': {
-        id: 'exit-components',
-        stage: { kind: 'edieresis', components: [TOUR_COMPONENT_E] },
-        tooltip: {
-            title: 'Exit Components',
-            body: tourAction(
-                'Press `Escape` or click the base glyph in the navigation breadcrumb to return to the base glyph.'
-            ),
-            targetCutoutId: 'breadcrumb-base',
-            placement: 'bottom'
-        },
-        escapePolicy: 'component-levels',
-        advanceWhenComponentDepth: 0,
-        advanceDelayMs: 500,
-        prepare: () => prepareBreadcrumbSlide(2),
-        cutouts: [
-            breadcrumbCutout('breadcrumb-base', TOUR_BREADCRUMB_BASE_SELECTOR)
-        ]
-    },
-    'enter-another-component': {
-        id: 'enter-another-component',
-        stage: { kind: 'edieresis', components: [] },
-        tooltip: {
-            title: 'Enter Another Component',
-            body: tourAction(
-                'Double-click on the dots to enter another component.'
-            ),
-            targetCutoutId: 'dieresiscomb',
-            placement: 'top'
-        },
-        advanceOnGlyphDoubleClick: TOUR_COMPONENT_DIERESIS,
-        advanceWhenComponentDepth: 1,
-        advanceDelayMs: 1000,
-        cutouts: [componentCutout('dieresiscomb', TOUR_COMPONENT_DIERESIS)]
-    },
-    'nested-components': {
-        id: 'nested-components',
-        stage: { kind: 'edieresis', components: [TOUR_COMPONENT_DIERESIS] },
-        tooltip: {
-            title: 'Nested Components',
-            body: tourBody(
-                'Components may be **nested**, meaning they may be composed of more component references. These two dots are composed of two single-dot components.',
-                'Double-click again to enter the next nesting level.'
-            ),
-            targetCutoutId: 'dotaccentcomb',
-            placement: 'right'
-        },
-        advanceOnGlyphDoubleClick: TOUR_COMPONENT_DOTACCENT,
-        advanceWhenComponentDepth: 2,
-        advanceDelayMs: 1000,
-        cutouts: [componentCutout('dotaccentcomb', TOUR_COMPONENT_DOTACCENT)]
-    },
-    'exit-nested-components': {
-        id: 'exit-nested-components',
-        stage: {
-            kind: 'edieresis',
-            components: [TOUR_COMPONENT_DIERESIS, TOUR_COMPONENT_DOTACCENT]
-        },
-        tooltip: {
-            title: 'Exit Nested Components',
-            body: tourBody(
-                'The so-called **breadcrumb** shows the nesting levels you have entered. The base glyph is the first glyph on the left, the nested glyph you’re currently editing is the last glyph on the right.',
-                'Return to the base glyph by clicking on the first glyph in the breadcrumb or by pressing `Escape` multiple times.'
-            ),
-            targetCutoutId: 'breadcrumb',
-            placement: 'bottom'
-        },
-        escapePolicy: 'component-levels',
-        advanceWhenComponentDepth: 0,
-        advanceDelayMs: 500,
-        prepare: () => prepareBreadcrumbSlide(3),
-        cutouts: [breadcrumbCutout('breadcrumb', TOUR_BREADCRUMB_SELECTOR)]
-    },
+    'component-e': enterComponentSlide(
+        'Component Glyphs',
+        tourBody(
+            'This glyph is composed of references to other glyphs, called **components**. Manually aligned components are colored faint orange, automatically aligned components are colored faint blue.',
+            "Double-click on the 'e' component to edit it in place."
+        ),
+        'component-e',
+        TOUR_COMPONENT_E,
+        'right'
+    ),
+    'exit-components': exitComponentSlide(
+        'Exit Components',
+        tourAction(
+            'Press `Escape` or click the base glyph in the navigation breadcrumb to return to the base glyph.'
+        ),
+        [TOUR_COMPONENT_E],
+        'breadcrumb-base',
+        TOUR_BREADCRUMB_BASE_SELECTOR
+    ),
+    'enter-another-component': enterComponentSlide(
+        'Enter Another Component',
+        tourAction('Double-click on the dots to enter another component.'),
+        'dieresiscomb',
+        TOUR_COMPONENT_DIERESIS,
+        'top'
+    ),
+    'nested-components': enterComponentSlide(
+        'Nested Components',
+        tourBody(
+            'Components may be **nested**, meaning they may be composed of more component references. These two dots are composed of two single-dot components.',
+            'Double-click again to enter the next nesting level.'
+        ),
+        'dotaccentcomb',
+        TOUR_COMPONENT_DOTACCENT,
+        'right',
+        [TOUR_COMPONENT_DIERESIS]
+    ),
+    'exit-nested-components': exitComponentSlide(
+        'Exit Nested Components',
+        tourBody(
+            'The so-called **breadcrumb** shows the nesting levels you have entered. The base glyph is the first glyph on the left, the nested glyph you’re currently editing is the last glyph on the right.',
+            'Return to the base glyph by clicking on the first glyph in the breadcrumb or by pressing `Escape` multiple times.'
+        ),
+        [TOUR_COMPONENT_DIERESIS, TOUR_COMPONENT_DOTACCENT],
+        'breadcrumb',
+        TOUR_BREADCRUMB_SELECTOR
+    ),
     'exit-edit-mode': {
-        id: 'exit-edit-mode',
         stage: { kind: 'edieresis', components: [] },
         tooltip: {
             title: 'Exit Edit Mode',
@@ -1401,7 +1365,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [toolCutout('text-tool', TOUR_TEXT_TOOL_SELECTOR)]
     },
     'glyph-overview-panel': panelShortcutSlide(
-        'glyph-overview-panel',
         'Glyph Overview Panel',
         tourBody(
             'The **Glyph Overview** panel contains all glyphs with glyph filters. You can click on the collapsed panel to open it, but it also opens with the `Cmd/Ctrl+Shift+O` keyboard shortcut.',
@@ -1414,7 +1377,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         'view-overview'
     ),
     'enlarge-panel-keyboard': {
-        id: 'enlarge-panel-keyboard',
         stage: { kind: 'panels', focus: 'view-overview' },
         tooltip: {
             title: 'Enlarge Panel by Keyboard',
@@ -1437,8 +1399,7 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'glyph-filters': {
-        id: 'glyph-filters',
-        stage: { kind: 'panels', focus: 'view-overview', enlarge: true },
+        stage: OVERVIEW_ENLARGED,
         tooltip: {
             title: 'Glyph Filters',
             body: 'The sidebar contains filters that show certain subsets of the font. The filters in the upper section ship with the app by default.',
@@ -1456,30 +1417,17 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
             }
         ]
     },
-    'user-filters': {
-        id: 'user-filters',
-        stage: OVERVIEW_ENLARGED,
-        tooltip: {
-            title: 'User Filters',
-            body: 'The lower section is for your own filters. They are Python scripts, but you don’t have to write the code: describe what the filter should show, and the Assistant writes it for you.\n\nWant to try it? You need a free account for this.',
-            targetCutoutId: 'user-filters',
-            buttons: tryOrSkipButtons('filter'),
-            placement: 'right'
-        },
-        prepare: async () => {
-            resetTourAiStep('filter');
-            await prepareUserFiltersSlide();
-        },
-        onSkip: () => skipTourAiStep('filter'),
-        cutouts: [userFiltersCutout()]
-    },
-    'ai-filter-sign-up': signUpSlide(
-        'ai-filter-sign-up',
+    'user-filters': aiIntroSlide(
         'filter',
-        OVERVIEW_ENLARGED
+        OVERVIEW_ENLARGED,
+        'User Filters',
+        'The lower section is for your own filters. They are Python scripts, but you don’t have to write the code: describe what the filter should show, and the Assistant writes it for you.\n\nWant to try it? You need a free account for this.',
+        userFiltersCutout(),
+        'right',
+        prepareUserFiltersSlide
     ),
+    'ai-filter-sign-up': signUpSlide('filter', OVERVIEW_ENLARGED),
     'ai-filter-new': {
-        id: 'ai-filter-new',
         stage: OVERVIEW_ENLARGED,
         tooltip: {
             title: 'New Filter',
@@ -1498,18 +1446,14 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         advanceDelayMs: 0,
         onSkip: () => skipTourAiStep('filter'),
         cutouts: [
-            {
-                id: 'new-filter-button',
-                padding: 6,
-                radius: 6,
-                interactive: true,
-                resolve: () =>
-                    getElementCutout('#overview-filters .glyph-filter-new-btn')
-            }
+            elementCutout(
+                'new-filter-button',
+                '#overview-filters .glyph-filter-new-btn',
+                { padding: 6, radius: 6, interactive: true }
+            )
         ]
     },
     'ai-filter-describe': {
-        id: 'ai-filter-describe',
         stage: OVERVIEW_ENLARGED,
         tooltip: {
             title: 'Describe a Filter',
@@ -1534,7 +1478,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [dialogCutout('filter-editor', FILTER_EDITOR_SELECTOR)]
     },
     'ai-filter-result': {
-        id: 'ai-filter-result',
         stage: OVERVIEW_ENLARGED,
         tooltip: {
             title: 'Check the Result',
@@ -1565,7 +1508,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [dialogCutout('filter-editor', FILTER_EDITOR_SELECTOR)]
     },
     'ai-filter-in-sidebar': {
-        id: 'ai-filter-in-sidebar',
         stage: OVERVIEW_ENLARGED,
         tooltip: {
             title: 'Your New Filter',
@@ -1586,13 +1528,7 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         },
         showIf: () => tourAiOutcome('filter') === 'done',
         skipOnBack: true,
-        prepare: async () => {
-            const item = await waitForElement(ACTIVE_USER_FILTER_SELECTOR);
-            if (item instanceof HTMLElement) {
-                scrollTourTargetIntoView(item);
-            }
-            await delay(50);
-        },
+        prepare: () => prepareScrollTargetSlide(ACTIVE_USER_FILTER_SELECTOR),
         cutouts: [
             {
                 id: 'new-filter',
@@ -1604,24 +1540,16 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
             }
         ]
     },
-    'ai-filter-skipped': {
-        id: 'ai-filter-skipped',
-        stage: OVERVIEW_ENLARGED,
-        tooltip: {
-            title: 'Filters in Words',
-            body: () =>
-                `${tourAiOutcome('filter') === 'failed' ? 'Had it worked' : 'Had you tried it'}, the Assistant would have turned one sentence into a working filter: “${TOUR_FILTER_DESCRIPTION}” The filter would have found Fustat’s stylistic-set alternates and sorted them into one colored group per set.\n\nYou can do this any time from the User Filters section.`,
-            targetCutoutId: 'user-filters',
-            continueLabel: 'Continue',
-            placement: 'right'
-        },
-        showIf: () => isOutcome('filter', 'skipped', 'failed'),
-        skipOnBack: true,
-        prepare: prepareUserFiltersSlide,
-        cutouts: [userFiltersCutout()]
-    },
+    'ai-filter-skipped': aiSkippedSlide(
+        'filter',
+        OVERVIEW_ENLARGED,
+        'Filters in Words',
+        `the Assistant would have turned one sentence into a working filter: “${TOUR_FILTER_DESCRIPTION}” The filter would have found Fustat’s stylistic-set alternates and sorted them into one colored group per set.\n\nYou can do this any time from the User Filters section.`,
+        userFiltersCutout(),
+        'right',
+        prepareUserFiltersSlide
+    ),
     'font-info-panel': panelShortcutSlide(
-        'font-info-panel',
         'Font Info Panel',
         tourBody(
             'The **Font Info** panel contains the OpenType features, names, stations and axes and other metadata that are important for a font.',
@@ -1634,7 +1562,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         'view-fontinfo'
     ),
     'font-info-sections': {
-        id: 'font-info-sections',
         stage: { kind: 'panels', focus: 'view-fontinfo' },
         tooltip: {
             title: 'Font Info Sections',
@@ -1652,7 +1579,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'close-panels-keyboard': {
-        id: 'close-panels-keyboard',
         stage: { kind: 'panels', focus: 'view-fontinfo' },
         tooltip: {
             title: 'Close Panels by Keyboard',
@@ -1676,7 +1602,6 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     },
     'auxiliary-panels': panelShortcutSlide(
-        'auxiliary-panels',
         'Auxiliary Panels',
         tourBody(
             'The lower line of panels is not always used for creating a font, but may be important in certain cases.',
@@ -1689,27 +1614,16 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         'view-assistant',
         4
     ),
-    'assistant': {
-        id: 'assistant',
-        stage: ASSISTANT_PANEL,
-        tooltip: {
-            title: 'Assistant',
-            body: 'The Assistant is an AI chat. It finds and fixes technical problems in the font, writes glyph filters and other Python scripts, and answers questions about the editor.\n\nWant to try it? You need a free account for this.',
-            targetCutoutId: 'assistant-panel',
-            buttons: tryOrSkipButtons('assistant'),
-            placement: 'top'
-        },
-        prepare: () => resetTourAiStep('assistant'),
-        onSkip: () => skipTourAiStep('assistant'),
-        cutouts: [panelCutout('assistant-panel', '#view-assistant', 6)]
-    },
-    'ai-assistant-sign-up': signUpSlide(
-        'ai-assistant-sign-up',
+    'assistant': aiIntroSlide(
         'assistant',
-        ASSISTANT_PANEL
+        ASSISTANT_PANEL,
+        'Assistant',
+        'The Assistant is an AI chat. It finds and fixes technical problems in the font, writes glyph filters and other Python scripts, and answers questions about the editor.\n\nWant to try it? You need a free account for this.',
+        assistantPanelCutout(),
+        'top'
     ),
+    'ai-assistant-sign-up': signUpSlide('assistant', ASSISTANT_PANEL),
     'ai-assistant-ask': {
-        id: 'ai-assistant-ask',
         stage: ASSISTANT_PANEL,
         tooltip: {
             title: 'Ask a Question',
@@ -1727,15 +1641,9 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         advanceOn: bindTourAssistantTurn,
         onSkip: () => skipTourAiStep('assistant'),
         allowTypingIn: '#view-assistant',
-        cutouts: [
-            {
-                ...panelCutout('assistant-panel', '#view-assistant', 6),
-                interactive: true
-            }
-        ]
+        cutouts: [assistantPanelCutout(true)]
     },
     'ai-assistant-result': {
-        id: 'ai-assistant-result',
         stage: ASSISTANT_PANEL,
         tooltip: {
             title: 'Read the Answer',
@@ -1744,46 +1652,33 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
                     ? `${tourAiError('assistant')} There’s no answer this time.`
                     : 'This is where you read the Assistant’s answers. Scroll up in the chat if the answer is longer than the panel.',
             targetCutoutId: 'assistant-panel',
-            buttons: () =>
-                tourAiOutcome('assistant') === 'failed'
-                    ? [{ label: 'Continue', action: 'skip', primary: true }]
-                    : [
-                          {
-                              label: 'Continue',
-                              action: 'continue',
-                              primary: true
-                          }
-                      ],
+            buttons: () => [
+                {
+                    label: 'Continue',
+                    action:
+                        tourAiOutcome('assistant') === 'failed'
+                            ? 'skip'
+                            : 'continue',
+                    primary: true
+                }
+            ],
             placement: 'top'
         },
         showIf: () => isOutcome('assistant', 'done', 'failed'),
         skipOnBack: true,
         onSkip: () => skipTourAiStep('assistant'),
-        cutouts: [
-            {
-                ...panelCutout('assistant-panel', '#view-assistant', 6),
-                interactive: true
-            }
-        ]
+        cutouts: [assistantPanelCutout(true)]
     },
-    'ai-assistant-skipped': {
-        id: 'ai-assistant-skipped',
-        stage: ASSISTANT_PANEL,
-        tooltip: {
-            title: 'Questions About Your Font',
-            body: () =>
-                `${tourAiOutcome('assistant') === 'failed' ? 'Had it worked' : 'Had you tried it'}, the Assistant would have checked Fustat’s glyphs and answered: Turkish and Polish are fully supported. Vietnamese is not, because the font lacks ơ and ư and the letters with a dot below or a hook above, like ạ and ả.\n\nYou can ask the Assistant anything about your font or the editor here.`,
-            targetCutoutId: 'assistant-panel',
-            continueLabel: 'Continue',
-            placement: 'top'
-        },
-        showIf: () => isOutcome('assistant', 'skipped', 'failed'),
-        skipOnBack: true,
-        cutouts: [panelCutout('assistant-panel', '#view-assistant', 6)]
-    },
+    'ai-assistant-skipped': aiSkippedSlide(
+        'assistant',
+        ASSISTANT_PANEL,
+        'Questions About Your Font',
+        'the Assistant would have checked Fustat’s glyphs and answered: Turkish and Polish are fully supported. Vietnamese is not, because the font lacks ơ and ư and the letters with a dot below or a hook above, like ạ and ả.\n\nYou can ask the Assistant anything about your font or the editor here.',
+        assistantPanelCutout(),
+        'top'
+    ),
     'allow-font-edits': {
-        id: 'allow-font-edits',
-        stage: { kind: 'panels', focus: 'view-assistant' },
+        stage: ASSISTANT_PANEL,
         tooltip: {
             title: 'Allow Font Edits',
             body: 'You may prohibit or allow the assistant to make changes to your font or Python scripts. Toggle the permission with this button.',
@@ -1794,28 +1689,24 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         cutouts: [panelCutout('assistant-edit', '#assistant-edit-toggle', 6)]
     },
     'script-editor': focusPanelSlide(
-        'script-editor',
         'Script Editor',
         'The **Script Editor** is used to manually edit reusable Python scripts or glyph filters (which are also Python scripts).',
         'view-scripts',
         'scripts-panel'
     ),
     'konsole': focusPanelSlide(
-        'konsole',
         'Konsole',
         'The **Konsole** panel is a Python terminal used for quick font introspection or command execution. It’s also used for outputting `print()` commands from Python scripts.',
         'view-console',
         'konsole-panel'
     ),
     'history': focusPanelSlide(
-        'history',
         'History',
         'The **History** panel contains a timeline of all edits. You can undo them with `Cmd/Ctrl+Z`. Each edit has a context, called **undo surface**, and you can undo edits only from within the same undo surface. Example: Edits to a drawing can only be undone when you’re back in the same drawing.',
         'view-history',
         'history-panel'
     ),
     'find-help': {
-        id: 'find-help',
         stage: { kind: 'panels' },
         tooltip: {
             title: 'Find Help',
@@ -1833,6 +1724,10 @@ export const TOUR_SLIDES: Record<string, TourSlide> = {
         ]
     }
 };
+
+export const TOUR_SLIDES: Record<string, TourSlide> = Object.fromEntries(
+    Object.entries(TOUR_SLIDE_DEFS).map(([id, slide]) => [id, { id, ...slide }])
+);
 
 /** Authoritative sequence. Insert new slide ids here. */
 export const TOUR_SLIDE_ORDER: string[] = [

@@ -72,6 +72,19 @@ export function featureBlockKey(
         : `${block.kind}:${block.name}`;
 }
 
+function summarizeBlock(
+    kind: FeatureBlockSummary['kind'],
+    name: string,
+    code: FeatureCode | undefined
+): FeatureBlockSummary {
+    return {
+        kind,
+        name,
+        code: code?.code || '',
+        stamped: generatorStamp(code) !== null
+    };
+}
+
 /**
  * Remove every block marked automatic, whether or not a generator owns it,
  * except those whose key is in `retain`.
@@ -86,14 +99,12 @@ export function stripAutomaticBlocks(
 } {
     const removed: Array<FeatureBlockSummary & { key: string }> = [];
     const kept: Array<FeatureBlockSummary & { key: string }> = [];
-    const sort = (
+    const keep = (
         summary: FeatureBlockSummary,
         key: string,
         automatic: boolean | undefined
     ): boolean => {
-        if (!automatic) {
-            return true;
-        }
+        if (!automatic) return true;
         if (retain.has(key)) {
             kept.push({ ...summary, key });
             return true;
@@ -107,13 +118,8 @@ export function stripAutomaticBlocks(
     ) => {
         const next: Record<string, FeatureCode> = {};
         for (const [name, code] of Object.entries(entries || {})) {
-            const summary: FeatureBlockSummary = {
-                kind,
-                name,
-                code: code?.code || '',
-                stamped: generatorStamp(code) !== null
-            };
-            if (sort(summary, featureBlockKey(summary), code?.automatic)) {
+            const summary = summarizeBlock(kind, name, code);
+            if (keep(summary, featureBlockKey(summary), code?.automatic)) {
                 next[name] = code;
             }
         }
@@ -126,14 +132,9 @@ export function stripAutomaticBlocks(
     for (const entry of features.features || []) {
         const tagIndex = tagCounts.get(entry[0]) ?? 0;
         tagCounts.set(entry[0], tagIndex + 1);
-        const summary: FeatureBlockSummary = {
-            kind: 'feature',
-            name: entry[0],
-            code: entry[1]?.code || '',
-            stamped: generatorStamp(entry[1]) !== null
-        };
+        const summary = summarizeBlock('feature', entry[0], entry[1]);
         if (
-            sort(
+            keep(
                 summary,
                 featureBlockKey(summary, tagIndex),
                 entry[1]?.automatic
@@ -181,29 +182,25 @@ function collectCaptureGroupMatches(
     return names;
 }
 
-/** Named classes and lookups a piece of feature code defines. */
-export function feaDefinitions(code: string): {
-    classes: Set<string>;
-    lookups: Set<string>;
-} {
+function collectFeaSymbols(
+    code: string,
+    classPatterns: readonly RegExp[],
+    lookupPatterns: readonly RegExp[]
+): { classes: Set<string>; lookups: Set<string> } {
     const source = stripFeaComments(code);
     return {
-        classes: collectCaptureGroupMatches(source, FEA_CLASS_DEF_PATTERNS),
-        lookups: collectCaptureGroupMatches(source, FEA_LOOKUP_DEF_PATTERNS)
+        classes: collectCaptureGroupMatches(source, classPatterns),
+        lookups: collectCaptureGroupMatches(source, lookupPatterns)
     };
 }
 
+/** Named classes and lookups a piece of feature code defines. */
+export const feaDefinitions = (code: string) =>
+    collectFeaSymbols(code, FEA_CLASS_DEF_PATTERNS, FEA_LOOKUP_DEF_PATTERNS);
+
 /** Named classes and lookups a piece of feature code uses. */
-export function feaReferences(code: string): {
-    classes: Set<string>;
-    lookups: Set<string>;
-} {
-    const source = stripFeaComments(code);
-    return {
-        classes: collectCaptureGroupMatches(source, FEA_CLASS_REF_PATTERNS),
-        lookups: collectCaptureGroupMatches(source, FEA_LOOKUP_REF_PATTERNS)
-    };
-}
+export const feaReferences = (code: string) =>
+    collectFeaSymbols(code, FEA_CLASS_REF_PATTERNS, FEA_LOOKUP_REF_PATTERNS);
 
 /** Every code body in a features document, classes as definitions. */
 function documentCode(features: FeaturesDocument): {
@@ -268,37 +265,66 @@ export function listGeneratedBlocks(
     features: FeaturesDocument
 ): FeatureBlockSummary[] {
     const out: FeatureBlockSummary[] = [];
-    for (const [name, code] of Object.entries(features.classes || {})) {
-        if (generatorStamp(code)) {
-            out.push({
-                kind: 'class',
-                name,
-                code: code.code || '',
-                stamped: true
-            });
-        }
-    }
-    for (const [name, code] of Object.entries(features.prefixes || {})) {
-        if (generatorStamp(code)) {
-            out.push({
-                kind: 'prefix',
-                name,
-                code: code.code || '',
-                stamped: true
-            });
-        }
-    }
-    for (const [name, code] of features.features || []) {
-        if (generatorStamp(code)) {
-            out.push({
-                kind: 'feature',
-                name,
-                code: code.code || '',
-                stamped: true
-            });
+    const groups: Array<
+        [FeatureBlockSummary['kind'], Array<[string, FeatureCode]>]
+    > = [
+        ['class', Object.entries(features.classes || {})],
+        ['prefix', Object.entries(features.prefixes || {})],
+        ['feature', features.features || []]
+    ];
+    for (const [kind, entries] of groups) {
+        for (const [name, code] of entries) {
+            if (generatorStamp(code)) {
+                out.push({ kind, name, code: code.code || '', stamped: true });
+            }
         }
     }
     return out;
+}
+
+function buildStampedFeatureCode(
+    code: string,
+    existing: FeatureCode | undefined,
+    stamp: GeneratorStamp
+): FeatureCode {
+    return {
+        code,
+        automatic: true,
+        format_specific: {
+            ...(existing?.format_specific || {}),
+            [GENERATOR_KEY]: stamp
+        }
+    };
+}
+
+function applyGeneratorMapEntry(
+    map: Record<string, FeatureCode>,
+    key: string,
+    code: string,
+    stamp: GeneratorStamp
+): boolean {
+    const existing = map[key];
+    const existingStamp = generatorStamp(existing);
+    if (!code.trim()) {
+        if (existing && existingStamp?.generator === stamp.generator) {
+            delete map[key];
+            return true;
+        }
+        return false;
+    }
+    if (
+        existing &&
+        (existing.automatic !== true ||
+            (existingStamp !== null &&
+                existingStamp.generator !== stamp.generator))
+    ) {
+        return false;
+    }
+    if (existing?.code === code && existing.automatic === true) {
+        return false;
+    }
+    map[key] = buildStampedFeatureCode(code, existing, stamp);
+    return true;
 }
 
 /** Replace one generator's automatic blocks. Manual blocks are left untouched. */
@@ -313,48 +339,26 @@ export function applyGeneratorBlocks(
     let changed = false;
     const prefixes = { ...(features.prefixes || {}) };
     for (const block of blocks) {
+        const stamp: GeneratorStamp = {
+            generator: generatorId,
+            version,
+            block: block.block,
+            capability
+        };
         if (block.placement === 'prefix') {
-            const current = prefixes[block.block];
-            const stamp = generatorStamp(current);
-            if (!block.code.trim()) {
-                if (current && stamp?.generator === generatorId) {
-                    delete prefixes[block.block];
-                    changed = true;
-                }
-                continue;
-            }
             if (
-                current &&
-                (current.automatic !== true ||
-                    (stamp !== null && stamp.generator !== generatorId))
+                applyGeneratorMapEntry(prefixes, block.block, block.code, stamp)
             ) {
-                continue;
+                changed = true;
             }
-            if (current?.code === block.code && current.automatic === true) {
-                continue;
-            }
-            prefixes[block.block] = {
-                code: block.code,
-                automatic: true,
-                format_specific: {
-                    ...(current?.format_specific || {}),
-                    [GENERATOR_KEY]: {
-                        generator: generatorId,
-                        version,
-                        block: block.block,
-                        capability
-                    }
-                }
-            };
-            changed = true;
             continue;
         }
         const index = current.findIndex(([tag, code]) => {
-            const stamp = generatorStamp(code);
+            const existingStamp = generatorStamp(code);
             return (
                 tag === block.tag &&
-                stamp?.generator === generatorId &&
-                stamp.block === block.block
+                existingStamp?.generator === generatorId &&
+                existingStamp.block === block.block
             );
         });
         if (index >= 0 && current[index][1].automatic === false) {
@@ -367,28 +371,15 @@ export function applyGeneratorBlocks(
             }
             continue;
         }
-        const nextCode: FeatureCode = {
-            code: block.code,
-            automatic: true,
-            format_specific: {
-                ...(index >= 0 ? current[index][1].format_specific : {}),
-                [GENERATOR_KEY]: {
-                    generator: generatorId,
-                    version,
-                    block: block.block,
-                    capability
-                }
-            }
-        };
-        if (
-            index >= 0 &&
-            current[index][1].code === block.code &&
-            current[index][1].automatic === true
-        ) {
+        const existing = index >= 0 ? current[index][1] : undefined;
+        if (existing?.code === block.code && existing.automatic === true) {
             continue;
         }
         changed = true;
-        const entry: [string, FeatureCode] = [block.tag, nextCode];
+        const entry: [string, FeatureCode] = [
+            block.tag,
+            buildStampedFeatureCode(block.code, existing, stamp)
+        ];
         if (index >= 0) {
             current.splice(index, 1);
         }
@@ -403,10 +394,7 @@ export function applyGeneratorBlocks(
             current.push(entry);
         }
     }
-    if (!changed) {
-        return null;
-    }
-    return { ...features, features: current, prefixes };
+    return changed ? { ...features, features: current, prefixes } : null;
 }
 
 /** Replace one generator's automatic classes. Manual classes are left untouched. */
@@ -420,44 +408,18 @@ export function applyGeneratorClasses(
     const current = { ...(features.classes || {}) };
     let changed = false;
     for (const item of classes) {
-        const existing = current[item.name];
-        const stamp = generatorStamp(existing);
-        if (!item.code.trim()) {
-            if (existing && stamp?.generator === generatorId) {
-                delete current[item.name];
-                changed = true;
-            }
-            continue;
-        }
         if (
-            existing &&
-            (existing.automatic !== true ||
-                (stamp !== null && stamp.generator !== generatorId))
+            applyGeneratorMapEntry(current, item.name, item.code, {
+                generator: generatorId,
+                version,
+                block: item.block,
+                capability
+            })
         ) {
-            continue;
+            changed = true;
         }
-        if (existing?.code === item.code && existing.automatic === true) {
-            continue;
-        }
-        current[item.name] = {
-            code: item.code,
-            automatic: true,
-            format_specific: {
-                ...(existing?.format_specific || {}),
-                [GENERATOR_KEY]: {
-                    generator: generatorId,
-                    version,
-                    block: item.block,
-                    capability
-                }
-            }
-        };
-        changed = true;
     }
-    if (!changed) {
-        return null;
-    }
-    return { ...features, classes: current };
+    return changed ? { ...features, classes: current } : null;
 }
 
 export function managedInputs(

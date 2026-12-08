@@ -45,14 +45,16 @@ function mergeEdgeKind(
     return 'both';
 }
 
-function pushFormatSpecificMetricKeys(
+function pushRecordMetricKeys(
     record: Record<string, unknown> | null,
     pushKey: (value: unknown) => void
 ): void {
-    const format = asRecord(record?.format_specific);
-    if (!format) {
-        return;
-    }
+    if (!record) return;
+    pushKey(record.leftMetricsKey);
+    pushKey(record.rightMetricsKey);
+    pushKey(record.widthMetricsKey);
+    const format = asRecord(record.format_specific);
+    if (!format) return;
     pushKey(format.metric_left);
     pushKey(format.metric_right);
     pushKey(format.metric_width);
@@ -67,20 +69,9 @@ function collectMetricsKeyStrings(glyph: Record<string, unknown>): string[] {
             keys.push(value);
         }
     };
-    pushKey(glyph.leftMetricsKey);
-    pushKey(glyph.rightMetricsKey);
-    pushKey(glyph.widthMetricsKey);
-    pushFormatSpecificMetricKeys(glyph, pushKey);
-    const drawings = Array.isArray(glyph.layers) ? glyph.layers : [];
-    for (const drawing of drawings) {
-        const drawingRecord = asRecord(drawing);
-        if (!drawingRecord) {
-            continue;
-        }
-        pushKey(drawingRecord.leftMetricsKey);
-        pushKey(drawingRecord.rightMetricsKey);
-        pushKey(drawingRecord.widthMetricsKey);
-        pushFormatSpecificMetricKeys(drawingRecord, pushKey);
+    pushRecordMetricKeys(glyph, pushKey);
+    for (const drawing of Array.isArray(glyph.layers) ? glyph.layers : []) {
+        pushRecordMetricKeys(asRecord(drawing), pushKey);
     }
     return keys;
 }
@@ -155,25 +146,17 @@ export function catalogNameIndexFromEntries(
 ): CatalogNameIndex {
     if (
         catalogNameIndexCache &&
-        catalogNameIndexCacheEntries &&
-        catalogNameIndexCacheEntries.length === catalog.length
+        catalogNameIndexCacheEntries?.length === catalog.length &&
+        catalog.every((entry, i) => {
+            const cached = catalogNameIndexCacheEntries![i];
+            return (
+                cached.glyphId === entry.glyphId &&
+                cached.name === entry.name &&
+                cached.generation === Number(entry.generation || 0)
+            );
+        })
     ) {
-        let same = true;
-        for (let i = 0; i < catalog.length; i += 1) {
-            const entry = catalog[i];
-            const cached = catalogNameIndexCacheEntries[i];
-            if (
-                cached.glyphId !== entry.glyphId ||
-                cached.name !== entry.name ||
-                cached.generation !== Number(entry.generation || 0)
-            ) {
-                same = false;
-                break;
-            }
-        }
-        if (same) {
-            return catalogNameIndexCache;
-        }
+        return catalogNameIndexCache;
     }
     const idByName = new Map<string, string>();
     const snapshot = new Array<{
@@ -222,26 +205,16 @@ export function buildFontDepsIndex(
             idByName.set(name, ensureImmutableGlyphId(glyph));
         }
     }
+    const nameIndex: CatalogNameIndex = {
+        idByName,
+        namesByLength: cached.namesByLength
+    };
     const edges: Record<string, Record<string, FontDepEdgeKind>> = {};
     const sourceRevision: Record<string, string> = {};
 
     for (const glyph of glyphs) {
         const glyphId = ensureImmutableGlyphId(glyph);
-        const targets: Record<string, FontDepEdgeKind> = {};
-        for (const name of collectGlyphComponentNames(glyph)) {
-            const id = idByName.get(name);
-            if (id && id !== glyphId) {
-                targets[id] = mergeEdgeKind(targets[id], 'component');
-            }
-        }
-        for (const key of collectMetricsKeyStrings(glyph)) {
-            for (const name of parseMetricsKeyReferencedNames(key, idByName)) {
-                const id = idByName.get(name);
-                if (id && id !== glyphId) {
-                    targets[id] = mergeEdgeKind(targets[id], 'metrics-key');
-                }
-            }
-        }
+        const targets = buildFontDepsForGlyphWithIndex(glyph, nameIndex);
         if (Object.keys(targets).length) {
             edges[glyphId] = targets;
         }
@@ -351,6 +324,19 @@ export function readFontDepsIndex(depsMap: Y.Map<unknown>): FontDepsIndex {
     return { edges, sourceRevision };
 }
 
+function buildCatalogMaps(catalog: Array<{ glyphId: string; name: string }>): {
+    nameToId: Map<string, string>;
+    idToName: Map<string, string>;
+} {
+    const nameToId = new Map<string, string>();
+    const idToName = new Map<string, string>();
+    for (const entry of catalog) {
+        nameToId.set(entry.name, entry.glyphId);
+        idToName.set(entry.glyphId, entry.name);
+    }
+    return { nameToId, idToName };
+}
+
 /**
  * Directed forward close over component references stored on glyph bodies.
  * Walks every hop: `edieresis` → `dieresiscomb` → `dotaccentcomb`.
@@ -362,11 +348,8 @@ export function closeForwardComponentIds(options: {
     catalog: Array<{ glyphId: string; name: string }>;
     seedIds: string[];
 }): string[] {
-    const idByName = new Map(
-        options.catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const nameById = new Map(
-        options.catalog.map((entry) => [entry.glyphId, entry.name])
+    const { nameToId: idByName, idToName: nameById } = buildCatalogMaps(
+        options.catalog
     );
     const glyphById = new Map<string, Record<string, unknown>>();
     const glyphByName = new Map<string, Record<string, unknown>>();
@@ -407,25 +390,26 @@ export function closeForwardComponentIds(options: {
  * `adieresis` live as sources (`adieresis → a`), so cmap seed `a` only finds
  * them by inverting this graph — not by walking loaded glyph bodies.
  */
+function uniqueMappedValues(
+    keys: readonly string[],
+    map: Map<string, string>
+): string[] {
+    const out = new Set<string>();
+    for (const key of keys) {
+        const value = map.get(key);
+        if (value) out.add(value);
+    }
+    return [...out];
+}
+
 export function closeReverseComponentNamesFromDeps(options: {
     edges: Record<string, Record<string, FontDepEdgeKind>>;
     seedNames: string[];
     catalog: Array<{ glyphId: string; name: string }>;
 }): string[] {
-    const nameToId = new Map(
-        options.catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const idToName = new Map(
-        options.catalog.map((entry) => [entry.glyphId, entry.name])
-    );
+    const { nameToId, idToName } = buildCatalogMaps(options.catalog);
     const seedNameSet = new Set(options.seedNames);
-    const seedIds = [
-        ...new Set(
-            options.seedNames
-                .map((name) => nameToId.get(name))
-                .filter((id): id is string => Boolean(id))
-        )
-    ];
+    const seedIds = uniqueMappedValues(options.seedNames, nameToId);
     if (!seedIds.length) {
         return [];
     }
@@ -453,19 +437,8 @@ function resolveCatalogSeedIds(
     seedIds: string[];
 } | null {
     const catalog = catalogEntriesForDepsParse(fontJson);
-    const nameToId = new Map(
-        catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const idToName = new Map(
-        catalog.map((entry) => [entry.glyphId, entry.name])
-    );
-    const seedIds = [
-        ...new Set(
-            seedNames
-                .map((name) => nameToId.get(name))
-                .filter((id): id is string => Boolean(id))
-        )
-    ];
+    const { nameToId, idToName } = buildCatalogMaps(catalog);
+    const seedIds = uniqueMappedValues(seedNames, nameToId);
     return seedIds.length ? { catalog, idToName, seedIds } : null;
 }
 
@@ -595,6 +568,19 @@ function edgeHasKind(
     return kind === wanted || kind === 'both';
 }
 
+function pushReverseEdge(
+    map: Record<string, string[]>,
+    target: string,
+    source: string
+): void {
+    const list = map[target];
+    if (list) {
+        list.push(source);
+    } else {
+        map[target] = [source];
+    }
+}
+
 export function invertForwardEdges(
     edges: Record<string, Record<string, FontDepEdgeKind>>,
     kind?: 'component' | 'metrics-key'
@@ -602,13 +588,8 @@ export function invertForwardEdges(
     const reverse: Record<string, string[]> = {};
     for (const [source, targets] of Object.entries(edges)) {
         for (const [target, edgeKind] of Object.entries(targets)) {
-            if (kind && !edgeHasKind(edgeKind, kind)) {
-                continue;
-            }
-            if (!reverse[target]) {
-                reverse[target] = [source];
-            } else {
-                reverse[target].push(source);
+            if (!kind || edgeHasKind(edgeKind, kind)) {
+                pushReverseEdge(reverse, target, source);
             }
         }
     }
@@ -627,27 +608,12 @@ function invertForwardEdgesAll(
     const all: Record<string, string[]> = {};
     for (const [source, targets] of Object.entries(edges)) {
         for (const [target, edgeKind] of Object.entries(targets)) {
-            const allList = all[target];
-            if (allList) {
-                allList.push(source);
-            } else {
-                all[target] = [source];
-            }
+            pushReverseEdge(all, target, source);
             if (edgeHasKind(edgeKind, 'component')) {
-                const compList = component[target];
-                if (compList) {
-                    compList.push(source);
-                } else {
-                    component[target] = [source];
-                }
+                pushReverseEdge(component, target, source);
             }
             if (edgeHasKind(edgeKind, 'metrics-key')) {
-                const metricsList = metricsKey[target];
-                if (metricsList) {
-                    metricsList.push(source);
-                } else {
-                    metricsKey[target] = [source];
-                }
+                pushReverseEdge(metricsKey, target, source);
             }
         }
     }
@@ -661,36 +627,23 @@ function closeSet(
 ): Set<string> {
     const closed = new Set(seeds);
     const queue = [...seeds];
-    while (queue.length) {
-        const current = queue.pop()!;
-        const neighbors = adjacency[current];
-        if (!neighbors) {
-            continue;
+    const visit = (id: string) => {
+        if (!closed.has(id)) {
+            closed.add(id);
+            queue.push(id);
         }
+    };
+    while (queue.length) {
+        const neighbors = adjacency[queue.pop()!];
+        if (!neighbors) continue;
         if (Array.isArray(neighbors)) {
-            for (const id of neighbors) {
-                if (!closed.has(id)) {
-                    closed.add(id);
-                    queue.push(id);
-                }
-            }
+            neighbors.forEach(visit);
         } else if (filter) {
             for (const [id, edgeKind] of Object.entries(neighbors)) {
-                if (
-                    edgeHasKind(edgeKind, filter.kind, filter.exact) &&
-                    !closed.has(id)
-                ) {
-                    closed.add(id);
-                    queue.push(id);
-                }
+                if (edgeHasKind(edgeKind, filter.kind, filter.exact)) visit(id);
             }
         } else {
-            for (const id of Object.keys(neighbors)) {
-                if (!closed.has(id)) {
-                    closed.add(id);
-                    queue.push(id);
-                }
-            }
+            Object.keys(neighbors).forEach(visit);
         }
     }
     return closed;
@@ -883,6 +836,28 @@ export function computeSparseHydrationPartition(options: {
     };
 }
 
+const EMPTY_HYDRATION_PLAN: SparseHydrationPlan = {
+    workingIds: [],
+    hiddenIds: [],
+    loadIds: [],
+    missingIds: []
+};
+
+function finalizeHydrationPlan(
+    workingIds: string[],
+    hiddenIds: string[],
+    loadedIds?: Iterable<string>
+): SparseHydrationPlan {
+    const loadIds = [...new Set([...workingIds, ...hiddenIds])];
+    const loaded = new Set(loadedIds || []);
+    return {
+        workingIds,
+        hiddenIds,
+        loadIds,
+        missingIds: loadIds.filter((id) => !loaded.has(id))
+    };
+}
+
 /**
  * Compile hydration: seeds + layout + explicit visible dependents, then
  * forward component/metrics-key prerequisites only. Does not reverse-close
@@ -906,12 +881,7 @@ export function planCompileHydration(options: {
         ])
     ].filter((id) => id && catalog.has(id));
     if (!working.length) {
-        return {
-            workingIds: [],
-            hiddenIds: [],
-            loadIds: [],
-            missingIds: []
-        };
+        return EMPTY_HYDRATION_PLAN;
     }
     const edges = mergeHydrationEdges(options.edges, options.catalog);
     const forward = closeSet(working, edges);
@@ -919,14 +889,7 @@ export function planCompileHydration(options: {
     const hiddenIds = [...forward].filter(
         (id) => catalog.has(id) && !workingSet.has(id)
     );
-    const loadIds = [...new Set([...working, ...hiddenIds])];
-    const loaded = new Set(options.loadedIds || []);
-    return {
-        workingIds: working,
-        hiddenIds,
-        loadIds,
-        missingIds: loadIds.filter((id) => !loaded.has(id))
-    };
+    return finalizeHydrationPlan(working, hiddenIds, options.loadedIds);
 }
 
 export function planSparseHydration(options: {
@@ -944,12 +907,7 @@ export function planSparseHydration(options: {
         (options.layoutIds || []).length > 0 ||
         (options.previousWorkingIds || []).length > 0;
     if (!hasSeeds) {
-        return {
-            workingIds: [],
-            hiddenIds: [],
-            loadIds: [],
-            missingIds: []
-        };
+        return EMPTY_HYDRATION_PLAN;
     }
     const partition = computeSparseHydrationPartition({
         seedIds: options.seedIds,
@@ -958,16 +916,11 @@ export function planSparseHydration(options: {
         edges: options.edges,
         catalog: options.catalog
     });
-    const workingIds = partition.workingIds.filter((id) => catalog.has(id));
-    const hiddenIds = partition.hiddenIds.filter((id) => catalog.has(id));
-    const loadIds = [...new Set([...workingIds, ...hiddenIds])];
-    const loaded = new Set(options.loadedIds || []);
-    return {
-        workingIds,
-        hiddenIds,
-        loadIds,
-        missingIds: loadIds.filter((id) => !loaded.has(id))
-    };
+    return finalizeHydrationPlan(
+        partition.workingIds.filter((id) => catalog.has(id)),
+        partition.hiddenIds.filter((id) => catalog.has(id)),
+        options.loadedIds
+    );
 }
 
 /**
@@ -1292,19 +1245,10 @@ const layoutCloseBuckets: Array<{
 
 function layoutCatalogNamesKey(catalogNames: string[]): string {
     if (
-        lastLayoutCatalogNames &&
-        lastLayoutCatalogNames.length === catalogNames.length
+        lastLayoutCatalogNames?.length === catalogNames.length &&
+        catalogNames.every((name, i) => lastLayoutCatalogNames![i] === name)
     ) {
-        let same = true;
-        for (let i = 0; i < catalogNames.length; i += 1) {
-            if (lastLayoutCatalogNames[i] !== catalogNames[i]) {
-                same = false;
-                break;
-            }
-        }
-        if (same) {
-            return lastLayoutCatalogKey;
-        }
+        return lastLayoutCatalogKey;
     }
     const key = catalogNames.slice().sort().join('\0');
     lastLayoutCatalogNames = catalogNames;
@@ -1345,25 +1289,29 @@ function layoutSeedNamesKey(seedNames: string[]): string {
         : seedNames.slice().sort().join('\0');
 }
 
+function mapNamesToUnseededIds(
+    names: Iterable<string>,
+    nameToId: Map<string, string>,
+    seedIdSet: Set<string>
+): string[] {
+    const ids: string[] = [];
+    for (const name of names) {
+        const id = nameToId.get(name);
+        if (id && !seedIdSet.has(id)) {
+            ids.push(id);
+        }
+    }
+    return ids;
+}
+
 export function layoutGlyphIdsFromFeatureCode(options: {
     featureCode: string;
     seedIds: string[];
     catalog: Array<{ glyphId: string; name: string }>;
     closeLayoutFromFea?: CloseLayoutFromFea | null;
 }): string[] {
-    const nameToId = new Map(
-        options.catalog.map((entry) => [entry.name, entry.glyphId])
-    );
-    const idToName = new Map(
-        options.catalog.map((entry) => [entry.glyphId, entry.name])
-    );
-    const seedNameList = [
-        ...new Set(
-            options.seedIds
-                .map((id) => idToName.get(id))
-                .filter((name): name is string => Boolean(name))
-        )
-    ];
+    const { nameToId, idToName } = buildCatalogMaps(options.catalog);
+    const seedNameList = uniqueMappedValues(options.seedIds, idToName);
     if (!seedNameList.length || !options.featureCode) {
         return [];
     }
@@ -1375,18 +1323,9 @@ export function layoutGlyphIdsFromFeatureCode(options: {
         ? getLayoutCloseBucket(options.featureCode, catalogNames)
         : null;
     const seedKey = canCache ? layoutSeedNamesKey(seedNameList) : '';
-    if (bucket) {
-        const hit = bucket.get(seedKey);
-        if (hit) {
-            const ids: string[] = [];
-            for (const name of hit) {
-                const id = nameToId.get(name);
-                if (id && !seedIdSet.has(id)) {
-                    ids.push(id);
-                }
-            }
-            return ids;
-        }
+    const hit = bucket?.get(seedKey);
+    if (hit) {
+        return mapNamesToUnseededIds(hit, nameToId, seedIdSet);
     }
 
     const closeLayout =
@@ -1402,13 +1341,6 @@ export function layoutGlyphIdsFromFeatureCode(options: {
             ? closed.filter((name) => typeof name === 'string')
             : []
     );
-    const ids: string[] = [];
-    for (const name of closedNames) {
-        const id = nameToId.get(name);
-        if (id && !seedIdSet.has(id)) {
-            ids.push(id);
-        }
-    }
     if (bucket) {
         bucket.set(seedKey, [...closedNames]);
         if (bucket.size > LAYOUT_CLOSE_CACHE_LIMIT) {
@@ -1418,7 +1350,7 @@ export function layoutGlyphIdsFromFeatureCode(options: {
             }
         }
     }
-    return ids;
+    return mapNamesToUnseededIds(closedNames, nameToId, seedIdSet);
 }
 
 /**
@@ -1513,19 +1445,11 @@ export function resolveHydrationSeeds(options: {
     glyphNames?: string[];
 }): { seedIds: string[]; layoutIds: string[] } {
     const catalog = catalogEntriesForDepsParse(options.fontJson);
-    const nameToId = new Map(
-        catalog.map((entry) => [entry.name, entry.glyphId])
-    );
+    const { nameToId } = buildCatalogMaps(catalog);
     const fromText = options.text
         ? seedGlyphIdsFromText(options.fontJson, options.text)
         : [];
-    const fromNames = [
-        ...new Set(
-            (options.glyphNames || [])
-                .map((name) => nameToId.get(name))
-                .filter((id): id is string => Boolean(id))
-        )
-    ];
+    const fromNames = uniqueMappedValues(options.glyphNames || [], nameToId);
     const seedIds = [...new Set([...fromText, ...fromNames])];
     if (!seedIds.length) {
         return { seedIds, layoutIds: [] };
@@ -1557,9 +1481,9 @@ export function layoutSubstitutionNamesFromSeeds(options: {
         .filter((name): name is string => Boolean(name));
 }
 
-function replaceScalarMap(
+function pruneRemovedYMapKeys(
     target: Y.Map<unknown>,
-    next: Record<string, string>
+    next: Record<string, unknown>
 ): void {
     const nextKeys = new Set(Object.keys(next));
     for (const key of Array.from(target.keys())) {
@@ -1567,6 +1491,13 @@ function replaceScalarMap(
             target.delete(key);
         }
     }
+}
+
+function replaceScalarMap(
+    target: Y.Map<unknown>,
+    next: Record<string, string>
+): void {
+    pruneRemovedYMapKeys(target, next);
     for (const [key, value] of Object.entries(next)) {
         if (target.get(key) !== value) {
             target.set(key, value);
@@ -1578,17 +1509,25 @@ function replaceNestedEdgeMaps(
     target: Y.Map<unknown>,
     next: Record<string, Record<string, FontDepEdgeKind>>
 ): void {
-    const nextKeys = new Set(Object.keys(next));
-    for (const key of Array.from(target.keys())) {
-        if (!nextKeys.has(key)) {
-            target.delete(key);
-        }
-    }
+    pruneRemovedYMapKeys(target, next);
     for (const [sourceId, targets] of Object.entries(next)) {
-        const sourceMap = ensureChildMap(target, sourceId);
-        replaceScalarMap(sourceMap, targets);
+        replaceScalarMap(ensureChildMap(target, sourceId), targets);
     }
 }
+
+const DEPS_UPDATE_FIELDS = new Set([
+    'reference',
+    'leftMetricsKey',
+    'rightMetricsKey',
+    'widthMetricsKey',
+    'metric_left',
+    'metric_right',
+    'metric_width',
+    'com.schriftgestalt.Glyphs.metricLeft',
+    'com.schriftgestalt.Glyphs.metricRight',
+    'shapes',
+    'format_specific'
+]);
 
 export function depsNeedUpdate(path: Array<string | number>): boolean {
     if (path[0] !== 'glyphs') {
@@ -1599,28 +1538,14 @@ export function depsNeedUpdate(path: Array<string | number>): boolean {
     // `shapes` index. A drag, topology reorder, or plugin JSON must not
     // rebuild this glyph's dependency projection.
     if (
-        changedField === 'reference' ||
-        changedField === 'leftMetricsKey' ||
-        changedField === 'rightMetricsKey' ||
-        changedField === 'widthMetricsKey' ||
-        changedField === 'metric_left' ||
-        changedField === 'metric_right' ||
-        changedField === 'metric_width' ||
-        changedField === 'com.schriftgestalt.Glyphs.metricLeft' ||
-        changedField === 'com.schriftgestalt.Glyphs.metricRight'
-    ) {
-        return true;
-    }
-    const shapesAt = path.lastIndexOf('shapes');
-    if (
-        changedField === 'shapes' ||
-        changedField === 'format_specific' ||
+        DEPS_UPDATE_FIELDS.has(changedField) ||
         path.length === 2 ||
         (path.lastIndexOf('layers') >= 0 &&
             path.length === path.lastIndexOf('layers') + 2)
     ) {
         return true;
     }
+    const shapesAt = path.lastIndexOf('shapes');
     return (
         shapesAt >= 0 &&
         path.length === shapesAt + 2 &&

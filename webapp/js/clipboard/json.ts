@@ -257,18 +257,34 @@ function parseStations(value: unknown): PasteClipboardStation[] | null {
     return stations;
 }
 
+function parseRecordArray<T>(
+    value: unknown,
+    parseEntry: (entry: Record<string, unknown>) => T | null
+): T[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    const items: T[] = [];
+    for (const entry of value) {
+        if (!isRecord(entry)) {
+            continue;
+        }
+        const parsed = parseEntry(entry);
+        if (parsed !== null) {
+            items.push(parsed);
+        }
+    }
+    return items;
+}
+
 function parseGlyphs(
     value: unknown,
     nodeOrder: CounterpunchNodeOrder,
     stationCount: number
 ): PasteGlyph[] | null {
-    if (!Array.isArray(value)) {
-        return null;
-    }
-    const glyphs: PasteGlyph[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry) || typeof entry.name !== 'string') {
-            continue;
+    const glyphs = parseRecordArray(value, (entry) => {
+        if (typeof entry.name !== 'string') {
+            return null;
         }
         const drawings = parseGlyphDrawings(
             entry.layers,
@@ -276,23 +292,21 @@ function parseGlyphs(
             stationCount
         );
         if (drawings.length === 0) {
-            continue;
+            return null;
         }
-
         const featureVariations = parseFeatureVariations(
             entry.featureVariations,
             nodeOrder,
             stationCount
         );
-
-        glyphs.push({
+        return {
             name: entry.name,
             leftMetricsKey: optionalString(entry.leftMetricsKey),
             rightMetricsKey: optionalString(entry.rightMetricsKey),
             layers: drawings,
             ...(featureVariations.length > 0 ? { featureVariations } : {})
-        });
-    }
+        };
+    });
     return glyphs.length > 0 ? glyphs : null;
 }
 
@@ -301,21 +315,9 @@ function parseGlyphDrawings(
     nodeOrder: CounterpunchNodeOrder,
     stationCount: number
 ): PasteGlyphDrawing[] {
-    if (!Array.isArray(raw) || raw.length === 0) {
-        return [];
-    }
-    const drawings: PasteGlyphDrawing[] = [];
-    for (const drawingEntry of raw) {
-        const drawing = parseGlyphDrawing(
-            drawingEntry,
-            nodeOrder,
-            stationCount
-        );
-        if (drawing) {
-            drawings.push(drawing);
-        }
-    }
-    return drawings;
+    return parseRecordArray(raw, (entry) =>
+        parseGlyphDrawing(entry, nodeOrder, stationCount)
+    );
 }
 
 function parseFeatureVariations(
@@ -323,38 +325,26 @@ function parseFeatureVariations(
     nodeOrder: CounterpunchNodeOrder,
     stationCount: number
 ): PasteFeatureVariation[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    const result: PasteFeatureVariation[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry) || !Array.isArray(entry.axisRules)) {
-            continue;
+    return parseRecordArray(value, (entry) => {
+        if (!Array.isArray(entry.axisRules)) {
+            return null;
         }
         const drawings = parseGlyphDrawings(
             entry.layers,
             nodeOrder,
             stationCount
         );
-        if (drawings.length === 0) {
-            continue;
-        }
-        result.push({
-            axisRules: entry.axisRules,
-            layers: drawings
-        });
-    }
-    return result;
+        return drawings.length > 0
+            ? { axisRules: entry.axisRules, layers: drawings }
+            : null;
+    });
 }
 
 function parseGlyphDrawing(
-    value: unknown,
+    value: Record<string, unknown>,
     nodeOrder: CounterpunchNodeOrder,
     stationCount: number
 ): PasteGlyphDrawing | null {
-    if (!isRecord(value)) {
-        return null;
-    }
     const station = parseDrawingStation(value.master, stationCount);
     if (!station) {
         return null;
@@ -421,41 +411,21 @@ function parsePaths(
     value: unknown,
     nodeOrder: CounterpunchNodeOrder
 ): PastePath[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    const paths: PastePath[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry) || !Array.isArray(entry.nodes)) {
-            continue;
-        }
-        const nodes: PasteNode[] = [];
-        for (const nodeEntry of entry.nodes) {
-            const node = parseNode(nodeEntry);
-            if (node) {
-                nodes.push(node);
-            }
-        }
+    return parseRecordArray(value, (entry) => {
+        const nodes = parseRecordArray(entry.nodes, parseNode);
         if (nodes.length === 0) {
-            continue;
+            return null;
         }
         const closed = Boolean(entry.closed);
-        paths.push({
+        return {
             closed,
             nodes:
                 closed && nodeOrder === 'glyphs'
                     ? glyphsClosedPathToStartFirst(nodes)
                     : nodes,
-            ...(parseFormatSpecific(entry.format_specific) !== undefined
-                ? {
-                      format_specific: parseFormatSpecific(
-                          entry.format_specific
-                      )
-                  }
-                : {})
-        });
-    }
-    return paths;
+            ...optionalFormatSpecific(entry.format_specific)
+        };
+    });
 }
 
 /**
@@ -473,10 +443,7 @@ export function glyphsClosedPathToStartFirst(nodes: PasteNode[]): PasteNode[] {
     return [last, ...nodes.slice(0, -1)];
 }
 
-function parseNode(value: unknown): PasteNode | null {
-    if (!isRecord(value)) {
-        return null;
-    }
+function parseNode(value: Record<string, unknown>): PasteNode | null {
     const x = optionalNumber(value.x);
     const y = optionalNumber(value.y);
     if (x === null || y === null) {
@@ -486,11 +453,12 @@ function parseNode(value: unknown): PasteNode | null {
     if (!nodetype) {
         return null;
     }
-    const node: PasteNode = { x, y, nodetype };
-    if (value.smooth === true) {
-        node.smooth = true;
-    }
-    return node;
+    return {
+        x,
+        y,
+        nodetype,
+        ...(value.smooth === true ? { smooth: true } : {})
+    };
 }
 
 function parseNodeType(value: unknown): PasteNodeType | null {
@@ -510,36 +478,25 @@ function parseNodeType(value: unknown): PasteNodeType | null {
 }
 
 function parseComponents(value: unknown): PasteComponent[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    const components: PasteComponent[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry) || typeof entry.reference !== 'string') {
-            continue;
+    return parseRecordArray(value, (entry) => {
+        if (typeof entry.reference !== 'string') {
+            return null;
         }
         const transform = parseTransform(entry.transform);
-        const component: PasteComponent = {
+        return {
             reference: entry.reference,
             x: optionalNumber(entry.x) ?? transform?.[4] ?? 0,
-            y: optionalNumber(entry.y) ?? transform?.[5] ?? 0
+            y: optionalNumber(entry.y) ?? transform?.[5] ?? 0,
+            ...(transform ? { transform } : {}),
+            ...(typeof entry.alignment === 'number'
+                ? { alignment: entry.alignment }
+                : {}),
+            ...(typeof entry.anchor === 'string'
+                ? { anchor: entry.anchor }
+                : {}),
+            ...optionalFormatSpecific(entry.format_specific)
         };
-        if (transform) {
-            component.transform = transform;
-        }
-        if (typeof entry.alignment === 'number') {
-            component.alignment = entry.alignment;
-        }
-        if (typeof entry.anchor === 'string') {
-            component.anchor = entry.anchor;
-        }
-        const formatSpecific = parseFormatSpecific(entry.format_specific);
-        if (formatSpecific !== undefined) {
-            component.format_specific = formatSpecific;
-        }
-        components.push(component);
-    }
-    return components;
+    });
 }
 
 function parseTransform(
@@ -556,50 +513,32 @@ function parseTransform(
 }
 
 function parseAnchors(value: unknown): PasteAnchor[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    const anchors: PasteAnchor[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry) || typeof entry.name !== 'string') {
-            continue;
+    return parseRecordArray(value, (entry) => {
+        if (typeof entry.name !== 'string') {
+            return null;
         }
         const x = optionalNumber(entry.x);
         const y = optionalNumber(entry.y);
         if (x === null || y === null) {
-            continue;
+            return null;
         }
-        anchors.push({
+        return {
             name: entry.name,
             x,
             y,
-            ...(parseFormatSpecific(entry.format_specific) !== undefined
-                ? {
-                      format_specific: parseFormatSpecific(
-                          entry.format_specific
-                      )
-                  }
-                : {})
-        });
-    }
-    return anchors;
+            ...optionalFormatSpecific(entry.format_specific)
+        };
+    });
 }
 
 function parseGuides(value: unknown): PasteGuide[] {
-    if (!Array.isArray(value)) {
-        return [];
-    }
-    const guides: PasteGuide[] = [];
-    for (const entry of value) {
-        if (!isRecord(entry)) {
-            continue;
-        }
+    return parseRecordArray(value, (entry) => {
         const x = optionalNumber(entry.x);
         const y = optionalNumber(entry.y);
         if (x === null || y === null) {
-            continue;
+            return null;
         }
-        guides.push({
+        return {
             ...(typeof entry.name === 'string' && entry.name
                 ? { name: entry.name }
                 : {}),
@@ -607,16 +546,16 @@ function parseGuides(value: unknown): PasteGuide[] {
             y,
             angle: optionalNumber(entry.angle) ?? 0,
             ...(entry.global === true ? { global: true } : {}),
-            ...(parseFormatSpecific(entry.format_specific) !== undefined
-                ? {
-                      format_specific: parseFormatSpecific(
-                          entry.format_specific
-                      )
-                  }
-                : {})
-        });
-    }
-    return guides;
+            ...optionalFormatSpecific(entry.format_specific)
+        };
+    });
+}
+
+function optionalFormatSpecific(
+    value: unknown
+): { format_specific: ClipboardFormatSpecific } | Record<string, never> {
+    const parsed = parseFormatSpecific(value);
+    return parsed !== undefined ? { format_specific: parsed } : {};
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

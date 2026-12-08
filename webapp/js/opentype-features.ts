@@ -32,55 +32,23 @@ const numberedTags = (prefix: string, count: number): string[] =>
 
 // Features that are discretionary (subject to user control) but OFF by default
 export const DEFAULT_OFF_FEATURES = new Set([
-    // 'aalt', // Access All Alternates
-    'afrc', // Alternative Fractions
-    'case', // Case-sensitive Forms
-    'cpct', // Centered CJK Punctuation
-    'cswh', // Contextual Swash
+    ...'afrc case cpct cswh'.split(' '),
     ...numberedTags('cv', 99), // Character Variants 1–99
-    'c2pc', // Petite Capitals From Capitals
-    'c2sc', // Small Capitals From Capitals
-    'dlig', // Discretionary Ligatures
-    'expt', // Expert Forms
-    'frac', // Fractions
-    'fwid', // Full Widths
-    'hist', // Historical Forms
-    'hkna', // Horizontal Kana Alternates
-    'hlig', // Historical Ligatures
-    'hojo', // Hojo Kanji Forms
-    'hwid', // Half Widths
-    'jp78', // JIS78 Forms
-    'jp83', // JIS83 Forms
-    'jp90', // JIS90 Forms
-    'jp04', // JIS2004 Forms
-    'lnum', // Lining Figures (inactive by default)
-    'mgrk', // Mathematical Greek
-    'nalt', // Alternate Annotation Forms
-    'nlck', // NLC Kanji Forms
-    'onum', // Oldstyle Figures (inactive by default)
-    'ordn', // Ordinals
-    'ornm', // Ornaments
-    'palt', // Proportional Alternate Widths
-    'pcap', // Petite Capitals
-    'pkna', // Proportional Kana
-    'pnum', // Proportional Figures
-    'pwid', // Proportional Widths
-    'qwid', // Quarter Widths
-    'rand', // Randomize
-    'salt', // Stylistic Alternates
-    'sinf', // Scientific Inferiors
-    'smcp', // Small Capitals
+    ...'c2pc c2sc dlig expt frac fwid hist hkna hlig hojo hwid jp78 jp83 jp90 jp04 lnum mgrk nalt nlck onum ordn ornm palt pcap pkna pnum pwid qwid rand salt sinf smcp'.split(
+        ' '
+    ),
     ...numberedTags('ss', 20), // Stylistic Sets 1–20
-    'subs', // Subscript
-    'sups', // Superscript
-    'swsh', // Swash
-    'titl', // Titling
-    'tnum', // Tabular Figures
-    'trad', // Traditional Forms
-    'twid', // Third Widths
-    'unic', // Unicase
-    'zero' // Slashed Zero
+    ...'subs sups swsh titl tnum trad twid unic zero'.split(' ')
 ]);
+
+const GSUB_PAUSE = '--- GSUB PAUSE ---';
+
+const interleaveGsubPauses = (tags: string, trailing = false): string[] => {
+    const list = tags.split(' ');
+    return list.flatMap((tag, i) =>
+        trailing || i < list.length - 1 ? [tag, GSUB_PAUSE] : [tag]
+    );
+};
 
 // All discretionary features (on by default + off by default)
 export const DISCRETIONARY_FEATURES = new Set([
@@ -167,20 +135,7 @@ export const FEATURE_EXECUTION_ORDER: Record<string, string[]> = {
         '--- GSUB PAUSE ---',
 
         // Joining features (applied with pauses between each)
-        'isol', // Isolated Forms
-        '--- GSUB PAUSE ---',
-        'fina', // Terminal Forms
-        '--- GSUB PAUSE ---',
-        'fin2', // Terminal Forms #2
-        '--- GSUB PAUSE ---',
-        'fin3', // Terminal Forms #3
-        '--- GSUB PAUSE ---',
-        'medi', // Medial Forms
-        '--- GSUB PAUSE ---',
-        'med2', // Medial Forms #2
-        '--- GSUB PAUSE ---',
-        'init', // Initial Forms
-        '--- GSUB PAUSE ---',
+        ...interleaveGsubPauses('isol fina fin2 fin3 medi med2 init', true),
 
         'rlig', // Required Ligatures
         'rclt', // Required Contextual Alternates
@@ -214,27 +169,9 @@ export const FEATURE_EXECUTION_ORDER: Record<string, string[]> = {
         '--- GSUB PAUSE (initial reordering) ---',
 
         // Basic features (applied with pauses between each)
-        'nukt', // Nukta Forms
-        '--- GSUB PAUSE ---',
-        'akhn', // Akhand
-        '--- GSUB PAUSE ---',
-        'rphf', // Reph Form
-        '--- GSUB PAUSE ---',
-        'rkrf', // Rakar Forms
-        '--- GSUB PAUSE ---',
-        'pref', // Pre-base Forms
-        '--- GSUB PAUSE ---',
-        'blwf', // Below-base Forms
-        '--- GSUB PAUSE ---',
-        'abvf', // Above-base Forms
-        '--- GSUB PAUSE ---',
-        'half', // Half Forms
-        '--- GSUB PAUSE ---',
-        'pstf', // Post-base Forms
-        '--- GSUB PAUSE ---',
-        'vatu', // Vattu Variants
-        '--- GSUB PAUSE ---',
-        'cjct', // Conjunct Forms
+        ...interleaveGsubPauses(
+            'nukt akhn rphf rkrf pref blwf abvf half pstf vatu cjct'
+        ),
 
         '--- GSUB PAUSE (final reordering) ---',
 
@@ -273,13 +210,7 @@ export const FEATURE_EXECUTION_ORDER: Record<string, string[]> = {
         '--- GSUB PAUSE (reorder) ---',
 
         // Basic features (applied with pauses between each)
-        'rphf', // Reph Form
-        '--- GSUB PAUSE ---',
-        'pref', // Pre-base Forms
-        '--- GSUB PAUSE ---',
-        'blwf', // Below-base Forms
-        '--- GSUB PAUSE ---',
-        'pstf', // Post-base Forms
+        ...interleaveGsubPauses('rphf pref blwf pstf'),
 
         '--- GSUB PAUSE (clear syllables) ---',
 
@@ -476,102 +407,29 @@ export const FEATURE_EXECUTION_ORDER: Record<string, string[]> = {
  *
  * Based on HarfBuzz shaper categorization (hb-ot-shaper.hh and script-specific shapers).
  */
-export const SCRIPT_TO_SHAPER: Record<string, string> = {
-    // Default shaper - Latin, Cyrillic, Greek and most other scripts
-    'DFLT': 'default',
-    'latn': 'default',
-    'cyrl': 'default',
-    'grek': 'default',
-    'armn': 'default', // Armenian
-    'geor': 'default', // Georgian
-    'geok': 'default', // Georgian Khutsuri
-    'ethi': 'default', // Ethiopic
-    'cher': 'default', // Cherokee
-    'cans': 'default', // Canadian Aboriginal
-    'ogam': 'default', // Ogham
-    'runr': 'default', // Runic
-    'yi  ': 'default', // Yi
+function buildScriptToShaper(
+    groups: Record<string, string>
+): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const [shaper, scripts] of Object.entries(groups)) {
+        for (const script of scripts.split(' ')) {
+            map[script.padEnd(4, ' ')] = shaper;
+        }
+    }
+    return map;
+}
 
-    // Arabic shaper - Arabic and related scripts
-    'arab': 'arabic', // Arabic
-    'nko ': 'arabic', // N'Ko
-    'syrc': 'arabic', // Syriac
-    'mong': 'arabic', // Mongolian
-    'phag': 'arabic', // Phags-pa
-    'mand': 'arabic', // Mandaic
-    'phlp': 'arabic', // Psalter Pahlavi
-    'avst': 'arabic', // Avestan
-
-    // Indic shapers - Brahmic scripts
-    'deva': 'indic', // Devanagari
-    'beng': 'indic', // Bengali
-    'guru': 'indic', // Gurmukhi
-    'gujr': 'indic', // Gujarati
-    'orya': 'indic', // Oriya
-    'taml': 'indic', // Tamil
-    'telu': 'indic', // Telugu
-    'knda': 'indic', // Kannada
-    'mlym': 'indic', // Malayalam
-    'sinh': 'indic', // Sinhala
-
-    // Myanmar shaper
-    'mymr': 'myanmar', // Myanmar (Burmese)
-
-    // Khmer shaper
-    'khmr': 'khmer', // Khmer (Cambodian)
-
-    // Hangul shaper
-    'hang': 'hangul', // Hangul (Korean)
-
-    // Hebrew shaper
-    'hebr': 'hebrew', // Hebrew
-
-    // Thai shaper (old behavior)
-    'thai': 'thai', // Thai
-
-    // USE (Universal Shaping Engine) - many scripts
-    'bali': 'use', // Balinese
-    'batk': 'use', // Batak
-    'bugi': 'use', // Buginese
-    'buhd': 'use', // Buhid
-    'cham': 'use', // Cham
-    'dupl': 'use', // Duployan
-    'egyp': 'use', // Egyptian Hieroglyphs
-    'gran': 'use', // Grantha
-    'hano': 'use', // Hanunoo
-    'java': 'use', // Javanese
-    'kali': 'use', // Kayah Li
-    'khar': 'use', // Kharoshthi
-    'khoj': 'use', // Khojki
-    'sind': 'use', // Khudawadi
-    'lana': 'use', // Tai Tham (Lanna)
-    'lao ': 'use', // Lao
-    'lepc': 'use', // Lepcha
-    'limb': 'use', // Limbu
-    'mahj': 'use', // Mahajani
-    'mani': 'use', // Manichaean
-    'marc': 'use', // Marchen
-    'mtei': 'use', // Meetei Mayek
-    'modi': 'use', // Modi
-    'mult': 'use', // Multani
-    'newa': 'use', // Newa
-    'pauc': 'use', // Pau Cin Hau
-    'rjng': 'use', // Rejang
-    'saur': 'use', // Saurashtra
-    'shrd': 'use', // Sharada
-    'sidd': 'use', // Siddham
-    'sund': 'use', // Sundanese
-    'sylo': 'use', // Syloti Nagri
-    'tagb': 'use', // Tagbanwa
-    'takr': 'use', // Takri
-    'tale': 'use', // Tai Le
-    'talu': 'use', // New Tai Lue
-    'tavt': 'use', // Tai Viet
-    'tfng': 'use', // Tifinagh
-    'tirh': 'use', // Tirhuta
-    'brah': 'use', // Brahmi
-    'cakm': 'use' // Chakma
-};
+export const SCRIPT_TO_SHAPER: Record<string, string> = buildScriptToShaper({
+    default: 'DFLT latn cyrl grek armn geor geok ethi cher cans ogam runr yi',
+    arabic: 'arab nko syrc mong phag mand phlp avst',
+    indic: 'deva beng guru gujr orya taml telu knda mlym sinh',
+    myanmar: 'mymr',
+    khmer: 'khmr',
+    hangul: 'hang',
+    hebrew: 'hebr',
+    thai: 'thai',
+    use: 'bali batk bugi buhd cham dupl egyp gran hano java kali khar khoj sind lana lao lepc limb mahj mani marc mtei modi mult newa pauc rjng saur shrd sidd sund sylo tagb takr tale talu tavt tfng tirh brah cakm'
+});
 
 /**
  * Get the feature execution order for a given script.
