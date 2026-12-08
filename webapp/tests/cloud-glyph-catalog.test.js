@@ -4338,6 +4338,80 @@ describe('sparse hydration integrity regressions', () => {
         bridge.destroy();
     });
 
+    it('revisits an evicted dormant shard that preceded its replacement in glyphCatalog (P2)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 400,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('p2-dormant-revisit');
+        bridge.initFromJson(fontJson);
+        const idA = fontJson.glyphs.find((g) => g.name === 'A').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'B').id;
+
+        // Ensure idA precedes idB in glyphCatalog, with catalog names swapped:
+        // idA -> 'B', idB -> 'A'.
+        const catalog = catalogFromCoreJson(fontJson);
+        catalog.glyphCatalog = {
+            [idA]: { ...catalog.glyphCatalog[idA], name: 'B' },
+            [idB]: { ...catalog.glyphCatalog[idB], name: 'A' }
+        };
+        bridge.syncCloudOwnedProjection(catalog);
+
+        // Park idA as a dormant shard still indexed under its stale name 'A',
+        // while idB is held and unindexed.
+        expect(bridge._parkGlyphDoc(idA)).toBe(true);
+        bridge._glyphIdByName.set('A', idA);
+        bridge._glyphNameById.set(idA, 'A');
+        bridge._glyphIdByName.delete('B');
+        bridge._glyphNameById.delete(idB);
+
+        const aliased = bridge._aliasResidentGlyphNamesFromCatalog();
+
+        expect(aliased).toEqual(expect.arrayContaining(['A', 'B']));
+        expect(aliased).toHaveLength(2);
+        expect(bridge._glyphIdByName.get('A')).toBe(idB);
+        expect(bridge._glyphNameById.get(idB)).toBe('A');
+        expect(bridge._glyphIdByName.get('B')).toBe(idA);
+        expect(bridge._glyphNameById.get(idA)).toBe('B');
+
+        bridge.destroy();
+    });
+
     it('does not double-swap _glyphIdByName when font-core glyphRenames arrives after cyclic rename shards (CT-310)', () => {
         const fontJson = {
             upm: 1000,

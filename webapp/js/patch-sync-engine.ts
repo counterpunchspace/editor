@@ -7724,7 +7724,9 @@ export class PatchSyncEngine {
         if (!owned) {
             return aliased;
         }
-        for (const entry of Object.values(owned.glyphCatalog)) {
+        const queue = Object.values(owned.glyphCatalog);
+        for (let i = 0; i < queue.length; i += 1) {
+            const entry = queue[i];
             if (!entry?.glyphId || !entry.name || entry.deleted === true) {
                 continue;
             }
@@ -7761,6 +7763,9 @@ export class PatchSyncEngine {
                 this._deleteGlyphNameIfOwned(entry.name, previousId);
                 if (this._glyphNameById.get(previousId) === entry.name) {
                     this._forgetGlyphNameForId(previousId);
+                    if (prevCatalogEntry && prevCatalogEntry.deleted !== true) {
+                        queue.push(prevCatalogEntry);
+                    }
                 }
             }
             this._glyphIdByName.set(entry.name, entry.glyphId);
