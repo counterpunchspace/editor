@@ -18228,6 +18228,19 @@ export class PatchSyncEngine {
         return written;
     }
 
+    private _getOriginHistoryEntries(
+        item: HistoryStackItem,
+        entries: ChangeLogEntry[] = item.entries
+    ): ChangeLogEntry[] {
+        return entries.filter(
+            (entry) =>
+                !isDerivedDrawingChangePath(
+                    entry.path,
+                    item.originatingGlyphName
+                )
+        );
+    }
+
     /**
      * The item recorded no dependent composites (none followed the edit then,
      * for example because their automatic alignment was off), but some may
@@ -18241,13 +18254,7 @@ export class PatchSyncEngine {
         if (!this._getResettleFontModel()) {
             return [];
         }
-        const originEntries = item.entries.filter(
-            (entry) =>
-                !isDerivedDrawingChangePath(
-                    entry.path,
-                    item.originatingGlyphName
-                )
-        );
+        const originEntries = this._getOriginHistoryEntries(item);
         if (deriveEditKindsFromChangeLogEntries(originEntries).size === 0) {
             return [];
         }
@@ -18277,13 +18284,7 @@ export class PatchSyncEngine {
         }
         const targets = this._collectOriginDrawingTargets(
             item,
-            item.entries.filter(
-                (entry) =>
-                    !isDerivedDrawingChangePath(
-                        entry.path,
-                        item.originatingGlyphName
-                    )
-            )
+            this._getOriginHistoryEntries(item)
         ).filter((target) => target.glyphName && target.layerId);
         if (!targets.length) {
             return [];
@@ -18330,13 +18331,7 @@ export class PatchSyncEngine {
         ) {
             return [];
         }
-        const originEntries = item.entries.filter(
-            (entry) =>
-                !isDerivedDrawingChangePath(
-                    entry.path,
-                    item.originatingGlyphName
-                )
-        );
+        const originEntries = this._getOriginHistoryEntries(item);
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
         if (
             !editKinds.has('outline') &&
@@ -18550,13 +18545,7 @@ export class PatchSyncEngine {
             direction === 'undo' ? [...item.entries].reverse() : item.entries
         ).filter(isReplayableHistoryEntry);
         const replayEntries = resettleDerivedDrawings
-            ? orderedEntries.filter(
-                  (entry) =>
-                      !isDerivedDrawingChangePath(
-                          entry.path,
-                          item.originatingGlyphName
-                      )
-              )
+            ? this._getOriginHistoryEntries(item, orderedEntries)
             : orderedEntries;
         const itemRenames = this._collectGlyphRenamesFromEntries(replayEntries);
         // An undo with glyph renames maps names back before it resolves
@@ -19200,15 +19189,10 @@ export class PatchSyncEngine {
         item: HistoryStackItem
     ): WorkerReplayTarget[] {
         const fontModel = this._getResettleFontModel();
+        const originEntries = this._getOriginHistoryEntries(item);
         const originTargets = this._collectOriginDrawingTargets(
             item,
-            item.entries.filter(
-                (entry) =>
-                    !isDerivedDrawingChangePath(
-                        entry.path,
-                        item.originatingGlyphName
-                    )
-            )
+            originEntries
         );
         if (!fontModel) {
             return originTargets;
@@ -19218,15 +19202,7 @@ export class PatchSyncEngine {
             this._syncPatchedDrawingTargetsFromYDoc(originTargets);
         }
 
-        const editKinds = deriveEditKindsFromChangeLogEntries(
-            item.entries.filter(
-                (entry) =>
-                    !isDerivedDrawingChangePath(
-                        entry.path,
-                        item.originatingGlyphName
-                    )
-            )
-        );
+        const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
         if (editKinds.size === 0 || !originTargets.length) {
             return originTargets;
         }

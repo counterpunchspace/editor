@@ -2506,6 +2506,13 @@ const pendingCommittedUiRefreshes = new Map<
     PendingCommittedUiRefresh
 >();
 
+type CommittedUiRefreshPayload = {
+    entries: ChangeLogEntry[];
+    origin: CommittedChangeOrigin;
+    workerForwards: Promise<void>[];
+    undo?: LocalUndoRedoVisualContext;
+};
+
 /**
  * Fold the documents of one commit into a single overview refresh.
  * Returns the merged payload when the batch is complete, otherwise null.
@@ -2517,12 +2524,7 @@ export function takeCommittedUiRefresh(
     workerForward: Promise<void>,
     undo: LocalUndoRedoVisualContext | undefined,
     options?: { skipped?: boolean }
-): {
-    entries: ChangeLogEntry[];
-    origin: CommittedChangeOrigin;
-    workerForwards: Promise<void>[];
-    undo?: LocalUndoRedoVisualContext;
-} | null {
+): CommittedUiRefreshPayload | null {
     const skipped = options?.skipped === true;
     if (!uiBatch || uiBatch.count <= 1) {
         if (skipped) {
@@ -2563,24 +2565,12 @@ export function takeCommittedUiRefresh(
     if (pending.seen < pending.count) {
         return null;
     }
-    pendingCommittedUiRefreshes.delete(uiBatch.id);
-    if (!pending.hasActionable) {
-        return null;
-    }
-    return {
-        entries: pending.entries,
-        origin: pending.origin,
-        workerForwards: pending.workerForwards,
-        ...(pending.undo ? { undo: pending.undo } : {})
-    };
+    return flushCommittedUiBatch(uiBatch.id);
 }
 
-export function flushCommittedUiBatch(batchId: string): {
-    entries: ChangeLogEntry[];
-    origin: CommittedChangeOrigin;
-    workerForwards: Promise<void>[];
-    undo?: LocalUndoRedoVisualContext;
-} | null {
+export function flushCommittedUiBatch(
+    batchId: string
+): CommittedUiRefreshPayload | null {
     const pending = pendingCommittedUiRefreshes.get(batchId);
     if (!pending) {
         return null;
@@ -3116,6 +3106,19 @@ export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
     });
 }
 
+type RemoteChangeRefreshDeps = {
+    requestCompile?: (
+        changeSource: string,
+        editType?: CommittedCompileEditType
+    ) => Promise<void>;
+    awaitWorkerSync?: () => Promise<void>;
+};
+
+type CommittedChangeRefreshDeps = RemoteChangeRefreshDeps & {
+    localCompileContext?: LocalCommittedCompileContext;
+    localUndoRedoContext?: LocalUndoRedoVisualContext;
+};
+
 /**
  * Refresh committed changes through one post-commit funnel for both the
  * local sender and remote receivers. Idle packets capture this window's
@@ -3124,15 +3127,7 @@ export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
 export async function handleCommittedChangeRefresh(
     entries: ChangeLogEntry[],
     origin: CommittedChangeOrigin,
-    dependencies?: {
-        requestCompile?: (
-            changeSource: string,
-            editType?: CommittedCompileEditType
-        ) => Promise<void>;
-        awaitWorkerSync?: () => Promise<void>;
-        localCompileContext?: LocalCommittedCompileContext;
-        localUndoRedoContext?: LocalUndoRedoVisualContext;
-    }
+    dependencies?: CommittedChangeRefreshDeps
 ): Promise<void> {
     if (origin === 'remote' && entries.length === 0) {
         return;
@@ -3297,13 +3292,7 @@ export async function handleCommittedChangeRefresh(
 
 export async function handleRemoteChangeRefresh(
     entries: ChangeLogEntry[],
-    dependencies?: {
-        requestCompile?: (
-            changeSource: string,
-            editType?: CommittedCompileEditType
-        ) => Promise<void>;
-        awaitWorkerSync?: () => Promise<void>;
-    }
+    dependencies?: RemoteChangeRefreshDeps
 ): Promise<void> {
     await handleCommittedChangeRefresh(entries, 'remote', dependencies);
 }
