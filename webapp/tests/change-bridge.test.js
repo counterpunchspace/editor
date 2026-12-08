@@ -15086,4 +15086,426 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             bridgeO2.destroy();
         }
     });
+
+    test('Cycle 105 P1: live applyRemoteUpdate cyclic rename preserves glyph name index in shard-first order', () => {
+        const makeSwapFont = () => ({
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const sender = new ChangeBridge('c105-p1-shard-sender');
+        const receiver = new ChangeBridge('c105-p1-shard-receiver');
+        try {
+            const senderJson = makeSwapFont();
+            const receiverJson = makeSwapFont();
+            sender.initFromJson(senderJson);
+            receiver.setFontJson(receiverJson);
+            receiver.applyDocumentSetState(sender.encodeDocumentSet());
+
+            const idA = receiver
+                .glyphDocumentIdForName('A')
+                .slice('glyph:'.length);
+            const idB = receiver
+                .glyphDocumentIdForName('B')
+                .slice('glyph:'.length);
+
+            const packets = [];
+            sender.onLocalUpdate((update, msg, entries, documentId) => {
+                packets.push({ update, msg, entries, documentId });
+            });
+
+            sender.renameGlyphs(
+                [
+                    { oldName: 'A', newName: 'B' },
+                    { oldName: 'B', newName: 'A' }
+                ],
+                'Swap A and B'
+            );
+
+            const shardA = packets.find((p) => p.documentId === `glyph:${idA}`);
+            const shardB = packets.find((p) => p.documentId === `glyph:${idB}`);
+            const corePacket = packets.find(
+                (p) => p.documentId === 'font-core'
+            );
+            expect(shardA).toBeDefined();
+            expect(shardB).toBeDefined();
+            expect(corePacket).toBeDefined();
+
+            // Deliver shards BEFORE font-core, simulating partial single-glyph entries too.
+            receiver.applyRemoteUpdate(
+                shardA.update,
+                [
+                    {
+                        path: 'glyphs.A.name',
+                        op: 'set',
+                        oldValue: 'A',
+                        newValue: 'B',
+                        glyphRenames: [{ oldName: 'A', newName: 'B' }]
+                    }
+                ],
+                shardA.msg ? [shardA.msg] : undefined,
+                shardA.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+            receiver.applyRemoteUpdate(
+                shardB.update,
+                [
+                    {
+                        path: 'glyphs.B.name',
+                        op: 'set',
+                        oldValue: 'B',
+                        newValue: 'A',
+                        glyphRenames: [{ oldName: 'B', newName: 'A' }]
+                    }
+                ],
+                shardB.msg ? [shardB.msg] : undefined,
+                shardB.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+
+            // Both shards landed: index and materialized glyphs must already reflect the swap.
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idA}`);
+            expect(receiver.glyphDocumentIdForName('A')).toBe(`glyph:${idB}`);
+            expect(receiver.glyphNameForId(idA)).toBe('B');
+            expect(receiver.glyphNameForId(idB)).toBe('A');
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'B')?.layers?.[0]
+                    ?.width
+            ).toBe(410);
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'A')?.layers?.[0]
+                    ?.width
+            ).toBe(620);
+
+            // Now deliver font-core: must NOT double-swap back.
+            receiver.applyRemoteUpdate(
+                corePacket.update,
+                corePacket.entries,
+                corePacket.msg ? [corePacket.msg] : undefined,
+                corePacket.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idA}`);
+            expect(receiver.glyphDocumentIdForName('A')).toBe(`glyph:${idB}`);
+            expect(receiver.glyphNameForId(idA)).toBe('B');
+            expect(receiver.glyphNameForId(idB)).toBe('A');
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'B')?.layers?.[0]
+                    ?.width
+            ).toBe(410);
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'A')?.layers?.[0]
+                    ?.width
+            ).toBe(620);
+        } finally {
+            sender.destroy();
+            receiver.destroy();
+        }
+    });
+
+    test('Cycle 105 P1: live applyRemoteUpdate cyclic rename preserves glyph name index in font-core-first order', () => {
+        const makeSwapFont = () => ({
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const sender = new ChangeBridge('c105-p1-core-sender');
+        const receiver = new ChangeBridge('c105-p1-core-receiver');
+        try {
+            const senderJson = makeSwapFont();
+            const receiverJson = makeSwapFont();
+            sender.initFromJson(senderJson);
+            receiver.setFontJson(receiverJson);
+            receiver.applyDocumentSetState(sender.encodeDocumentSet());
+
+            const idA = receiver
+                .glyphDocumentIdForName('A')
+                .slice('glyph:'.length);
+            const idB = receiver
+                .glyphDocumentIdForName('B')
+                .slice('glyph:'.length);
+
+            const packets = [];
+            sender.onLocalUpdate((update, msg, entries, documentId) => {
+                packets.push({ update, msg, entries, documentId });
+            });
+
+            sender.renameGlyphs(
+                [
+                    { oldName: 'A', newName: 'B' },
+                    { oldName: 'B', newName: 'A' }
+                ],
+                'Swap A and B'
+            );
+
+            const shardA = packets.find((p) => p.documentId === `glyph:${idA}`);
+            const shardB = packets.find((p) => p.documentId === `glyph:${idB}`);
+            const corePacket = packets.find(
+                (p) => p.documentId === 'font-core'
+            );
+            expect(shardA).toBeDefined();
+            expect(shardB).toBeDefined();
+            expect(corePacket).toBeDefined();
+
+            // Deliver font-core FIRST, then shards with partial single-glyph entries.
+            receiver.applyRemoteUpdate(
+                corePacket.update,
+                corePacket.entries,
+                corePacket.msg ? [corePacket.msg] : undefined,
+                corePacket.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+            receiver.applyRemoteUpdate(
+                shardA.update,
+                [
+                    {
+                        path: 'glyphs.A.name',
+                        op: 'set',
+                        oldValue: 'A',
+                        newValue: 'B',
+                        glyphRenames: [{ oldName: 'A', newName: 'B' }]
+                    }
+                ],
+                shardA.msg ? [shardA.msg] : undefined,
+                shardA.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+            receiver.applyRemoteUpdate(
+                shardB.update,
+                [
+                    {
+                        path: 'glyphs.B.name',
+                        op: 'set',
+                        oldValue: 'B',
+                        newValue: 'A',
+                        glyphRenames: [{ oldName: 'B', newName: 'A' }]
+                    }
+                ],
+                shardB.msg ? [shardB.msg] : undefined,
+                shardB.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idA}`);
+            expect(receiver.glyphDocumentIdForName('A')).toBe(`glyph:${idB}`);
+            expect(receiver.glyphNameForId(idA)).toBe('B');
+            expect(receiver.glyphNameForId(idB)).toBe('A');
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'B')?.layers?.[0]
+                    ?.width
+            ).toBe(410);
+            expect(
+                receiverJson.glyphs.find((g) => g.name === 'A')?.layers?.[0]
+                    ?.width
+            ).toBe(620);
+        } finally {
+            sender.destroy();
+            receiver.destroy();
+        }
+    });
+
+    test('Cycle 105 P2: stale _recentShardRenames after applyDocumentState does not suppress subsequent live font-core cyclic swap', () => {
+        const makeSwapFont = () => ({
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'B',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        });
+
+        const sender = new ChangeBridge('c105-p2-sender');
+        const receiver = new ChangeBridge('c105-p2-receiver');
+        try {
+            const senderJson = makeSwapFont();
+            const receiverJson = makeSwapFont();
+            sender.initFromJson(senderJson);
+            receiver.setFontJson(receiverJson);
+            receiver.applyDocumentSetState(sender.encodeDocumentSet());
+
+            const idA = receiver
+                .glyphDocumentIdForName('A')
+                .slice('glyph:'.length);
+            const idB = receiver
+                .glyphDocumentIdForName('B')
+                .slice('glyph:'.length);
+
+            // 1. Sender performs cyclic swap A <-> B; receiver catches up via checkpoints.
+            sender.renameGlyphs(
+                [
+                    { oldName: 'A', newName: 'B' },
+                    { oldName: 'B', newName: 'A' }
+                ],
+                'Swap 1'
+            );
+            receiver.applyDocumentCheckpoint(
+                `glyph:${idA}`,
+                sender.encodeDocumentState(`glyph:${idA}`)
+            );
+            receiver.applyDocumentCheckpoint(
+                `glyph:${idB}`,
+                sender.encodeDocumentState(`glyph:${idB}`)
+            );
+            expect(receiver._recentShardRenames.get('A')).toBe('B');
+            expect(receiver._recentShardRenames.get('B')).toBe('A');
+
+            // font-core checkpoint catch-up must clear stale _recentShardRenames.
+            receiver.applyDocumentCheckpoint(
+                'font-core',
+                sender.encodeDocumentState('font-core')
+            );
+            expect(receiver._recentShardRenames.size).toBe(0);
+            expect(receiver._blockedShardPreviousName.size).toBe(0);
+
+            // 2. Subsequent live cyclic swap (undoing the swap) arrives font-core first.
+            const packets = [];
+            sender.onLocalUpdate((update, msg, entries, documentId) => {
+                packets.push({ update, msg, entries, documentId });
+            });
+            sender.renameGlyphs(
+                [
+                    { oldName: 'A', newName: 'B' },
+                    { oldName: 'B', newName: 'A' }
+                ],
+                'Swap 2'
+            );
+            const corePacket = packets.find(
+                (p) => p.documentId === 'font-core'
+            );
+            expect(corePacket).toBeDefined();
+
+            receiver.applyRemoteUpdate(
+                corePacket.update,
+                corePacket.entries,
+                corePacket.msg ? [corePacket.msg] : undefined,
+                corePacket.documentId,
+                { captureInUndo: false, fromCollaborator: true }
+            );
+
+            // Must NOT be suppressed: index immediately reflects the second swap (back to A->idA, B->idB).
+            expect(receiver.glyphDocumentIdForName('A')).toBe(`glyph:${idA}`);
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idB}`);
+
+            // 3. Non-skipped _applyGlyphNameRemapsFromEntries also clears remapped oldNames from _recentShardRenames.
+            receiver._recentShardRenames.set('A', 'B');
+            receiver._recentShardRenames.set('B', 'A');
+            receiver._applyGlyphNameRemapsFromEntries(
+                [
+                    {
+                        glyphRenames: [
+                            { oldName: 'A', newName: 'B' },
+                            { oldName: 'B', newName: 'A' }
+                        ]
+                    }
+                ],
+                'redo'
+            );
+            expect(receiver._recentShardRenames.has('A')).toBe(false);
+            expect(receiver._recentShardRenames.has('B')).toBe(false);
+            expect(receiver.glyphDocumentIdForName('B')).toBe(`glyph:${idA}`);
+            expect(receiver.glyphDocumentIdForName('A')).toBe(`glyph:${idB}`);
+        } finally {
+            sender.destroy();
+            receiver.destroy();
+        }
+    });
 });

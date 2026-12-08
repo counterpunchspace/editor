@@ -4548,7 +4548,8 @@ export class PatchSyncEngine {
             return;
         }
         const glyphId = documentId.slice('glyph:'.length);
-        const glyphMap = this._liveGlyphDoc(glyphId)?.getMap('glyph');
+        const doc = this._liveGlyphDoc(glyphId);
+        const glyphMap = doc?.getMap('glyph');
         if (!(glyphMap instanceof Y.Map) || glyphMap.size === 0) {
             return;
         }
@@ -4557,13 +4558,39 @@ export class PatchSyncEngine {
             return;
         }
         const previousName = this._glyphNameById.get(glyphId);
-        if (previousName && previousName !== glyphName) {
-            this._deleteGlyphNameIfOwned(previousName, glyphId);
-        }
-        this._glyphIdByName.set(glyphName, glyphId);
-        this._glyphNameById.set(glyphId, glyphName);
         this._retiredGlyphIdByName.delete(glyphName);
         this._pendingDestroyedGlyphIds.delete(glyphId);
+        const unblockedNames = this._syncSingleGlyphNameIndexFromDoc(
+            glyphId,
+            doc!
+        );
+        const boundName = this._glyphNameById.get(glyphId);
+        const glyphs = Array.isArray(this._fontJson?.glyphs)
+            ? (this._fontJson.glyphs as Unsafe[])
+            : null;
+        const existingBoundIdx =
+            glyphs && boundName
+                ? this._findFontJsonGlyphIndexByName(glyphs, boundName)
+                : -1;
+        const needsBoundPatch =
+            Boolean(boundName) &&
+            this._glyphIdByName.get(boundName!) === glyphId &&
+            (Boolean(previousName && boundName !== previousName) ||
+                (glyphs !== null &&
+                    (existingBoundIdx < 0 ||
+                        (typeof glyphs[existingBoundIdx]?.id === 'string' &&
+                            glyphs[existingBoundIdx].id !== glyphId))));
+        if (needsBoundPatch) {
+            this._patchGlyphFromYDoc(boundName!);
+        }
+        for (const unblockedName of unblockedNames) {
+            if (
+                unblockedName !== boundName &&
+                this._glyphIdByName.has(unblockedName)
+            ) {
+                this._patchGlyphFromYDoc(unblockedName);
+            }
+        }
     }
 
     private _wakeOrCreateGlyphDoc(
@@ -5308,6 +5335,10 @@ export class PatchSyncEngine {
                 doc.off('afterTransaction', observeCheckpointTransaction);
             }
             this._stateLoadedDocumentIds.add(documentId);
+            if (documentId === FONT_CORE_DOCUMENT_ID) {
+                this._recentShardRenames.clear();
+                this._blockedShardPreviousName.clear();
+            }
             const canSkipNoOpRebuild =
                 options?.skipRebuildIfUnchanged === true &&
                 !didChange &&
@@ -8140,6 +8171,9 @@ export class PatchSyncEngine {
                 this._recentShardRenames.delete(remap.oldName);
             }
             return;
+        }
+        for (const remap of remaps) {
+            this._recentShardRenames.delete(remap.oldName);
         }
         const resolved = remaps.flatMap((remap) => {
             let glyphId =
@@ -13450,7 +13484,10 @@ export class PatchSyncEngine {
                 }
                 return false;
             }
-            this._reconcileGlyphDocsAfterRemoteEntries(effectiveRemoteEntries);
+            this._reconcileGlyphDocsAfterRemoteEntries(
+                effectiveRemoteEntries,
+                resolvedDocumentId
+            );
             this._bindAppliedGlyphDocument(resolvedDocumentId);
             this._renameWholeDocumentGlyphEntries(wholeDocumentGlyphEntries);
             if (options?.fromCollaborator) {
@@ -13699,8 +13736,12 @@ export class PatchSyncEngine {
     }
 
     private _reconcileGlyphDocsAfterRemoteEntries(
-        remoteEntries: ChangeLogEntry[]
+        remoteEntries: ChangeLogEntry[],
+        resolvedDocumentId: string = FONT_CORE_DOCUMENT_ID
     ): void {
+        if (resolvedDocumentId !== FONT_CORE_DOCUMENT_ID) {
+            return;
+        }
         const glyphOrderTouched = remoteEntries.some((entry) => {
             const segments = getPathSegments(String(entry.path || ''));
             return segments[0] === 'glyphOrder';
