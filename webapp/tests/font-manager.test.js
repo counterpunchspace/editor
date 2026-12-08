@@ -6021,6 +6021,211 @@ describe('FontManager external source reload', () => {
         dirtySpy.mockRestore();
         bridge.destroy();
     });
+
+    test('in-place external .glyphs reload passes preserveWorkerCache and keeps worker document tracking intact', async () => {
+        const glyphsBytes = new Uint8Array([0x28, 0x29]);
+        const sourceAdapter = {
+            readFile: jest.fn().mockResolvedValue(glyphsBytes)
+        };
+        const openedFont = {
+            path: '/fonts/external-change.glyphs',
+            sourcePlugin: {
+                getId: () => 'disk',
+                getAdapter: () => sourceAdapter
+            }
+        };
+
+        const originalWorker = fontCompilation.worker;
+        const initSpy = jest
+            .spyOn(fontCompilation, 'initialize')
+            .mockResolvedValue(true);
+        const resetSpy = jest
+            .spyOn(fontCompilation, 'resetWorkerDocumentTracking')
+            .mockImplementation(() => {});
+        fileTrackWorkerDocumentSyncSpy.mockClear();
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({ babelfontJson: '{"glyphs":[]}' });
+        fontCompilation.worker = { onmessage: () => {} };
+
+        try {
+            const snapshot = {};
+            const result = await fontManager.loadBabelfontJsonFromSource(
+                openedFont,
+                snapshot
+            );
+
+            expect(result).toBe('{"glyphs":[]}');
+            expect(resetSpy).not.toHaveBeenCalled();
+            expect(fileTrackWorkerDocumentSyncSpy).not.toHaveBeenCalled();
+            expect(sendMessageSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    type: 'openFont',
+                    filename: 'external-change.glyphs',
+                    preserveWorkerCache: true
+                }),
+                expect.any(Array),
+                expect.any(Object)
+            );
+        } finally {
+            fontCompilation.worker = originalWorker;
+            initSpy.mockRestore();
+            resetSpy.mockRestore();
+            sendMessageSpy.mockRestore();
+        }
+    });
+
+    test('reloadCurrentFontFromSource aborts cleanly when the user switches fonts during source load', async () => {
+        const originalData = loadFontFile(
+            path.join(
+                __dirname,
+                '..',
+                'examples',
+                'intermediate_layer_on_a.glyphs'
+            )
+        );
+        const fontA = {
+            babelfontJson: JSON.stringify(originalData),
+            babelfontData: originalData,
+            path: '/fonts/font-a.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const fontB = {
+            babelfontJson: JSON.stringify(cloneJson(originalData)),
+            babelfontData: cloneJson(originalData),
+            path: '/fonts/font-b.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const bridge = new ChangeBridge('font-manager-reload-abort');
+        bridge.initFromJson(fontA.babelfontData);
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+
+        let resolveLoad;
+        const loadSourceSpy = jest
+            .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+            .mockImplementation(
+                () =>
+                    new Promise((resolve) => {
+                        resolveLoad = resolve;
+                    })
+            );
+        const applyReloadSpy = jest.spyOn(bridge, 'applyExternalSourceReload');
+        const compileSpy = jest
+            .spyOn(fontManager, 'compileEditingFont')
+            .mockResolvedValue();
+        const displaySpy = jest
+            .spyOn(fontManager, 'updateFontDisplay')
+            .mockResolvedValue();
+        const fontReadySpy = jest.fn();
+        window.addEventListener('fontReady', fontReadySpy);
+
+        try {
+            const reloadPromise = fontManager.reloadCurrentFontFromSource({
+                preserveUiState: false
+            });
+
+            // User switches to fontB while fontA is still reading from disk.
+            fontManager.currentFontId = 'font-b';
+            resolveLoad(JSON.stringify(cloneJson(originalData)));
+
+            await expect(reloadPromise).resolves.toBe(false);
+            expect(applyReloadSpy).not.toHaveBeenCalled();
+            expect(compileSpy).not.toHaveBeenCalled();
+            expect(displaySpy).not.toHaveBeenCalled();
+            expect(fontReadySpy).not.toHaveBeenCalled();
+            expect(fontManager.currentFontId).toBe('font-b');
+            expect(fontManager.currentFont).toBe(fontB);
+        } finally {
+            window.removeEventListener('fontReady', fontReadySpy);
+            loadSourceSpy.mockRestore();
+            applyReloadSpy.mockRestore();
+            compileSpy.mockRestore();
+            displaySpy.mockRestore();
+            bridge.destroy();
+        }
+    });
+
+    test('reloadCurrentFontFromSource does not roll back a newly switched font when compileEditingFont rejects', async () => {
+        const originalData = loadFontFile(
+            path.join(
+                __dirname,
+                '..',
+                'examples',
+                'intermediate_layer_on_a.glyphs'
+            )
+        );
+        const fontA = {
+            babelfontJson: JSON.stringify(originalData),
+            babelfontData: originalData,
+            path: '/fonts/font-a.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const fontB = {
+            babelfontJson: JSON.stringify(cloneJson(originalData)),
+            babelfontData: cloneJson(originalData),
+            path: '/fonts/font-b.glyphs',
+            sourcePlugin: { getId: () => 'disk' },
+            folderSaveTracker: new FolderSaveTracker()
+        };
+        const bridge = new ChangeBridge('font-manager-reload-catch-fence');
+        bridge.initFromJson(fontA.babelfontData);
+        window.patchSyncEngine = bridge;
+        fontManager.openedFonts = new Map([
+            ['font-a', fontA],
+            ['font-b', fontB]
+        ]);
+        fontManager.currentFontId = 'font-a';
+        const originalEditingFont = fontManager.editingFont;
+        const originalGlyphOrderCache = fontManager.glyphOrderCache;
+        const fontBEditingFont = { id: 'font-b-editing' };
+        const fontBGlyphOrder = ['B'];
+
+        const updatedData = cloneJson(originalData);
+        updatedData.note = 'External update before switch';
+        const loadSourceSpy = jest
+            .spyOn(fontManager, 'loadBabelfontJsonFromSource')
+            .mockResolvedValue(JSON.stringify(updatedData));
+        const workerCacheSpy = jest
+            .spyOn(fontManager, 'awaitWorkerCacheUpdate')
+            .mockResolvedValue();
+        const compileSpy = jest
+            .spyOn(fontManager, 'compileEditingFont')
+            .mockImplementation(async () => {
+                // Switch to fontB before fontA's compile fails.
+                fontManager.currentFontId = 'font-b';
+                fontManager.editingFont = fontBEditingFont;
+                fontManager.glyphOrderCache = fontBGlyphOrder;
+                throw new Error('Superseded compile failed');
+            });
+
+        try {
+            await expect(
+                fontManager.reloadCurrentFontFromSource({
+                    preserveUiState: false
+                })
+            ).rejects.toThrow('Superseded compile failed');
+
+            expect(fontManager.currentFontId).toBe('font-b');
+            expect(fontManager.currentFont).toBe(fontB);
+            expect(fontManager.editingFont).toBe(fontBEditingFont);
+            expect(fontManager.glyphOrderCache).toBe(fontBGlyphOrder);
+        } finally {
+            fontManager.editingFont = originalEditingFont;
+            fontManager.glyphOrderCache = originalGlyphOrderCache;
+            loadSourceSpy.mockRestore();
+            workerCacheSpy.mockRestore();
+            compileSpy.mockRestore();
+            bridge.destroy();
+        }
+    });
 });
 
 describe('FontManager open sessions and fontReady', () => {

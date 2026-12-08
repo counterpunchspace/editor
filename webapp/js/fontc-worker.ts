@@ -294,6 +294,7 @@ function handleOpenFontMessage(
         contents?: string | Uint8Array;
         packageEntries?: Record<string, Uint8Array>;
         projectEntries?: Record<string, Uint8Array>;
+        preserveWorkerCache?: boolean;
     },
     config: {
         messageType: 'openFont' | 'openFontSparse';
@@ -321,12 +322,17 @@ function handleOpenFontMessage(
 
     try {
         timelineMark(`font.worker.${config.messageType}.started`);
-        // Opening a new font starts a fresh worker document. Drop any cached
-        // subset/layout-closure and Y.Doc state from the previous font before
-        // input conversion so a malformed entry map or first compile cannot
-        // observe stale state from the previous font.
-        reset_ydoc_set();
-        resetWorkerClosureSentinels('bump');
+        if (!(
+            config.messageType === 'openFont' &&
+            data.preserveWorkerCache === true
+        )) {
+            // Opening a new font starts a fresh worker document. Drop any cached
+            // subset/layout-closure and Y.Doc state from the previous font before
+            // input conversion so a malformed entry map or first compile cannot
+            // observe stale state from the previous font.
+            reset_ydoc_set();
+            resetWorkerClosureSentinels('bump');
+        }
 
         const payload =
             entryMap && typeof entryMap === 'object'

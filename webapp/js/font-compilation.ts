@@ -3287,6 +3287,7 @@ type OpenFontWorkerRequest = {
     packageEntries?: Record<string, Uint8Array>;
     projectEntries?: Record<string, Uint8Array>;
     timeoutMs?: number;
+    preserveWorkerCache?: boolean;
 };
 
 async function getReadyFontCompilationWorker(): Promise<Worker> {
@@ -3307,15 +3308,20 @@ async function requestWorkerFontOpen<T>(
         contents,
         packageEntries,
         projectEntries,
-        timeoutMs
+        timeoutMs,
+        preserveWorkerCache
     }: OpenFontWorkerRequest & { timeoutMs: number },
     parseResponse: (data: Record<string, unknown>) => T
 ): Promise<T> {
     const worker = await getReadyFontCompilationWorker();
+    const shouldPreserveWorkerCache =
+        messageType === 'openFont' && preserveWorkerCache === true;
 
-    // openFont / openFontSparse call clear_font_cache() in Rust, so drop
-    // JS-side worker document readiness and queued shard replaces up front (CW-30).
-    fontCompilation.resetWorkerDocumentTracking();
+    if (!shouldPreserveWorkerCache) {
+        // openFont / openFontSparse call clear_font_cache() in Rust, so drop
+        // JS-side worker document readiness and queued shard replaces up front (CW-30).
+        fontCompilation.resetWorkerDocumentTracking();
+    }
 
     const transferList: Transferable[] = [];
     const seenBuffers = new Set<Transferable>();
@@ -3365,7 +3371,8 @@ async function requestWorkerFontOpen<T>(
             filename,
             contents: adoptBytes(contents),
             packageEntries: adoptEntryMap(packageEntries),
-            projectEntries: adoptEntryMap(projectEntries)
+            projectEntries: adoptEntryMap(projectEntries),
+            ...(shouldPreserveWorkerCache ? { preserveWorkerCache: true } : {})
         },
         transferList,
         {
@@ -3389,7 +3396,9 @@ async function requestWorkerFontOpen<T>(
         });
     // Suppress unhandled rejection on the losing branch of Promise.race.
     sendPromise.catch(() => undefined);
-    fontCompilation.trackWorkerDocumentSync(openPromise);
+    if (!shouldPreserveWorkerCache) {
+        fontCompilation.trackWorkerDocumentSync(openPromise);
+    }
     return await openPromise;
 }
 
@@ -3398,12 +3407,20 @@ async function requestOpenFontConversion({
     contents,
     packageEntries,
     projectEntries,
-    timeoutMs = 30000
+    timeoutMs = 30000,
+    preserveWorkerCache
 }: OpenFontWorkerRequest): Promise<string> {
     return await requestWorkerFontOpen(
         'openFont',
         'Font conversion',
-        { filename, contents, packageEntries, projectEntries, timeoutMs },
+        {
+            filename,
+            contents,
+            packageEntries,
+            projectEntries,
+            timeoutMs,
+            preserveWorkerCache
+        },
         (data) => data.babelfontJson as string
     );
 }

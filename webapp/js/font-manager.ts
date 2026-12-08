@@ -2928,7 +2928,8 @@ class FontManager {
             filename: font.path.split('/').pop() || font.path,
             contents,
             packageEntries,
-            projectEntries
+            projectEntries,
+            preserveWorkerCache: true
         });
     }
 
@@ -3342,6 +3343,7 @@ class FontManager {
             return false;
         }
 
+        let isSupersededSession = this.createSessionFence();
         const preserveUiState = options.preserveUiState !== false;
         const capturedUiState = preserveUiState
             ? this.captureGlyphCanvasState()
@@ -3363,6 +3365,9 @@ class FontManager {
                 previousOpenedFont,
                 snapshot
             );
+            if (isSupersededSession()) {
+                return false;
+            }
             const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
 
             this.recordFullFontCrossing();
@@ -3378,6 +3383,9 @@ class FontManager {
 
                 if (reloadResult.status === 'committed') {
                     await this.awaitWorkerCacheUpdate();
+                    if (isSupersededSession()) {
+                        return false;
+                    }
                 }
             } else {
                 const storeResult = await fontCompilation.sendMessage({
@@ -3388,6 +3396,9 @@ class FontManager {
                         })
                     )
                 });
+                if (isSupersededSession()) {
+                    return false;
+                }
                 if (storeResult?.error) {
                     throw new Error(
                         `Failed to cache externally reloaded font: ${storeResult.error}`
@@ -3403,6 +3414,7 @@ class FontManager {
                 );
                 this.openedFonts.set(previousFontId, reloadedFont);
                 this.currentFontId = previousFontId;
+                isSupersededSession = this.createSessionFence();
             }
             // The font now holds what the source holds.
             applySourceSnapshot(reloadedFont, snapshot);
@@ -3432,13 +3444,25 @@ class FontManager {
                     ? subsetGlyphs
                     : undefined
             );
+            if (isSupersededSession()) {
+                return false;
+            }
 
             if (capturedUiState) {
                 await this.restoreGlyphCanvasState(capturedUiState);
+                if (isSupersededSession()) {
+                    return false;
+                }
             }
 
             await this.updateFontDisplay();
+            if (isSupersededSession()) {
+                return false;
+            }
             await this.updateDirtyIndicator();
+            if (isSupersededSession()) {
+                return false;
+            }
             if (window.saveButton) {
                 window.saveButton.updateButtonState();
             }
@@ -3451,10 +3475,12 @@ class FontManager {
 
             return true;
         } catch (error) {
-            this.openedFonts.set(previousFontId, previousOpenedFont);
-            this.currentFontId = previousFontId;
-            this.editingFont = previousEditingFont;
-            this.glyphOrderCache = previousGlyphOrderCache;
+            if (!isSupersededSession()) {
+                this.openedFonts.set(previousFontId, previousOpenedFont);
+                this.currentFontId = previousFontId;
+                this.editingFont = previousEditingFont;
+                this.glyphOrderCache = previousGlyphOrderCache;
+            }
             throw error;
         } finally {
             this._externalReloadInProgress = false;
