@@ -590,6 +590,8 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         const editor = Object.create(OutlineEditor.prototype);
         editor.active = true;
         editor._hasOpenDragTransaction = false;
+        editor._dragTransactionGeneration = 0;
+        editor._activeDragCommitPromise = null;
         editor._interactionState = { kind: 'idle' };
         editor._dragType = null;
         editor._hasMoved = false;
@@ -605,15 +607,25 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         editor._pendingDragMetricsUpdate = false;
         editor._sidebearingDragFrame = null;
         editor._sidebearingPaintFrame = null;
-        editor._keyboardPreviewCommitState = { sidebearingActive: false };
+        editor._keyboardPreviewCommitState = {
+            kind: 'idle',
+            guard: null,
+            sidebearingActive: false
+        };
         editor._outlinePreviewGate = { reset: jest.fn(), isDirty: false };
         editor._anchorPreviewGate = { reset: jest.fn(), isDirty: false };
         editor._sidebearingPreviewGate = { reset: jest.fn(), isDirty: false };
         Object.defineProperty(editor, 'liveDragEditFunnel', {
             value: {
                 clearQueued: jest.fn(),
-                drainAndClearQueued: jest.fn(async () => {})
+                drainAndClearQueued: jest.fn(async () => {}),
+                hasPendingWork: jest.fn(() => false),
+                flushPendingCommit: jest.fn(async () => {})
             },
+            configurable: true
+        });
+        Object.defineProperty(editor, 'keyboardPreviewEditFunnel', {
+            value: editor.liveDragEditFunnel,
             configurable: true
         });
         editor.canvasContextMenuTippy = null;
@@ -767,21 +779,53 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         startPointDrag(editor);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledWith({
-            restoreModel: true
+            restoreModel: true,
+            glyphNames: new Set()
         });
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(2);
         expect(bridge.getTxDepth()).toBe(1);
     });
 
-    test('abortActiveDragTransaction() passes { restoreModel: true } to patchSyncEngine.abortTransaction', () => {
+    test('abortActiveDragTransaction() passes { restoreModel: true, glyphNames } including all affected and recompose targets to patchSyncEngine.abortTransaction', () => {
         const { editor, bridge } = createDragHarness();
         startPointDrag(editor);
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A.alt' }));
+        editor._liveOutlineRefreshGlyphNames = new Set(['B', '']);
+        editor._sidebearingAffectedGlyphNames = new Set(['C']);
+        editor._anchorAffectedGlyphNames = new Set(['Adieresis']);
+        editor._lastLiveSidebearingWidthGlyphNames = new Set(['D']);
+        editor._lastLiveSidebearingRecomposeTargets = [
+            { glyphName: 'E', layerId: 'L1' }
+        ];
+        editor._lastLiveSidebearingPreviewTargets = [
+            { glyphName: 'F', layerId: 'L1' }
+        ];
+        editor._lastLiveAnchorRecomposeTargets = [
+            { glyphName: 'Aacute', layerId: 'L1' }
+        ];
+        editor._lastLiveAnchorPreviewTargets = [
+            { glyphName: 'Agrave', layerId: 'L1' },
+            { glyphName: '', layerId: 'L1' }
+        ];
 
         editor.abortActiveDragTransaction();
 
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledWith({
-            restoreModel: true
+            restoreModel: true,
+            glyphNames: new Set([
+                'A',
+                'A.alt',
+                'B',
+                'C',
+                'Adieresis',
+                'D',
+                'E',
+                'F',
+                'Aacute',
+                'Agrave'
+            ])
         });
         expect(bridge.endTransaction).not.toHaveBeenCalled();
     });
@@ -817,7 +861,8 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
             expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
             expect(bridge.abortTransaction).toHaveBeenCalledWith({
-                restoreModel: true
+                restoreModel: true,
+                glyphNames: new Set(['A', 'B', 'acutecomb'])
             });
             expect(editor._sidebearingAffectedGlyphNames).toEqual(new Set());
             expect(editor._anchorAffectedGlyphNames).toEqual(new Set());
@@ -840,5 +885,162 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         } finally {
             queueCanvasRefreshSpy.mockRestore();
         }
+    });
+
+    test('onSingleClick() awaits in-flight onMouseUp drag commit so Drag 1 commits cleanly instead of being aborted', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.flushPendingDragMetricsUpdate = jest.fn(() => undefined);
+        editor._buildNodeDesc = jest.fn(() => 'after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+
+        const order = [];
+        bridge.endTransaction.mockImplementation(() => {
+            order.push('drag1-endTransaction');
+        });
+        editor.handleAltCurveConversionGesture = jest.fn(() => {
+            order.push('click2-gesture');
+            return true;
+        });
+        editor.syncEditToolAvailability = jest.fn();
+
+        startPointDrag(editor);
+        const mouseUpPromise = editor.onMouseUp({});
+        expect(editor._activeDragCommitPromise).toBeTruthy();
+
+        const clickPromise = editor.onSingleClick({});
+        await Promise.resolve();
+        // Click 2 must still be waiting on Drag 1's commit promise.
+        expect(editor.handleAltCurveConversionGesture).not.toHaveBeenCalled();
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        resolveDrain();
+        await Promise.all([mouseUpPromise, clickPromise]);
+
+        expect(order).toEqual(['drag1-endTransaction', 'click2-gesture']);
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor._activeDragCommitPromise).toBeNull();
+    });
+
+    test('stale onMouseUp after cancelActivePointerDrag() or clearState() does not call endTransaction() or wipe newer drag state', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.flushPendingDragMetricsUpdate = jest.fn(() => undefined);
+        editor._buildNodeDesc = jest.fn(() => 'after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+
+        // Start Drag 1 and suspend its onMouseUp at drainLiveDragRefreshBeforeCommit.
+        startPointDrag(editor);
+        const staleMouseUp = editor.onMouseUp({});
+        expect(editor._activeDragCommitPromise).toBeTruthy();
+
+        // Cancel Drag 1 mid-commit, then immediately begin Drag 2.
+        editor.cancelActivePointerDrag();
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        startPointDrag(editor);
+        editor._dragType = 'anchor';
+        editor._hasMoved = true;
+        editor._preDragDesc = 'drag2-before';
+        editor._anchorAffectedGlyphNames = new Set(['Adieresis']);
+        clearLiveDragPreviewSpy.mockClear();
+
+        // Now resolve Drag 1's suspended drain.
+        resolveDrain();
+        await staleMouseUp;
+
+        // Stale onMouseUp must NOT commit Drag 1 or clobber Drag 2's state.
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(editor._syncCurrentGlyphToYDoc).not.toHaveBeenCalled();
+        expect(clearLiveDragPreviewSpy).not.toHaveBeenCalled();
+        expect(editor._dragType).toBe('anchor');
+        expect(editor._hasMoved).toBe(true);
+        expect(editor._preDragDesc).toBe('drag2-before');
+        expect(editor._anchorAffectedGlyphNames).toEqual(
+            new Set(['Adieresis'])
+        );
+        expect(editor._hasOpenDragTransaction).toBe(true);
+        expect(editor._activeDragCommitPromise).toBeNull();
+
+        // Also verify clearState() invalidates a suspended onMouseUp.
+        let resolveDrain2;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain2 = resolve;
+                })
+        );
+        const staleMouseUp2 = editor.onMouseUp({});
+        editor.clearState();
+        clearLiveDragPreviewSpy.mockClear();
+        resolveDrain2();
+        await staleMouseUp2;
+
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(editor._syncCurrentGlyphToYDoc).not.toHaveBeenCalled();
+        expect(clearLiveDragPreviewSpy).not.toHaveBeenCalled();
+    });
+
+    test('clearState() clears anchor/sidebearing cascade state, metricsKeyInteractionSide, pendingRemoteRefreshAfterDrag, and calls resetLiveAnchorRefreshState()', () => {
+        const { editor } = createDragHarness();
+        editor._anchorAffectedGlyphNames = new Set(['A', 'Adieresis']);
+        editor._sidebearingAffectedGlyphNames = new Set(['A', 'B']);
+        editor._metricsKeyInteractionSide = 'left';
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._lastLiveAnchorPreviewTargets = [
+            { glyphName: 'Adieresis', layerId: 'L1' }
+        ];
+        editor._lastLiveAnchorRecomposeTargets = [
+            { glyphName: 'Aacute', layerId: 'L1' }
+        ];
+        editor._anchorDragHasCascadeDependents = true;
+
+        const resetAnchorSpy = jest.spyOn(
+            editor,
+            'resetLiveAnchorRefreshState'
+        );
+
+        editor.clearState();
+
+        expect(resetAnchorSpy).toHaveBeenCalledTimes(1);
+        expect(editor._anchorAffectedGlyphNames).toEqual(new Set());
+        expect(editor._sidebearingAffectedGlyphNames).toEqual(new Set());
+        expect(editor._metricsKeyInteractionSide).toBeNull();
+        expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+        expect(editor._lastLiveAnchorPreviewTargets).toEqual([]);
+        expect(editor._lastLiveAnchorRecomposeTargets).toEqual([]);
+        expect(editor._anchorDragHasCascadeDependents).toBe(false);
     });
 });

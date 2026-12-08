@@ -1698,6 +1698,8 @@ export class OutlineEditor {
         | 'transient-anchor'
         | null = null;
     private _hasOpenDragTransaction = false;
+    private _dragTransactionGeneration = 0;
+    private _activeDragCommitPromise: Promise<void> | null = null;
     currentGlyphName: string | null = null;
     private authoringRootGlyphName: string | null = null;
     private rootFeatureVariationSelection: {
@@ -11045,6 +11047,8 @@ export class OutlineEditor {
     }
 
     clearState() {
+        this._dragTransactionGeneration =
+            (this._dragTransactionGeneration ?? 0) + 1;
         if (this._hasOpenDragTransaction) {
             this.abortActiveDragTransaction();
             fontManager.clearLiveDragPreview?.();
@@ -11079,7 +11083,12 @@ export class OutlineEditor {
         this._lastPropertyPanelUpdateTime = 0;
         this.cancelPendingDragMetricsUpdate();
         this.resetLiveOutlineRefreshState();
+        this.resetLiveAnchorRefreshState();
         this.resetLiveSidebearingRefreshState();
+        this._anchorAffectedGlyphNames = new Set();
+        this._sidebearingAffectedGlyphNames = new Set();
+        this._metricsKeyInteractionSide = null;
+        this.pendingRemoteRefreshAfterDrag = false;
         this._pointDragDeltaX = 0;
         this._componentDragDeltaX = 0;
         this._pointDragPreserveHandlePositions = false;
@@ -11717,6 +11726,9 @@ export class OutlineEditor {
         if (this.hasPendingKeyboardPreviewCommit()) {
             await this.flushPendingKeyboardPreviewCommit();
         }
+        if (this._activeDragCommitPromise) {
+            await this._activeDragCommitPromise;
+        }
 
         if (
             !this.active ||
@@ -12103,6 +12115,8 @@ export class OutlineEditor {
         if (this._hasOpenDragTransaction) {
             this.abortActiveDragTransaction();
         }
+        this._dragTransactionGeneration =
+            (this._dragTransactionGeneration ?? 0) + 1;
         this._hasMoved = false;
         this._dragType = options.dragType;
         this._preDragDesc = options.preDragDesc;
@@ -14507,18 +14521,57 @@ export class OutlineEditor {
     }
 
     private abortActiveDragTransaction(): void {
+        this._dragTransactionGeneration =
+            (this._dragTransactionGeneration ?? 0) + 1;
         if (this._hasOpenDragTransaction === false) {
             return;
         }
         this._hasOpenDragTransaction = false;
+        const glyphNames = new Set<string>();
+        const addGlyphName = (name: string | null | undefined): void => {
+            if (typeof name === 'string' && name.length > 0) {
+                glyphNames.add(name);
+            }
+        };
+        addGlyphName(this.currentGlyphName);
+        addGlyphName(this.getCurrentGlyphModel?.()?.name);
+        for (const name of this._liveOutlineRefreshGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const name of this._sidebearingAffectedGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const name of this._anchorAffectedGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const name of this._lastLiveSidebearingWidthGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const target of this._lastLiveSidebearingRecomposeTargets ?? []) {
+            addGlyphName(target?.glyphName);
+        }
+        for (const target of this._lastLiveSidebearingPreviewTargets ?? []) {
+            addGlyphName(target?.glyphName);
+        }
+        for (const target of this._lastLiveAnchorRecomposeTargets ?? []) {
+            addGlyphName(target?.glyphName);
+        }
+        for (const target of this._lastLiveAnchorPreviewTargets ?? []) {
+            addGlyphName(target?.glyphName);
+        }
         if (typeof window.patchSyncEngine?.abortTransaction === 'function') {
-            window.patchSyncEngine.abortTransaction({ restoreModel: true });
+            window.patchSyncEngine.abortTransaction({
+                restoreModel: true,
+                glyphNames
+            });
         } else {
             window.patchSyncEngine?.endTransaction();
         }
     }
 
     private cancelActivePointerDrag(): void {
+        this._dragTransactionGeneration =
+            (this._dragTransactionGeneration ?? 0) + 1;
         this.abortActiveDragTransaction();
         this.resetInteractionState();
         this.resetDragGestureState();
@@ -14983,9 +15036,13 @@ export class OutlineEditor {
         const snappedEndpointTarget = this._snappedOpenPathEndpointTarget;
         const dragConnectionSourcePoint = this._dragConnectionSourcePoint;
         const dragStartPointPosition = this._dragStartPointPosition;
+        const dragGen = this._dragTransactionGeneration ?? 0;
         let dragTransactionEnded = false;
         const endDragTransaction = () => {
-            if (dragTransactionEnded) {
+            if (
+                dragTransactionEnded ||
+                (this._dragTransactionGeneration ?? 0) !== dragGen
+            ) {
                 return;
             }
             this._hasOpenDragTransaction = false;
@@ -14993,7 +15050,10 @@ export class OutlineEditor {
             dragTransactionEnded = true;
         };
         const abortDragTransaction = () => {
-            if (dragTransactionEnded) {
+            if (
+                dragTransactionEnded ||
+                (this._dragTransactionGeneration ?? 0) !== dragGen
+            ) {
                 return;
             }
             this.abortActiveDragTransaction();
@@ -15102,366 +15162,409 @@ export class OutlineEditor {
 
         // Update worker font cache after dragging ends
         if (wasDragging) {
-            try {
-                await this.drainLiveDragRefreshBeforeCommit();
-
-                const dragChangeSource =
-                    dragType === 'anchor'
-                        ? 'mouse-drag-anchor'
-                        : dragType === 'sidebearing'
-                          ? 'mouse-drag-sidebearing'
-                          : dragType === 'transform' &&
-                              selectionResizeSnapshot &&
-                              !selectionResizeSnapshot.includesGeometry &&
-                              selectionResizeSnapshot.includesAnchors
-                            ? 'mouse-drag-anchor'
-                            : 'mouse-drag-outline';
-
-                if (this._hasMoved && dragType === 'sidebearing') {
-                    await this.refreshFinalSidebearingWorkerStateBeforeCommit();
-                }
-
-                // Flush the final saveDrawingData that throttling may have skipped
-                if (this._hasMoved && dragType !== 'guide') {
-                    if (
-                        dragType === 'point' ||
-                        dragType === 'component' ||
-                        (dragType === 'transform' &&
-                            selectionResizeSnapshot?.includesGeometry)
-                    ) {
-                        this.cancelPendingDragMetricsUpdate();
-                        const flushResult = this.flushPendingDragMetricsUpdate(
-                            dragChangeSource,
-                            true,
-                            true
-                        );
-                        if (
-                            flushResult &&
-                            typeof flushResult.then === 'function'
-                        ) {
-                            await flushResult;
-                        }
-                    } else {
-                        this._lastDragSaveTime = performance.now();
-                        const saveResult =
-                            this.saveDrawingData(dragChangeSource);
-                        if (
-                            saveResult &&
-                            typeof saveResult.then === 'function'
-                        ) {
-                            await saveResult;
-                        }
+            let commitPromise: Promise<void> | null = null;
+            commitPromise = (async () => {
+                try {
+                    await this.drainLiveDragRefreshBeforeCommit();
+                    if ((this._dragTransactionGeneration ?? 0) !== dragGen) {
+                        return;
                     }
-                }
 
-                // Final property panel update
-                this.glyphCanvas.updatePropertyPanel();
-
-                // Only sync to Y.Doc if there was actual movement — avoids spurious undo entries
-                // from simple clicks on anchors/points/components that didn't move anything.
-                if (this._hasMoved) {
-                    // Build post-drag description (drawingData already mutated — use coords-only)
-                    let postDragDesc: string | undefined;
-                    if (dragType === 'anchor') {
-                        postDragDesc = this._buildAnchorDesc(true);
-                    } else if (dragType === 'point') {
-                        postDragDesc = this._buildNodeDesc(true);
-                    } else if (dragType === 'component') {
-                        postDragDesc = this._buildComponentDesc(true);
-                    } else if (dragType === 'guide') {
-                        postDragDesc = this._buildGuideDesc(true);
-                    } else if (dragType === 'transform') {
-                        postDragDesc =
-                            this.buildSelectionResizeDescription(
-                                this.getSelectionTransformBounds()
-                            ) ?? undefined;
-                    } else if (dragType === 'sidebearing') {
-                        const side = this.selectedSidebearingHandle?.side;
-                        const sidebearingValue = side
-                            ? this.getCurrentDirectSidebearing(side)
-                            : null;
-                        postDragDesc =
-                            side && sidebearingValue !== null
-                                ? formatSidebearingHistoryValue(
-                                      side,
-                                      sidebearingValue
-                                  )
-                                : undefined;
-                    }
-                    const normalizeDragDesc = (
-                        value: string | null | undefined
-                    ): string | null => {
-                        if (!value) {
-                            return null;
-                        }
-                        const colonIndex = value.indexOf(': ');
-                        if (colonIndex >= 0) {
-                            return value.slice(colonIndex + 2);
-                        }
-                        return value;
-                    };
-                    const isNoOpDragByDescription =
-                        normalizeDragDesc(preDragDesc) !== null &&
-                        normalizeDragDesc(preDragDesc) ===
-                            normalizeDragDesc(postDragDesc);
-                    const hasLeftMetricsKeyPointDragDelta =
-                        dragType === 'point' &&
-                        Math.abs(this._pointDragDeltaX) > 0.01 &&
-                        this.hasActiveMetricsKey('left');
-                    const hasLeftMetricsKeyComponentDragDelta =
-                        dragType === 'component' &&
-                        Math.abs(this._componentDragDeltaX) > 0.01 &&
-                        this.hasActiveMetricsKey('left');
-                    const hasMetricsKeySideChange =
-                        this._metricsKeyEditedSide !== null ||
-                        hasLeftMetricsKeyPointDragDelta ||
-                        hasLeftMetricsKeyComponentDragDelta;
-                    const label =
+                    const dragChangeSource =
                         dragType === 'anchor'
-                            ? 'Drag anchor'
-                            : dragType === 'slide-point'
-                              ? 'Move point along curve'
-                              : dragType === 'point'
-                                ? 'Drag point'
-                                : dragType === 'component'
-                                  ? 'Drag component'
-                                  : dragType === 'transform'
-                                    ? 'Scale selection'
-                                    : dragType === 'guide'
-                                      ? 'Drag guide'
-                                      : dragType === 'sidebearing' &&
-                                          this.selectedSidebearingHandle
-                                        ? getSidebearingTransactionLabel(
-                                              this.selectedSidebearingHandle
-                                                  .side
-                                          )
-                                        : 'Drag';
-                    if (isNoOpDragByDescription && !hasMetricsKeySideChange) {
-                        // A drag moved during interaction but returned to the same
-                        // effective value (e.g. point dragged out and back). Skip
-                        // Yjs/history sync to avoid no-op history entries.
-                    } else if (dragType === 'slide-point') {
-                        this.commitStructuralOutlineChange(label, {
-                            reuseTransaction: true,
-                            compileChangeSource: 'mouse-drag-outline'
-                        });
-                    } else if (!(
-                        dragType === 'guide' && draggedGuideScope === 'station'
-                    )) {
-                        // Encode the metrics-key edited side into newValue so
-                        // inferSidebearingSideFromHistoryItem can detect it on undo.
-                        const metricsKeySide =
-                            this._metricsKeyEditedSide ||
-                            this._metricsKeyInteractionSide ||
-                            (hasLeftMetricsKeyPointDragDelta ||
-                            hasLeftMetricsKeyComponentDragDelta
-                                ? 'left'
-                                : null);
-                        this._metricsKeyEditedSide = null;
-                        this._metricsKeyInteractionSide = null;
-                        this._pointDragDeltaX = 0;
-                        this._componentDragDeltaX = 0;
-                        const encodedPostDesc =
-                            metricsKeySide && postDragDesc !== undefined
-                                ? `${
-                                      metricsKeySide === 'left'
-                                          ? 'LEFT'
-                                          : 'RIGHT'
-                                  } ${postDragDesc}`
-                                : postDragDesc;
-                        if (dragType === 'anchor') {
-                            // Live prepare already mutated visible automatic
-                            // dependents under runWithoutRecording. Do not
-                            // rebuild the whole cascade again here — the
-                            // scope:'all' closure below is the single
-                            // commit-time rebuild (same as sidebearing).
-                            this._anchorAffectedGlyphNames = new Set(
-                                this._anchorAffectedGlyphNames
-                            );
-                            const anchorCascadeDrawingId =
-                                this.getCurrentDrawingId() ??
-                                this.selectedDrawingId;
-                            const currentFont = fontManager.currentFont;
+                            ? 'mouse-drag-anchor'
+                            : dragType === 'sidebearing'
+                              ? 'mouse-drag-sidebearing'
+                              : dragType === 'transform' &&
+                                  selectionResizeSnapshot &&
+                                  !selectionResizeSnapshot.includesGeometry &&
+                                  selectionResizeSnapshot.includesAnchors
+                                ? 'mouse-drag-anchor'
+                                : 'mouse-drag-outline';
+
+                    if (this._hasMoved && dragType === 'sidebearing') {
+                        await this.refreshFinalSidebearingWorkerStateBeforeCommit();
+                        if (
+                            (this._dragTransactionGeneration ?? 0) !== dragGen
+                        ) {
+                            return;
+                        }
+                    }
+
+                    // Flush the final saveDrawingData that throttling may have skipped
+                    if (this._hasMoved && dragType !== 'guide') {
+                        if (
+                            dragType === 'point' ||
+                            dragType === 'component' ||
+                            (dragType === 'transform' &&
+                                selectionResizeSnapshot?.includesGeometry)
+                        ) {
+                            this.cancelPendingDragMetricsUpdate();
+                            const flushResult =
+                                this.flushPendingDragMetricsUpdate(
+                                    dragChangeSource,
+                                    true,
+                                    true
+                                );
                             if (
-                                this._anchorAffectedGlyphNames.size > 0 &&
-                                anchorCascadeDrawingId &&
-                                Array.isArray(
-                                    currentFont?.babelfontData?.glyphs
-                                )
+                                flushResult &&
+                                typeof flushResult.then === 'function'
                             ) {
-                                const anchorCascadeTargets =
-                                    this.collectMatchingDrawingWorkerReplayTargets(
-                                        this._anchorAffectedGlyphNames,
-                                        anchorCascadeDrawingId
-                                    );
+                                await flushResult;
                                 if (
-                                    anchorCascadeTargets.length === 0 ||
-                                    anchorCascadeTargets.some(
-                                        (target) =>
-                                            !fontManager.syncDrawingFromModelToStorage(
-                                                target.glyphName,
-                                                target.layerId
-                                            )
-                                    )
+                                    (this._dragTransactionGeneration ?? 0) !==
+                                    dragGen
                                 ) {
-                                    throw new Error(
-                                        'Unable to sync anchor cascade drawings into canonical storage.'
-                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            this._lastDragSaveTime = performance.now();
+                            const saveResult =
+                                this.saveDrawingData(dragChangeSource);
+                            if (
+                                saveResult &&
+                                typeof saveResult.then === 'function'
+                            ) {
+                                await saveResult;
+                                if (
+                                    (this._dragTransactionGeneration ?? 0) !==
+                                    dragGen
+                                ) {
+                                    return;
                                 }
                             }
                         }
-                        const parsed = this.parseGlyphStack();
-                        const activeGlyphName =
-                            parsed.length > 0
-                                ? parsed[parsed.length - 1].glyphName
-                                : this.glyphCanvas.getCurrentGlyphName();
-                        const activeDrawingId =
-                            this.getCurrentDrawingId() ??
-                            this.selectedDrawingId;
-                        const sourceTarget =
-                            activeDrawingId && activeGlyphName
-                                ? [
-                                      {
-                                          glyphName: activeGlyphName,
-                                          layerId: activeDrawingId
-                                      }
-                                  ]
-                                : [];
+                    }
 
-                        // Derive edit kinds from drag type and selection state
-                        const hasGeometryInSelection =
-                            !!selectionResizeSnapshot?.includesGeometry;
-                        const hasAnchorInSelection = !!(
-                            selectionResizeSnapshot?.includesAnchors ??
-                            this.selectedAnchors.length > 0
-                        );
-                        const hasComponentInSelection = !!(
-                            selectionResizeSnapshot?.components?.length ??
-                            this.selectedComponents.length > 0
-                        );
-                        const dragEditKinds = deriveEditKindsFromDrag(
-                            dragType,
-                            hasGeometryInSelection,
-                            hasAnchorInSelection,
-                            hasComponentInSelection
-                        );
-                        const pendingSidebearingSync =
-                            dragType === 'sidebearing'
-                                ? this._pendingSidebearingCommitSync
+                    // Final property panel update
+                    this.glyphCanvas.updatePropertyPanel();
+
+                    // Only sync to Y.Doc if there was actual movement — avoids spurious undo entries
+                    // from simple clicks on anchors/points/components that didn't move anything.
+                    if (this._hasMoved) {
+                        // Build post-drag description (drawingData already mutated — use coords-only)
+                        let postDragDesc: string | undefined;
+                        if (dragType === 'anchor') {
+                            postDragDesc = this._buildAnchorDesc(true);
+                        } else if (dragType === 'point') {
+                            postDragDesc = this._buildNodeDesc(true);
+                        } else if (dragType === 'component') {
+                            postDragDesc = this._buildComponentDesc(true);
+                        } else if (dragType === 'guide') {
+                            postDragDesc = this._buildGuideDesc(true);
+                        } else if (dragType === 'transform') {
+                            postDragDesc =
+                                this.buildSelectionResizeDescription(
+                                    this.getSelectionTransformBounds()
+                                ) ?? undefined;
+                        } else if (dragType === 'sidebearing') {
+                            const side = this.selectedSidebearingHandle?.side;
+                            const sidebearingValue = side
+                                ? this.getCurrentDirectSidebearing(side)
                                 : null;
-                        let changedDrawingTargets: Array<{
-                            glyphName: string;
-                            layerId: string;
-                        }>;
-                        let workerReplayTargets: Array<{
-                            glyphName: string;
-                            layerId: string;
-                        }>;
-                        if (pendingSidebearingSync) {
-                            // Reuse the single scope:'all' closure from
-                            // refreshFinal — do not recompute on mouseup.
-                            changedDrawingTargets =
-                                pendingSidebearingSync.changedDrawingTargets;
-                            workerReplayTargets =
-                                pendingSidebearingSync.workerReplayTargets;
-                        } else {
-                            const closure = this.computeRecompositionClosure({
-                                sourceTargets: sourceTarget,
-                                editKinds: dragEditKinds,
-                                scope: 'all'
+                            postDragDesc =
+                                side && sidebearingValue !== null
+                                    ? formatSidebearingHistoryValue(
+                                          side,
+                                          sidebearingValue
+                                      )
+                                    : undefined;
+                        }
+                        const normalizeDragDesc = (
+                            value: string | null | undefined
+                        ): string | null => {
+                            if (!value) {
+                                return null;
+                            }
+                            const colonIndex = value.indexOf(': ');
+                            if (colonIndex >= 0) {
+                                return value.slice(colonIndex + 2);
+                            }
+                            return value;
+                        };
+                        const isNoOpDragByDescription =
+                            normalizeDragDesc(preDragDesc) !== null &&
+                            normalizeDragDesc(preDragDesc) ===
+                                normalizeDragDesc(postDragDesc);
+                        const hasLeftMetricsKeyPointDragDelta =
+                            dragType === 'point' &&
+                            Math.abs(this._pointDragDeltaX) > 0.01 &&
+                            this.hasActiveMetricsKey('left');
+                        const hasLeftMetricsKeyComponentDragDelta =
+                            dragType === 'component' &&
+                            Math.abs(this._componentDragDeltaX) > 0.01 &&
+                            this.hasActiveMetricsKey('left');
+                        const hasMetricsKeySideChange =
+                            this._metricsKeyEditedSide !== null ||
+                            hasLeftMetricsKeyPointDragDelta ||
+                            hasLeftMetricsKeyComponentDragDelta;
+                        const label =
+                            dragType === 'anchor'
+                                ? 'Drag anchor'
+                                : dragType === 'slide-point'
+                                  ? 'Move point along curve'
+                                  : dragType === 'point'
+                                    ? 'Drag point'
+                                    : dragType === 'component'
+                                      ? 'Drag component'
+                                      : dragType === 'transform'
+                                        ? 'Scale selection'
+                                        : dragType === 'guide'
+                                          ? 'Drag guide'
+                                          : dragType === 'sidebearing' &&
+                                              this.selectedSidebearingHandle
+                                            ? getSidebearingTransactionLabel(
+                                                  this.selectedSidebearingHandle
+                                                      .side
+                                              )
+                                            : 'Drag';
+                        if (
+                            isNoOpDragByDescription &&
+                            !hasMetricsKeySideChange
+                        ) {
+                            // A drag moved during interaction but returned to the same
+                            // effective value (e.g. point dragged out and back). Skip
+                            // Yjs/history sync to avoid no-op history entries.
+                        } else if (dragType === 'slide-point') {
+                            this.commitStructuralOutlineChange(label, {
+                                reuseTransaction: true,
+                                compileChangeSource: 'mouse-drag-outline'
                             });
-                            ({ changedDrawingTargets, workerReplayTargets } =
-                                resolveDrawingSyncTargetsFromClosure(
+                        } else if (!(
+                            dragType === 'guide' &&
+                            draggedGuideScope === 'station'
+                        )) {
+                            // Encode the metrics-key edited side into newValue so
+                            // inferSidebearingSideFromHistoryItem can detect it on undo.
+                            const metricsKeySide =
+                                this._metricsKeyEditedSide ||
+                                this._metricsKeyInteractionSide ||
+                                (hasLeftMetricsKeyPointDragDelta ||
+                                hasLeftMetricsKeyComponentDragDelta
+                                    ? 'left'
+                                    : null);
+                            this._metricsKeyEditedSide = null;
+                            this._metricsKeyInteractionSide = null;
+                            this._pointDragDeltaX = 0;
+                            this._componentDragDeltaX = 0;
+                            const encodedPostDesc =
+                                metricsKeySide && postDragDesc !== undefined
+                                    ? `${
+                                          metricsKeySide === 'left'
+                                              ? 'LEFT'
+                                              : 'RIGHT'
+                                      } ${postDragDesc}`
+                                    : postDragDesc;
+                            if (dragType === 'anchor') {
+                                // Live prepare already mutated visible automatic
+                                // dependents under runWithoutRecording. Do not
+                                // rebuild the whole cascade again here — the
+                                // scope:'all' closure below is the single
+                                // commit-time rebuild (same as sidebearing).
+                                this._anchorAffectedGlyphNames = new Set(
+                                    this._anchorAffectedGlyphNames
+                                );
+                                const anchorCascadeDrawingId =
+                                    this.getCurrentDrawingId() ??
+                                    this.selectedDrawingId;
+                                const currentFont = fontManager.currentFont;
+                                if (
+                                    this._anchorAffectedGlyphNames.size > 0 &&
+                                    anchorCascadeDrawingId &&
+                                    Array.isArray(
+                                        currentFont?.babelfontData?.glyphs
+                                    )
+                                ) {
+                                    const anchorCascadeTargets =
+                                        this.collectMatchingDrawingWorkerReplayTargets(
+                                            this._anchorAffectedGlyphNames,
+                                            anchorCascadeDrawingId
+                                        );
+                                    if (
+                                        anchorCascadeTargets.length === 0 ||
+                                        anchorCascadeTargets.some(
+                                            (target) =>
+                                                !fontManager.syncDrawingFromModelToStorage(
+                                                    target.glyphName,
+                                                    target.layerId
+                                                )
+                                        )
+                                    ) {
+                                        throw new Error(
+                                            'Unable to sync anchor cascade drawings into canonical storage.'
+                                        );
+                                    }
+                                }
+                            }
+                            const parsed = this.parseGlyphStack();
+                            const activeGlyphName =
+                                parsed.length > 0
+                                    ? parsed[parsed.length - 1].glyphName
+                                    : this.glyphCanvas.getCurrentGlyphName();
+                            const activeDrawingId =
+                                this.getCurrentDrawingId() ??
+                                this.selectedDrawingId;
+                            const sourceTarget =
+                                activeDrawingId && activeGlyphName
+                                    ? [
+                                          {
+                                              glyphName: activeGlyphName,
+                                              layerId: activeDrawingId
+                                          }
+                                      ]
+                                    : [];
+
+                            // Derive edit kinds from drag type and selection state
+                            const hasGeometryInSelection =
+                                !!selectionResizeSnapshot?.includesGeometry;
+                            const hasAnchorInSelection = !!(
+                                selectionResizeSnapshot?.includesAnchors ??
+                                this.selectedAnchors.length > 0
+                            );
+                            const hasComponentInSelection = !!(
+                                selectionResizeSnapshot?.components?.length ??
+                                this.selectedComponents.length > 0
+                            );
+                            const dragEditKinds = deriveEditKindsFromDrag(
+                                dragType,
+                                hasGeometryInSelection,
+                                hasAnchorInSelection,
+                                hasComponentInSelection
+                            );
+                            const pendingSidebearingSync =
+                                dragType === 'sidebearing'
+                                    ? this._pendingSidebearingCommitSync
+                                    : null;
+                            let changedDrawingTargets: Array<{
+                                glyphName: string;
+                                layerId: string;
+                            }>;
+                            let workerReplayTargets: Array<{
+                                glyphName: string;
+                                layerId: string;
+                            }>;
+                            if (pendingSidebearingSync) {
+                                // Reuse the single scope:'all' closure from
+                                // refreshFinal — do not recompute on mouseup.
+                                changedDrawingTargets =
+                                    pendingSidebearingSync.changedDrawingTargets;
+                                workerReplayTargets =
+                                    pendingSidebearingSync.workerReplayTargets;
+                            } else {
+                                const closure =
+                                    this.computeRecompositionClosure({
+                                        sourceTargets: sourceTarget,
+                                        editKinds: dragEditKinds,
+                                        scope: 'all'
+                                    });
+                                ({
+                                    changedDrawingTargets,
+                                    workerReplayTargets
+                                } = resolveDrawingSyncTargetsFromClosure(
                                     closure,
                                     sourceTarget,
                                     dragType === 'anchor'
                                         ? this._lastLiveAnchorRecomposeTargets
                                         : []
                                 ));
+                            }
+                            this._syncCurrentGlyphToYDoc(
+                                label,
+                                preDragDesc ?? undefined,
+                                encodedPostDesc,
+                                metricsKeySide,
+                                {
+                                    changedDrawingTargets,
+                                    workerReplayTargets,
+                                    sourceDrawingIsRecomposed:
+                                        !!pendingSidebearingSync
+                                },
+                                this.getCommittedCompileMetadata(
+                                    dragChangeSource
+                                )
+                            );
                         }
-                        this._syncCurrentGlyphToYDoc(
-                            label,
-                            preDragDesc ?? undefined,
-                            encodedPostDesc,
-                            metricsKeySide,
-                            {
-                                changedDrawingTargets,
-                                workerReplayTargets,
-                                sourceDrawingIsRecomposed:
-                                    !!pendingSidebearingSync
-                            },
-                            this.getCommittedCompileMetadata(dragChangeSource)
+                    }
+
+                    endDragTransaction();
+                    if (dragType === 'guide') {
+                        const handle = this.selectedGuideHandle;
+                        const station = this.getRootStationModel();
+                        const drawingModel = this.getCurrentDrawingModel();
+                        const guide = handle
+                            ? handle.scope === 'station'
+                                ? station?.guides?.[handle.index]
+                                : drawingModel?.guides?.[handle.index]
+                            : undefined;
+                        if (guide && handle && window.compileFilterHost) {
+                            void window.compileFilterHost.onGuideCommitted({
+                                kind: 'position',
+                                scope:
+                                    handle.scope === 'drawing'
+                                        ? 'drawing'
+                                        : 'station',
+                                stationId: station?.id,
+                                name: guide.name,
+                                pos: {
+                                    x: guide.pos?.x,
+                                    y: guide.pos?.y,
+                                    angle: guide.pos?.angle
+                                }
+                            });
+                        }
+                    } else if (dragType === 'slide-point') {
+                        const currentGlyphModel = this.getCurrentGlyphModel();
+                        this.dispatchStandaloneGlyphChanged(
+                            currentGlyphModel?.name
                         );
                     }
-                }
-
-                endDragTransaction();
-                if (dragType === 'guide') {
-                    const handle = this.selectedGuideHandle;
-                    const station = this.getRootStationModel();
-                    const drawingModel = this.getCurrentDrawingModel();
-                    const guide = handle
-                        ? handle.scope === 'station'
-                            ? station?.guides?.[handle.index]
-                            : drawingModel?.guides?.[handle.index]
-                        : undefined;
-                    if (guide && handle && window.compileFilterHost) {
-                        void window.compileFilterHost.onGuideCommitted({
-                            kind: 'position',
-                            scope:
-                                handle.scope === 'drawing'
-                                    ? 'drawing'
-                                    : 'station',
-                            stationId: station?.id,
-                            name: guide.name,
-                            pos: {
-                                x: guide.pos?.x,
-                                y: guide.pos?.y,
-                                angle: guide.pos?.angle
-                            }
-                        });
+                } catch (error) {
+                    if ((this._dragTransactionGeneration ?? 0) !== dragGen) {
+                        return;
                     }
-                } else if (dragType === 'slide-point') {
-                    const currentGlyphModel = this.getCurrentGlyphModel();
-                    this.dispatchStandaloneGlyphChanged(
-                        currentGlyphModel?.name
-                    );
-                }
-            } catch (error) {
-                abortDragTransaction();
-                reportRefusedEdit(error);
-                this.syncCurrentExactDrawingDataFromModel();
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
-            } finally {
-                // Always clear the worker overlay after Yjs so drag-2 cannot
-                // inherit a prior physical generation (sidebearing + anchor).
-                fontManager.clearLiveDragPreview();
-                this._pointDragDeltaX = 0;
-                this._componentDragDeltaX = 0;
-                this._sidebearingAffectedGlyphNames = new Set();
-                this._anchorAffectedGlyphNames = new Set();
-                // End sessions only after drain/Yjs/overlay clear.
-                this.isDraggingAnchor = false;
-                this.resetLiveAnchorRefreshState();
-                this.isDraggingSidebearing = false;
-                this.resetLiveSidebearingRefreshState({
-                    preservePendingBboxAnchor:
-                        endingSidebearingDrag && this._hasMoved
-                });
-                this._hasMoved = false;
-                this._preDragDesc = null;
-                this._dragType = null;
-                this._metricsKeyInteractionSide = null;
-                this.hoveredResizeHandle = null;
+                    abortDragTransaction();
+                    reportRefusedEdit(error);
+                    this.syncCurrentExactDrawingDataFromModel();
+                    this.glyphCanvas.updatePropertyPanel();
+                    this.glyphCanvas.render();
+                } finally {
+                    if (this._activeDragCommitPromise === commitPromise) {
+                        this._activeDragCommitPromise = null;
+                    }
+                    if ((this._dragTransactionGeneration ?? 0) === dragGen) {
+                        // Always clear the worker overlay after Yjs so drag-2 cannot
+                        // inherit a prior physical generation (sidebearing + anchor).
+                        fontManager.clearLiveDragPreview();
+                        this._pointDragDeltaX = 0;
+                        this._componentDragDeltaX = 0;
+                        this._sidebearingAffectedGlyphNames = new Set();
+                        this._anchorAffectedGlyphNames = new Set();
+                        // End sessions only after drain/Yjs/overlay clear.
+                        this.isDraggingAnchor = false;
+                        this.resetLiveAnchorRefreshState();
+                        this.isDraggingSidebearing = false;
+                        this.resetLiveSidebearingRefreshState({
+                            preservePendingBboxAnchor:
+                                endingSidebearingDrag && this._hasMoved
+                        });
+                        this._hasMoved = false;
+                        this._preDragDesc = null;
+                        this._dragType = null;
+                        this._metricsKeyInteractionSide = null;
+                        this.hoveredResizeHandle = null;
 
-                // A remote change was deferred during the drag to avoid resetting
-                // drawingData mid-drag. Now that the drag is complete, run the refresh.
-                if (this.pendingRemoteRefreshAfterDrag) {
-                    this.pendingRemoteRefreshAfterDrag = false;
-                    void queueCanvasRefreshFromCommittedModel();
+                        // A remote change was deferred during the drag to avoid resetting
+                        // drawingData mid-drag. Now that the drag is complete, run the refresh.
+                        if (this.pendingRemoteRefreshAfterDrag) {
+                            this.pendingRemoteRefreshAfterDrag = false;
+                            void queueCanvasRefreshFromCommittedModel();
+                        }
+                    }
                 }
-            }
+            })();
+            this._activeDragCommitPromise = commitPromise;
+            await commitPromise;
         }
     }
 

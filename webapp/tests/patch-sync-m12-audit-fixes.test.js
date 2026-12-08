@@ -256,6 +256,146 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             engine.destroy();
         });
 
+        test('CT-325a: abortTransaction({ restoreModel: true, glyphNames }) wakes and reverts dormant glyphs mutated without buffered ops', () => {
+            const engine = new PatchSyncEngine('win-ct325a-dormant-abort');
+            const fontJson = makeMinimalFont({
+                glyphs: [
+                    ...makeMinimalFont().glyphs,
+                    {
+                        name: 'B',
+                        id: 'glyph-B',
+                        category: 'Base',
+                        codepoints: [66],
+                        layers: [
+                            {
+                                id: 'layer-B-1',
+                                width: 550,
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'master-regular'
+                                },
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            });
+            engine.initFromJson(fontJson);
+
+            const idB = engine._glyphIdByName.get('B');
+            expect(idB).toBeTruthy();
+            expect(engine._parkGlyphDoc(idB)).toBe(true);
+            expect(engine._glyphShards.get(idB)?.kind).toBe('dormant');
+
+            const localUpdateSpy = jest.fn();
+            const yDocUpdateSpy = jest.fn();
+            engine.onLocalUpdate(localUpdateSpy);
+            engine.yDoc.on('update', yDocUpdateSpy);
+
+            // Outermost abort: dormant glyph mutated under suppressRecording
+            // (empty bufferedOperations) is woken and restored.
+            engine.beginTransaction('Drag with dormant recomposition', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.runWithoutRecording(() => {
+                fontJson.glyphs[1].layers[0].width = 999;
+            });
+            engine.abortTransaction({
+                restoreModel: true,
+                glyphNames: ['B', '']
+            });
+
+            expect(fontJson.glyphs[1].layers[0].width).toBe(550);
+            expect(localUpdateSpy).not.toHaveBeenCalled();
+            expect(yDocUpdateSpy).not.toHaveBeenCalled();
+            expect(engine.getChangeLog()).toHaveLength(0);
+
+            // Nested inner abort accumulates glyphNames until outermost closes.
+            expect(engine._parkGlyphDoc(idB)).toBe(true);
+            expect(engine._glyphShards.get(idB)?.kind).toBe('dormant');
+            engine.beginTransaction('Outer', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.beginTransaction('Inner', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.runWithoutRecording(() => {
+                fontJson.glyphs[1].layers[0].width = 888;
+            });
+            engine.abortTransaction({
+                restoreModel: true,
+                glyphNames: ['B']
+            });
+            expect(engine.endTransaction()).toBeNull();
+            expect(fontJson.glyphs[1].layers[0].width).toBe(550);
+
+            engine.destroy();
+        });
+
+        test('CT-325a: abortTransaction suspends glyph eviction while waking >64 dormant glyphs and evicts back down afterwards', () => {
+            const glyphCount = 70;
+            const glyphs = Array.from({ length: glyphCount }, (_, index) => ({
+                name: `G${index}`,
+                id: `glyph-G${index}`,
+                category: 'Base',
+                codepoints: [],
+                layers: [
+                    {
+                        id: `layer-G${index}`,
+                        width: 600 + index,
+                        master: {
+                            type: 'DefaultForMaster',
+                            master: 'master-regular'
+                        },
+                        shapes: []
+                    }
+                ]
+            }));
+            const engine = new PatchSyncEngine('win-ct325a-70-glyph-abort');
+            const fontJson = makeMinimalFont({ glyphs });
+            engine.initFromJson(fontJson);
+
+            const allNames = glyphs.map((glyph) => glyph.name);
+            for (const name of allNames) {
+                const glyphId = engine._glyphIdByName.get(name);
+                expect(glyphId).toBeTruthy();
+                if (engine._glyphShards.get(glyphId)?.kind === 'live') {
+                    expect(engine._parkGlyphDoc(glyphId)).toBe(true);
+                }
+                expect(engine._glyphShards.get(glyphId)?.kind).toBe('dormant');
+            }
+            expect(engine._liveGlyphLruOrder.size).toBe(0);
+
+            engine.beginTransaction('Large recomposition drag', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.runWithoutRecording(() => {
+                for (let index = 0; index < glyphCount; index += 1) {
+                    fontJson.glyphs[index].layers[0].width = 9999;
+                }
+            });
+            engine.abortTransaction({
+                restoreModel: true,
+                glyphNames: allNames
+            });
+
+            // Every glyph — including the first 6 that would have been
+            // prematurely re-parked past the 64-doc LRU cap — must be reverted.
+            for (let index = 0; index < glyphCount; index += 1) {
+                expect(fontJson.glyphs[index].layers[0].width).toBe(
+                    600 + index
+                );
+            }
+            // Eviction runs once rehydration finishes, capping live docs at 64.
+            expect(engine._liveGlyphLruOrder.size).toBeLessThanOrEqual(64);
+
+            engine.destroy();
+        });
+
         test('withBridgeTransaction aborts instead of committing partial ops when model edit throws', () => {
             const engine = new PatchSyncEngine('win-m12-model-abort');
             const fontJson = makeMinimalFont();

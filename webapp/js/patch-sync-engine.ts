@@ -1646,6 +1646,7 @@ function collectedEncodedByteLength(doc: Y.Doc): number {
 type PatchSyncTransactionPayload = {
     aborted: boolean;
     restoreModelOnAbort: boolean;
+    restoreModelGlyphNames: Set<string>;
     label: string;
     compileChangeSource: string | null;
     compileEditType: string | null;
@@ -10934,6 +10935,7 @@ export class PatchSyncEngine {
             depth: 1,
             aborted: false,
             restoreModelOnAbort: false,
+            restoreModelGlyphNames: new Set(),
             label,
             compileChangeSource: stamp.compileChangeSource,
             compileEditType: stamp.compileEditType,
@@ -11037,11 +11039,21 @@ export class PatchSyncEngine {
      * back into `_fontJson` when the outermost transaction closes without
      * writing to Y.Doc or pushing an undo record.
      */
-    abortTransaction(options?: { restoreModel?: boolean }): void {
+    abortTransaction(options?: {
+        restoreModel?: boolean;
+        glyphNames?: Iterable<string>;
+    }): void {
         if (this._tx.kind !== 'open') return;
         this._tx.aborted = true;
         if (options?.restoreModel) {
             this._tx.restoreModelOnAbort = true;
+        }
+        if (options?.glyphNames) {
+            for (const glyphName of options.glyphNames) {
+                if (typeof glyphName === 'string' && glyphName.length > 0) {
+                    this._tx.restoreModelGlyphNames.add(glyphName);
+                }
+            }
         }
         if (this._tx.depth > 1) {
             this._tx.depth -= 1;
@@ -11062,23 +11074,33 @@ export class PatchSyncEngine {
         }
         this._isSyncing = true;
         try {
+            const glyphNamesToWake = new Set<string>(
+                closing.restoreModelGlyphNames
+            );
             for (const operation of closing.bufferedOperations) {
                 if (
                     operation.path[0] === 'glyphs' &&
-                    typeof operation.path[1] === 'string'
+                    typeof operation.path[1] === 'string' &&
+                    operation.path[1].length > 0
                 ) {
-                    this._glyphMapForName(operation.path[1]);
+                    glyphNamesToWake.add(operation.path[1]);
                 }
             }
-            this._withGlyphModelRebuild(
-                'read-back',
-                null,
-                () =>
-                    this._rehydrateEntireFontJsonFromYDoc({
-                        preserveDormantExisting: true
-                    }),
-                { runBeforeListeners: false }
-            );
+            this._withGlyphEvictionSuspended(() => {
+                for (const glyphName of glyphNamesToWake) {
+                    this._glyphMapForName(glyphName);
+                }
+                this._withGlyphModelRebuild(
+                    'read-back',
+                    null,
+                    () =>
+                        this._rehydrateEntireFontJsonFromYDoc({
+                            preserveDormantExisting: true
+                        }),
+                    { runBeforeListeners: false }
+                );
+            });
+            this._evictIdleLiveGlyphDocs();
             this._onAfterSync?.();
         } finally {
             this._isSyncing = false;
