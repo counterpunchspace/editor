@@ -178,12 +178,12 @@ export class CloudWalPersistError extends Error {
 
 const WAL_PEER_CHANNEL = 'counterpunch-cloud-wal';
 
-export function recordKey(
-    record: Pick<
-        CloudWalRecord,
-        'assetId' | 'documentId' | 'clientTransactionId'
-    >
-): string {
+type WalRecordIdentity = Pick<
+    CloudWalRecord,
+    'assetId' | 'documentId' | 'clientTransactionId'
+>;
+
+export function recordKey(record: WalRecordIdentity): string {
     return `${record.assetId}:${record.documentId}:${record.clientTransactionId}`;
 }
 
@@ -577,12 +577,7 @@ export class CloudDurableWal {
         }
     }
 
-    getRecord(
-        record: Pick<
-            CloudWalRecord,
-            'assetId' | 'documentId' | 'clientTransactionId'
-        >
-    ): CloudWalRecord | undefined {
+    getRecord(record: WalRecordIdentity): CloudWalRecord | undefined {
         return this._records.get(recordKey(record));
     }
 
@@ -640,12 +635,7 @@ export class CloudDurableWal {
         return ids;
     }
 
-    holdStaged(
-        record: Pick<
-            CloudWalRecord,
-            'assetId' | 'documentId' | 'clientTransactionId'
-        >
-    ): void {
+    holdStaged(record: WalRecordIdentity): void {
         const key = recordKey(record);
         if (this._ackedKeys.has(key)) {
             return;
@@ -653,30 +643,15 @@ export class CloudDurableWal {
         this._heldStaged.add(key);
     }
 
-    releaseStaged(
-        record: Pick<
-            CloudWalRecord,
-            'assetId' | 'documentId' | 'clientTransactionId'
-        >
-    ): void {
+    releaseStaged(record: WalRecordIdentity): void {
         this._heldStaged.delete(recordKey(record));
     }
 
-    isHeldStaged(
-        record: Pick<
-            CloudWalRecord,
-            'assetId' | 'documentId' | 'clientTransactionId'
-        >
-    ): boolean {
+    isHeldStaged(record: WalRecordIdentity): boolean {
         return this._heldStaged.has(recordKey(record));
     }
 
-    isAcknowledged(
-        record: Pick<
-            CloudWalRecord,
-            'assetId' | 'documentId' | 'clientTransactionId'
-        >
-    ): boolean {
+    isAcknowledged(record: WalRecordIdentity): boolean {
         return this._ackedKeys.has(recordKey(record));
     }
 
@@ -834,30 +809,12 @@ export class CloudDurableWal {
                         generation: openGeneration,
                         db
                     };
-                    db.onclose = () => {
-                        if (
-                            this._dbState.kind === 'open' &&
-                            this._dbState.db === db
-                        ) {
-                            this._dbState = {
-                                kind: 'closed',
-                                generation: this._dbState.generation
-                            };
-                        }
-                    };
+                    db.onclose = () => this._markDbClosedIfCurrent(db);
                     // A newer editor in another tab is upgrading the
                     // database; holding it open would block that tab.
                     db.onversionchange = () => {
                         db.close();
-                        if (
-                            this._dbState.kind === 'open' &&
-                            this._dbState.db === db
-                        ) {
-                            this._dbState = {
-                                kind: 'closed',
-                                generation: this._dbState.generation
-                            };
-                        }
+                        this._markDbClosedIfCurrent(db);
                     };
                     resolve(db);
                 });
@@ -877,6 +834,27 @@ export class CloudDurableWal {
         return openPromise;
     }
 
+    private _markDbClosedIfCurrent(db: IDBDatabase): void {
+        if (this._dbState.kind === 'open' && this._dbState.db === db) {
+            this._dbState = {
+                kind: 'closed',
+                generation: this._dbState.generation
+            };
+        }
+    }
+
+    private async _withActiveDbOp<T>(fn: () => Promise<T>): Promise<T> {
+        this._activeDbOps += 1;
+        try {
+            return await fn();
+        } finally {
+            this._activeDbOps -= 1;
+            if (this._isClosed() && this._activeDbOps === 0) {
+                this._resetDb();
+            }
+        }
+    }
+
     async load(assetId: string): Promise<CloudWalRecord[]> {
         if (typeof indexedDB === 'undefined') {
             this._unavailableState();
@@ -886,52 +864,55 @@ export class CloudDurableWal {
             return [];
         }
         let records: CloudWalRecord[];
-        this._activeDbOps += 1;
         try {
-            const db = await this._ensureDb();
-            if (this._isClosed()) {
-                return [];
-            }
-            records = await new Promise<CloudWalRecord[]>((resolve, reject) => {
-                const tx = db.transaction(STORE, 'readonly');
-                const store = tx.objectStore(STORE);
-                const range =
-                    typeof IDBKeyRange !== 'undefined' &&
-                    typeof IDBKeyRange.bound === 'function'
-                        ? IDBKeyRange.bound(`${assetId}:`, `${assetId}:\uffff`)
-                        : undefined;
-                const request =
-                    range !== undefined ? store.getAll(range) : store.getAll();
-                request.onerror = () => reject(request.error);
-                request.onsuccess = () => {
-                    const loaded: CloudWalRecord[] = [];
-                    for (const raw of request.result as Array<
-                        CloudWalRecord & { key: string }
-                    >) {
-                        if (raw.assetId !== assetId) {
-                            continue;
-                        }
-                        const normalized = normalizeLoadedRecord(raw);
-                        if (normalized) {
-                            loaded.push(normalized);
-                        }
+            records = await this._withActiveDbOp(async () => {
+                const db = await this._ensureDb();
+                if (this._isClosed()) {
+                    return [];
+                }
+                return await new Promise<CloudWalRecord[]>(
+                    (resolve, reject) => {
+                        const tx = db.transaction(STORE, 'readonly');
+                        const store = tx.objectStore(STORE);
+                        const range =
+                            typeof IDBKeyRange !== 'undefined' &&
+                            typeof IDBKeyRange.bound === 'function'
+                                ? IDBKeyRange.bound(
+                                      `${assetId}:`,
+                                      `${assetId}:\uffff`
+                                  )
+                                : undefined;
+                        const request =
+                            range !== undefined
+                                ? store.getAll(range)
+                                : store.getAll();
+                        request.onerror = () => reject(request.error);
+                        request.onsuccess = () => {
+                            const loaded: CloudWalRecord[] = [];
+                            for (const raw of request.result as Array<
+                                CloudWalRecord & { key: string }
+                            >) {
+                                if (raw.assetId !== assetId) {
+                                    continue;
+                                }
+                                const normalized = normalizeLoadedRecord(raw);
+                                if (normalized) {
+                                    loaded.push(normalized);
+                                }
+                            }
+                            resolve(loaded);
+                        };
                     }
-                    resolve(loaded);
-                };
+                );
             });
         } catch (error) {
             if (!this._isClosed()) {
                 this._unavailableState();
             }
-            if (this._activeDbOps <= 1) {
+            if (this._activeDbOps === 0) {
                 this._resetDb();
             }
             throw error;
-        } finally {
-            this._activeDbOps -= 1;
-            if (this._isClosed() && this._activeDbOps === 0) {
-                this._resetDb();
-            }
         }
         if (this._isClosed()) {
             return [];
@@ -972,14 +953,11 @@ export class CloudDurableWal {
             }
             this._putRecord(key, merged);
         }
-        for (const key of [...this._unpersisted]) {
-            if (!this._records.has(key)) {
-                this._unpersisted.delete(key);
-            }
-        }
-        for (const key of [...this._persistedKeys]) {
-            if (!this._records.has(key)) {
-                this._persistedKeys.delete(key);
+        for (const keySet of [this._unpersisted, this._persistedKeys]) {
+            for (const key of [...keySet]) {
+                if (!this._records.has(key)) {
+                    keySet.delete(key);
+                }
             }
         }
         if (maxSeq >= this._nextSeq) {
@@ -1010,8 +988,7 @@ export class CloudDurableWal {
     private async _runDbStoreWrite(
         mutate: (store: IDBObjectStore) => void
     ): Promise<void> {
-        this._activeDbOps += 1;
-        try {
+        await this._withActiveDbOp(async () => {
             const db = await this._ensureDb({ allowWhenClosed: true });
             await new Promise<void>((resolve, reject) => {
                 const tx = db.transaction(STORE, 'readwrite');
@@ -1020,12 +997,7 @@ export class CloudDurableWal {
                 tx.onerror = () => reject(tx.error);
                 tx.onabort = () => reject(tx.error);
             });
-        } finally {
-            this._activeDbOps -= 1;
-            if (this._isClosed() && this._activeDbOps === 0) {
-                this._resetDb();
-            }
-        }
+        });
     }
 
     private async _runDbStoreWriteWithRetry(
@@ -1195,6 +1167,24 @@ export class CloudDurableWal {
         }, delay);
     }
 
+    private async _deletePersistedKeys(keys: string[]): Promise<unknown> {
+        try {
+            await this._deleteKeysWithRetry(keys);
+            for (const key of keys) {
+                this._pendingDeletes.delete(key);
+                this._persistedKeys.delete(key);
+            }
+            return null;
+        } catch (error) {
+            for (const key of keys) {
+                this._pendingDeletes.add(key);
+            }
+            this._unavailableState();
+            this._scheduleRecovery();
+            return error;
+        }
+    }
+
     private async _cleanupAckedWrittenKeys(
         writtenKeys: string[]
     ): Promise<void> {
@@ -1209,19 +1199,7 @@ export class CloudDurableWal {
             for (const key of acked) {
                 cleaned.add(key);
             }
-            try {
-                await this._deleteKeysWithRetry(acked);
-                for (const key of acked) {
-                    this._pendingDeletes.delete(key);
-                    this._persistedKeys.delete(key);
-                }
-            } catch {
-                for (const key of acked) {
-                    this._pendingDeletes.add(key);
-                }
-                this._unavailableState();
-                this._scheduleRecovery();
-            }
+            await this._deletePersistedKeys(acked);
         }
     }
 
@@ -1259,11 +1237,11 @@ export class CloudDurableWal {
         let writtenRows: Array<CloudWalRecord & { key: string }> = [];
         try {
             if (this._pendingDeletes.size) {
-                const toDelete = [...this._pendingDeletes];
-                await this._deleteKeysWithRetry(toDelete);
-                for (const key of toDelete) {
-                    this._pendingDeletes.delete(key);
-                    this._persistedKeys.delete(key);
+                const deleteError = await this._deletePersistedKeys([
+                    ...this._pendingDeletes
+                ]);
+                if (deleteError) {
+                    throw deleteError;
                 }
             }
             const rows = this._unpersistedRows();
@@ -1327,6 +1305,12 @@ export class CloudDurableWal {
             stored,
             ...this._unpersistedRows().filter((row) => row.key !== stored.key)
         ];
+        const commitStoredRecord = () => {
+            if (stored.seq === undefined && this._lifecycle.loaded) {
+                stored.seq = this._nextSeq++;
+            }
+            this._putRecord(stored.key, stored);
+        };
         try {
             // Rows refused earlier ride along, so one good write heals the log.
             await this._putRowsWithRetry(
@@ -1338,11 +1322,7 @@ export class CloudDurableWal {
                 return;
             }
             if (this._latestWriteVersion.get(stored.key) === writeVersion) {
-                if (stored.seq === undefined && this._lifecycle.loaded) {
-                    stored.seq = this._nextSeq;
-                    this._nextSeq += 1;
-                }
-                this._putRecord(stored.key, stored);
+                commitStoredRecord();
                 this._unpersisted.add(stored.key);
                 this._unavailableState();
                 this._scheduleRecovery();
@@ -1371,11 +1351,7 @@ export class CloudDurableWal {
             return;
         }
         if (this._latestWriteVersion.get(stored.key) === writeVersion) {
-            if (stored.seq === undefined && this._lifecycle.loaded) {
-                stored.seq = this._nextSeq;
-                this._nextSeq += 1;
-            }
-            this._putRecord(stored.key, stored);
+            commitStoredRecord();
         }
         this._markPersisted(rowsToWrite);
         if (!this._isClosed()) {
@@ -1454,23 +1430,9 @@ export class CloudDurableWal {
                 hadLocal = true;
             }
         }
-        let deleteError: unknown = null;
-        if (persistedKeys.length) {
-            try {
-                await this._deleteKeysWithRetry(persistedKeys);
-                for (const key of persistedKeys) {
-                    this._pendingDeletes.delete(key);
-                    this._persistedKeys.delete(key);
-                }
-            } catch (error) {
-                deleteError = error;
-                for (const key of persistedKeys) {
-                    this._pendingDeletes.add(key);
-                }
-                this._unavailableState();
-                this._scheduleRecovery();
-            }
-        }
+        const deleteError = persistedKeys.length
+            ? await this._deletePersistedKeys(persistedKeys)
+            : null;
         if (
             persistedKeys.length > 0 &&
             !deleteError &&

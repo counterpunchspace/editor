@@ -77,20 +77,18 @@ export function isAutomationSourcedHistoryItem(item: {
         transactionLabel?: string | null;
     }>;
 }): boolean {
-    if (item.transactionLabel === 'Python script') {
-        return true;
-    }
-
-    return item.entries.some((entry) => {
-        if (entry.promptGroupId) {
-            return true;
-        }
-        if (entry.transactionLabel === 'Python script') {
-            return true;
-        }
-        const source = entry.editSource ?? entry.compileChangeSource ?? null;
-        return !!source && AUTOMATION_EDIT_SOURCES.has(source);
-    });
+    return (
+        item.transactionLabel === 'Python script' ||
+        item.entries.some(
+            (entry) =>
+                Boolean(entry.promptGroupId) ||
+                entry.transactionLabel === 'Python script' ||
+                isAutomationEditSource(
+                    entry.editSource,
+                    entry.compileChangeSource
+                )
+        )
+    );
 }
 
 function isAutomationEditSource(
@@ -353,32 +351,19 @@ export function formatHistoryOriginLabel(options: {
     if (options.historyTargetKey || options.historyTargetLabel) {
         return `Feature · ${options.historyTargetLabel || options.historyTargetKey}`;
     }
-
     if (options.undoSurfaceAffinity === 'canvas') {
-        const drawingOriginLabel = formatDrawingHistoryOriginLabel(options);
-        if (drawingOriginLabel) {
-            return drawingOriginLabel;
-        }
-        return 'Editing View';
+        return formatDrawingHistoryOriginLabel(options) ?? 'Editing View';
     }
-
     if (options.undoSurfaceAffinity === 'overview') {
         return 'Overview';
     }
-
     if (options.undoScope === 'font') {
         return 'Font';
     }
-
-    if (options.undoScope === 'glyph') {
-        const drawingOriginLabel = formatDrawingHistoryOriginLabel(options);
-        if (drawingOriginLabel) {
-            return drawingOriginLabel;
-        }
-        return 'Overview';
-    }
-
-    return formatDrawingHistoryOriginLabel(options) ?? 'Font';
+    return (
+        formatDrawingHistoryOriginLabel(options) ??
+        (options.undoScope === 'glyph' ? 'Overview' : 'Font')
+    );
 }
 
 function formatDrawingHistoryOriginLabel(options: {
@@ -566,37 +551,61 @@ export interface ChangeLogEntry {
     semanticChangeLogEntries?: ChangeLogEntry[];
 }
 
+type ChangeLogCoreFields = Pick<
+    ChangeLogEntry,
+    | 'timestamp'
+    | 'windowId'
+    | 'transactionLabel'
+    | 'transactionId'
+    | 'op'
+    | 'path'
+    | 'oldValue'
+    | 'newValue'
+>;
+
+type ChangeLogOptionalFields = Partial<
+    Omit<
+        ChangeLogEntry,
+        | keyof ChangeLogCoreFields
+        | 'id'
+        | 'windowRoleLabel'
+        | 'historyItemId'
+        | 'historyAction'
+        | 'undoScope'
+        | 'workerReplayTargets'
+        | 'glyphRenames'
+        | 'semanticChangeLogEntries'
+    >
+> & {
+    undoScope?: UndoScope | null;
+    workerReplayTargets?: WorkerReplayTarget[] | null;
+    glyphRenames?: GlyphRename[] | null;
+};
+
+type ChangeLogDerivedInputFields = {
+    glyphName?: string | null;
+    layerId?: string | null;
+    objectType?: ChangeObjectType | null;
+    objectId?: string | null;
+    property?: string | null;
+    touchedPaths?: string[] | null;
+    touchedGlyphNames?: string[] | null;
+    touchedDrawingKeys?: string[] | null;
+};
+
 let _nextId = 1;
 
 function buildChangeLogEntry(
-    fields: Partial<
-        Omit<
-            ChangeLogEntry,
-            | 'semanticChangeLogEntries'
-            | 'workerReplayTargets'
-            | 'glyphRenames'
-            | 'undoScope'
-        >
-    > &
+    fields: ChangeLogCoreFields &
         Pick<
             ChangeLogEntry,
             | 'id'
-            | 'timestamp'
-            | 'windowId'
             | 'windowRoleLabel'
-            | 'transactionLabel'
-            | 'transactionId'
-            | 'op'
-            | 'path'
-            | 'oldValue'
-            | 'newValue'
             | 'historyItemId'
             | 'historyAction'
             | 'undoSurfaceAffinity'
-        > & {
-            undoScope?: UndoScope | null;
-            workerReplayTargets?: WorkerReplayTarget[] | null;
-            glyphRenames?: GlyphRename[] | null;
+        > &
+        ChangeLogOptionalFields & {
             semanticChangeLogEntries?: ChangeLogEntry[];
         }
 ): ChangeLogEntry {
@@ -642,60 +651,14 @@ function buildChangeLogEntry(
 
 /** Create a new ChangeLogEntry with an auto-incremented id. */
 export function createLogEntry(
-    fields: Omit<
-        ChangeLogEntry,
-        | 'id'
-        | 'historyItemId'
-        | 'historyAction'
-        | 'targetHistoryItemId'
-        | 'undoScope'
-        | 'undoSurfaceAffinity'
-        | 'historyTargetType'
-        | 'historyTargetKey'
-        | 'historyTargetLabel'
-        | 'originatingGlyphName'
-        | 'originatingLayerId'
-        | 'transactionDurationMs'
-        | 'editSource'
-        | 'workerReplayTargets'
-        | 'glyphRenames'
-        | 'compileChangeSource'
-        | 'compileEditType'
-        | 'historySummary'
-        | 'promptGroupId'
-        | 'semanticChangeLogEntries'
-    > & {
-        historyItemId?: string;
-        historyAction?: HistoryAction;
-        targetHistoryItemId?: string | null;
-        undoScope?: UndoScope;
-        undoSurfaceAffinity?: UndoSurfaceAffinity | null;
-        glyphName?: string | null;
-        layerId?: string | null;
-        objectType?: ChangeObjectType;
-        objectId?: string;
-        property?: string;
-        touchedPaths?: string[];
-        touchedGlyphNames?: string[];
-        touchedDrawingKeys?: string[];
-        historyTargetType?: HistoryTargetType | null;
-        historyTargetKey?: string | null;
-        historyTargetLabel?: string | null;
-        originatingGlyphName?: string | null;
-        originatingLayerId?: string | null;
-        transactionDurationMs?: number | null;
-        editSource?: string | null;
-        compileChangeSource?: string | null;
-        compileEditType?: string | null;
-        historySummary?: string | null;
-        promptGroupId?: string | null;
-        visualAnchorSide?: 'left' | 'right' | null;
-        workerReplayTargets?: WorkerReplayTarget[];
-        glyphRenames?: GlyphRename[];
-        replayOldValue?: unknown;
-        replayNewValue?: unknown;
-        semanticChangeLogEntries?: ChangeLogEntry[];
-    }
+    fields: ChangeLogCoreFields &
+        Pick<ChangeLogEntry, 'windowRoleLabel'> &
+        ChangeLogOptionalFields &
+        ChangeLogDerivedInputFields & {
+            historyItemId?: string;
+            historyAction?: HistoryAction;
+            semanticChangeLogEntries?: ChangeLogEntry[];
+        }
 ): ChangeLogEntry {
     const nextId = _nextId++;
     return buildChangeLogEntry({
@@ -708,35 +671,15 @@ export function createLogEntry(
     });
 }
 
-export type ChangeLogEntryLike = Omit<
-    ChangeLogEntry,
-    'windowRoleLabel' | 'historyItemId' | 'historyAction' | 'undoScope'
-> & {
-    undoScope?: UndoScope | null;
-    undoSurfaceAffinity?: UndoSurfaceAffinity | null;
-    windowRoleLabel?: string | null;
-    historyItemId?: string | null;
-    historyAction?: HistoryAction | null;
-    targetHistoryItemId?: string | null;
-    glyphName?: string | null;
-    layerId?: string | null;
-    objectType?: ChangeObjectType | null;
-    objectId?: string | null;
-    property?: string | null;
-    touchedPaths?: string[] | null;
-    touchedGlyphNames?: string[] | null;
-    touchedDrawingKeys?: string[] | null;
-    historyTargetType?: HistoryTargetType | null;
-    historyTargetKey?: string | null;
-    historyTargetLabel?: string | null;
-    originatingGlyphName?: string | null;
-    originatingLayerId?: string | null;
-    visualAnchorSide?: 'left' | 'right' | null;
-    workerReplayTargets?: WorkerReplayTarget[] | null;
-    replayOldValue?: unknown;
-    replayNewValue?: unknown;
-    semanticChangeLogEntries?: ChangeLogEntryLike[] | null;
-};
+export type ChangeLogEntryLike = ChangeLogCoreFields &
+    Pick<ChangeLogEntry, 'id'> &
+    ChangeLogOptionalFields &
+    ChangeLogDerivedInputFields & {
+        windowRoleLabel?: string | null;
+        historyItemId?: string | null;
+        historyAction?: HistoryAction | null;
+        semanticChangeLogEntries?: ChangeLogEntryLike[] | null;
+    };
 
 export interface HistoryStackItem {
     id: string;
@@ -933,50 +876,27 @@ function derivePropertyFromPath(path: string): string {
     return lastSegment;
 }
 
-function attachDerivedEntryAccessors(entry: ChangeLogEntry): ChangeLogEntry {
-    Object.defineProperties(entry, {
-        glyphName: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveGlyphNameFromPath(entry.path)
-        },
-        layerId: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveDrawingIdFromPath(entry.path)
-        },
-        objectType: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveObjectInfoFromPath(entry.path).objectType
-        },
-        objectId: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveObjectInfoFromPath(entry.path).objectId
-        },
-        property: {
-            configurable: true,
-            enumerable: false,
-            get: () => derivePropertyFromPath(entry.path)
-        },
-        touchedPaths: {
-            configurable: true,
-            enumerable: false,
-            get: () => [entry.path]
-        },
-        touchedGlyphNames: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveGlyphNamesFromPaths([entry.path])
-        },
-        touchedDrawingKeys: {
-            configurable: true,
-            enumerable: false,
-            get: () => deriveDrawingTouchKeysFromPaths([entry.path])
-        }
-    });
+const DERIVED_ENTRY_GETTERS: Record<string, (path: string) => unknown> = {
+    glyphName: deriveGlyphNameFromPath,
+    layerId: deriveDrawingIdFromPath,
+    objectType: (path) => deriveObjectInfoFromPath(path).objectType,
+    objectId: (path) => deriveObjectInfoFromPath(path).objectId,
+    property: derivePropertyFromPath,
+    touchedPaths: (path) => [path],
+    touchedGlyphNames: (path) => deriveGlyphNamesFromPaths([path]),
+    touchedDrawingKeys: (path) => deriveDrawingTouchKeysFromPaths([path])
+};
 
+function attachDerivedEntryAccessors(entry: ChangeLogEntry): ChangeLogEntry {
+    const descriptors: PropertyDescriptorMap = {};
+    for (const [key, derive] of Object.entries(DERIVED_ENTRY_GETTERS)) {
+        descriptors[key] = {
+            configurable: true,
+            enumerable: false,
+            get: () => derive(entry.path)
+        };
+    }
+    Object.defineProperties(entry, descriptors);
     return entry;
 }
 
@@ -1443,45 +1363,55 @@ export function resolveHistoryTargetItemId(
     );
 }
 
-export function resolveHistoryTargetItem(
+type HistorySurfaceFilterOptions = {
+    glyphName?: string | null;
+    layerId?: string | null;
+    historyTargetKey?: string | null;
+    surface?: HistoryUndoSurface | null;
+};
+
+function collectMatchingHistoryItems(
     entries: ChangeLogEntry[],
-    options: {
-        glyphName?: string | null;
-        layerId?: string | null;
-        historyAction: 'undo' | 'redo';
-        historyTargetKey?: string | null;
-        surface?: HistoryUndoSurface | null;
-    }
-): HistoryStackItem | null {
-    const glyphName = options.glyphName ?? null;
-    const drawingId = options.layerId ?? null;
-    const historyTargetKey = options.historyTargetKey ?? null;
+    options: HistorySurfaceFilterOptions & { includeUndone?: boolean } = {}
+): MutableHistoryStackItem[] {
+    const includeUndone = options.includeUndone ?? true;
+    const filterOptions = {
+        glyphName: options.glyphName ?? null,
+        layerId: options.layerId ?? null,
+        historyTargetKey: options.historyTargetKey ?? null
+    };
     const surface = inferHistoryUndoSurface({
-        glyphName,
-        layerId: drawingId,
-        historyTargetKey,
+        ...filterOptions,
         surface: options.surface ?? null
     });
     const state = computeHistoryState(entries);
     const matching: MutableHistoryStackItem[] = [];
     for (const itemId of state.orderedItemIds) {
         const item = state.itemsById.get(itemId);
-        if (!item) {
+        if (!item || (!includeUndone && !item.isActive)) {
             continue;
         }
         if (
             surface &&
-            !historyItemMatchesSurface(item, surface, {
-                glyphName,
-                layerId: drawingId,
-                historyTargetKey
-            })
+            !historyItemMatchesSurface(item, surface, filterOptions)
         ) {
             continue;
         }
         matching.push(item);
     }
-    const selected = selectHistoryTarget(matching, options.historyAction);
+    return matching;
+}
+
+export function resolveHistoryTargetItem(
+    entries: ChangeLogEntry[],
+    options: HistorySurfaceFilterOptions & {
+        historyAction: 'undo' | 'redo';
+    }
+): HistoryStackItem | null {
+    const selected = selectHistoryTarget(
+        collectMatchingHistoryItems(entries, options),
+        options.historyAction
+    );
     return selected ? stripMutableHistoryItem(selected) : null;
 }
 
@@ -1545,25 +1475,13 @@ export function selectHistoryTarget<T extends HistoryTargetCandidate>(
  */
 export function getUndoReachabilityForContext(
     entries: ChangeLogEntry[],
-    options: {
-        glyphName?: string | null;
-        layerId?: string | null;
-        historyTargetKey?: string | null;
-        surface?: HistoryUndoSurface | null;
-    } = {}
+    options: HistorySurfaceFilterOptions = {}
 ): {
     reachableHistoryItemIds: Set<string>;
     nextUndoHistoryItemId: string | null;
 } {
-    const filterOptions = {
-        glyphName: options.glyphName ?? null,
-        layerId: options.layerId ?? null,
-        historyTargetKey: options.historyTargetKey ?? null,
-        surface: options.surface ?? null
-    };
-
     const surfaceItems = buildHistoryStackItems(entries, {
-        ...filterOptions,
+        ...options,
         includeUndone: true
     });
     const latestCreated = latestCreatedSeq(surfaceItems);
@@ -1583,12 +1501,9 @@ export function getUndoReachabilityForContext(
     };
 }
 
-function inferHistoryUndoSurface(options: {
-    glyphName?: string | null;
-    layerId?: string | null;
-    historyTargetKey?: string | null;
-    surface?: HistoryUndoSurface | null;
-}): HistoryUndoSurface | null {
+function inferHistoryUndoSurface(
+    options: HistorySurfaceFilterOptions
+): HistoryUndoSurface | null {
     if (options.surface) {
         return options.surface;
     }
@@ -1722,43 +1637,12 @@ function historyItemMatchesSurface(
 
 export function buildHistoryStackItems(
     entries: ChangeLogEntry[],
-    options?: {
-        glyphName?: string | null;
-        layerId?: string | null;
-        includeUndone?: boolean;
-        historyTargetKey?: string | null;
-        surface?: HistoryUndoSurface | null;
-    }
+    options?: HistorySurfaceFilterOptions & { includeUndone?: boolean }
 ): HistoryStackItem[] {
-    const includeUndone = options?.includeUndone ?? false;
-    const surface = inferHistoryUndoSurface({
-        glyphName: options?.glyphName,
-        layerId: options?.layerId,
-        historyTargetKey: options?.historyTargetKey,
-        surface: options?.surface
-    });
-    const state = computeHistoryState(entries);
-
-    return state.orderedItemIds
-        .map((itemId) => state.itemsById.get(itemId))
-        .filter((item): item is MutableHistoryStackItem => !!item)
-        .filter((item) => {
-            if (
-                surface &&
-                !historyItemMatchesSurface(item, surface, {
-                    glyphName: options?.glyphName,
-                    layerId: options?.layerId,
-                    historyTargetKey: options?.historyTargetKey
-                })
-            ) {
-                return false;
-            }
-            if (!includeUndone && !item.isActive) {
-                return false;
-            }
-            return true;
-        })
-        .map((item) => stripMutableHistoryItem(item));
+    return collectMatchingHistoryItems(entries, {
+        ...options,
+        includeUndone: options?.includeUndone ?? false
+    }).map(stripMutableHistoryItem);
 }
 
 /**

@@ -113,6 +113,37 @@ class AuthManager {
         });
     }
 
+    private postWebsiteJson(
+        path: string,
+        body: Record<string, unknown>,
+        options?: {
+            credentials?: RequestCredentials;
+            headers?: Record<string, string>;
+        }
+    ): Promise<Response> {
+        return fetch(`${this.websiteURL}${path}`, {
+            method: 'POST',
+            ...(options?.credentials
+                ? { credentials: options.credentials }
+                : undefined),
+            headers: {
+                ...options?.headers,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+        });
+    }
+
+    private applySignedOutState(clearUser: boolean): null {
+        if (clearUser) {
+            this.user = null;
+        }
+        this.subscription = null;
+        this.credits = null;
+        this.onAuthStateChanged(false, null, null);
+        return null;
+    }
+
     /**
      * Check URL for session token passed from login redirect
      */
@@ -123,14 +154,10 @@ class AuthManager {
         if (handoffCode) {
             console.log('[Auth] Auth handoff code found in URL');
             try {
-                const response = await fetch(
-                    `${this.websiteURL}/api/auth/exchange-handoff`,
-                    {
-                        method: 'POST',
-                        credentials: 'include',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ code: handoffCode })
-                    }
+                const response = await this.postWebsiteJson(
+                    '/api/auth/exchange-handoff',
+                    { code: handoffCode },
+                    { credentials: 'include' }
                 );
 
                 if (!response.ok) {
@@ -204,12 +231,11 @@ class AuthManager {
         const tags = getCampaignTags();
         if (this.campaignReturnReported || !tags.utm_campaign) return;
         this.campaignReturnReported = true;
-        void fetch(`${this.websiteURL}/api/campaigns/return`, {
-            method: 'POST',
-            credentials: 'include',
-            headers: { ...headers, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ trackingParams: tags })
-        }).catch(() => {});
+        void this.postWebsiteJson(
+            '/api/campaigns/return',
+            { trackingParams: tags },
+            { credentials: 'include', headers }
+        ).catch(() => {});
     }
 
     async checkAuthStatus(): Promise<AuthUser | null> {
@@ -306,24 +332,14 @@ class AuthManager {
                     );
                     this.lastAuthCheckUnreachable = true;
                     this.authChecked = true;
-                    if (this.user) {
-                        return this.user;
-                    }
-                    this.subscription = null;
-                    this.credits = null;
-                    this.onAuthStateChanged(false, null, null);
-                    return null;
+                    return this.user ?? this.applySignedOutState(false);
                 }
                 console.log('[Auth] Authentication failed:', errorData);
                 if (response.status === 401 && hasLocalSessionArtifacts) {
                     this.clearLocalSessionToken();
                 }
                 this.authChecked = true;
-                this.user = null;
-                this.subscription = null;
-                this.credits = null;
-                this.onAuthStateChanged(false, null, null);
-                return null;
+                return this.applySignedOutState(true);
             }
         } catch (error) {
             if (epoch !== this.authCheckEpoch) {
@@ -339,11 +355,7 @@ class AuthManager {
             if (offline && this.user) {
                 return this.user;
             }
-            this.user = null;
-            this.subscription = null;
-            this.credits = null;
-            this.onAuthStateChanged(false, null, null);
-            return null;
+            return this.applySignedOutState(true);
         }
     }
 
@@ -402,11 +414,8 @@ class AuthManager {
                 }
             }
 
-            if (!(isLocalWebsite && attempt < maxAttempts)) {
-                if (!lastResponse && lastError) {
-                    throw lastError;
-                }
-                return lastResponse as Response;
+            if (!isLocalWebsite || attempt >= maxAttempts) {
+                break;
             }
 
             console.warn(
@@ -439,13 +448,9 @@ class AuthManager {
         }
 
         this.localCloudBootstrapPromise = (async () => {
-            const response = await fetch(
-                `${this.websiteURL}/api/dev/local-cloud-session`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ email })
-                }
+            const response = await this.postWebsiteJson(
+                '/api/dev/local-cloud-session',
+                { email }
             );
 
             if (!response.ok) {
@@ -556,15 +561,11 @@ class AuthManager {
         email: string
     ): Promise<RequestCodeOutcome> {
         try {
-            const response = await fetch(
-                `${this.websiteURL}/api/auth/request-code`,
+            const response = await this.postWebsiteJson(
+                '/api/auth/request-code',
                 {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        email,
-                        trackingParams: getCampaignTags()
-                    })
+                    email,
+                    trackingParams: getCampaignTags()
                 }
             );
             const body: unknown = await response.json().catch(() => ({}));
@@ -604,12 +605,11 @@ class AuthManager {
         let response: Response;
         let body: unknown;
         try {
-            response = await fetch(`${this.websiteURL}/api/auth/verify-code`, {
-                method: 'POST',
-                credentials: 'include',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email, code })
-            });
+            response = await this.postWebsiteJson(
+                '/api/auth/verify-code',
+                { email, code },
+                { credentials: 'include' }
+            );
             body = await response.json().catch(() => ({}));
         } catch {
             return { ok: false, message: NETWORK_ERROR_MESSAGE, locked: false };
@@ -819,15 +819,16 @@ class AuthManager {
     private async revokeSessionOnServer(): Promise<void> {
         const token = this.sessionToken || this.getSessionToken();
         try {
-            const response = await fetch(`${this.websiteURL}/api/auth/logout`, {
-                method: 'POST',
-                credentials: 'include',
-                headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { Authorization: `Bearer ${token}` } : {})
-                },
-                body: '{}'
-            });
+            const response = await this.postWebsiteJson(
+                '/api/auth/logout',
+                {},
+                {
+                    credentials: 'include',
+                    headers: token
+                        ? { Authorization: `Bearer ${token}` }
+                        : undefined
+                }
+            );
             if (!response.ok) {
                 console.warn(
                     `[Auth] Server sign-out failed with ${response.status}`
@@ -861,29 +862,22 @@ if (document.readyState === 'loading') {
 }
 
 function initSettingsAuth() {
-    const loginBtn = document.getElementById('settings-login-btn');
-    const accountBtn = document.getElementById('settings-account-btn');
-    const logoutBtn = document.getElementById('settings-logout-btn');
-
-    if (loginBtn) {
-        loginBtn.addEventListener('click', () => {
-            void window.authManager.signIn();
-        });
-    }
-
-    if (accountBtn) {
-        accountBtn.addEventListener('click', () => {
-            window.open(
-                withCampaignTags(`${window.authManager.websiteURL}/account`),
-                '_blank'
-            );
-        });
-    }
-
-    if (logoutBtn) {
-        logoutBtn.addEventListener('click', () => {
-            window.authManager.logout();
-        });
+    const actions: Array<[string, () => void]> = [
+        ['settings-login-btn', () => void window.authManager.signIn()],
+        [
+            'settings-account-btn',
+            () =>
+                window.open(
+                    withCampaignTags(
+                        `${window.authManager.websiteURL}/account`
+                    ),
+                    '_blank'
+                )
+        ],
+        ['settings-logout-btn', () => void window.authManager.logout()]
+    ];
+    for (const [id, onClick] of actions) {
+        document.getElementById(id)?.addEventListener('click', onClick);
     }
 
     // Update UI with current auth state
