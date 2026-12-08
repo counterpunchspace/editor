@@ -107,6 +107,10 @@ function isAbortError(error: unknown): boolean {
     return error instanceof Error && error.name === 'AbortError';
 }
 
+function toError(error: unknown): Error {
+    return error instanceof Error ? error : new Error(String(error));
+}
+
 /**
  * The linked-window bootstrap history: the last `limit` entries, extended
  * back so no history item is split (a partial item would undo partially).
@@ -1445,10 +1449,7 @@ export class WindowSync {
                 );
             }
         } catch (error) {
-            this._abortFullStateSnapshot(
-                transferId,
-                error instanceof Error ? error.message : String(error)
-            );
+            this._abortFullStateSnapshot(transferId, toError(error).message);
             throw error;
         }
     }
@@ -2111,8 +2112,7 @@ export class WindowSync {
                     type: 'hydration-result',
                     requestId: msg.requestId,
                     glyphNames: [],
-                    error:
-                        error instanceof Error ? error.message : String(error)
+                    error: toError(error).message
                 });
             }
         });
@@ -2818,10 +2818,7 @@ export class WindowSync {
         this._stoppedDocuments.add(packetDocumentId);
         this._refusedWhileReadOnly.delete(packetDocumentId);
         this._heldUntilLoaded.take(packetDocumentId);
-        this._bridge.markDocumentBroken(
-            packetDocumentId,
-            error instanceof Error ? error : new Error(String(error))
-        );
+        this._bridge.markDocumentBroken(packetDocumentId, toError(error));
         if (
             window.windowRole?.isMainWindow?.() === true &&
             window.fontManager?.currentFont?.isCloudBacked?.() === true
@@ -3019,32 +3016,38 @@ export class WindowSync {
         console.log(label, detail);
     }
 
+    private _notifyMainWindowClosing(): void {
+        for (const callback of this._mainWindowClosingListeners) {
+            callback();
+        }
+    }
+
     private _handleMessage(msg: SyncMessage): void {
-        if (msg.sessionId !== this._sessionId) {
+        if (
+            msg.sessionId !== this._sessionId ||
+            (msg.type !== 'window-closing' &&
+                msg.windowId === this._bridge.windowId)
+        ) {
             return;
         }
 
         switch (msg.type) {
             case 'live-preview':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 if (this._hasBootstrapPromise()) return;
                 this._livePreviewReceiver?.receive(msg.previewId, msg.payload);
                 break;
 
             case 'live-preview-end':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._livePreviewReceiver?.end(msg.previewId);
                 break;
 
             case 'yjs-update':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 this._queueYjsUpdate(msg);
                 break;
 
             case 'full-state-request':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 // Only main answers. Another linked window may still be
                 // bootstrapping itself, or hold a copy main no longer backs.
@@ -3064,7 +3067,6 @@ export class WindowSync {
                 break;
 
             case 'full-state-begin':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 if (this._hasAppliedFullStateSnapshot()) {
                     if (msg.cloudRelayState) {
@@ -3103,7 +3105,6 @@ export class WindowSync {
                 break;
 
             case 'full-state-glyphs':
-                if (msg.windowId === this._bridge.windowId) return;
                 // Only `full-state-begin` may transition `requested -> receiving`.
                 // Ignore mid-stream glyph batches for another peer's transfer.
                 if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
@@ -3114,7 +3115,6 @@ export class WindowSync {
                 break;
 
             case 'full-state-end': {
-                if (msg.windowId === this._bridge.windowId) return;
                 const receiving = this._getReceivingFullStateBootstrap(
                     msg.transferId
                 );
@@ -3153,11 +3153,7 @@ export class WindowSync {
                         this._residentSnapshotConsumer?.(fontData);
                     }
                 } catch (error) {
-                    this._failFullStateTransfer(
-                        error instanceof Error
-                            ? error
-                            : new Error(String(error))
-                    );
+                    this._failFullStateTransfer(toError(error));
                     return;
                 }
                 this._seedLinkedWorker();
@@ -3165,7 +3161,6 @@ export class WindowSync {
             }
 
             case 'full-state-abort':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
                     return;
                 }
@@ -3173,7 +3168,6 @@ export class WindowSync {
                 break;
 
             case 'hydration-request':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 if (!window.windowRole?.isMainWindow()) {
                     return;
@@ -3182,12 +3176,10 @@ export class WindowSync {
                 break;
 
             case 'hydration-result':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._settleHydrationRequest(msg);
                 break;
 
             case 'glyph-revisions':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isMainWindow()) {
                     return;
                 }
@@ -3200,7 +3192,6 @@ export class WindowSync {
                 break;
 
             case 'sparse-residency':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._peers.add(msg.windowId);
                 if (
                     this._isAwaitingFullState() ||
@@ -3218,20 +3209,17 @@ export class WindowSync {
                 break;
 
             case 'main-heartbeat':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isMainWindow()) return;
                 this._noteMainAlive();
                 break;
 
             case 'main-ping':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isMainWindow?.() === true) {
                     this._sendMainHeartbeat();
                 }
                 break;
 
             case 'main-detached':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 this._releaseMainLivenessTimersAndWatch();
                 this._mainLiveness = { kind: 'linked-detached' };
@@ -3241,7 +3229,6 @@ export class WindowSync {
                 break;
 
             case 'claim-main':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isMainWindow?.() === true) {
                     // Main is alive: the claimer's probe sees this and backs off.
                     this._sendMainHeartbeat();
@@ -3249,30 +3236,22 @@ export class WindowSync {
                 }
                 // Another linked window becomes main from its own copy; this
                 // window's document has no main any more, like main closing.
-                for (const callback of this._mainWindowClosingListeners) {
-                    callback();
-                }
+                this._notifyMainWindowClosing();
                 break;
 
             case 'main-window-closing':
-                if (msg.windowId === this._bridge.windowId) return;
-                for (const callback of this._mainWindowClosingListeners) {
-                    callback();
-                }
+                this._notifyMainWindowClosing();
                 break;
 
             case 'cloud-connection-status':
-                if (msg.windowId === this._bridge.windowId) return;
                 window.cloudPlugin?.applyRelayedConnectionState?.(msg.state);
                 break;
 
             case 'history-entry-taken-back':
-                if (msg.windowId === this._bridge.windowId) return;
                 this._receiveHistoryTakeBack(msg.takeBack);
                 break;
 
             case 'cloud-persist-failed':
-                if (msg.windowId === this._bridge.windowId) return;
                 if (window.windowRole?.isLinkedWindow?.() !== true) return;
                 window.dispatchEvent(
                     new CustomEvent('cloud-persist-failed', {
@@ -3289,9 +3268,7 @@ export class WindowSync {
             this._applySnapshotDocuments(documents);
             return true;
         } catch (error) {
-            this._failFullStateTransfer(
-                error instanceof Error ? error : new Error(String(error))
-            );
+            this._failFullStateTransfer(toError(error));
             return false;
         }
     }

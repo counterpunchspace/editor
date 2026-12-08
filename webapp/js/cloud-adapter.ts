@@ -219,8 +219,7 @@ export function describeRefusedRemoteUpdate(
         summary.keys = [...keys].slice(0, 40);
         summary.deletes = decoded.ds.clients.size;
     } catch (error) {
-        summary.decodeError =
-            error instanceof Error ? error.message : String(error);
+        summary.decodeError = toError(error).message;
     }
     return summary;
 }
@@ -274,6 +273,10 @@ function clearTimerUnlessKept(
 
 function finiteNumberOrNull(value: unknown): number | null {
     return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function toError(error: unknown): Error {
+    return error instanceof Error ? error : new Error(String(error));
 }
 
 function isRoomTokenExpired(token: string | null | undefined): boolean {
@@ -1166,15 +1169,10 @@ export class CloudAdapter {
      * core socket actually sends it.
      */
     noteOutboundWalReady(): void {
-        if (
-            this._isStopped() ||
-            this._outboundFlushScheduled ||
-            !this._pendingOutboundPackets.length
-        ) {
+        if (this._isStopped() || !this._pendingOutboundPackets.length) {
             return;
         }
-        this._outboundFlushScheduled = true;
-        queueMicrotask(() => this._flushPendingOutboundUpdates());
+        this._scheduleOutboundFlush();
     }
 
     private _flushDurableWaiters(): void {
@@ -1514,7 +1512,7 @@ export class CloudAdapter {
         try {
             await this._bootstrapFromR2(token, roomUrl, generation);
         } catch (error) {
-            const msg = error instanceof Error ? error.message : String(error);
+            const msg = toError(error).message;
             if (mode !== 'if-present' || !/no checkpoint available/.test(msg)) {
                 throw error;
             }
@@ -1537,10 +1535,7 @@ export class CloudAdapter {
             return;
         }
         if (isTerminalDocumentError(error)) {
-            this._failDocument(
-                error instanceof Error ? error : new Error(String(error)),
-                'reconnect-bootstrap-failed'
-            );
+            this._failDocument(toError(error), 'reconnect-bootstrap-failed');
             return;
         }
         if (
@@ -1550,7 +1545,7 @@ export class CloudAdapter {
         ) {
             this._setStaleAccessPending(true);
         }
-        const msg = error instanceof Error ? error.message : String(error);
+        const msg = toError(error).message;
         console.warn(`${options.logPrefix}: ${msg}`);
         this._lastReconnectReason = options.reason;
         this._setStatus(options.status, msg);
@@ -1942,11 +1937,7 @@ export class CloudAdapter {
         if (this._pendingOutboundPackets.length === pendingBefore) {
             return;
         }
-        if (this._outboundFlushScheduled) {
-            return;
-        }
-        this._outboundFlushScheduled = true;
-        queueMicrotask(() => this._flushPendingOutboundUpdates());
+        this._scheduleOutboundFlush();
     }
 
     private async _restorePersistentOutboxIntoBridge(options?: {
@@ -1965,7 +1956,7 @@ export class CloudAdapter {
         } catch (error) {
             // Unsent edits we cannot read would be sent never: refuse.
             throw new Error(
-                `CloudAdapter: failed to load the unsent edits of ${this._documentId}: ${error instanceof Error ? error.message : String(error)}`
+                `CloudAdapter: failed to load the unsent edits of ${this._documentId}: ${toError(error).message}`
             );
         }
 
@@ -2081,10 +2072,7 @@ export class CloudAdapter {
                 apply: (row) => this._applyUnsentRowToBridge(row)
             });
         } catch (err) {
-            this._failDocument(
-                err instanceof Error ? err : new Error(String(err)),
-                'unsent-row-gap'
-            );
+            this._failDocument(toError(err), 'unsent-row-gap');
         }
     }
 
@@ -2332,10 +2320,7 @@ export class CloudAdapter {
             this._applyServerStateToBridge(bytes);
             return true;
         } catch (err) {
-            this._failDocument(
-                err instanceof Error ? err : new Error(String(err)),
-                'parted-update-rejected'
-            );
+            this._failDocument(toError(err), 'parted-update-rejected');
             return false;
         }
     }
@@ -2828,10 +2813,7 @@ export class CloudAdapter {
                     apply: (row) => this._applyUnsentRowToBridge(row)
                 });
             } catch (err) {
-                this._failDocument(
-                    err instanceof Error ? err : new Error(String(err)),
-                    'unsent-row-gap'
-                );
+                this._failDocument(toError(err), 'unsent-row-gap');
                 return;
             }
         }
@@ -2854,19 +2836,13 @@ export class CloudAdapter {
         // Live frames that arrived while paging wait until now: those the
         // pages already covered are skipped, the rest apply in log order.
         if (
-            (this._pendingInboundUpdates.length ||
-                this._heldUntilLoaded.length) &&
-            !this._inboundFlushScheduled
+            this._pendingInboundUpdates.length ||
+            this._heldUntilLoaded.length
         ) {
-            this._inboundFlushScheduled = true;
-            queueMicrotask(() => this._flushPendingInboundUpdates());
+            this._scheduleInboundFlush();
         }
-        if (
-            this._pendingOutboundPackets.length &&
-            !this._outboundFlushScheduled
-        ) {
-            this._outboundFlushScheduled = true;
-            queueMicrotask(() => this._flushPendingOutboundUpdates());
+        if (this._pendingOutboundPackets.length) {
+            this._scheduleOutboundFlush();
         }
         void this._maybeMarkInitialSyncConnected().catch(() => {});
     }
@@ -3152,10 +3128,7 @@ export class CloudAdapter {
                         ) {
                             return;
                         }
-                        this._failDocument(
-                            err instanceof Error ? err : new Error(String(err)),
-                            'protocol-error'
-                        );
+                        this._failDocument(toError(err), 'protocol-error');
                     })
                     .finally(() => {
                         if (blobQueue === next) {
@@ -3275,7 +3248,7 @@ export class CloudAdapter {
                 this._scheduleReconnect();
             };
         } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
+            const msg = toError(err).message;
             console.error('CloudAdapter: _openWebSocket failed:', msg);
             this._lastReconnectReason = 'open-failed';
             if (!this._isStopped()) {
@@ -3291,10 +3264,7 @@ export class CloudAdapter {
         } catch (err) {
             // A frame that cannot be read whole carries rows this document
             // would never get: stop rather than skip them.
-            this._failDocument(
-                err instanceof Error ? err : new Error(String(err)),
-                'protocol-error'
-            );
+            this._failDocument(toError(err), 'protocol-error');
         }
     }
 
@@ -3415,10 +3385,7 @@ export class CloudAdapter {
                     appliedBytes += update.length;
                 }
             } catch (err) {
-                this._failDocument(
-                    err instanceof Error ? err : new Error(String(err)),
-                    'sync-page-failed'
-                );
+                this._failDocument(toError(err), 'sync-page-failed');
                 return;
             }
             this._markInitialServerStateApplied();
@@ -3503,10 +3470,7 @@ export class CloudAdapter {
                 throughLogId
             );
         } catch (err) {
-            this._failDocument(
-                err instanceof Error ? err : new Error(String(err)),
-                'sync-page-failed'
-            );
+            this._failDocument(toError(err), 'sync-page-failed');
             return;
         }
         this._completeSyncPageUpdates(updates, {
@@ -3667,7 +3631,7 @@ export class CloudAdapter {
             if (this._isDestroyed() || this._ws !== authenticatedSocket) {
                 return;
             }
-            const seedErr = err instanceof Error ? err.message : String(err);
+            const seedErr = toError(err).message;
             const isSeedAuthExpired =
                 (err instanceof CloudRoomHttpError && err.status === 401) ||
                 /^seed failed:\s*401\b/.test(seedErr);
@@ -3711,7 +3675,7 @@ export class CloudAdapter {
             // A message we cannot read may be a row, an ack or a refusal:
             // skipping it could skip data.
             this._failProtocol(
-                `unreadable message from the room (${error instanceof Error ? error.message : String(error)})`
+                `unreadable message from the room (${toError(error).message})`
             );
             return;
         }
@@ -4299,10 +4263,7 @@ export class CloudAdapter {
             });
             // The same state fails again on every reconnect, and the cursor
             // must not pass rows that never applied: stop here.
-            this._failDocument(
-                err instanceof Error ? err : new Error(String(err)),
-                'server-state-rejected'
-            );
+            this._failDocument(toError(err), 'server-state-rejected');
             return false;
         }
     }
@@ -4669,8 +4630,7 @@ export class CloudAdapter {
             await runCloudVisibleReconnectRebaseline();
             this._setNeedsVisibleRebaseline(false);
         } catch (error) {
-            const detail =
-                error instanceof Error ? error.message : String(error);
+            const detail = toError(error).message;
             console.warn(
                 'CloudAdapter: reconnect visible rebaseline failed:',
                 error
@@ -4734,7 +4694,7 @@ export class CloudAdapter {
             const detail =
                 err instanceof MetadataFreeRemoteUpdateError
                     ? 'Cloud collaboration protocol error: remote update is missing semantic metadata'
-                    : `Cloud collaboration update rejected: ${err instanceof Error ? err.message : String(err)}`;
+                    : `Cloud collaboration update rejected: ${toError(err).message}`;
             console.error(
                 'CloudAdapter:',
                 detail,
@@ -4897,6 +4857,14 @@ export class CloudAdapter {
             }
             return false;
         }
+    }
+
+    private _scheduleOutboundFlush(): void {
+        if (this._outboundFlushScheduled) {
+            return;
+        }
+        this._outboundFlushScheduled = true;
+        queueMicrotask(() => this._flushPendingOutboundUpdates());
     }
 
     private _flushPendingOutboundUpdates(): void {
@@ -5223,12 +5191,8 @@ export class CloudAdapter {
             documentId: this._documentId,
             parts: state.parts.length
         });
-        if (
-            this._pendingOutboundPackets.length &&
-            !this._outboundFlushScheduled
-        ) {
-            this._outboundFlushScheduled = true;
-            queueMicrotask(() => this._flushPendingOutboundUpdates());
+        if (this._pendingOutboundPackets.length) {
+            this._scheduleOutboundFlush();
         }
     }
 
@@ -5345,10 +5309,7 @@ export class CloudAdapter {
         ) {
             return;
         }
-        if (!this._inboundFlushScheduled) {
-            this._inboundFlushScheduled = true;
-            queueMicrotask(() => this._flushPendingInboundUpdates());
-        }
+        this._scheduleInboundFlush();
     }
 
     /** How many live rows wait for this document’s full load. */
@@ -5359,6 +5320,10 @@ export class CloudAdapter {
     private _queueInboundUpdate(msg: CloudLiveUpdateMessage): void {
         this._pendingInboundUpdates.push(msg);
         this._noteTransferActivity('receiving');
+        this._scheduleInboundFlush();
+    }
+
+    private _scheduleInboundFlush(): void {
         if (this._inboundFlushScheduled) {
             return;
         }
@@ -5817,8 +5782,7 @@ export class CloudAdapter {
                     return;
                 }
                 if (isRoomTokenExpired(token) || this.isStaleAccessPending) {
-                    const msg =
-                        error instanceof Error ? error.message : String(error);
+                    const msg = toError(error).message;
                     console.warn(
                         `CloudAdapter: credential refresh failed with ${this.isStaleAccessPending ? 'stale' : 'expired'} token (${msg}); scheduling retry`
                     );
