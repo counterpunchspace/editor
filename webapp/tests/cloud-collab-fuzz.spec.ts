@@ -6917,6 +6917,287 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 }
 
+                // ── Phase 2c (FG-1 / Cycle 100): outbound metadata envelope compaction (`level === 3` `COLLAPSE_TO_LAYERS`) over real FontRoomDO ──
+                // Adds scratch glyph `fuzz.meta_budget`, commits a single
+                // transaction on M (`width += 37` + 1100 anchors with 70-char
+                // names, raw envelope >150 KiB and post-DROP_REPLAY_VALUES
+                // envelope >64,512 bytes) so `fitEnvelopeForWire` MUST compact
+                // to `level === 3` (`COLLAPSE_TO_LAYERS`), then verifies
+                // 5-window convergence and 1-step undo/redo.
+                {
+                    const metaGlyph = 'fuzz.meta_budget';
+                    const anchorCount = 1100;
+                    const widthDelta = 37;
+                    let metaCompleted = false;
+                    try {
+                        record(
+                            `glyph lifecycle (FG-1): M adds ${metaGlyph} for metadata envelope compaction`
+                        );
+                        await focusView(
+                            mainPage,
+                            'ControlOrMeta+Shift+O',
+                            'view-overview'
+                        );
+                        await mainPage.evaluate(async (name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.addGlyph(name, 'Base');
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                        }, metaGlyph);
+                        await expectPresence(
+                            'fuzz.meta_budget baseline',
+                            [true],
+                            [metaGlyph]
+                        );
+                        snapshot = await checkAll(
+                            'glyph lifecycle (FG-1): initial fuzz.meta_budget baseline'
+                        );
+                        const beforeWidth = Number(
+                            (snapshot.glyphs[metaGlyph] as any)?.M1?.width
+                        );
+                        expect(
+                            Number.isFinite(beforeWidth),
+                            `metadata compaction (FG-1): baseline ${metaGlyph}/M1 width`
+                        ).toBe(true);
+                        const beforeAnchors = (
+                            (snapshot.glyphs[metaGlyph] as any)?.M1?.anchors ??
+                            []
+                        ).length;
+                        const { beforeEvents, metaGlyphDocId } =
+                            await mainPage.evaluate((name) => {
+                                const w = window as any;
+                                return {
+                                    beforeEvents: (
+                                        w.__collabIntegrity?.events?.() ?? []
+                                    ).length,
+                                    metaGlyphDocId:
+                                        w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                            name
+                                        ) ?? null
+                                };
+                            }, metaGlyph);
+                        expect(
+                            metaGlyphDocId,
+                            `metadata compaction (FG-1): resolved glyph document id for ${metaGlyph}`
+                        ).toBeTruthy();
+
+                        record(
+                            `metadata compaction (FG-1): M commits width +${widthDelta} and ${anchorCount} anchors on ${metaGlyph}/M1`
+                        );
+                        await mainPage.evaluate(
+                            async ({ name, nextWidth, count }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                const pad = 'x'.repeat(55);
+                                bridge.beginTransaction(
+                                    'Fuzz FG-1 metadata budget compaction',
+                                    null,
+                                    {
+                                        compileChangeSource: 'model-edit',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const drawing = font
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    if (!drawing) {
+                                        throw new Error(
+                                            `Missing ${name}/M1 drawing before metadata compaction tx`
+                                        );
+                                    }
+                                    drawing.width = nextWidth;
+                                    for (let i = 0; i < count; i++) {
+                                        drawing.addAnchor(
+                                            10 + (i % 400),
+                                            100 + Math.floor(i / 400) * 10,
+                                            `fuzz_mb_${pad}_${i}`
+                                        );
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                            },
+                            {
+                                name: metaGlyph,
+                                nextWidth: beforeWidth + widthDelta,
+                                count: anchorCount
+                            }
+                        );
+                        await waitForCloudLiveIdle(mainPage);
+
+                        const compactedEvent = await mainPage.evaluate(
+                            ({ docId, startIndex }) => {
+                                const all =
+                                    (
+                                        window as any
+                                    ).__collabIntegrity?.events?.() ?? [];
+                                // Ring buffer caps at 80 events; slice when below cap,
+                                // otherwise scan the ring for this fresh glyph's docId.
+                                const recent =
+                                    startIndex < 80
+                                        ? all.slice(startIndex)
+                                        : all;
+                                return (
+                                    recent.find(
+                                        (ev: any) =>
+                                            ev?.type === 'metadata-compacted' &&
+                                            ev?.documentId === docId
+                                    ) ?? null
+                                );
+                            },
+                            {
+                                docId: metaGlyphDocId as string,
+                                startIndex: beforeEvents
+                            }
+                        );
+                        expect(
+                            compactedEvent,
+                            `metadata compaction (FG-1): M recorded metadata-compacted event for ${metaGlyphDocId}`
+                        ).not.toBeNull();
+                        expect(
+                            Number(compactedEvent.bytesBefore),
+                            'metadata compaction (FG-1): bytesBefore exceeded 64,512-byte outbound budget'
+                        ).toBeGreaterThan(64512);
+                        expect(
+                            Number(compactedEvent.bytesAfter),
+                            'metadata compaction (FG-1): bytesAfter fit within 64,512-byte outbound budget'
+                        ).toBeLessThanOrEqual(64512);
+                        expect(
+                            Number(compactedEvent.level),
+                            'metadata compaction (FG-1): fitEnvelopeForWire compacted to level 3 (COLLAPSE_TO_LAYERS)'
+                        ).toBe(3);
+
+                        snapshot = await checkAll(
+                            'after metadata-compacted commit'
+                        );
+                        expect(
+                            Number(
+                                (snapshot.glyphs[metaGlyph] as any)?.M1?.width
+                            ),
+                            `metadata compaction (FG-1): converged ${metaGlyph}/M1 width after commit`
+                        ).toBe(beforeWidth + widthDelta);
+                        expect(
+                            (
+                                (snapshot.glyphs[metaGlyph] as any)?.M1
+                                    ?.anchors ?? []
+                            ).length,
+                            `metadata compaction (FG-1): converged ${metaGlyph}/M1 anchor count after commit`
+                        ).toBe(beforeAnchors + anchorCount);
+
+                        record(
+                            `metadata compaction (FG-1): M undoes compacted tx on ${metaGlyph}/M1`
+                        );
+                        const metaUndone = await mainPage.evaluate(
+                            async (name) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const ok = Boolean(
+                                    bridge.undo(name, 'M1', null, 'canvas')
+                                );
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                                return ok;
+                            },
+                            metaGlyph
+                        );
+                        expect(
+                            metaUndone,
+                            `metadata compaction (FG-1): M 1-step undo succeeded for ${metaGlyph}/M1`
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'after metadata-compacted undo'
+                        );
+                        expect(
+                            Number(
+                                (snapshot.glyphs[metaGlyph] as any)?.M1?.width
+                            ),
+                            `metadata compaction (FG-1): baseline ${metaGlyph}/M1 width restored after undo`
+                        ).toBe(beforeWidth);
+                        expect(
+                            (
+                                (snapshot.glyphs[metaGlyph] as any)?.M1
+                                    ?.anchors ?? []
+                            ).length,
+                            `metadata compaction (FG-1): baseline ${metaGlyph}/M1 anchor count restored after undo`
+                        ).toBe(beforeAnchors);
+
+                        record(
+                            `metadata compaction (FG-1): M redoes compacted tx on ${metaGlyph}/M1`
+                        );
+                        const metaRedone = await mainPage.evaluate(
+                            async (name) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const ok = Boolean(
+                                    bridge.redo(name, 'M1', null, 'canvas')
+                                );
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                                return ok;
+                            },
+                            metaGlyph
+                        );
+                        expect(
+                            metaRedone,
+                            `metadata compaction (FG-1): M 1-step redo succeeded for ${metaGlyph}/M1`
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'after metadata-compacted redo'
+                        );
+                        expect(
+                            Number(
+                                (snapshot.glyphs[metaGlyph] as any)?.M1?.width
+                            ),
+                            `metadata compaction (FG-1): ${metaGlyph}/M1 width reapplied after redo`
+                        ).toBe(beforeWidth + widthDelta);
+                        expect(
+                            (
+                                (snapshot.glyphs[metaGlyph] as any)?.M1
+                                    ?.anchors ?? []
+                            ).length,
+                            `metadata compaction (FG-1): ${metaGlyph}/M1 anchor count reapplied after redo`
+                        ).toBe(beforeAnchors + anchorCount);
+
+                        metaCompleted = true;
+                    } finally {
+                        record(
+                            `metadata compaction (FG-1): M cleans up ${metaGlyph}`
+                        );
+                        await mainPage.evaluate(async (name) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            if (font?.findGlyph?.(name)) {
+                                font.deleteGlyphs([name]);
+                                bridge?._cloudHold?.flushAll?.();
+                                await bridge?.waitForPendingCloudCommits?.();
+                            }
+                        }, metaGlyph);
+                        await waitForCloudLiveIdle(mainPage).catch(() => {});
+                        await focusView(
+                            mainPage,
+                            'ControlOrMeta+Shift+E',
+                            'view-editor'
+                        ).catch(() => {});
+                        if (metaCompleted) {
+                            await expectPresence(
+                                'fuzz.meta_budget cleaned up',
+                                [false],
+                                [metaGlyph]
+                            );
+                            snapshot = await checkAll(
+                                'after metadata-compacted cleanup'
+                            );
+                        }
+                    }
+                }
+
                 step++;
             }
 
@@ -23831,6 +24112,366 @@ test.describe('cloud collaboration fuzz', () => {
                     Number((snapshot.glyphs[flushGlyph] as any)?.M1?.width),
                     `edit burst (FG-1): M unrelated ${flushGlyph}/M1 edit stayed intact after L1 burst undo`
                 ).toBe(beforeFlushWidth + 7);
+                step++;
+            }
+
+            // ── Phase 4d-kbd (FG-2 / Cycle 100): OutlineEditor multi-key keyboard-preview burst + mid-burst remote peer rebuild flush ─
+            // Part A: 3 rapid Shift+ArrowRight keydowns on M (`beh-ar/M1` point 0:0)
+            // enter `keyboardPreviewCommitState.kind === 'pending'` and active
+            // linked live preview on M/L1, flush cleanly to `x0 + 30` with idle
+            // sender/receiver states, and revert all 3 keys in 1 undo step.
+            // Part B: 2 rapid Shift+ArrowRight keydowns (`+20`) on M while O2
+            // commits a disjoint `width += 11` edit on `beh-ar/M1`; verifies
+            // `beforeGlyphModelRebuild` invokes `commitPendingKeyboardPreviewNow`
+            // with `before-glyph-model-rebuild:*` and both `+20` and `+11` survive
+            // across all 5 windows.
+            {
+                const kbdGlyph = 'beh-ar';
+                await focusView(
+                    mainPage,
+                    'ControlOrMeta+Shift+E',
+                    'view-editor'
+                );
+                await focusView(
+                    linkedPage,
+                    'ControlOrMeta+Shift+E',
+                    'view-editor'
+                );
+                await openFuzzGlyph(mainPage, kbdGlyph, 'M1');
+                await openFuzzGlyph(linkedPage, kbdGlyph, 'M1');
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(linkedPage)
+                ]);
+
+                const x0 = Number(
+                    (snapshot.glyphs[kbdGlyph] as any)?.M1?.shapes?.[0]
+                        ?.nodes?.[0]?.[0]
+                );
+                const width0 = Number(
+                    (snapshot.glyphs[kbdGlyph] as any)?.M1?.width
+                );
+                expect(
+                    Number.isFinite(x0),
+                    `keyboard preview (FG-2): baseline ${kbdGlyph}/M1 point 0:0 x`
+                ).toBe(true);
+                expect(
+                    Number.isFinite(width0),
+                    `keyboard preview (FG-2): baseline ${kbdGlyph}/M1 width`
+                ).toBe(true);
+
+                try {
+                    // ── Part A: multi-key burst + linked endLivePreview + 1-step undo ──
+                    record(
+                        `keyboard preview (FG-2 Part A): M 3x Shift+ArrowRight on ${kbdGlyph}/M1 point 0:0 (${x0} -> ${x0 + 30}) + linked preview + 1-step undo`
+                    );
+                    const burstStart = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas.outlineEditor;
+                        editor.selectedPoints = [
+                            { contourIndex: 0, nodeIndex: 0 }
+                        ];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        const canvas = w.glyphCanvas.canvas;
+                        const init = {
+                            key: 'ArrowRight',
+                            code: 'ArrowRight',
+                            shiftKey: true,
+                            bubbles: true,
+                            cancelable: true
+                        };
+                        for (let i = 0; i < 3; i++) {
+                            canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', init)
+                            );
+                        }
+                        return {
+                            commitKind:
+                                editor.keyboardPreviewCommitState?.kind ?? null,
+                            senderKind:
+                                w.windowSync?.livePreviewSenderState?.kind ??
+                                null
+                        };
+                    });
+                    expect(
+                        burstStart.commitKind,
+                        'keyboard preview (FG-2 Part A): M entered keyboardPreviewCommitState pending'
+                    ).toBe('pending');
+                    expect(
+                        burstStart.senderKind,
+                        'keyboard preview (FG-2 Part A): M entered livePreviewSenderState active'
+                    ).toBe('active');
+
+                    await expect
+                        .poll(
+                            () =>
+                                linkedPage.evaluate(
+                                    () =>
+                                        (window as any).windowSync
+                                            ?._livePreviewReceiver
+                                            ?.isPreviewing === true
+                                ),
+                            {
+                                timeout: 10000,
+                                intervals: [5, 10, 20, 40],
+                                message:
+                                    'keyboard preview (FG-2 Part A): L1 entered active live preview while M burst was pending'
+                            }
+                        )
+                        .toBe(true);
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas?.outlineEditor;
+                        await editor?.flushPendingKeyboardPreviewCommit?.();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Kind] = await Promise.all([
+                                    mainPage.evaluate(() => {
+                                        const w = window as any;
+                                        return {
+                                            commitKind:
+                                                w.glyphCanvas?.outlineEditor
+                                                    ?.keyboardPreviewCommitState
+                                                    ?.kind ?? null,
+                                            senderKind:
+                                                w.windowSync
+                                                    ?.livePreviewSenderState
+                                                    ?.kind ?? null
+                                        };
+                                    }),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                return { ...mState, l1Kind };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FG-2 Part A): M commit/sender and L1 receiver returned to idle'
+                            }
+                        )
+                        .toEqual({
+                            commitKind: 'idle',
+                            senderKind: 'idle',
+                            l1Kind: 'idle'
+                        });
+
+                    snapshot = await checkAll('after keyboard preview burst', {
+                        convergeTimeout: 90000,
+                        expectChange: true
+                    });
+                    expect(
+                        Number(
+                            (snapshot.glyphs[kbdGlyph] as any)?.M1?.shapes?.[0]
+                                ?.nodes?.[0]?.[0]
+                        ),
+                        `keyboard preview (FG-2 Part A): all 5 windows converged to x0 + 30 on ${kbdGlyph}/M1`
+                    ).toBe(x0 + 30);
+
+                    const kbdUndone = await mainPage.evaluate(async (name) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const ok = Boolean(
+                            bridge.undo(name, 'M1', null, 'canvas')
+                        );
+                        bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                        return ok;
+                    }, kbdGlyph);
+                    expect(
+                        kbdUndone,
+                        'keyboard preview (FG-2 Part A): M single-step undo succeeded'
+                    ).toBe(true);
+                    snapshot = await checkAll(
+                        'after keyboard preview burst undo',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        Number(
+                            (snapshot.glyphs[kbdGlyph] as any)?.M1?.shapes?.[0]
+                                ?.nodes?.[0]?.[0]
+                        ),
+                        `keyboard preview (FG-2 Part A): single undo reverted all 3 keystrokes (${x0 + 30} -> ${x0})`
+                    ).toBe(x0);
+
+                    // ── Part B: mid-burst remote peer rebuild flush ──
+                    // Pre-open `beh-ar/M1` on O2 so its glyph room WS is already
+                    // warm when O2 commits during M's 1000ms debounce window.
+                    await openFuzzGlyph(windows[2].page, kbdGlyph, 'M1');
+                    await waitForCloudLiveIdle(windows[2].page);
+
+                    record(
+                        `keyboard preview (FG-2 Part B): M 2x Shift+ArrowRight (+20) while O2 commits width +11 on ${kbdGlyph}/M1`
+                    );
+                    const partBStart = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas.outlineEditor;
+                        const orig =
+                            editor.commitPendingKeyboardPreviewNow.bind(editor);
+                        const calls: Array<{
+                            reason: string;
+                            result: boolean;
+                            stateBefore: string | null;
+                        }> = [];
+                        w.__fuzzOrigCommitPendingKeyboardPreviewNow =
+                            editor.commitPendingKeyboardPreviewNow;
+                        w.__fuzzKbdCommitCalls = calls;
+                        editor.commitPendingKeyboardPreviewNow = (
+                            reason: string
+                        ) => {
+                            const stateBefore =
+                                editor.keyboardPreviewCommitState?.kind ?? null;
+                            const result = orig(reason);
+                            calls.push({ reason, result, stateBefore });
+                            return result;
+                        };
+                        editor.selectedPoints = [
+                            { contourIndex: 0, nodeIndex: 0 }
+                        ];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        const canvas = w.glyphCanvas.canvas;
+                        const init = {
+                            key: 'ArrowRight',
+                            code: 'ArrowRight',
+                            shiftKey: true,
+                            bubbles: true,
+                            cancelable: true
+                        };
+                        for (let i = 0; i < 2; i++) {
+                            canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', init)
+                            );
+                        }
+                        return {
+                            commitKind:
+                                editor.keyboardPreviewCommitState?.kind ?? null
+                        };
+                    });
+                    expect(
+                        partBStart.commitKind,
+                        'keyboard preview (FG-2 Part B): M entered keyboardPreviewCommitState pending before O2 edit'
+                    ).toBe('pending');
+
+                    await applyFuzzEdit(
+                        windows[2].page,
+                        {
+                            kind: 'width',
+                            glyph: kbdGlyph,
+                            master: 'M1',
+                            dw: 11
+                        },
+                        { skipOpen: true, awaitCloud: false }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(() => {
+                                    const calls: Array<{
+                                        reason: string;
+                                        result: boolean;
+                                        stateBefore: string | null;
+                                    }> =
+                                        (window as any).__fuzzKbdCommitCalls ??
+                                        [];
+                                    return calls.some(
+                                        (c) =>
+                                            c.stateBefore === 'pending' &&
+                                            String(c.reason).startsWith(
+                                                'before-glyph-model-rebuild'
+                                            ) &&
+                                            c.result === true
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FG-2 Part B): beforeGlyphModelRebuild flushed pending keyboard preview via commitPendingKeyboardPreviewNow'
+                            }
+                        )
+                        .toBe(true);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mKind, l1Kind] = await Promise.all([
+                                    mainPage.evaluate(
+                                        () =>
+                                            (window as any).glyphCanvas
+                                                ?.outlineEditor
+                                                ?.keyboardPreviewCommitState
+                                                ?.kind ?? null
+                                    ),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                return { mKind, l1Kind };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FG-2 Part B): M keyboardPreviewCommitState and L1 livePreviewReceiver settled to idle'
+                            }
+                        )
+                        .toEqual({ mKind: 'idle', l1Kind: 'idle' });
+
+                    snapshot = await checkAll(
+                        'after mid-burst peer rebuild flush',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        Number(
+                            (snapshot.glyphs[kbdGlyph] as any)?.M1?.shapes?.[0]
+                                ?.nodes?.[0]?.[0]
+                        ),
+                        `keyboard preview (FG-2 Part B): M +20 point move (${x0} -> ${x0 + 20}) survived peer rebuild across all 5 windows`
+                    ).toBe(x0 + 20);
+                    expect(
+                        Number((snapshot.glyphs[kbdGlyph] as any)?.M1?.width),
+                        `keyboard preview (FG-2 Part B): O2 +11 width (${width0} -> ${width0 + 11}) survived mid-burst flush across all 5 windows`
+                    ).toBe(width0 + 11);
+                } finally {
+                    await mainPage
+                        .evaluate(async () => {
+                            const w = window as any;
+                            const editor = w.glyphCanvas?.outlineEditor;
+                            if (
+                                editor &&
+                                w.__fuzzOrigCommitPendingKeyboardPreviewNow
+                            ) {
+                                editor.commitPendingKeyboardPreviewNow =
+                                    w.__fuzzOrigCommitPendingKeyboardPreviewNow;
+                            }
+                            delete w.__fuzzOrigCommitPendingKeyboardPreviewNow;
+                            delete w.__fuzzKbdCommitCalls;
+                            if (editor) {
+                                editor.selectedPoints = [];
+                                editor.selectedAnchors = [];
+                                editor.selectedComponents = [];
+                                await editor.flushPendingKeyboardPreviewCommit?.();
+                            }
+                        })
+                        .catch(() => {});
+                }
                 step++;
             }
 
