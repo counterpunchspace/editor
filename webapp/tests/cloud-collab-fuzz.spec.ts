@@ -11500,17 +11500,22 @@ test.describe('cloud collaboration fuzz', () => {
             }
 
             // ── Phase 3b-paged (FG-2 / Cycle 101): multi-page WS initial sync (`hasMore: true` → follow-up `sync-request` → Page 2 `hasMore: false`) + mid-page buffered live frame + deferred single worker reseed ─
-            // Takes O2 offline (closing its font-core WS), commits 67 distinct
-            // font-core edits concurrently from M (34) and I (33) (> 64-row
-            // MAX_EXPORT_PAGE_ROWS), wraps O2's font-core adapter sync/queue
-            // hooks + seedWorkerDocumentSet, holds the follow-up sync-request
-            // after Page 1 (`hasMore: true`) while M commits a live marker edit
-            // (`V_live`) that O2 buffers during `awaiting-pages`, then releases
-            // the follow-up sync-request to complete Page 2 (`hasMore: false`)
-            // and verifies deferred single worker reseed + 5-window convergence.
+            // Compacts font-core first so O2's appliedLogId matches the current
+            // checkpoint with zero uncompacted rows/bytes, takes O2 offline
+            // (closing its font-core WS), commits 3 ~220 KiB font-core edits
+            // across M and I (~660 KiB > MAX_EXPORT_PAGE_BYTES = 512 KiB, yet
+            // below CHECKPOINT_DELTA_BYTES_THRESHOLD = 1 MiB and 64 rows so
+            // FontRoomDO does not auto-compact into rebaseline-required), wraps
+            // O2's font-core adapter sync/queue hooks + seedWorkerDocumentSet,
+            // holds the follow-up sync-request after Page 1 (`hasMore: true`)
+            // while M commits a live marker edit (`V_live`) that O2 buffers
+            // during `awaiting-pages`, then releases the follow-up sync-request
+            // to complete Page 2 (`hasMore: false`) and verifies deferred
+            // single worker reseed + 5-window convergence.
             {
                 const o2Page = windows[2].page;
                 const liveMarkerValue = 'Fuzz Paged Live-V_live';
+                const pagedPadKey = 'fuzz.pagedSyncPad';
                 await Promise.all([
                     waitForCloudLiveIdle(mainPage, 60000),
                     waitForCloudLiveIdle(o2Page, 60000),
@@ -11525,8 +11530,67 @@ test.describe('cloud collaboration fuzz', () => {
                 });
 
                 record(
-                    'multi-page WS sync (FG-2 / Cycle 101): O2 offline, M(34)+I(33) font-core commits (>64 rows), mid-page live frame + deferred single worker reseed'
+                    'multi-page WS sync (FG-2 / Cycle 101): compact font-core, O2 offline, 3x220KiB font-core commits (>512KiB page cap, <1MiB compact cap), mid-page live frame + deferred single worker reseed'
                 );
+
+                // 0. Compact font-core while O2 is online so O2's appliedLogId
+                //    equals the latest checkpoint and font-core starts at 0
+                //    uncompacted rows/bytes (preventing auto-compaction during
+                //    the 3-commit burst below).
+                const prePagedCounters = await readRoomCounters(
+                    mainPage,
+                    ['font-core'],
+                    cachedMainRoomSession
+                );
+                const preCoreLogId =
+                    prePagedCounters['font-core']?.lastLogId ?? 0;
+                const preCoreCkpt =
+                    prePagedCounters['font-core']?.lastCheckpointLogId ?? 0;
+                if (preCoreLogId > preCoreCkpt) {
+                    const compactResp = await requestDebugRoomControl(
+                        mainPage,
+                        assetId,
+                        { action: 'debug-compact' }
+                    );
+                    expect(
+                        compactResp.status,
+                        `multi-page WS sync (FG-2): pre-compact debug-compact status (${JSON.stringify(compactResp.payload)})`
+                    ).toBe(200);
+                    let pollAttempt = 0;
+                    let retriggered = false;
+                    await expect
+                        .poll(
+                            async () => {
+                                pollAttempt += 1;
+                                const counters = await readRoomCounters(
+                                    mainPage,
+                                    ['font-core'],
+                                    cachedMainRoomSession
+                                );
+                                const ckpt =
+                                    counters['font-core']
+                                        ?.lastCheckpointLogId ?? 0;
+                                if (ckpt >= preCoreLogId) {
+                                    return true;
+                                }
+                                if (pollAttempt >= 10 && !retriggered) {
+                                    retriggered = true;
+                                    await requestDebugRoomControl(
+                                        mainPage,
+                                        assetId,
+                                        { action: 'debug-compact' }
+                                    ).catch(() => {});
+                                }
+                                return false;
+                            },
+                            {
+                                timeout: 60000,
+                                intervals: [200, 300, 500, 1000],
+                                message: `multi-page WS sync (FG-2): font-core checkpoint reached ${preCoreLogId}`
+                            }
+                        )
+                        .toBe(true);
+                }
 
                 try {
                     // 1. Take O2 offline and close its font-core WS so it must
@@ -11578,54 +11642,56 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                         .toBe(true);
 
-                    // 2. Concurrently commit 34 tiny font-core edits on M and
-                    //    33 on I (67 distinct room_log rows > MAX_EXPORT_PAGE_ROWS = 64).
-                    const commitBurst = async (
+                    // 2. Commit 3 ~220 KiB font-core edits across M and I
+                    //    (~660 KiB > MAX_EXPORT_PAGE_BYTES = 524,288, yet
+                    //    < CHECKPOINT_DELTA_BYTES_THRESHOLD = 1,048,576 and
+                    //    3 << CHECKPOINT_DELTA_ROWS_THRESHOLD = 64).
+                    const commitPagedChunk = async (
                         page: Page,
                         tag: string,
-                        count: number
+                        index: number
                     ) => {
                         await page.evaluate(
-                            async ({ burstTag, burstCount }) => {
+                            async ({ padKey, chunkTag, chunkIdx }) => {
                                 const w = window as any;
                                 const font = w.currentFontModel;
                                 const bridge = w.patchSyncEngine;
                                 if (!font || !bridge) {
                                     throw new Error(
-                                        `multi-page WS sync (FG-2): missing font/bridge on ${burstTag}`
+                                        `multi-page WS sync (FG-2): missing font/bridge on ${chunkTag}`
                                     );
                                 }
-                                for (let i = 0; i < burstCount; i += 1) {
-                                    bridge.beginTransaction(
-                                        `Fuzz paged sync ${burstTag} #${i}`,
-                                        null,
-                                        {
-                                            compileChangeSource: 'font-info',
-                                            compileEditType: null
-                                        }
-                                    );
-                                    try {
-                                        const nextNames = JSON.parse(
-                                            JSON.stringify(font.names ?? {})
-                                        );
-                                        nextNames.designer = {
-                                            dflt: `Fuzz Paged ${burstTag}-${i}`
-                                        };
-                                        font.names = nextNames;
-                                    } finally {
-                                        bridge.endTransaction();
+                                const payload = `${chunkTag}-${chunkIdx}-${'P'.repeat(220_000)}`;
+                                bridge.beginTransaction(
+                                    `Fuzz paged sync ${chunkTag} #${chunkIdx}`,
+                                    null,
+                                    {
+                                        compileChangeSource: 'font-info',
+                                        compileEditType: null
                                     }
-                                    bridge._cloudHold?.flushAll?.();
-                                    await bridge.waitForPendingCloudCommits?.();
+                                );
+                                try {
+                                    const nextFs = {
+                                        ...(font.format_specific ?? {}),
+                                        [padKey]: payload
+                                    };
+                                    font.format_specific = nextFs;
+                                } finally {
+                                    bridge.endTransaction();
                                 }
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
                             },
-                            { burstTag: tag, burstCount: count }
+                            {
+                                padKey: pagedPadKey,
+                                chunkTag: tag,
+                                chunkIdx: index
+                            }
                         );
                     };
-                    await Promise.all([
-                        commitBurst(mainPage, 'M', 34),
-                        commitBurst(inviteePage, 'I', 33)
-                    ]);
+                    await commitPagedChunk(mainPage, 'M', 0);
+                    await commitPagedChunk(inviteePage, 'I', 1);
+                    await commitPagedChunk(mainPage, 'M', 2);
                     await Promise.all([
                         waitForCloudLiveIdle(mainPage, 90000),
                         waitForCloudLiveIdle(inviteePage, 90000)
@@ -11894,35 +11960,51 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                     await ownerSecondContext.setOffline(false).catch(() => {});
                     await mainPage
-                        .evaluate(async (orig) => {
-                            const w = window as any;
-                            const font = w.currentFontModel;
-                            const bridge = w.patchSyncEngine;
-                            if (!font || !bridge) return;
-                            bridge.beginTransaction(
-                                'Fuzz paged sync restore designer',
-                                null,
-                                {
-                                    compileChangeSource: 'font-info',
-                                    compileEditType: null
-                                }
-                            );
-                            try {
-                                const nextNames = JSON.parse(
-                                    JSON.stringify(font.names ?? {})
+                        .evaluate(
+                            async ({ orig, padKey }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                if (!font || !bridge) return;
+                                bridge.beginTransaction(
+                                    'Fuzz paged sync restore designer and pad',
+                                    null,
+                                    {
+                                        compileChangeSource: 'font-info',
+                                        compileEditType: null
+                                    }
                                 );
-                                if (orig === null) {
-                                    delete nextNames.designer;
-                                } else {
-                                    nextNames.designer = orig;
+                                try {
+                                    const nextNames = JSON.parse(
+                                        JSON.stringify(font.names ?? {})
+                                    );
+                                    if (orig === null) {
+                                        delete nextNames.designer;
+                                    } else {
+                                        nextNames.designer = orig;
+                                    }
+                                    font.names = nextNames;
+                                    if (
+                                        font.format_specific &&
+                                        Object.prototype.hasOwnProperty.call(
+                                            font.format_specific,
+                                            padKey
+                                        )
+                                    ) {
+                                        const nextFs = {
+                                            ...font.format_specific
+                                        };
+                                        delete nextFs[padKey];
+                                        font.format_specific = nextFs;
+                                    }
+                                } finally {
+                                    bridge.endTransaction();
                                 }
-                                font.names = nextNames;
-                            } finally {
-                                bridge.endTransaction();
-                            }
-                            bridge._cloudHold?.flushAll?.();
-                            await bridge.waitForPendingCloudCommits?.();
-                        }, originalDesigner)
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                            },
+                            { orig: originalDesigner, padKey: pagedPadKey }
+                        )
                         .catch(() => {});
                 }
                 snapshot = await checkAll('after multi-page WS cleanup');
