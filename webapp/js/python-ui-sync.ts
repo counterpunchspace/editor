@@ -273,7 +273,9 @@ export function openPythonEditContext(code?: string) {
         startedAt: Date.now(),
         historySummary: assistantExecution?.historySummary ?? null,
         transactionStarted: false,
-        releaseRecordingSuppression: null as (() => void) | null
+        releaseRecordingSuppression: null as (() => void) | null,
+        font: window.fontManager?.currentFont ?? null,
+        bridge: bridge ?? null
     };
     bridge?.beginTransaction(
         assistantExecution?.historySummary ?? 'Python script',

@@ -41,6 +41,8 @@ type PythonExecutionCommitContext = {
     label?: string | null;
     transactionStarted?: boolean;
     releaseRecordingSuppression?: (() => void) | null;
+    font?: PythonExecutionCommitFont | null;
+    bridge?: PythonExecutionCommitBridge | null;
 };
 
 type PythonExecutionCommitFont = {
@@ -63,6 +65,7 @@ type PythonExecutionCommitBridge = {
         }
     ) => void;
     endTransaction: () => { changeLogEntries: unknown[] } | null;
+    abortTransaction?: () => void;
 };
 
 export type PythonExecutionOutcome = {
@@ -249,11 +252,17 @@ export function commitPythonExecutionSyntheticChanges(
 ): void {
     let didApplyOperations = false;
     let revertedCurrentFont = false;
+    const staleContext =
+        (historyContext?.font !== undefined &&
+            historyContext.font !== currentFont) ||
+        (historyContext?.bridge !== undefined &&
+            historyContext.bridge !== bridge);
+    const suppressionBridge = staleContext ? historyContext?.bridge : bridge;
     const releaseRecordingSuppression = () => {
         if (historyContext?.releaseRecordingSuppression) {
             historyContext.releaseRecordingSuppression();
         } else {
-            bridge?.setRecordingSuppressed?.(false);
+            suppressionBridge?.setRecordingSuppressed?.(false);
         }
     };
     const revertCurrentFontOnce = () => {
@@ -268,6 +277,9 @@ export function commitPythonExecutionSyntheticChanges(
         );
     };
     try {
+        if (staleContext) {
+            return;
+        }
         if (!currentFont) {
             return;
         }
@@ -360,27 +372,36 @@ export function commitPythonExecutionSyntheticChanges(
     } finally {
         if (historyContext?.transactionStarted) {
             releaseRecordingSuppression();
-            let commitResult: { changeLogEntries: unknown[] } | null = null;
-            try {
-                commitResult = bridge?.endTransaction() ?? null;
-            } catch (error) {
-                if (didApplyOperations) {
-                    revertCurrentFontOnce();
+            if (staleContext) {
+                const originalBridge = historyContext.bridge;
+                if (typeof originalBridge?.abortTransaction === 'function') {
+                    originalBridge.abortTransaction();
+                } else {
+                    originalBridge?.endTransaction();
                 }
-                throw error;
-            }
-            if (didApplyOperations && commitResult) {
-                window.dispatchEvent(new CustomEvent('fontModelSync'));
-            }
-            if (
-                didApplyOperations &&
-                commitResult &&
-                isAssistantPythonExecutionActive()
-            ) {
-                setActiveAssistantPythonExecutionCommit(
-                    outcome.succeeded ? 'committed' : 'partial',
-                    getCommittedChangeRefreshPromise()
-                );
+            } else {
+                let commitResult: { changeLogEntries: unknown[] } | null = null;
+                try {
+                    commitResult = bridge?.endTransaction() ?? null;
+                } catch (error) {
+                    if (didApplyOperations) {
+                        revertCurrentFontOnce();
+                    }
+                    throw error;
+                }
+                if (didApplyOperations && commitResult) {
+                    window.dispatchEvent(new CustomEvent('fontModelSync'));
+                }
+                if (
+                    didApplyOperations &&
+                    commitResult &&
+                    isAssistantPythonExecutionActive()
+                ) {
+                    setActiveAssistantPythonExecutionCommit(
+                        outcome.succeeded ? 'committed' : 'partial',
+                        getCommittedChangeRefreshPromise()
+                    );
+                }
             }
         }
     }
