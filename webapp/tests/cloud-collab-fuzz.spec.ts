@@ -6581,7 +6581,7 @@ test.describe('cloud collaboration fuzz', () => {
                         const perWindow = await Promise.all(
                             windows.map((win) =>
                                 win.page.evaluate(
-                                    ({
+                                    async ({
                                         name,
                                         mappedCp,
                                         absentCp,
@@ -6597,8 +6597,19 @@ test.describe('cloud collaboration fuzz', () => {
                                         ];
                                         const modelWidth =
                                             m1Drawing?.width ?? null;
+                                        const fc =
+                                            w.fontManager?.fontCompilation;
+                                        await fc?.waitForWorkerDocumentSync?.();
+                                        const compiled = fc
+                                            ? await fc.compileCached({
+                                                  subsetGlyphs: [
+                                                      '.notdef',
+                                                      name
+                                                  ]
+                                              })
+                                            : null;
                                         const bytes: Uint8Array | null =
-                                            w.fontManager?.editingFont ?? null;
+                                            compiled?.result ?? null;
                                         const hb =
                                             w.glyphCanvas?.textRunEditor?.hb;
                                         if (
@@ -6606,7 +6617,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             !hb
                                         ) {
                                             return {
-                                                error: 'missing editingFont or HarfBuzz',
+                                                error: 'missing compileCached result or HarfBuzz',
                                                 modelCodepoints,
                                                 modelWidth,
                                                 mappedGid: 0,
