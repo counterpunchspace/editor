@@ -23162,6 +23162,465 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // ── Phase 4c-worker-recovery (FG-1): compile-worker ydoc_not_initialized & quarantined auto-recovery ─
+            // Exercises both self-healing worker mirror recovery paths on O2 while
+            // all 5 windows are connected and idle:
+            //   Part A: clearCache wipes O2's worker Y.Doc (`unseeded`), then M
+            //     commits a remote `font-core` edit (`font.version` minor +1);
+            //     O2's `applyYjsUpdate` returns `skipped: 'ydoc_not_initialized'`,
+            //     triggering a single `seedYdoc` + `acknowledgeWorkerBridgeReseed`
+            //     and returning both `workerMirrorState` and `workerDocCacheState`
+            //     to `synced` / `ready` with zero `ClockGapError`.
+            //   Part B: `quarantineWorkerMirror` puts O2 into `quarantined`, then M
+            //     commits an unkeyed `beh-ar/M1.width` (+7) edit; O2 recovers via a
+            //     single `seedYdoc` + `acknowledgeWorkerBridgeReseed`, and a follow-up
+            //     `beh-ar/M1.width` (+10 total) edit resumes incremental
+            //     `applyYjsUpdate` with zero additional reseeds.
+            {
+                const o2Page = windows[2].page;
+                record(
+                    'worker recovery (FG-1): installing read-only sendMessage & acknowledgeWorkerBridgeReseed spies on O2'
+                );
+
+                const readO2WorkerState = async () =>
+                    o2Page.evaluate(() => {
+                        const w = window as any;
+                        const fc = w.fontCompilation;
+                        const fm = w.fontManager;
+                        const font = w.currentFontModel;
+                        const spy = w.__fg1WorkerRecoverySpy;
+                        const ver = Array.isArray(font?.version)
+                            ? [
+                                  Number(font.version[0] ?? 1),
+                                  Number(font.version[1] ?? 0)
+                              ]
+                            : [1, 0];
+                        const behWidth = font
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1')?.width;
+                        const cacheState = fc?.workerDocCacheState ?? null;
+                        const mirrorState = fm?.workerMirrorState ?? null;
+                        return {
+                            versionMajor: ver[0],
+                            versionMinor: ver[1],
+                            behWidth:
+                                typeof behWidth === 'number' &&
+                                Number.isFinite(behWidth)
+                                    ? behWidth
+                                    : null,
+                            cacheKind: cacheState?.kind ?? null,
+                            cacheEpoch: cacheState?.epoch ?? -1,
+                            cacheReplaceEpoch: cacheState?.replaceEpoch ?? -1,
+                            mirrorKind: mirrorState?.kind ?? null,
+                            ydocNotInitCount: spy?.ydocNotInitCount ?? 0,
+                            seedYdocCount: spy?.seedYdocCount ?? 0,
+                            ackReseedCount: spy?.ackReseedCount ?? 0
+                        };
+                    });
+
+                await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const fc = w.fontCompilation;
+                    const fm = w.fontManager;
+                    if (!fc || typeof fc.sendMessage !== 'function') {
+                        throw new Error(
+                            'worker recovery (FG-1): O2 fontCompilation.sendMessage unavailable'
+                        );
+                    }
+                    if (
+                        !fm ||
+                        typeof fm.acknowledgeWorkerBridgeReseed !== 'function'
+                    ) {
+                        throw new Error(
+                            'worker recovery (FG-1): O2 fontManager.acknowledgeWorkerBridgeReseed unavailable'
+                        );
+                    }
+                    const origSendMessage = fc.sendMessage;
+                    const origAckReseed = fm.acknowledgeWorkerBridgeReseed;
+                    const spy = {
+                        origSendMessage,
+                        origAckReseed,
+                        ydocNotInitCount: 0,
+                        seedYdocCount: 0,
+                        ackReseedCount: 0
+                    };
+                    w.__fg1WorkerRecoverySpy = spy;
+                    fc.sendMessage = function (data: any, ...rest: any[]) {
+                        if (data?.type === 'seedYdoc') {
+                            spy.seedYdocCount += 1;
+                        }
+                        const res = origSendMessage.apply(this, [
+                            data,
+                            ...rest
+                        ]);
+                        if (
+                            data?.type === 'applyYjsUpdate' &&
+                            res &&
+                            typeof res.then === 'function'
+                        ) {
+                            res.then(
+                                (val: any) => {
+                                    if (
+                                        val?.skipped === 'ydoc_not_initialized'
+                                    ) {
+                                        spy.ydocNotInitCount += 1;
+                                    }
+                                },
+                                () => {}
+                            );
+                        }
+                        return res;
+                    };
+                    fm.acknowledgeWorkerBridgeReseed = function (
+                        ...args: any[]
+                    ) {
+                        spy.ackReseedCount += 1;
+                        return origAckReseed.apply(this, args);
+                    };
+                });
+
+                try {
+                    // ── Part A: ydoc_not_initialized recovery on remote font-core edit ──
+                    const partABefore = await readO2WorkerState();
+                    expect(
+                        partABefore.cacheKind,
+                        'worker recovery Part A (FG-1): O2 workerDocCacheState starts ready'
+                    ).toBe('ready');
+                    expect(
+                        partABefore.mirrorKind,
+                        'worker recovery Part A (FG-1): O2 workerMirrorState starts synced'
+                    ).toBe('synced');
+
+                    record(
+                        'worker recovery Part A (FG-1): clearing O2 compile worker cache via clearCache'
+                    );
+                    const afterClear = await o2Page.evaluate(async () => {
+                        const w = window as any;
+                        await w.fontCompilation.sendMessage({
+                            type: 'clearCache'
+                        });
+                        const s = w.fontCompilation.workerDocCacheState;
+                        return {
+                            kind: s?.kind ?? null,
+                            epoch: s?.epoch ?? -1,
+                            replaceEpoch: s?.replaceEpoch ?? -1
+                        };
+                    });
+                    expect(
+                        afterClear.kind,
+                        'worker recovery Part A (FG-1): clearCache transitions O2 workerDocCacheState to unseeded'
+                    ).toBe('unseeded');
+                    expect(
+                        afterClear.epoch,
+                        'worker recovery Part A (FG-1): clearCache increments O2 workerDocCacheState.epoch by 1'
+                    ).toBe(partABefore.cacheEpoch + 1);
+                    expect(
+                        afterClear.replaceEpoch,
+                        'worker recovery Part A (FG-1): clearCache increments O2 workerDocCacheState.replaceEpoch by 1'
+                    ).toBe(partABefore.cacheReplaceEpoch + 1);
+
+                    record(
+                        `worker recovery Part A (FG-1): M commits font-core version minor ${partABefore.versionMinor} -> ${partABefore.versionMinor + 1}`
+                    );
+                    await mainPage.evaluate(async (targetMinor) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const major = Array.isArray(font?.version)
+                            ? Number(font.version[0] ?? 1)
+                            : 1;
+                        bridge.beginTransaction(
+                            'FG-1 worker recovery font-core version minor bump',
+                            null,
+                            {
+                                compileChangeSource: 'font-info',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            font.version = [major, targetMinor];
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                    }, partABefore.versionMinor + 1);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const s = await readO2WorkerState();
+                                return {
+                                    versionMinor: s.versionMinor,
+                                    mirrorKind: s.mirrorKind,
+                                    cacheKind: s.cacheKind
+                                };
+                            },
+                            {
+                                timeout: 45000,
+                                intervals: [150, 250, 500],
+                                message:
+                                    'worker recovery Part A (FG-1): O2 converges version minor and self-heals to synced/ready'
+                            }
+                        )
+                        .toEqual({
+                            versionMinor: partABefore.versionMinor + 1,
+                            mirrorKind: 'synced',
+                            cacheKind: 'ready'
+                        });
+
+                    const partAAfter = await readO2WorkerState();
+                    expect(
+                        partAAfter.ydocNotInitCount,
+                        'worker recovery Part A (FG-1): O2 observed exactly 1 ydoc_not_initialized applyYjsUpdate response'
+                    ).toBe(1);
+                    expect(
+                        partAAfter.seedYdocCount,
+                        'worker recovery Part A (FG-1): O2 issued exactly 1 recovery seedYdoc'
+                    ).toBe(1);
+                    expect(
+                        partAAfter.ackReseedCount,
+                        'worker recovery Part A (FG-1): O2 invoked acknowledgeWorkerBridgeReseed at least once'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        partAAfter.cacheEpoch,
+                        'worker recovery Part A (FG-1): O2 workerDocCacheState.epoch stayed at post-clearCache epoch'
+                    ).toBe(partABefore.cacheEpoch + 1);
+                    expect(
+                        partAAfter.cacheReplaceEpoch,
+                        'worker recovery Part A (FG-1): O2 workerDocCacheState.replaceEpoch advanced through clearCache + seedYdoc'
+                    ).toBeGreaterThanOrEqual(partABefore.cacheReplaceEpoch + 2);
+
+                    const partAClockGapIssues = (
+                        await Promise.all(
+                            windows.map(async (win) => {
+                                const found: string[] = [];
+                                for (const err of win.errors) {
+                                    if (/ClockGapError/i.test(err)) {
+                                        found.push(`${win.name} error: ${err}`);
+                                    }
+                                }
+                                for (const line of consoleTails.get(win.page) ??
+                                    []) {
+                                    if (/ClockGapError/i.test(line)) {
+                                        found.push(
+                                            `${win.name} console: ${line}`
+                                        );
+                                    }
+                                }
+                                const broken = await win.page.evaluate(
+                                    () =>
+                                        (
+                                            (
+                                                window as any
+                                            ).__collabBrokenDocuments?.() ?? []
+                                        ).map(
+                                            (entry: {
+                                                documentId: string;
+                                                error: string;
+                                            }) =>
+                                                `${entry.documentId}: ${entry.error}`
+                                        ) as string[]
+                                );
+                                for (const b of broken) {
+                                    if (/ClockGapError/i.test(b)) {
+                                        found.push(`${win.name} broken: ${b}`);
+                                    }
+                                }
+                                return found;
+                            })
+                        )
+                    ).flat();
+                    expect(
+                        partAClockGapIssues,
+                        'worker recovery Part A (FG-1): zero ClockGapError across all 5 windows after ydoc_not_initialized recovery'
+                    ).toEqual([]);
+
+                    snapshot = await checkAll(
+                        'after FG-1 Part A ydoc_not_initialized recovery'
+                    );
+                    step++;
+
+                    // ── Part B: quarantined mirror recovery + post-recovery incremental coherence ──
+                    const partBStart = await readO2WorkerState();
+                    const rawBeforeBehWidth = (snapshot.glyphs['beh-ar'] as any)
+                        ?.M1?.width;
+                    expect(
+                        typeof rawBeforeBehWidth === 'number' &&
+                            Number.isFinite(rawBeforeBehWidth),
+                        'worker recovery Part B (FG-1): beh-ar/M1 width is finite before quarantine'
+                    ).toBe(true);
+                    const beforeBehWidth = Number(rawBeforeBehWidth);
+
+                    record(
+                        'worker recovery Part B (FG-1): quarantining O2 worker mirror via quarantineWorkerMirror'
+                    );
+                    const quarantinedKind = await o2Page.evaluate(() => {
+                        const fm = (window as any).fontManager;
+                        fm.quarantineWorkerMirror('fuzz-quarantine');
+                        return fm.workerMirrorState?.kind ?? null;
+                    });
+                    expect(
+                        quarantinedKind,
+                        'worker recovery Part B (FG-1): O2 workerMirrorState transitioned to quarantined'
+                    ).toBe('quarantined');
+
+                    record(
+                        `worker recovery Part B (FG-1): M commits beh-ar/M1.width ${beforeBehWidth} -> ${beforeBehWidth + 7}`
+                    );
+                    await mainPage.evaluate(async (targetWidth) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const drawing = font
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        if (!drawing) {
+                            throw new Error(
+                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on M'
+                            );
+                        }
+                        bridge.beginTransaction(
+                            'FG-1 worker recovery quarantined beh-ar width +7',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            drawing.width = targetWidth;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                    }, beforeBehWidth + 7);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const s = await readO2WorkerState();
+                                return {
+                                    behWidth: s.behWidth,
+                                    mirrorKind: s.mirrorKind,
+                                    cacheKind: s.cacheKind
+                                };
+                            },
+                            {
+                                timeout: 45000,
+                                intervals: [150, 250, 500],
+                                message:
+                                    'worker recovery Part B (FG-1): O2 converges beh-ar/M1.width +7 and clears quarantine to synced/ready'
+                            }
+                        )
+                        .toEqual({
+                            behWidth: beforeBehWidth + 7,
+                            mirrorKind: 'synced',
+                            cacheKind: 'ready'
+                        });
+
+                    const partBAfterFirst = await readO2WorkerState();
+                    expect(
+                        partBAfterFirst.seedYdocCount,
+                        'worker recovery Part B (FG-1): O2 issued exactly 1 recovery seedYdoc for quarantined mirror'
+                    ).toBe(partBStart.seedYdocCount + 1);
+                    expect(
+                        partBAfterFirst.ackReseedCount,
+                        'worker recovery Part B (FG-1): O2 invoked acknowledgeWorkerBridgeReseed after quarantined reseed'
+                    ).toBeGreaterThan(partBStart.ackReseedCount);
+                    expect(
+                        partBAfterFirst.cacheReplaceEpoch,
+                        'worker recovery Part B (FG-1): O2 workerDocCacheState.replaceEpoch advanced after quarantined reseed'
+                    ).toBeGreaterThanOrEqual(partBStart.cacheReplaceEpoch + 1);
+
+                    record(
+                        `worker recovery Part B (FG-1): M commits follow-up beh-ar/M1.width ${beforeBehWidth + 7} -> ${beforeBehWidth + 10}`
+                    );
+                    await mainPage.evaluate(async (targetWidth) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const drawing = font
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        if (!drawing) {
+                            throw new Error(
+                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on M for follow-up edit'
+                            );
+                        }
+                        bridge.beginTransaction(
+                            'FG-1 worker recovery post-quarantine incremental beh-ar width +10',
+                            null,
+                            {
+                                compileChangeSource: 'keyboard-sidebearing',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            drawing.width = targetWidth;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                    }, beforeBehWidth + 10);
+
+                    snapshot = await checkAll(
+                        'after FG-1 Part B quarantined recovery + incremental edit'
+                    );
+                    expect(
+                        Number((snapshot.glyphs['beh-ar'] as any)?.M1?.width),
+                        'worker recovery Part B (FG-1): follow-up beh-ar/M1.width (+10) converged across all 5 windows'
+                    ).toBe(beforeBehWidth + 10);
+
+                    const partBAfterSecond = await readO2WorkerState();
+                    expect(
+                        partBAfterSecond.seedYdocCount,
+                        'worker recovery Part B (FG-1): post-recovery incremental edit applied without any further seedYdoc'
+                    ).toBe(partBStart.seedYdocCount + 1);
+                    expect(
+                        partBAfterSecond.mirrorKind,
+                        'worker recovery Part B (FG-1): O2 workerMirrorState remains synced after incremental follow-up'
+                    ).toBe('synced');
+                    expect(
+                        partBAfterSecond.cacheKind,
+                        'worker recovery Part B (FG-1): O2 workerDocCacheState remains ready after incremental follow-up'
+                    ).toBe('ready');
+                    step++;
+                } finally {
+                    await o2Page
+                        .evaluate(async () => {
+                            const w = window as any;
+                            const spy = w.__fg1WorkerRecoverySpy;
+                            if (spy) {
+                                if (w.fontCompilation && spy.origSendMessage) {
+                                    w.fontCompilation.sendMessage =
+                                        spy.origSendMessage;
+                                }
+                                if (w.fontManager && spy.origAckReseed) {
+                                    w.fontManager.acknowledgeWorkerBridgeReseed =
+                                        spy.origAckReseed;
+                                }
+                                delete w.__fg1WorkerRecoverySpy;
+                            }
+                            const mirrorKind =
+                                w.fontManager?.workerMirrorState?.kind;
+                            const cacheKind =
+                                w.fontCompilation?.workerDocCacheState?.kind;
+                            if (
+                                mirrorKind !== 'synced' ||
+                                cacheKind !== 'ready'
+                            ) {
+                                await w.fontManager?.reseedWorkerFromBridge?.(
+                                    'fuzz-fg1-cleanup'
+                                );
+                            }
+                        })
+                        .catch(() => {});
+                }
+            }
+
             // ── Phase 4d: linked live preview cross-glyph station-layerId isolation ─
             // Verifies #1877.1: while M streams a live drag preview of a/M1 to
             // linked window L1, O2 commits an unrelated edit to p/M1 (same
