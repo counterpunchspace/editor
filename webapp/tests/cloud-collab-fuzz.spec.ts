@@ -11888,10 +11888,42 @@ test.describe('cloud collaboration fuzz', () => {
                         .toBeGreaterThanOrEqual(1);
 
                     // 6. Release the follow-up sync-request gate so Page 2
-                    //    (`hasMore: false`) completes and O2 settles.
+                    //    (`hasMore: false`) completes, deferred worker reseed
+                    //    runs, and O2 settles.
                     await o2Page.evaluate(() => {
                         (window as any).__fuzzReleaseFollowupSync?.();
                     });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const s = w.__fuzzPagedSyncStats;
+                                    const coreSt =
+                                        w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                            'font-core'
+                                        );
+                                    const core =
+                                        coreSt &&
+                                        (coreSt.kind === 'socket' ||
+                                            coreSt.kind === 'draining' ||
+                                            coreSt.kind === 'connecting')
+                                            ? coreSt.adapter
+                                            : null;
+                                    return Boolean(
+                                        s?.sawFinalPage &&
+                                        s?.workerReseedsAfterFinalPage >= 1 &&
+                                        core?.initialSyncState?.kind === 'idle'
+                                    );
+                                }),
+                            {
+                                timeout: 60000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'multi-page WS sync (FG-2): O2 completed final sync page (hasMore: false) and deferred worker reseed'
+                            }
+                        )
+                        .toBe(true);
                     await waitForCloudLiveIdle(o2Page, 120000);
 
                     const pagedStats = await o2Page.evaluate(() => {
