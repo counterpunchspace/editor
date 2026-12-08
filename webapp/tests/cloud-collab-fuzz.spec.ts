@@ -26521,8 +26521,11 @@ test.describe('cloud collaboration fuzz', () => {
                                             const modelNode = w.currentFontModel
                                                 ?.findGlyph?.(name)
                                                 ?.findDrawingById?.('M1')
-                                                ?.shapes?.[hovered.contourIndex]
-                                                ?.nodes?.[hovered.nodeIndex];
+                                                ?.shapes?.[
+                                                    hovered.contourIndex
+                                                ]?.asPath?.()?.nodes?.[
+                                                hovered.nodeIndex
+                                            ];
                                             if (modelNode) {
                                                 return {
                                                     hit: {
@@ -26758,9 +26761,9 @@ test.describe('cloud collaboration fuzz', () => {
                                                 ?.findGlyph?.(name)
                                                 ?.findDrawingById?.('M1');
                                             const node =
-                                                drawing?.shapes?.[ci]?.nodes?.[
-                                                    ni
-                                                ];
+                                                drawing?.shapes?.[
+                                                    ci
+                                                ]?.asPath?.()?.nodes?.[ni];
                                             const changeLog =
                                                 bridge?.getChangeLog?.() ?? [];
                                             const historyItemCount = new Set(
