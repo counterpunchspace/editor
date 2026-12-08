@@ -1,4 +1,5 @@
 const editRefusalNotice = require('../js/glyph-canvas/edit-refusal-notice');
+const changeBridgeInit = require('../js/change-bridge-init');
 const { fontInterpolation } = require('../js/font-interpolation');
 const fontManagerModule = require('../js/font-manager');
 const { Font } = require('../js/babelfont-model');
@@ -765,7 +766,79 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
 
         startPointDrag(editor);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true
+        });
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(2);
         expect(bridge.getTxDepth()).toBe(1);
+    });
+
+    test('abortActiveDragTransaction() passes { restoreModel: true } to patchSyncEngine.abortTransaction', () => {
+        const { editor, bridge } = createDragHarness();
+        startPointDrag(editor);
+
+        editor.abortActiveDragTransaction();
+
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('cancelActivePointerDrag() clears affected glyph sets, resets live outline/sidebearing refresh state, and flushes pendingRemoteRefreshAfterDrag', () => {
+        const queueCanvasRefreshSpy = jest
+            .spyOn(changeBridgeInit, 'queueCanvasRefreshFromCommittedModel')
+            .mockResolvedValue(undefined);
+        try {
+            const { editor, bridge } = createDragHarness();
+            startPointDrag(editor);
+            editor._outlinePreviewGate.reset.mockClear();
+            editor._sidebearingPreviewGate.reset.mockClear();
+            editor.liveDragEditFunnel.clearQueued.mockClear();
+            editor._sidebearingAffectedGlyphNames = new Set(['A', 'B']);
+            editor._anchorAffectedGlyphNames = new Set(['A', 'acutecomb']);
+            editor._liveOutlineRefreshGlyphNames = new Set(['A']);
+            editor._pendingLiveOutlineAdvanceSync = { glyphName: 'A' };
+            editor._outlineDragHasCascadeDependents = true;
+            editor._lastLiveSidebearingAdvances = { A: 620 };
+            editor._pendingSidebearingCommitSync = { glyphName: 'A' };
+            editor.pendingRemoteRefreshAfterDrag = true;
+
+            const resetOutlineSpy = jest.spyOn(
+                editor,
+                'resetLiveOutlineRefreshState'
+            );
+            const resetSidebearingSpy = jest.spyOn(
+                editor,
+                'resetLiveSidebearingRefreshState'
+            );
+            editor.cancelActivePointerDrag();
+
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true
+            });
+            expect(editor._sidebearingAffectedGlyphNames).toEqual(new Set());
+            expect(editor._anchorAffectedGlyphNames).toEqual(new Set());
+            expect(resetOutlineSpy).toHaveBeenCalled();
+            expect(resetSidebearingSpy).toHaveBeenCalled();
+            expect(editor._liveOutlineRefreshGlyphNames).toEqual(new Set());
+            expect(editor._pendingLiveOutlineAdvanceSync).toBeNull();
+            expect(editor._outlineDragHasCascadeDependents).toBeNull();
+            expect(editor._outlinePreviewGate.reset).toHaveBeenCalled();
+            expect(editor._lastLiveSidebearingAdvances).toEqual({});
+            expect(editor._pendingSidebearingCommitSync).toBeNull();
+            expect(editor._sidebearingPreviewGate.reset).toHaveBeenCalled();
+            expect(editor.liveDragEditFunnel.clearQueued).toHaveBeenCalled();
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
+
+            // Subsequent cancel without a pending remote refresh does not re-queue.
+            editor.cancelActivePointerDrag();
+            expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            queueCanvasRefreshSpy.mockRestore();
+        }
     });
 });

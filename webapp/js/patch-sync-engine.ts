@@ -1645,6 +1645,7 @@ function collectedEncodedByteLength(doc: Y.Doc): number {
 
 type PatchSyncTransactionPayload = {
     aborted: boolean;
+    restoreModelOnAbort: boolean;
     label: string;
     compileChangeSource: string | null;
     compileEditType: string | null;
@@ -4456,6 +4457,7 @@ export class PatchSyncEngine {
         this._lastEncodedShardBytes.delete(documentId);
         this._stateLoadedDocumentIds.delete(documentId);
         this._documentsLoadedPendingNotice.delete(documentId);
+        this._blockedShardPreviousName.delete(glyphId);
     }
 
     /**
@@ -8172,12 +8174,18 @@ export class PatchSyncEngine {
         }
         const batchOldNames = new Set(remaps.map((remap) => remap.oldName));
         const pendingRemaps: Array<{ oldName: string; newName: string }> = [];
+        const landedGlyphIds = new Set<string>();
         for (const remap of remaps) {
             const alreadyLanded =
                 Boolean(options?.skipLandedShardRenames) &&
                 this._recentShardRenames.get(remap.oldName) === remap.newName;
             this._recentShardRenames.delete(remap.oldName);
-            if (!alreadyLanded) {
+            if (alreadyLanded) {
+                const landedId = this._glyphIdByName.get(remap.newName);
+                if (landedId) {
+                    landedGlyphIds.add(landedId);
+                }
+            } else {
                 pendingRemaps.push(remap);
             }
         }
@@ -8188,7 +8196,7 @@ export class PatchSyncEngine {
             let glyphId: string | undefined;
             if (options?.skipLandedShardRenames) {
                 for (const [id, prevName] of this._blockedShardPreviousName) {
-                    if (prevName === remap.oldName) {
+                    if (prevName === remap.oldName && !landedGlyphIds.has(id)) {
                         glyphId = id;
                         this._blockedShardPreviousName.delete(id);
                         break;
@@ -8196,14 +8204,23 @@ export class PatchSyncEngine {
                 }
             }
             if (!glyphId) {
-                glyphId = this._glyphIdByName.get(remap.oldName);
+                const candidate = this._glyphIdByName.get(remap.oldName);
+                if (candidate && !landedGlyphIds.has(candidate)) {
+                    glyphId = candidate;
+                }
             }
             if (!glyphId && !batchOldNames.has(remap.newName)) {
-                glyphId = this._glyphIdByName.get(remap.newName);
+                const candidate = this._glyphIdByName.get(remap.newName);
+                if (candidate && !landedGlyphIds.has(candidate)) {
+                    glyphId = candidate;
+                }
             }
             if (!glyphId) {
                 for (const [id, glyphName] of this._glyphNameById) {
-                    if (glyphName === remap.oldName) {
+                    if (
+                        glyphName === remap.oldName &&
+                        !landedGlyphIds.has(id)
+                    ) {
                         glyphId = id;
                         break;
                     }
@@ -10916,6 +10933,7 @@ export class PatchSyncEngine {
             kind: 'open',
             depth: 1,
             aborted: false,
+            restoreModelOnAbort: false,
             label,
             compileChangeSource: stamp.compileChangeSource,
             compileEditType: stamp.compileEditType,
@@ -10967,6 +10985,9 @@ export class PatchSyncEngine {
         // and after-commit callbacks so partial mutations never commit.
         if (closing.aborted) {
             this._resetOutermostTransactionState();
+            if (closing.restoreModelOnAbort) {
+                this._restoreFontJsonFromCommittedYDoc(closing);
+            }
             return null;
         }
         // Transition to 'committing' so `inTransaction` / `txDepth` report 0
@@ -11012,15 +11033,56 @@ export class PatchSyncEngine {
      * Abort the current batch transaction without committing buffered ops.
      * For nested transactions, marks the enclosing transaction aborted so an
      * outer `endTransaction()` cannot commit partial inner operations.
+     * When `options?.restoreModel` is true, re-projects committed Y.Doc state
+     * back into `_fontJson` when the outermost transaction closes without
+     * writing to Y.Doc or pushing an undo record.
      */
-    abortTransaction(): void {
+    abortTransaction(options?: { restoreModel?: boolean }): void {
         if (this._tx.kind !== 'open') return;
         this._tx.aborted = true;
+        if (options?.restoreModel) {
+            this._tx.restoreModelOnAbort = true;
+        }
         if (this._tx.depth > 1) {
             this._tx.depth -= 1;
             return;
         }
+        const closing = this._tx;
         this._resetOutermostTransactionState();
+        if (closing.restoreModelOnAbort) {
+            this._restoreFontJsonFromCommittedYDoc(closing);
+        }
+    }
+
+    private _restoreFontJsonFromCommittedYDoc(
+        closing: PatchSyncTransactionPayload
+    ): void {
+        if (!this._fontJson || this.yDoc.getMap('font').size === 0) {
+            return;
+        }
+        this._isSyncing = true;
+        try {
+            for (const operation of closing.bufferedOperations) {
+                if (
+                    operation.path[0] === 'glyphs' &&
+                    typeof operation.path[1] === 'string'
+                ) {
+                    this._glyphMapForName(operation.path[1]);
+                }
+            }
+            this._withGlyphModelRebuild(
+                'read-back',
+                null,
+                () =>
+                    this._rehydrateEntireFontJsonFromYDoc({
+                        preserveDormantExisting: true
+                    }),
+                { runBeforeListeners: false }
+            );
+            this._onAfterSync?.();
+        } finally {
+            this._isSyncing = false;
+        }
     }
 
     private _resetOutermostTransactionState(): void {

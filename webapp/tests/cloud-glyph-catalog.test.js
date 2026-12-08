@@ -4865,4 +4865,155 @@ describe('sparse hydration integrity regressions', () => {
 
         bridge.destroy();
     });
+
+    it('CT-322: sparse cyclic or chain partner does not steal a resident glyph that already landed', () => {
+        for (const partnerTarget of ['swapA', 'swapC']) {
+            const fontJson = {
+                upm: 1000,
+                masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+                glyphs: [
+                    {
+                        name: 'swapA',
+                        layers: [
+                            {
+                                id: 'layer-1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'layer-1'
+                                },
+                                width: 410,
+                                shapes: [],
+                                anchors: [],
+                                guides: []
+                            }
+                        ]
+                    }
+                ]
+            };
+            applyCloudOwnedData(fontJson);
+            const bridge = new PatchSyncEngine(
+                `ct-322-sparse-partner-${partnerTarget}`
+            );
+            bridge.initFromJson(fontJson);
+            bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+            const idA = fontJson.glyphs.find((g) => g.name === 'swapA').id;
+
+            // Resident glyph idA lands at swapB first (partner swapB is sparse/unloaded).
+            const peerDoc = new Y.Doc();
+            Y.applyUpdate(peerDoc, bridge.encodeDocumentState(`glyph:${idA}`));
+            const before = Y.encodeStateVector(peerDoc);
+            peerDoc.transact(() => {
+                peerDoc.getMap('glyph').set('name', 'swapB');
+            });
+            const deltaA = Y.encodeStateAsUpdate(peerDoc, before);
+            peerDoc.destroy();
+
+            bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+            expect(bridge.glyphDocumentIdForName('swapB')).toBe(`glyph:${idA}`);
+            expect(bridge._recentShardRenames.get('swapA')).toBe('swapB');
+
+            // font-core arrives with both swapA -> swapB (already landed) and
+            // sparse partner swapB -> swapA / swapC. The unloaded partner must
+            // not resolve to idA and steal it away from swapB.
+            bridge._applyGlyphNameRemapsFromEntries(
+                [
+                    {
+                        glyphRenames: [
+                            { oldName: 'swapA', newName: 'swapB' },
+                            { oldName: 'swapB', newName: partnerTarget }
+                        ]
+                    }
+                ],
+                'redo',
+                { skipLandedShardRenames: true }
+            );
+
+            expect(bridge.glyphDocumentIdForName('swapB')).toBe(`glyph:${idA}`);
+            expect(bridge._glyphNameById.get(idA)).toBe('swapB');
+            expect(bridge.glyphDocumentIdForName(partnerTarget)).toBeNull();
+
+            bridge.destroy();
+        }
+    });
+
+    it('CT-322: _teardownGlyphShard clears _blockedShardPreviousName so late font-core remaps cannot re-index a torn-down shard', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'dropA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'dropB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 520,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-322-teardown-blocked');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'dropA').id;
+
+        const peerDoc = new Y.Doc();
+        Y.applyUpdate(peerDoc, bridge.encodeDocumentState(`glyph:${idA}`));
+        const before = Y.encodeStateVector(peerDoc);
+        peerDoc.transact(() => {
+            peerDoc.getMap('glyph').set('name', 'dropB');
+        });
+        const deltaA = Y.encodeStateAsUpdate(peerDoc, before);
+        peerDoc.destroy();
+
+        // idA is blocked on dropB, recording idA -> dropA in _blockedShardPreviousName.
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        expect(bridge._blockedShardPreviousName.get(idA)).toBe('dropA');
+
+        // Teardown removes the shard and must also clear _blockedShardPreviousName.
+        bridge._teardownGlyphShard(idA);
+        expect(bridge._blockedShardPreviousName.has(idA)).toBe(false);
+
+        // Remove any remaining name index for idA (as unload does) and verify a
+        // late font-core remap cannot re-index the torn-down shard via
+        // _blockedShardPreviousName.
+        bridge._forgetGlyphNameForId(idA);
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [{ oldName: 'dropA', newName: 'dropC' }]
+                }
+            ],
+            'redo',
+            { skipLandedShardRenames: true }
+        );
+        expect(bridge.glyphDocumentIdForName('dropC')).toBeNull();
+        expect(bridge._glyphNameById.has(idA)).toBe(false);
+
+        bridge.destroy();
+    });
 });

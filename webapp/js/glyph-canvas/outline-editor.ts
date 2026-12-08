@@ -14512,7 +14512,7 @@ export class OutlineEditor {
         }
         this._hasOpenDragTransaction = false;
         if (typeof window.patchSyncEngine?.abortTransaction === 'function') {
-            window.patchSyncEngine.abortTransaction();
+            window.patchSyncEngine.abortTransaction({ restoreModel: true });
         } else {
             window.patchSyncEngine?.endTransaction();
         }
@@ -14534,12 +14534,20 @@ export class OutlineEditor {
         this._dragSeparatedFromCoincidentEndpointPair = false;
         this._pointDragDeltaX = 0;
         this._componentDragDeltaX = 0;
+        this._sidebearingAffectedGlyphNames = new Set();
+        this._anchorAffectedGlyphNames = new Set();
         this._metricsKeyInteractionSide = null;
         this.hoveredResizeHandle = null;
         this.cancelPendingDragMetricsUpdate();
+        this.resetLiveOutlineRefreshState();
         this.resetLiveAnchorRefreshState();
+        this.resetLiveSidebearingRefreshState();
         fontManager.clearLiveDragPreview?.();
         this.syncCurrentExactDrawingDataFromModel();
+        if (this.pendingRemoteRefreshAfterDrag) {
+            this.pendingRemoteRefreshAfterDrag = false;
+            void queueCanvasRefreshFromCommittedModel();
+        }
     }
 
     private cancelGuideDrag(): void {

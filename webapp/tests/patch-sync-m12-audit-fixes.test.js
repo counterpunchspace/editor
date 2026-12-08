@@ -162,6 +162,100 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             engine.destroy();
         });
 
+        test('CT-323a: abortTransaction({ restoreModel: true }) discards buffered ops and restores _fontJson from committed Y.Doc without writing or pushing undo', () => {
+            const engine = new PatchSyncEngine('win-ct323a-abort-restore');
+            const fontJson = makeMinimalFont();
+            const initialWidth = fontJson.glyphs[0].layers[0].width;
+            const layerId = fontJson.glyphs[0].layers[0].id;
+            engine.initFromJson(fontJson);
+
+            const localUpdateSpy = jest.fn();
+            const afterSyncSpy = jest.fn();
+            engine.onLocalUpdate(localUpdateSpy);
+            engine.onAfterSync(afterSyncSpy);
+
+            const yDocUpdateSpy = jest.fn();
+            engine.yDoc.on('update', yDocUpdateSpy);
+
+            // 1. Outermost abort with { restoreModel: true } after both direct
+            //    in-place _fontJson mutation (drag preview) and buffered ops.
+            engine.beginTransaction('Drag move', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            fontJson.glyphs[0].layers[0].width = 888;
+            fontJson.upm = 2000;
+            engine.recordChange(
+                ['glyphs', 'A', 'layers', layerId],
+                'width',
+                initialWidth,
+                888
+            );
+            engine.recordChange([], 'upm', 1000, 2000);
+
+            engine.abortTransaction({ restoreModel: true });
+
+            expect(engine.inTransaction).toBe(false);
+            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(fontJson.upm).toBe(1000);
+            expect(engine.fontMap.get('upm')).toBe(1000);
+            expect(yDocUpdateSpy).not.toHaveBeenCalled();
+            expect(localUpdateSpy).not.toHaveBeenCalled();
+            expect(engine.getChangeLog()).toHaveLength(0);
+            expect(afterSyncSpy).toHaveBeenCalledTimes(1);
+
+            // 2. Direct in-place _fontJson mutation with zero buffered ops
+            //    (drag aborted before recordChange) also restores from Y.Doc.
+            engine.beginTransaction('Unrecorded drag preview', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            fontJson.glyphs[0].layers[0].width = 777;
+            engine.abortTransaction({ restoreModel: true });
+
+            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(yDocUpdateSpy).not.toHaveBeenCalled();
+            expect(localUpdateSpy).not.toHaveBeenCalled();
+            expect(engine.getChangeLog()).toHaveLength(0);
+            expect(afterSyncSpy).toHaveBeenCalledTimes(2);
+
+            // 3. Nested inner abortTransaction({ restoreModel: true }) restores
+            //    when the outer transaction closes.
+            engine.beginTransaction('Outer', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            engine.beginTransaction('Inner', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            fontJson.glyphs[0].layers[0].width = 733;
+            engine.abortTransaction({ restoreModel: true });
+            // Still inside outer transaction — restore waits until outermost closes.
+            expect(engine.inTransaction).toBe(true);
+            expect(engine.endTransaction()).toBeNull();
+            expect(engine.inTransaction).toBe(false);
+            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(yDocUpdateSpy).not.toHaveBeenCalled();
+            expect(localUpdateSpy).not.toHaveBeenCalled();
+            expect(engine.getChangeLog()).toHaveLength(0);
+            expect(afterSyncSpy).toHaveBeenCalledTimes(3);
+
+            // 4. Default abortTransaction() without { restoreModel: true }
+            //    preserves existing behavior (does not rehydrate _fontJson).
+            engine.beginTransaction('Plain abort', null, {
+                compileChangeSource: 'model-edit',
+                compileEditType: null
+            });
+            fontJson.glyphs[0].layers[0].width = 666;
+            engine.abortTransaction();
+
+            expect(fontJson.glyphs[0].layers[0].width).toBe(666);
+            expect(afterSyncSpy).toHaveBeenCalledTimes(3);
+
+            engine.destroy();
+        });
+
         test('withBridgeTransaction aborts instead of committing partial ops when model edit throws', () => {
             const engine = new PatchSyncEngine('win-m12-model-abort');
             const fontJson = makeMinimalFont();
