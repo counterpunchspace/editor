@@ -426,10 +426,11 @@ function collectCascadeTriggerSourceTargets(
     return normalizeWorkerReplayTargets(targets);
 }
 
-function collectWorkerDrawingTargetsFromChangeLogEntries(
+export function collectWorkerDrawingTargetsFromChangeLogEntries(
     changeLogEntries: ChangeLogEntry[]
 ): WorkerReplayTarget[] {
     const targets: WorkerReplayTarget[] = [];
+    const wholeGlyphNames = new Set<string>();
 
     for (const entry of changeLogEntries) {
         // workerReplayTargets describe redraw/subset invalidation closure.
@@ -444,10 +445,23 @@ function collectWorkerDrawingTargetsFromChangeLogEntries(
         const drawingId = deriveDrawingId(entryPath);
         if (glyphName && drawingId) {
             targets.push({ glyphName, layerId: drawingId });
+        } else if (glyphName) {
+            // A glyph-level or glyph-root mutation (exported, codepoints,
+            // category, production_name, direction, format_specific,
+            // layerOrder, etc.) cannot be applied through Rust's sparse
+            // layer-target patch path, which skips whole-glyph snapshot
+            // replacement for any already-known glyph listed in layerTargets.
+            wholeGlyphNames.add(glyphName);
         }
     }
 
-    return normalizeWorkerReplayTargets(targets);
+    if (wholeGlyphNames.size === 0) {
+        return normalizeWorkerReplayTargets(targets);
+    }
+
+    return normalizeWorkerReplayTargets(
+        targets.filter((target) => !wholeGlyphNames.has(target.glyphName))
+    );
 }
 
 export function shouldInvalidateLayoutClosureForCommittedEntries(
