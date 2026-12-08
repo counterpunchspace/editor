@@ -5321,10 +5321,14 @@ export class PatchSyncEngine {
                 } else if (isGlyphDoc) {
                     const glyphId = glyphIdBefore!;
                     const glyphMap = doc.getMap('glyph');
+                    let unblockedNames: string[] = [];
                     if (glyphMap.size === 0) {
                         this._rebuildGlyphNameIndexFromDocs();
                     } else {
-                        this._syncSingleGlyphNameIndexFromDoc(glyphId, doc);
+                        unblockedNames = this._syncSingleGlyphNameIndexFromDoc(
+                            glyphId,
+                            doc
+                        );
                     }
                     const glyphName = this._glyphNameById.get(glyphId);
                     if (glyphMap.size === 0) {
@@ -5341,6 +5345,14 @@ export class PatchSyncEngine {
                     ) {
                         this._patchGlyphFromYDoc(glyphName);
                         repairedGlyphName = glyphName;
+                    }
+                    for (const unblockedName of unblockedNames) {
+                        if (
+                            unblockedName !== glyphName &&
+                            this._glyphIdByName.has(unblockedName)
+                        ) {
+                            this._patchGlyphFromYDoc(unblockedName);
+                        }
                     }
                 }
                 this._emitAfterSync();
@@ -7444,7 +7456,7 @@ export class PatchSyncEngine {
     private _syncSingleGlyphNameIndexFromDoc(
         glyphId: string,
         doc: Y.Doc
-    ): void {
+    ): string[] {
         const fontJsonCatalog = this._fontJson
             ? catalogFromCoreJson(this._fontJson as Record<string, unknown>)
                   ?.glyphCatalog
@@ -7465,12 +7477,12 @@ export class PatchSyncEngine {
             this._pendingDestroyedGlyphIds.has(glyphId)
         ) {
             this._forgetGlyphNameForId(glyphId);
-            return;
+            return [];
         }
         const glyphMap = doc.getMap('glyph');
         if (glyphMap.size === 0) {
             this._forgetGlyphNameForId(glyphId);
-            return;
+            return [];
         }
         const nameValue = glyphMap.get('name');
         const docName =
@@ -7487,23 +7499,77 @@ export class PatchSyncEngine {
         // the fallback when a shard arrives before its name field (matching
         // `_rebuildGlyphNameIndexFromDocs` + `_aliasResidentGlyphNamesFromCatalog`).
         const name = docName ?? catalogName ?? glyphId;
+        const freedNames = new Set<string>();
         const previousName = this._glyphNameById.get(glyphId);
         if (previousName && previousName !== name) {
             this._deleteGlyphNameIfOwned(previousName, glyphId);
             this._glyphNameById.delete(glyphId);
+            freedNames.add(previousName);
+        }
+        // Also purge any stale `_glyphIdByName` alias pointing to `glyphId`
+        // under a different name (e.g. if `_glyphNameById` was forgotten
+        // earlier during an out-of-order cyclic rename).
+        for (const [mappedName, mappedId] of [...this._glyphIdByName]) {
+            if (mappedId === glyphId && mappedName !== name) {
+                this._glyphIdByName.delete(mappedName);
+                freedNames.add(mappedName);
+            }
         }
         const holder = this._glyphIdByName.get(name);
+        let blocked = false;
         if (holder && holder !== glyphId) {
-            if (catalog?.[glyphId]?.name !== name) {
-                return;
+            const holderDocName = this._liveGlyphDoc(holder)
+                ?.getMap('glyph')
+                .get('name');
+            const holderMovedAway =
+                typeof holderDocName === 'string' &&
+                holderDocName.length > 0 &&
+                holderDocName !== name;
+            const catalogPrefersIncoming =
+                catalog?.[glyphId]?.name === name &&
+                catalog?.[holder]?.name !== name;
+            if (!holderMovedAway && !catalogPrefersIncoming) {
+                blocked = true;
+            } else {
+                this._deleteGlyphNameIfOwned(name, holder);
+                this._forgetGlyphNameForId(holder);
             }
-            if (catalog?.[holder]?.name === name) {
-                return;
-            }
-            this._forgetGlyphNameForId(holder);
         }
-        this._glyphIdByName.set(name, glyphId);
-        this._glyphNameById.set(glyphId, name);
+        if (!blocked) {
+            this._glyphIdByName.set(name, glyphId);
+            this._glyphNameById.set(glyphId, name);
+        }
+        // If `glyphId` just released one or more names (e.g. the second half
+        // of a cyclic rename `A <-> B` arriving after the first half was
+        // temporarily blocked), immediately re-index any live resident shard
+        // whose `docName` matches a newly freed name so it can be materialized.
+        const unblockedNames: string[] = [];
+        for (const freedName of freedNames) {
+            if (this._glyphIdByName.has(freedName)) {
+                continue;
+            }
+            for (const [candidateId, shard] of this._glyphShards) {
+                if (
+                    candidateId === glyphId ||
+                    shard.kind !== 'live' ||
+                    isCatalogTombstone(catalog, candidateId) ||
+                    this._pendingDestroyedGlyphIds.has(candidateId)
+                ) {
+                    continue;
+                }
+                const candidateMap = shard.doc.getMap('glyph');
+                if (candidateMap.size === 0) {
+                    continue;
+                }
+                if (candidateMap.get('name') === freedName) {
+                    this._glyphIdByName.set(freedName, candidateId);
+                    this._glyphNameById.set(candidateId, freedName);
+                    unblockedNames.push(freedName);
+                    break;
+                }
+            }
+        }
+        return unblockedNames;
     }
 
     /**
@@ -7617,15 +7683,16 @@ export class PatchSyncEngine {
      * A caught-up shard can be resident before its Y.Map has a name, so the
      * index falls back to the glyph id. The catalog already knows the name.
      */
-    private _aliasResidentGlyphNamesFromCatalog(): void {
+    private _aliasResidentGlyphNamesFromCatalog(): string[] {
+        const aliased: string[] = [];
         if (!this._fontJson) {
-            return;
+            return aliased;
         }
         const owned = catalogFromCoreJson(
             this._fontJson as Record<string, unknown>
         );
         if (!owned) {
-            return;
+            return aliased;
         }
         for (const entry of Object.values(owned.glyphCatalog)) {
             if (!entry?.glyphId || !entry.name || entry.deleted === true) {
@@ -7642,17 +7709,32 @@ export class PatchSyncEngine {
             }
             const indexedName = this._glyphNameById.get(entry.glyphId);
             // A real glyph name wins. The catalog only fills the id fallback
-            // used when a shard arrives before its name field.
+            // used when a shard arrives before its name field or was orphaned
+            // by an out-of-order cyclic rename.
             if (indexedName && indexedName !== entry.glyphId) {
                 continue;
             }
             const previousId = this._glyphIdByName.get(entry.name);
             if (previousId && previousId !== entry.glyphId) {
-                continue;
+                const prevCatalogEntry = owned.glyphCatalog[previousId];
+                const prevDocName = this._liveGlyphDoc(previousId)
+                    ?.getMap('glyph')
+                    .get('name');
+                const prevStillOwnsName =
+                    (prevCatalogEntry &&
+                        prevCatalogEntry.deleted !== true &&
+                        prevCatalogEntry.name === entry.name) ||
+                    prevDocName === entry.name;
+                if (prevStillOwnsName) {
+                    continue;
+                }
+                this._deleteGlyphNameIfOwned(entry.name, previousId);
             }
             this._glyphIdByName.set(entry.name, entry.glyphId);
             this._glyphNameById.set(entry.glyphId, entry.name);
+            aliased.push(entry.name);
         }
+        return aliased;
     }
 
     private _routedYPath(
@@ -14527,7 +14609,21 @@ export class PatchSyncEngine {
         if (key === CORE_GLYPH_CATALOG_KEY) {
             this._dropTombstonedGlyphsMissingFromOrder();
             this._dropDeletedGlyphNamesFromIndex();
-            this._aliasResidentGlyphNamesFromCatalog();
+            const aliasedNames = this._aliasResidentGlyphNamesFromCatalog();
+            for (const aliasedName of aliasedNames) {
+                const aliasedId = this._glyphIdByName.get(aliasedName);
+                const existingGlyph = Array.isArray(fontRecord.glyphs)
+                    ? (
+                          fontRecord.glyphs as Array<Record<string, unknown>>
+                      ).find((g) => g?.name === aliasedName)
+                    : undefined;
+                if (
+                    aliasedId &&
+                    (!existingGlyph || existingGlyph.id !== aliasedId)
+                ) {
+                    this._patchGlyphFromYDoc(aliasedName);
+                }
+            }
             // Checkpoint and live font-core applies both land here. The
             // committed-change listener misses a catalog that arrived as a
             // document snapshot, so sparse windows replan from this copy.

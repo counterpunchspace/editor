@@ -4172,4 +4172,92 @@ describe('sparse hydration integrity regressions', () => {
             })
         ).toThrow(/byte cap/);
     });
+
+    it('re-indexes and materializes both glyphs when a remote cyclic rename arrives before catalog updates (CT-301)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'fuzz.swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'fuzz.swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-301');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'fuzz.swapA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'fuzz.swapB').id;
+
+        // Build remote updates from a peer doc where idA -> fuzz.swapB and idB -> fuzz.swapA.
+        const peerDocA = new Y.Doc();
+        Y.applyUpdate(peerDocA, bridge.encodeDocumentState(`glyph:${idA}`));
+        const beforeA = Y.encodeStateVector(peerDocA);
+        peerDocA.transact(() => {
+            peerDocA.getMap('glyph').set('name', 'fuzz.swapB');
+        });
+        const deltaA = Y.encodeStateAsUpdate(peerDocA, beforeA);
+
+        const peerDocB = new Y.Doc();
+        Y.applyUpdate(peerDocB, bridge.encodeDocumentState(`glyph:${idB}`));
+        const beforeB = Y.encodeStateVector(peerDocB);
+        peerDocB.transact(() => {
+            peerDocB.getMap('glyph').set('name', 'fuzz.swapA');
+        });
+        const deltaB = Y.encodeStateAsUpdate(peerDocB, beforeB);
+
+        // Apply idA's rename FIRST while idB still holds 'fuzz.swapB' and
+        // catalog still has the pre-swap names, then apply idB's rename.
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        bridge.applyDocumentCheckpoint(`glyph:${idB}`, deltaB);
+
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+        expect(
+            fontJson.glyphs.find((g) => g.name === 'fuzz.swapB')?.layers?.[0]
+                ?.width
+        ).toBe(410);
+        expect(
+            fontJson.glyphs.find((g) => g.name === 'fuzz.swapA')?.layers?.[0]
+                ?.width
+        ).toBe(620);
+
+        peerDocA.destroy();
+        peerDocB.destroy();
+        bridge.destroy();
+    });
 });
