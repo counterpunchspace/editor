@@ -5625,6 +5625,26 @@ export class PatchSyncEngine {
                 _collaborationMessages,
                 this._liveGlyphDoc(glyphIdBefore!)
             );
+            // First-time hydration of a previously non-resident glyph always
+            // delivers a full-state snapshot; if its synced revision matches
+            // the current feed head, clear any superseded pre-hydration feed
+            // entries that would otherwise stay stranded in
+            // `_glyphRevisionsAwaitingFetch` (CT-329).
+            if (!wasResidentBefore) {
+                const syncedRevision = this._readGlyphSyncRevision(
+                    glyphIdBefore!
+                );
+                if (
+                    syncedRevision &&
+                    this._glyphRevisionFeed.get(glyphIdBefore!) ===
+                        syncedRevision
+                ) {
+                    this.noteGlyphRevisionFetched(
+                        glyphIdBefore!,
+                        syncedRevision
+                    );
+                }
+            }
         }
         // Rely on `_applyDocumentCheckpoint`'s `afterTransaction` observer
         // (which checks `changed`, `deleteSet`, and `afterState`) rather than

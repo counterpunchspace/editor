@@ -5237,4 +5237,71 @@ describe('sparse hydration integrity regressions', () => {
             bridge.destroy();
         }
     });
+
+    test('CT-329: first-time hydration settles superseded pre-hydration revisions in _glyphRevisionsAwaitingFetch', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-329-sparse-hydrate-awaiting');
+        try {
+            bridge.initFromJson(fontJson);
+
+            const dormantId = 'glyph-dormant-ct329';
+            const docId = `glyph:${dormantId}`;
+            // Simulate two revision-feed entries arriving while the glyph shard
+            // is unloaded in sparse mode (creation :32, then rename :34/33-34).
+            bridge._glyphRevisionFeed.set(dormantId, 'peer:34/33-34');
+            bridge._addAwaitingGlyphRevision(dormantId, 'peer:32');
+            bridge._addAwaitingGlyphRevision(dormantId, 'peer:34/33-34');
+            expect(
+                bridge._glyphRevisionsAwaitingFetch.get(dormantId)?.size
+            ).toBe(2);
+
+            // Build a full-state snapshot for the dormant glyph at head :34/33-34.
+            const remoteDoc = new Y.Doc();
+            remoteDoc.transact(() => {
+                const yGlyph = remoteDoc.getMap('glyph');
+                yGlyph.set('name', 'B');
+                const yLayers = new Y.Map();
+                const yLayer = new Y.Map();
+                yLayer.set('id', 'layer-1');
+                yLayer.set('width', 520);
+                yLayers.set('layer-1', yLayer);
+                yGlyph.set('layers', yLayers);
+                const ySync = remoteDoc.getMap('sync');
+                ySync.set('revision', 'peer:34/33-34');
+            });
+            const snapshot = Y.encodeStateAsUpdate(remoteDoc);
+            remoteDoc.destroy();
+
+            bridge.applyDocumentCatchUp(docId, snapshot);
+
+            expect(bridge.hasResidentGlyphDocument(docId)).toBe(true);
+            expect(bridge._glyphRevisionsAwaitingFetch.has(dormantId)).toBe(
+                false
+            );
+        } finally {
+            bridge.destroy();
+        }
+    });
 });
