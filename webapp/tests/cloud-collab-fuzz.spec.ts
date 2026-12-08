@@ -19145,48 +19145,62 @@ test.describe('cloud collaboration fuzz', () => {
                         );
                         await waitForCloudLiveIdle(o2Page, 60000);
 
-                        let swapDocIdA: string | null = null;
-                        let swapDocIdB: string | null = null;
+                        const { docIdA: o2DocIdA, docIdB: o2DocIdB } =
+                            await o2Page.evaluate(
+                                ({ a, b }) => {
+                                    const bridge = (window as any)
+                                        .patchSyncEngine;
+                                    return {
+                                        docIdA:
+                                            bridge?.glyphDocumentIdForName?.(
+                                                a
+                                            ) ?? null,
+                                        docIdB:
+                                            bridge?.glyphDocumentIdForName?.(
+                                                b
+                                            ) ?? null
+                                    };
+                                },
+                                { a: sparseSwapA, b: sparseSwapB }
+                            );
+                        expect(
+                            typeof o2DocIdA === 'string' &&
+                                o2DocIdA.startsWith('glyph:') &&
+                                typeof o2DocIdB === 'string' &&
+                                o2DocIdB.startsWith('glyph:') &&
+                                o2DocIdA !== o2DocIdB,
+                            `sparse cyclic rename (FH-204): O2 resolved ${sparseSwapA} and ${sparseSwapB}`
+                        ).toBe(true);
+
+                        const docIdA = o2DocIdA as string;
+                        const docIdB = o2DocIdB as string;
+                        const rawIdA = docIdA.slice('glyph:'.length);
+                        const rawIdB = docIdB.slice('glyph:'.length);
+
                         await expect
                             .poll(
-                                async () => {
-                                    const ids = await iPage.evaluate(
-                                        ({ a, b }) => {
-                                            const bridge = (window as any)
-                                                .patchSyncEngine;
-                                            return {
-                                                docIdA:
-                                                    bridge?.glyphDocumentIdForName?.(
-                                                        a
-                                                    ) ?? null,
-                                                docIdB:
-                                                    bridge?.glyphDocumentIdForName?.(
-                                                        b
-                                                    ) ?? null
-                                            };
+                                () =>
+                                    iPage.evaluate(
+                                        ({ rA, rB }) => {
+                                            const ids: string[] =
+                                                (
+                                                    window as any
+                                                ).patchSyncEngine?.listLiveCatalogGlyphIds?.() ??
+                                                [];
+                                            return (
+                                                ids.includes(rA) &&
+                                                ids.includes(rB)
+                                            );
                                         },
-                                        { a: sparseSwapA, b: sparseSwapB }
-                                    );
-                                    swapDocIdA = ids.docIdA;
-                                    swapDocIdB = ids.docIdB;
-                                    return (
-                                        typeof ids.docIdA === 'string' &&
-                                        ids.docIdA.startsWith('glyph:') &&
-                                        typeof ids.docIdB === 'string' &&
-                                        ids.docIdB.startsWith('glyph:') &&
-                                        ids.docIdA !== ids.docIdB
-                                    );
-                                },
+                                        { rA: rawIdA, rB: rawIdB }
+                                    ),
                                 {
                                     timeout: 30000,
                                     intervals: [50, 100, 200],
-                                    message: `sparse cyclic rename (FH-204): I catalog resolved ${sparseSwapA} and ${sparseSwapB}`
+                                    message: `sparse cyclic rename (FH-204): I catalog observed ${sparseSwapA} and ${sparseSwapB}`
                                 }
                             )
                             .toBe(true);
-
-                        const docIdA = swapDocIdA as string;
-                        const docIdB = swapDocIdB as string;
 
                         // Hydrate A on I (making A resident) and ensure B stays
                         // dormant/evicted on I.
@@ -19324,13 +19338,23 @@ test.describe('cloud collaboration fuzz', () => {
                             .poll(
                                 () =>
                                     iPage.evaluate(
-                                        ({ a, b, origDocIdA, origDocIdB }) => {
+                                        ({
+                                            a,
+                                            b,
+                                            origDocIdA,
+                                            origDocIdB,
+                                            origRawIdB
+                                        }) => {
                                             const w = window as any;
                                             const bridge = w.patchSyncEngine;
                                             return {
-                                                resolvedA:
+                                                resolvedAResident:
                                                     bridge?.glyphDocumentIdForName?.(
                                                         a
+                                                    ) ?? null,
+                                                catalogNameForOrigB:
+                                                    bridge?._catalogGlyphName?.(
+                                                        origRawIdB
                                                     ) ?? null,
                                                 resolvedB:
                                                     bridge?.glyphDocumentIdForName?.(
@@ -19356,7 +19380,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             a: sparseSwapA,
                                             b: sparseSwapB,
                                             origDocIdA: docIdA,
-                                            origDocIdB: docIdB
+                                            origDocIdB: docIdB,
+                                            origRawIdB: rawIdB
                                         }
                                     ),
                                 {
@@ -19366,7 +19391,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 }
                             )
                             .toEqual({
-                                resolvedA: docIdB,
+                                resolvedAResident: null,
+                                catalogNameForOrigB: sparseSwapA,
                                 resolvedB: docIdA,
                                 origAResident: true,
                                 origBResident: false,
