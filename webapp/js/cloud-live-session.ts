@@ -72,6 +72,7 @@ import {
     isTerminalDocumentError,
     isTransientRoomHttpAnswer,
     OUTBOUND_ACK_TIMEOUT_MS,
+    relayGlyphStateToLinkedWindows,
     rememberLoadedDocumentLogCursor,
     retryDelayWithRetryAfterMs,
     roomTokenExpiresAt,
@@ -5220,6 +5221,9 @@ export class CloudLiveSession {
         if (this._isDisconnected()) {
             return;
         }
+        const retiredIds = new Set(
+            this._options.bridge.retiredLayoutDocumentIds?.() ?? []
+        );
         for (const entry of fetched) {
             if (!entry) {
                 continue;
@@ -5241,6 +5245,12 @@ export class CloudLiveSession {
                 );
             }
             this._liveAdapter(documentId)?.applyUnsentRowsAwaitingRoomState?.();
+            if (!retiredIds.has(documentId)) {
+                relayGlyphStateToLinkedWindows(
+                    this._options.bridge,
+                    documentId
+                );
+            }
         }
     }
 
