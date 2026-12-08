@@ -4183,6 +4183,11 @@ export class CloudAdapter {
                 return true;
             }
         }
+        // Preserve CT-186 at the single font-core full-state choke point (R2
+        // checkpoint bootstrap, framed sync pages, and held-part flushes)
+        // before `applyFullState` advances `font-core` without emitting
+        // `yjsWorkerCallback` (CT-331).
+        window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         bridge.applyFullState(update);
         reapplyUnsent((row) => {
             bridge.mergeRemoteUpdates?.([row.update]);
@@ -4465,6 +4470,9 @@ export class CloudAdapter {
     private async _reseedEditingWorkerFromBridgeAfterCheckpoint(
         reason: string
     ): Promise<void> {
+        if (this._documentId === FONT_CORE_DOCUMENT_ID) {
+            window.fullFontCompilation?.resetWorkerDocumentTracking?.();
+        }
         const fontCompilation = window.fontCompilation;
         if (!fontCompilation?.isInitialized || !this._bridge) {
             return;

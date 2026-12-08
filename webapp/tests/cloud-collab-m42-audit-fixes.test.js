@@ -666,5 +666,70 @@ describe('Mega-Round 42 cloud-collab audit fixes', () => {
                 window.fontCompilation = origEdit;
             }
         });
+
+        test('CT-331: font-core R2 checkpoint bootstrap resets fullFontCompilation tracking before applyFullState and checkpoint reseed', async () => {
+            const { FontCompilation } = require('../js/font-compilation');
+            const fullComp = new FontCompilation();
+            const postMessageSpy = jest.fn((msg) => {
+                queueMicrotask(() => {
+                    fullComp.handleWorkerMessage({
+                        data: {
+                            id: msg.id,
+                            type: `${msg.type}Result`,
+                            loadedDocumentIds: [FONT_CORE_DOCUMENT_ID]
+                        }
+                    });
+                });
+            });
+            fullComp.isInitialized = true;
+            fullComp.worker = { postMessage: postMessageSpy };
+            await fullComp.seedWorkerDocumentSet([
+                {
+                    documentId: FONT_CORE_DOCUMENT_ID,
+                    bytes: new Uint8Array([1, 2, 3])
+                }
+            ]);
+            expect(fullComp.hasSeededWorkerDocuments()).toBe(true);
+            postMessageSpy.mockClear();
+
+            const origFull = window.fullFontCompilation;
+            const origEdit = window.fontCompilation;
+            window.fullFontCompilation = fullComp;
+            window.fontCompilation = undefined;
+
+            try {
+                const applyFullState = jest.fn();
+                const adapter = new CloudAdapter({
+                    assetId: 'asset-r2-bootstrap',
+                    documentId: FONT_CORE_DOCUMENT_ID
+                });
+                adapter._bridge = {
+                    applyFullState,
+                    roomLayout: null
+                };
+
+                adapter._applyServerStateToBridge(new Uint8Array([9, 8, 7]));
+                expect(applyFullState).toHaveBeenCalledTimes(1);
+                expect(fullComp.hasSeededWorkerDocuments()).toBe(false);
+
+                // Also verify _reseedEditingWorkerFromBridgeAfterCheckpoint
+                // resets fullFontCompilation even when fontCompilation is absent.
+                await fullComp.seedWorkerDocumentSet([
+                    {
+                        documentId: FONT_CORE_DOCUMENT_ID,
+                        bytes: new Uint8Array([1, 2, 3])
+                    }
+                ]);
+                expect(fullComp.hasSeededWorkerDocuments()).toBe(true);
+                await adapter._reseedEditingWorkerFromBridgeAfterCheckpoint(
+                    'R2 checkpoint bootstrap'
+                );
+                expect(fullComp.hasSeededWorkerDocuments()).toBe(false);
+                adapter.disconnect();
+            } finally {
+                window.fullFontCompilation = origFull;
+                window.fontCompilation = origEdit;
+            }
+        });
     });
 });
