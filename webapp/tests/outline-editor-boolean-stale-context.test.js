@@ -319,4 +319,100 @@ describe('OutlineEditor.applySelectedPathBoolean stale-context and transaction s
         expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalled();
         expect(editor.glyphCanvas.render).toHaveBeenCalled();
     });
+
+    test('succeeds on real BabelfontModel when findGlyph/findDrawingById return fresh wrappers on every lookup', async () => {
+        const { font, bridge, editor } = createHarness();
+        let activeGlyphName = 'A';
+        let activeDrawingId = 'L1';
+
+        // Match real OutlineEditor lookup semantics: fresh Glyph/Drawing/Shape
+        // wrappers on every call over the same backing Babelfont data.
+        editor.getCurrentGlyphModel = () =>
+            window.currentFontModel.findGlyph(activeGlyphName);
+        editor.getCurrentDrawingModel = () =>
+            window.currentFontModel
+                .findGlyph(activeGlyphName)
+                ?.findDrawingById(activeDrawingId) ?? null;
+
+        // Sanity-check that the real model indeed returns fresh wrappers.
+        expect(editor.getCurrentDrawingModel()).not.toBe(
+            editor.getCurrentDrawingModel()
+        );
+        expect(editor.getCurrentDrawingModel().data).toBe(
+            editor.getCurrentDrawingModel().data
+        );
+
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(6)]
+            ])
+        };
+
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(true);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(showProceedDialogSpy).toHaveBeenCalledTimes(1);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(font.findGlyph('A').findDrawingById('L0').shapes).toHaveLength(
+            1
+        );
+        expect(font.findGlyph('A').findDrawingById('L1').shapes).toHaveLength(
+            1
+        );
+    });
+
+    test('still aborts with fresh BabelfontModel wrappers when backing shapes or glyph change across await', async () => {
+        const { font, bridge, editor } = createHarness();
+        let activeGlyphName = 'A';
+        let activeDrawingId = 'L1';
+
+        editor.getCurrentGlyphModel = () =>
+            window.currentFontModel.findGlyph(activeGlyphName);
+        editor.getCurrentDrawingModel = () =>
+            window.currentFontModel
+                .findGlyph(activeGlyphName)
+                ?.findDrawingById(activeDrawingId) ?? null;
+
+        // Case 1: backing shape is replaced on the linked drawing across await.
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => {
+                const linked = font.findGlyph('A').findDrawingById('L0');
+                linked.removeShape(0);
+                linked.insertShapeAt(0, rect(10, 10, 290, 290));
+                return [[booleanResultPath(4)], [booleanResultPath(4)]];
+            })
+        };
+
+        expect(await editor.applySelectedPathBoolean('union')).toBe(false);
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(font.findGlyph('A').findDrawingById('L1').shapes).toHaveLength(
+            2
+        );
+
+        // Case 2: active glyph switches during showProceedDialog.
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(6)]
+            ])
+        };
+        showProceedDialogSpy.mockImplementation(async () => {
+            activeGlyphName = 'B';
+            activeDrawingId = 'BL1';
+            return true;
+        });
+
+        expect(await editor.applySelectedPathBoolean('union')).toBe(false);
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(font.findGlyph('A').findDrawingById('L1').shapes).toHaveLength(
+            2
+        );
+        expect(font.findGlyph('B').findDrawingById('BL1').shapes).toHaveLength(
+            2
+        );
+    });
 });

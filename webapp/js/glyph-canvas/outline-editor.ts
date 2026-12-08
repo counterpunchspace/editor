@@ -178,6 +178,13 @@ function drawingStationRef(drawing: unknown): Babelfont.LayerType | undefined {
 }
 
 type Point = { contourIndex: number; nodeIndex: number };
+
+type SyncTransactionOptions = {
+    reuseTransaction?: boolean;
+    onlyIfNotInTransaction?: boolean;
+    compileChangeSource?: string | null;
+    compileEditType?: string | null;
+};
 type SnapCandidate = {
     x: number;
     y: number;
@@ -1838,12 +1845,7 @@ export class OutlineEditor {
 
     private beginSyncTransactionIfNeeded(
         label: string,
-        options?: {
-            reuseTransaction?: boolean;
-            onlyIfNotInTransaction?: boolean;
-            compileChangeSource?: string | null;
-            compileEditType?: string | null;
-        }
+        options?: SyncTransactionOptions
     ): { bridge: any; shouldStart: boolean } {
         const bridge = this.getSyncTransactionBridge();
         const shouldStart = Boolean(
@@ -1864,12 +1866,7 @@ export class OutlineEditor {
     private withSyncTransaction<T>(
         label: string,
         fn: (bridge: any) => T,
-        options?: {
-            reuseTransaction?: boolean;
-            onlyIfNotInTransaction?: boolean;
-            compileChangeSource?: string | null;
-            compileEditType?: string | null;
-        }
+        options?: SyncTransactionOptions
     ): T {
         const { bridge, shouldStart } = this.beginSyncTransactionIfNeeded(
             label,
@@ -1887,12 +1884,7 @@ export class OutlineEditor {
     private async withSyncTransactionAsync<T>(
         label: string,
         fn: (bridge: any) => Promise<T>,
-        options?: {
-            reuseTransaction?: boolean;
-            onlyIfNotInTransaction?: boolean;
-            compileChangeSource?: string | null;
-            compileEditType?: string | null;
-        }
+        options?: SyncTransactionOptions
     ): Promise<T> {
         const { bridge, shouldStart } = this.beginSyncTransactionIfNeeded(
             label,
@@ -2050,31 +2042,7 @@ export class OutlineEditor {
         if (!drawingId) {
             return;
         }
-
-        const resolvedGlyphName = this.resolveDrawingLinkGlyphName(glyphName);
-        if (!resolvedGlyphName) {
-            return;
-        }
-
-        const unlinkedDrawingIds = new Set(
-            this.unlinkedDrawingIdsByGlyphName.get(resolvedGlyphName) || []
-        );
-
-        if (linked) {
-            unlinkedDrawingIds.delete(drawingId);
-        } else {
-            unlinkedDrawingIds.add(drawingId);
-        }
-
-        if (unlinkedDrawingIds.size === 0) {
-            this.unlinkedDrawingIdsByGlyphName.delete(resolvedGlyphName);
-            return;
-        }
-
-        this.unlinkedDrawingIdsByGlyphName.set(
-            resolvedGlyphName,
-            unlinkedDrawingIds
-        );
+        this.setAllDrawingsLinked([drawingId], linked, glyphName);
     }
 
     setAllDrawingsLinked(
@@ -2099,34 +2067,22 @@ export class OutlineEditor {
             return;
         }
 
-        if (linked) {
-            const unlinkedDrawingIds = new Set(
-                this.unlinkedDrawingIdsByGlyphName.get(resolvedGlyphName) || []
-            );
-
-            uniqueDrawingIds.forEach((drawingId) =>
-                unlinkedDrawingIds.delete(drawingId)
-            );
-
-            if (unlinkedDrawingIds.size === 0) {
-                this.unlinkedDrawingIdsByGlyphName.delete(resolvedGlyphName);
-                return;
-            }
-
-            this.unlinkedDrawingIdsByGlyphName.set(
-                resolvedGlyphName,
-                unlinkedDrawingIds
-            );
-            return;
-        }
-
         const unlinkedDrawingIds = new Set(
             this.unlinkedDrawingIdsByGlyphName.get(resolvedGlyphName) || []
         );
 
-        uniqueDrawingIds.forEach((drawingId) =>
-            unlinkedDrawingIds.add(drawingId)
-        );
+        for (const drawingId of uniqueDrawingIds) {
+            if (linked) {
+                unlinkedDrawingIds.delete(drawingId);
+            } else {
+                unlinkedDrawingIds.add(drawingId);
+            }
+        }
+
+        if (unlinkedDrawingIds.size === 0) {
+            this.unlinkedDrawingIdsByGlyphName.delete(resolvedGlyphName);
+            return;
+        }
 
         this.unlinkedDrawingIdsByGlyphName.set(
             resolvedGlyphName,
@@ -2916,46 +2872,59 @@ export class OutlineEditor {
             return false;
         }
         const pathSets = serialized as BooleanPathJson[][];
+        const backingOf = (obj: any) => obj?.data ?? obj;
+        const glyphBackingOf = (glyph: any) =>
+            glyph?.data ?? glyph?.sourceGlyph?.data ?? glyph;
         const fontBefore = window.currentFontModel;
+        const expectedGlyphBacking = glyphBackingOf(currentGlyph);
+        const expectedGlyphName = currentGlyph?.name;
+        const expectedGlyphId = currentGlyph?.id;
         const expectedDrawingIds = drawings.map((drawing) => drawing.id);
-        const expectedShapesPerDrawing = drawings.map((drawing) =>
-            pathShapeIndexes.map((index) => drawing.shapes?.[index])
+        const expectedDrawingBackings = drawings.map((drawing) =>
+            backingOf(drawing)
         );
-        const isContextStillValid = (): boolean => {
+        const expectedShapeBackings = drawings.map((drawing) =>
+            pathShapeIndexes.map((index) => backingOf(drawing.shapes?.[index]))
+        );
+        const resolveValidatedLiveDrawings = (): any[] | null => {
             if (window.currentFontModel !== fontBefore || !this.active) {
-                return false;
+                return null;
             }
             const liveDrawingData = this.getCurrentDrawingDataFromStack();
             const liveCtx = this.getActiveDrawingContext();
             if (
                 !liveCtx ||
                 liveDrawingData?.isInterpolated ||
-                liveCtx.glyph !== currentGlyph ||
-                liveCtx.drawing !== currentDrawing
+                glyphBackingOf(liveCtx.glyph) !== expectedGlyphBacking ||
+                liveCtx.glyph?.name !== expectedGlyphName ||
+                liveCtx.glyph?.id !== expectedGlyphId
             ) {
-                return false;
+                return null;
             }
             const liveDrawings = [liveCtx.drawing, ...liveCtx.linkedDrawings];
             if (
                 liveDrawings.length !== drawings.length ||
                 liveDrawings.some(
                     (drawing, index) =>
-                        drawing !== drawings[index] ||
+                        backingOf(drawing) !== expectedDrawingBackings[index] ||
                         drawing?.id !== expectedDrawingIds[index]
                 )
             ) {
-                return false;
+                return null;
             }
-            return drawings.every((drawing, drawingIndex) =>
-                pathShapeIndexes.every((shapeIndex, indexOffset) => {
-                    const expectedShape =
-                        expectedShapesPerDrawing[drawingIndex][indexOffset];
-                    return (
-                        expectedShape !== undefined &&
-                        drawing.shapes?.[shapeIndex] === expectedShape
-                    );
-                })
+            const shapesMatch = liveDrawings.every(
+                (liveDrawing, drawingIndex) =>
+                    pathShapeIndexes.every((shapeIndex, indexOffset) => {
+                        const expectedShapeBacking =
+                            expectedShapeBackings[drawingIndex][indexOffset];
+                        return (
+                            expectedShapeBacking !== undefined &&
+                            backingOf(liveDrawing.shapes?.[shapeIndex]) ===
+                                expectedShapeBacking
+                        );
+                    })
             );
+            return shapesMatch ? liveDrawings : null;
         };
 
         this.pathBooleanInFlight = true;
@@ -2973,7 +2942,8 @@ export class OutlineEditor {
                 return false;
             }
 
-            if (!isContextStillValid()) {
+            let liveDrawings = resolveValidatedLiveDrawings();
+            if (!liveDrawings) {
                 return false;
             }
 
@@ -2982,7 +2952,11 @@ export class OutlineEditor {
                     'Incompatible outlines',
                     'This boolean will make the linked drawings incompatible, so they will no longer interpolate.'
                 );
-                if (!proceed || !isContextStillValid()) {
+                if (!proceed) {
+                    return false;
+                }
+                liveDrawings = resolveValidatedLiveDrawings();
+                if (!liveDrawings) {
                     return false;
                 }
             }
@@ -3004,7 +2978,7 @@ export class OutlineEditor {
             let transactionFailed = false;
             try {
                 withSuppressedModelRecording(() => {
-                    drawings.forEach((drawing, drawingIndex) => {
+                    liveDrawings.forEach((drawing, drawingIndex) => {
                         const produced = results[drawingIndex] || [];
                         for (const shapeIndex of [
                             ...pathShapeIndexes
@@ -3031,7 +3005,7 @@ export class OutlineEditor {
                 this.commitStructuralOutlineChange(label, {
                     reuseTransaction: true,
                     layerTargets: normalizeWorkerReplayTargets(
-                        drawings.map((drawing) => ({
+                        liveDrawings.map((drawing) => ({
                             glyphName: currentGlyph.name,
                             layerId: String(drawing?.id || '')
                         }))
@@ -4644,19 +4618,31 @@ export class OutlineEditor {
         );
     }
 
-    private drainCoalescedOutlineDragEvent(coalesced: {
-        wasDirty: boolean;
-        latestEvent: MouseEvent | null;
-    }): void {
+    private drainCoalescedMouseMoveDragGate(
+        gate: CascadePreviewGate<MouseEvent>,
+        coalesced: { wasDirty: boolean; latestEvent: MouseEvent | null },
+        isDragging: () => boolean
+    ): void {
         this.drainCoalescedDragGate(
-            this._outlinePreviewGate,
+            gate,
             coalesced,
-            () => this.isDraggingPoint || this.isDraggingComponent,
+            isDragging,
             (latestEvent) => {
                 if (latestEvent) {
                     this.onMouseMove(latestEvent);
                 }
             }
+        );
+    }
+
+    private drainCoalescedOutlineDragEvent(coalesced: {
+        wasDirty: boolean;
+        latestEvent: MouseEvent | null;
+    }): void {
+        this.drainCoalescedMouseMoveDragGate(
+            this._outlinePreviewGate,
+            coalesced,
+            () => this.isDraggingPoint || this.isDraggingComponent
         );
     }
 
@@ -6128,15 +6114,10 @@ export class OutlineEditor {
         wasDirty: boolean;
         latestEvent: MouseEvent | null;
     }): void {
-        this.drainCoalescedDragGate(
+        this.drainCoalescedMouseMoveDragGate(
             this._anchorPreviewGate,
             coalesced,
-            () => this.isDraggingAnchor,
-            (latestEvent) => {
-                if (latestEvent) {
-                    this.onMouseMove(latestEvent);
-                }
-            }
+            () => this.isDraggingAnchor
         );
     }
 
@@ -7007,18 +6988,24 @@ export class OutlineEditor {
         };
     }
 
+    private fontPointToScreenCoordinates(
+        fontPosition: { x: number; y: number } | null
+    ): { x: number; y: number } | null {
+        if (!fontPosition || !this.glyphCanvas.viewportManager) {
+            return null;
+        }
+        return this.glyphCanvas.viewportManager.fontToScreenCoordinates(
+            fontPosition.x,
+            fontPosition.y
+        );
+    }
+
     private getBoundingBoxCenterScreenPosition(): {
         x: number;
         y: number;
     } | null {
-        const fontPosition = this.getBoundingBoxCenterFontPosition();
-        if (!fontPosition || !this.glyphCanvas.viewportManager) {
-            return null;
-        }
-
-        return this.glyphCanvas.viewportManager.fontToScreenCoordinates(
-            fontPosition.x,
-            fontPosition.y
+        return this.fontPointToScreenCoordinates(
+            this.getBoundingBoxCenterFontPosition()
         );
     }
 
@@ -7038,14 +7025,8 @@ export class OutlineEditor {
         x: number;
         y: number;
     } | null {
-        const fontPosition = this.getEditModeAdvanceRightLockFontPosition();
-        if (!fontPosition || !this.glyphCanvas.viewportManager) {
-            return null;
-        }
-
-        return this.glyphCanvas.viewportManager.fontToScreenCoordinates(
-            fontPosition.x,
-            fontPosition.y
+        return this.fontPointToScreenCoordinates(
+            this.getEditModeAdvanceRightLockFontPosition()
         );
     }
 
@@ -7299,37 +7280,29 @@ export class OutlineEditor {
         });
     }
 
-    private getCurrentStationModel(): any | null {
+    private findStationModelForDrawing(drawing: any): any | null {
         const fontModel = fontManager.currentFont?.fontModel;
-        const drawing = this.getCurrentDrawingModel();
         const stationId = drawing?.station?.master;
-
         if (!fontModel || !stationId) {
             return null;
         }
-
-        const stations = fontModel.stations || [];
         return (
-            stations.find((station: any) => station.id === stationId) || null
+            (fontModel.stations || []).find(
+                (station: any) => station.id === stationId
+            ) || null
         );
     }
 
+    private getCurrentStationModel(): any | null {
+        return this.findStationModelForDrawing(this.getCurrentDrawingModel());
+    }
+
     private getRootStationModel(): any | null {
-        const fontModel = fontManager.currentFont?.fontModel;
         const rootDrawing = this.getRootDrawingModel();
         const drawing = rootDrawing?.is_background
             ? rootDrawing.backgroundDrawing
             : rootDrawing;
-        const stationId = drawing?.station?.master;
-
-        if (!fontModel || !stationId) {
-            return null;
-        }
-
-        const stations = fontModel.stations || [];
-        return (
-            stations.find((station: any) => station.id === stationId) || null
-        );
+        return this.findStationModelForDrawing(drawing);
     }
 
     private transformGuideToRootSpace(
@@ -11106,24 +11079,22 @@ export class OutlineEditor {
         return true;
     }
 
-    isPenDrawArmed(): boolean {
+    private isCmdOrToolArmed(tool: 'pen' | 'insert'): boolean {
         if (!this.active || this.isPreviewMode) {
             return false;
         }
         if (this.cmdKeyPressed && !this.altKeyPressed) {
             return true;
         }
-        return this.activeEditTool === 'pen';
+        return this.activeEditTool === tool;
+    }
+
+    isPenDrawArmed(): boolean {
+        return this.isCmdOrToolArmed('pen');
     }
 
     isInsertArmed(): boolean {
-        if (!this.active || this.isPreviewMode) {
-            return false;
-        }
-        if (this.cmdKeyPressed && !this.altKeyPressed) {
-            return true;
-        }
-        return this.activeEditTool === 'insert';
+        return this.isCmdOrToolArmed('insert');
     }
 
     isConvertArmed(): boolean {
@@ -21568,7 +21539,7 @@ export class OutlineEditor {
                 this.parseGlyphStack()[this.parseGlyphStack().length - 1]
                     ?.glyphName || this.currentGlyphName;
             const rootMatchingDrawing = rootGlyphName
-                ? this.findMatchingDrawingForUserspaceLocation(
+                ? this._findMatchingDrawingForGlyphAtUserspaceLocation(
                       rootGlyphName,
                       targetUserspaceLocation,
                       {
@@ -21639,26 +21610,10 @@ export class OutlineEditor {
             ...this.glyphCanvas.axesManager!.variationSettings
         };
 
-        return this.findMatchingDrawingForUserspaceLocation(
+        return this._findMatchingDrawingForGlyphAtUserspaceLocation(
             rootGlyphName,
             currentUserspaceLocation,
             { allowedDrawingIds: this.getRootFeatureVariationDrawingIds() }
-        );
-    }
-
-    private findMatchingDrawingForUserspaceLocation(
-        glyphName: string,
-        userspaceLocation: UserspaceLocation,
-        options?: {
-            excludeDrawingId?: string | null;
-            excludeGlyphName?: string | null;
-            allowedDrawingIds?: string[];
-        }
-    ): Babelfont.Layer | null {
-        return this._findMatchingDrawingForGlyphAtUserspaceLocation(
-            glyphName,
-            userspaceLocation,
-            options
         ) as Babelfont.Layer | null;
     }
 
@@ -21696,7 +21651,7 @@ export class OutlineEditor {
               rootGlyphName
             : rootGlyphName;
 
-        return this.findMatchingDrawingForUserspaceLocation(
+        return this._findMatchingDrawingForGlyphAtUserspaceLocation(
             activeGlyphName,
             this.getDrawingMatchUserspaceLocation(),
             this.isEditingComponent()
@@ -21705,7 +21660,7 @@ export class OutlineEditor {
                       allowedDrawingIds:
                           this.getRootFeatureVariationDrawingIds()
                   }
-        );
+        ) as Babelfont.Layer | null;
     }
 
     private async syncSelectionAfterDrawingReinterpolate(
