@@ -2916,6 +2916,47 @@ export class OutlineEditor {
             return false;
         }
         const pathSets = serialized as BooleanPathJson[][];
+        const fontBefore = window.currentFontModel;
+        const expectedDrawingIds = drawings.map((drawing) => drawing.id);
+        const expectedShapesPerDrawing = drawings.map((drawing) =>
+            pathShapeIndexes.map((index) => drawing.shapes?.[index])
+        );
+        const isContextStillValid = (): boolean => {
+            if (window.currentFontModel !== fontBefore || !this.active) {
+                return false;
+            }
+            const liveDrawingData = this.getCurrentDrawingDataFromStack();
+            const liveCtx = this.getActiveDrawingContext();
+            if (
+                !liveCtx ||
+                liveDrawingData?.isInterpolated ||
+                liveCtx.glyph !== currentGlyph ||
+                liveCtx.drawing !== currentDrawing
+            ) {
+                return false;
+            }
+            const liveDrawings = [liveCtx.drawing, ...liveCtx.linkedDrawings];
+            if (
+                liveDrawings.length !== drawings.length ||
+                liveDrawings.some(
+                    (drawing, index) =>
+                        drawing !== drawings[index] ||
+                        drawing?.id !== expectedDrawingIds[index]
+                )
+            ) {
+                return false;
+            }
+            return drawings.every((drawing, drawingIndex) =>
+                pathShapeIndexes.every((shapeIndex, indexOffset) => {
+                    const expectedShape =
+                        expectedShapesPerDrawing[drawingIndex][indexOffset];
+                    return (
+                        expectedShape !== undefined &&
+                        drawing.shapes?.[shapeIndex] === expectedShape
+                    );
+                })
+            );
+        };
 
         this.pathBooleanInFlight = true;
         try {
@@ -2932,12 +2973,16 @@ export class OutlineEditor {
                 return false;
             }
 
+            if (!isContextStillValid()) {
+                return false;
+            }
+
             if (!booleanResultsMatch(results)) {
                 const proceed = await showProceedDialog(
                     'Incompatible outlines',
                     'This boolean will make the linked drawings incompatible, so they will no longer interpolate.'
                 );
-                if (!proceed) {
+                if (!proceed || !isContextStillValid()) {
                     return false;
                 }
             }
@@ -2948,10 +2993,15 @@ export class OutlineEditor {
             }
             const bridge = window.patchSyncEngine;
             const insertAt = pathShapeIndexes[0];
-            bridge?.beginTransaction(label, null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
+            const hasTransaction =
+                typeof bridge?.beginTransaction === 'function';
+            if (hasTransaction) {
+                bridge.beginTransaction(label, null, {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
+                });
+            }
+            let transactionFailed = false;
             try {
                 withSuppressedModelRecording(() => {
                     drawings.forEach((drawing, drawingIndex) => {
@@ -2987,8 +3037,20 @@ export class OutlineEditor {
                         }))
                     )
                 });
+            } catch (error) {
+                transactionFailed = true;
+                throw error;
             } finally {
-                bridge?.endTransaction();
+                if (hasTransaction) {
+                    if (
+                        transactionFailed &&
+                        typeof bridge.abortTransaction === 'function'
+                    ) {
+                        bridge.abortTransaction();
+                    } else {
+                        bridge.endTransaction?.();
+                    }
+                }
             }
             this.performHitDetection(null);
             this.glyphCanvas.updatePropertyPanel();

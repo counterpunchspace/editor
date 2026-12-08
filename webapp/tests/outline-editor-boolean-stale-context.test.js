@@ -1,0 +1,322 @@
+const confirmDialog = require('../js/ui/confirm-dialog');
+const { Font } = require('../js/babelfont-model');
+const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
+
+function rect(x0, y0, x1, y1) {
+    return {
+        nodes: [
+            { x: x0, y: y0, nodetype: 'Line' },
+            { x: x1, y: y0, nodetype: 'Line' },
+            { x: x1, y: y1, nodetype: 'Line' },
+            { x: x0, y: y1, nodetype: 'Line' }
+        ],
+        closed: true
+    };
+}
+
+function makeDrawing(id, station, shapes) {
+    return {
+        width: 600,
+        id,
+        master: { type: 'DefaultForMaster', master: station },
+        shapes,
+        anchors: [],
+        guides: []
+    };
+}
+
+function makeFont(familyName = 'Boolean Stale Test') {
+    return Font.fromData({
+        upm: 1000,
+        version: [1, 0],
+        axes: [
+            {
+                name: { dflt: 'Weight' },
+                tag: 'wght',
+                id: 'weight',
+                min: 100,
+                default: 400,
+                max: 900,
+                hidden: false
+            }
+        ],
+        cross_axis_mappings: [],
+        instances: [],
+        masters: ['M0', 'M1'].map((id, index) => ({
+            name: { dflt: index ? 'Regular' : 'Light' },
+            id,
+            location: { wght: index ? 400 : 100 },
+            guides: [],
+            metrics: {},
+            kerning: new Map()
+        })),
+        glyphs: [
+            {
+                name: 'A',
+                category: 'Base',
+                exported: true,
+                codepoints: [65],
+                layers: [
+                    makeDrawing('L0', 'M0', [
+                        rect(0, 0, 300, 300),
+                        rect(100, 100, 400, 400)
+                    ]),
+                    makeDrawing('L1', 'M1', [
+                        rect(0, 0, 300, 300),
+                        rect(100, 100, 400, 400)
+                    ])
+                ]
+            },
+            {
+                name: 'B',
+                category: 'Base',
+                exported: true,
+                codepoints: [66],
+                layers: [
+                    makeDrawing('BL0', 'M0', [
+                        rect(0, 0, 200, 200),
+                        rect(50, 50, 250, 250)
+                    ]),
+                    makeDrawing('BL1', 'M1', [
+                        rect(0, 0, 200, 200),
+                        rect(50, 50, 250, 250)
+                    ])
+                ]
+            }
+        ],
+        note: '',
+        date: new Date('2020-01-01T00:00:00.000Z'),
+        names: { family_name: { dflt: familyName } },
+        features: { classes: {}, prefixes: {}, features: [] }
+    });
+}
+
+function booleanResultPath(nodeCount = 4) {
+    return {
+        closed: true,
+        nodes: Array.from({ length: nodeCount }, (_, index) => ({
+            x: index * 100,
+            y: index % 2 === 0 ? 0 : 200,
+            nodetype: 'Line'
+        }))
+    };
+}
+
+function createHarness() {
+    const font = makeFont('Font A');
+    const glyphA = font.findGlyph('A');
+    const glyphB = font.findGlyph('B');
+    let activeGlyph = glyphA;
+    let activeDrawing = glyphA.drawings[1];
+
+    const bridge = {
+        beginTransaction: jest.fn(),
+        endTransaction: jest.fn(),
+        abortTransaction: jest.fn()
+    };
+
+    window.currentFontModel = font;
+    window.patchSyncEngine = bridge;
+
+    const editor = Object.create(OutlineEditor.prototype);
+    editor.active = true;
+    editor.pathBooleanInFlight = false;
+    editor.selectedPoints = [
+        { contourIndex: 0, nodeIndex: 0 },
+        { contourIndex: 1, nodeIndex: 0 }
+    ];
+    editor.selectedComponents = [];
+    editor.glyphCanvas = {
+        render: jest.fn(),
+        updatePropertyPanel: jest.fn()
+    };
+    editor.getCurrentDrawingModel = () => activeDrawing;
+    editor.getCurrentGlyphModel = () => activeGlyph;
+    editor.getCurrentDrawingDataFromStack = () => ({ isInterpolated: false });
+    editor.checkOutlineWriteAllowed = jest.fn(() => true);
+    editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+    editor.commitStructuralOutlineChange = jest.fn();
+    editor.performHitDetection = jest.fn();
+
+    return {
+        font,
+        glyphA,
+        glyphB,
+        bridge,
+        editor,
+        setActive(glyph, drawing) {
+            activeGlyph = glyph;
+            activeDrawing = drawing;
+        }
+    };
+}
+
+describe('OutlineEditor.applySelectedPathBoolean stale-context and transaction safety', () => {
+    const originalFontModel = window.currentFontModel;
+    const originalPatchSyncEngine = window.patchSyncEngine;
+    const originalFontCompilation = window.fontCompilation;
+    let showProceedDialogSpy;
+
+    beforeEach(() => {
+        showProceedDialogSpy = jest
+            .spyOn(confirmDialog, 'showProceedDialog')
+            .mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+        showProceedDialogSpy?.mockRestore();
+        window.currentFontModel = originalFontModel;
+        window.patchSyncEngine = originalPatchSyncEngine;
+        window.fontCompilation = originalFontCompilation;
+    });
+
+    test('aborts cleanly when window.currentFontModel switches during requestBooleanOpPaths', async () => {
+        const { glyphA, bridge, editor } = createHarness();
+        const shapesBefore = glyphA.drawings.map((d) => [...d.shapes]);
+
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => {
+                window.currentFontModel = makeFont('Font B');
+                return [[booleanResultPath(4)], [booleanResultPath(6)]];
+            })
+        };
+
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(false);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(showProceedDialogSpy).not.toHaveBeenCalled();
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(editor.commitStructuralOutlineChange).not.toHaveBeenCalled();
+        glyphA.drawings.forEach((d, idx) => {
+            expect(d.shapes).toEqual(shapesBefore[idx]);
+        });
+    });
+
+    test('aborts cleanly when active glyph or drawing switches during showProceedDialog', async () => {
+        const { glyphA, glyphB, bridge, editor, setActive } = createHarness();
+        const shapesBefore = glyphA.drawings.map((d) => [...d.shapes]);
+
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(6)]
+            ])
+        };
+        showProceedDialogSpy.mockImplementation(async () => {
+            setActive(glyphB, glyphB.drawings[1]);
+            return true;
+        });
+
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(false);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(showProceedDialogSpy).toHaveBeenCalledTimes(1);
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(editor.commitStructuralOutlineChange).not.toHaveBeenCalled();
+        glyphA.drawings.forEach((d, idx) => {
+            expect(d.shapes).toEqual(shapesBefore[idx]);
+        });
+    });
+
+    test('aborts cleanly when a shape at pathShapeIndexes is removed or reordered across await', async () => {
+        const { glyphA, bridge, editor } = createHarness();
+        const linkedDrawing = glyphA.drawings[0];
+        const activeDrawing = glyphA.drawings[1];
+
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => {
+                // Simulate a remote collab edit reordering shapes on the linked drawing.
+                const firstRaw = linkedDrawing.shapes[0].toJSON();
+                linkedDrawing.removeShape(0);
+                linkedDrawing.insertShapeAt(1, firstRaw);
+                return [[booleanResultPath(4)], [booleanResultPath(4)]];
+            })
+        };
+
+        const activeShapesBefore = [...activeDrawing.shapes];
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(false);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(editor.commitStructuralOutlineChange).not.toHaveBeenCalled();
+        expect(activeDrawing.shapes).toEqual(activeShapesBefore);
+        expect(linkedDrawing.shapes).toHaveLength(2);
+    });
+
+    test('aborts cleanly when a shape is removed while showProceedDialog is open', async () => {
+        const { glyphA, bridge, editor } = createHarness();
+        const activeDrawing = glyphA.drawings[1];
+
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(6)]
+            ])
+        };
+        showProceedDialogSpy.mockImplementation(async () => {
+            activeDrawing.removeShape(1);
+            return true;
+        });
+
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(false);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(editor.commitStructuralOutlineChange).not.toHaveBeenCalled();
+        expect(activeDrawing.shapes).toHaveLength(1);
+        expect(glyphA.drawings[0].shapes).toHaveLength(2);
+    });
+
+    test('calls bridge.abortTransaction instead of endTransaction if mutation throws', async () => {
+        const { bridge, editor } = createHarness();
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(4)]
+            ])
+        };
+        editor.commitStructuralOutlineChange.mockImplementation(() => {
+            throw new Error('simulated commit failure');
+        });
+
+        await expect(editor.applySelectedPathBoolean('union')).rejects.toThrow(
+            'simulated commit failure'
+        );
+
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('normal non-stale boolean succeeds and calls bridge.endTransaction', async () => {
+        const { glyphA, bridge, editor } = createHarness();
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn(async () => [
+                [booleanResultPath(4)],
+                [booleanResultPath(4)]
+            ])
+        };
+
+        const applied = await editor.applySelectedPathBoolean('union');
+
+        expect(applied).toBe(true);
+        expect(editor.pathBooleanInFlight).toBe(false);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor.commitStructuralOutlineChange).toHaveBeenCalledWith(
+            'Union paths',
+            expect.objectContaining({ reuseTransaction: true })
+        );
+        expect(glyphA.drawings[0].shapes).toHaveLength(1);
+        expect(glyphA.drawings[1].shapes).toHaveLength(1);
+        expect(editor.performHitDetection).toHaveBeenCalledWith(null);
+        expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalled();
+        expect(editor.glyphCanvas.render).toHaveBeenCalled();
+    });
+});
