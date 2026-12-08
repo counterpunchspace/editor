@@ -11203,7 +11203,36 @@ export class Drawing extends ArrayElementBase {
         let currentPoint: { x: number; y: number } | null = null;
         let subpathStart: { x: number; y: number } | null = null;
 
-        for (let index = 0; index < tokens.length;) {
+        let index = 0;
+        const readSegments = (
+            type: 'line' | 'quadratic' | 'cubic',
+            pointCount: number
+        ): void => {
+            while (index < tokens.length && !isCommand(tokens[index])) {
+                if (currentPoint === null) {
+                    break;
+                }
+                const points: Array<{ x: number; y: number }> = [currentPoint];
+                let valid = true;
+                for (let p = 0; p < pointCount; p++) {
+                    const px = readNumber(index + p * 2);
+                    const py = readNumber(index + p * 2 + 1);
+                    if (px === null || py === null) {
+                        valid = false;
+                        break;
+                    }
+                    points.push({ x: px, y: py });
+                }
+                if (!valid) {
+                    break;
+                }
+                segments.push({ type, points });
+                currentPoint = points[points.length - 1];
+                index += pointCount * 2;
+            }
+        };
+
+        while (index < tokens.length) {
             const command = tokens[index++].toUpperCase();
 
             if (command === 'M') {
@@ -11215,100 +11244,22 @@ export class Drawing extends ArrayElementBase {
                 currentPoint = { x, y };
                 subpathStart = { x, y };
                 index += 2;
-
-                while (index < tokens.length && !isCommand(tokens[index])) {
-                    const nextX = readNumber(index);
-                    const nextY = readNumber(index + 1);
-                    if (
-                        nextX === null ||
-                        nextY === null ||
-                        currentPoint === null
-                    ) {
-                        break;
-                    }
-                    segments.push({
-                        type: 'line',
-                        points: [currentPoint, { x: nextX, y: nextY }]
-                    });
-                    currentPoint = { x: nextX, y: nextY };
-                    index += 2;
-                }
+                readSegments('line', 1);
                 continue;
             }
 
             if (command === 'L') {
-                while (index < tokens.length && !isCommand(tokens[index])) {
-                    const x = readNumber(index);
-                    const y = readNumber(index + 1);
-                    if (x === null || y === null || currentPoint === null) {
-                        break;
-                    }
-                    segments.push({
-                        type: 'line',
-                        points: [currentPoint, { x, y }]
-                    });
-                    currentPoint = { x, y };
-                    index += 2;
-                }
+                readSegments('line', 1);
                 continue;
             }
 
             if (command === 'Q') {
-                while (index < tokens.length && !isCommand(tokens[index])) {
-                    const c1x = readNumber(index);
-                    const c1y = readNumber(index + 1);
-                    const x = readNumber(index + 2);
-                    const y = readNumber(index + 3);
-                    if (
-                        c1x === null ||
-                        c1y === null ||
-                        x === null ||
-                        y === null ||
-                        currentPoint === null
-                    ) {
-                        break;
-                    }
-                    segments.push({
-                        type: 'quadratic',
-                        points: [currentPoint, { x: c1x, y: c1y }, { x, y }]
-                    });
-                    currentPoint = { x, y };
-                    index += 4;
-                }
+                readSegments('quadratic', 2);
                 continue;
             }
 
             if (command === 'C') {
-                while (index < tokens.length && !isCommand(tokens[index])) {
-                    const c1x = readNumber(index);
-                    const c1y = readNumber(index + 1);
-                    const c2x = readNumber(index + 2);
-                    const c2y = readNumber(index + 3);
-                    const x = readNumber(index + 4);
-                    const y = readNumber(index + 5);
-                    if (
-                        c1x === null ||
-                        c1y === null ||
-                        c2x === null ||
-                        c2y === null ||
-                        x === null ||
-                        y === null ||
-                        currentPoint === null
-                    ) {
-                        break;
-                    }
-                    segments.push({
-                        type: 'cubic',
-                        points: [
-                            currentPoint,
-                            { x: c1x, y: c1y },
-                            { x: c2x, y: c2y },
-                            { x, y }
-                        ]
-                    });
-                    currentPoint = { x, y };
-                    index += 6;
-                }
+                readSegments('cubic', 3);
                 continue;
             }
 
@@ -16989,8 +16940,25 @@ export class Font extends ModelBase {
         options?: AddStationOptions
     ): Promise<Station | null> {
         assertModelMutationAllowed();
+        const windowFontAtStart = getCurrentWindowFontModel();
+        const bridgeAtStart = getWorkerUpdateBridge();
+        const wasCurrentWindowFont = windowFontAtStart === this;
+        if (wasCurrentWindowFont) {
+            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Add station”');
+        }
         if (typeof window !== 'undefined') {
             await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
+        if (
+            wasCurrentWindowFont &&
+            (getCurrentWindowFontModel() !== this ||
+                getWorkerUpdateBridge() !== bridgeAtStart)
+        ) {
+            return null;
+        }
+        assertModelMutationAllowed();
+        if (wasCurrentWindowFont) {
+            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Add station”');
         }
         assertStationTopologyChangeAllowed(this);
         const clonedStation = this.clonePlainValue(
@@ -17351,8 +17319,25 @@ export class Font extends ModelBase {
 
     async removeStationsByIds(stationIds: string[]): Promise<boolean> {
         assertModelMutationAllowed();
+        const windowFontAtStart = getCurrentWindowFontModel();
+        const bridgeAtStart = getWorkerUpdateBridge();
+        const wasCurrentWindowFont = windowFontAtStart === this;
+        if (wasCurrentWindowFont) {
+            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Remove station”');
+        }
         if (typeof window !== 'undefined') {
             await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
+        }
+        if (
+            wasCurrentWindowFont &&
+            (getCurrentWindowFontModel() !== this ||
+                getWorkerUpdateBridge() !== bridgeAtStart)
+        ) {
+            return false;
+        }
+        assertModelMutationAllowed();
+        if (wasCurrentWindowFont) {
+            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Remove station”');
         }
         assertStationTopologyChangeAllowed(this);
         const normalizedStationIds = Array.from(

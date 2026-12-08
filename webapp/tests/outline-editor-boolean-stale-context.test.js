@@ -719,4 +719,243 @@ describe('GA-1: station reinterpolate stale-context and write-guard safety', () 
         ).rejects.toThrow('Write lock revoked');
         expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
     });
+
+    test('Font.addStation aborts cleanly when font or bridge switches during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        const fontB = makeFont('Font B');
+        const markDirtyB = jest.fn();
+        const bridgeA = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        const bridgeB = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        const newStation = {
+            name: { dflt: 'Bold' },
+            id: 'M2',
+            location: { wght: 700 },
+            guides: [],
+            metrics: {},
+            kerning: new Map()
+        };
+
+        // Case 1: font switches during hydrateAllLocalGlyphs (must not fall through to local fallback)
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager = {
+            currentFont: { fontModel: fontA, markDirty: jest.fn() },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                window.currentFontModel = fontB;
+                window.patchSyncEngine = bridgeB;
+                window.fontManager.currentFont = {
+                    fontModel: fontB,
+                    markDirty: markDirtyB
+                };
+            }),
+            buildWorkerAddStationWithInterpolatedDrawingsBatch: jest.fn()
+        };
+
+        const addedOnFontSwitch = await fontA.addStation(newStation);
+
+        expect(addedOnFontSwitch).toBeNull();
+        expect(fontA.stations).toHaveLength(2);
+        expect(fontB.stations).toHaveLength(2);
+        expect(markDirtyB).not.toHaveBeenCalled();
+        expect(
+            window.fontManager
+                .buildWorkerAddStationWithInterpolatedDrawingsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+
+        // Case 2: bridge swaps during hydrateAllLocalGlyphs
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager.currentFont = {
+            fontModel: fontA,
+            markDirty: jest.fn()
+        };
+        window.fontManager.hydrateAllLocalGlyphs = jest.fn(async () => {
+            window.patchSyncEngine = bridgeB;
+        });
+
+        const addedOnBridgeSwap = await fontA.addStation(newStation);
+
+        expect(addedOnBridgeSwap).toBeNull();
+        expect(fontA.stations).toHaveLength(2);
+        expect(
+            window.fontManager
+                .buildWorkerAddStationWithInterpolatedDrawingsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
+
+    test('Font.addStation aborts when write access is revoked before or during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        let readOnly = true;
+        const bridge = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn(() => {
+                if (readOnly) {
+                    throw new Error('Read-only session');
+                }
+            })
+        };
+        const newStation = {
+            name: { dflt: 'Bold' },
+            id: 'M2',
+            location: { wght: 700 },
+            guides: [],
+            metrics: {},
+            kerning: new Map()
+        };
+
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridge;
+        window.fontManager = {
+            currentFont: { fontModel: fontA, markDirty: jest.fn() },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                readOnly = true;
+            }),
+            buildWorkerAddStationWithInterpolatedDrawingsBatch: jest.fn()
+        };
+
+        // Revoked before hydrateAllLocalGlyphs
+        await expect(fontA.addStation(newStation)).rejects.toThrow(
+            'Read-only session'
+        );
+        expect(bridge.assertLocalWriteAllowed).toHaveBeenCalledWith(
+            'edit “Add station”'
+        );
+        expect(window.fontManager.hydrateAllLocalGlyphs).not.toHaveBeenCalled();
+        expect(fontA.stations).toHaveLength(2);
+
+        // Revoked during hydrateAllLocalGlyphs
+        readOnly = false;
+        await expect(fontA.addStation(newStation)).rejects.toThrow(
+            'Read-only session'
+        );
+        expect(window.fontManager.hydrateAllLocalGlyphs).toHaveBeenCalledTimes(
+            1
+        );
+        expect(fontA.stations).toHaveLength(2);
+        expect(
+            window.fontManager
+                .buildWorkerAddStationWithInterpolatedDrawingsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
+
+    test('Font.removeStationsByIds aborts cleanly when font or bridge switches during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        const fontB = makeFont('Font B');
+        const markDirtyB = jest.fn();
+        const bridgeA = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        const bridgeB = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+
+        // Case 1: font switches during hydrateAllLocalGlyphs (must not fall through to local fallback)
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager = {
+            currentFont: { fontModel: fontA, markDirty: jest.fn() },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                window.currentFontModel = fontB;
+                window.patchSyncEngine = bridgeB;
+                window.fontManager.currentFont = {
+                    fontModel: fontB,
+                    markDirty: markDirtyB
+                };
+            }),
+            buildWorkerRemoveStationsBatch: jest.fn()
+        };
+
+        const removedOnFontSwitch = await fontA.removeStationsByIds(['M1']);
+
+        expect(removedOnFontSwitch).toBe(false);
+        expect(fontA.stations).toHaveLength(2);
+        expect(fontB.stations).toHaveLength(2);
+        expect(markDirtyB).not.toHaveBeenCalled();
+        expect(
+            window.fontManager.buildWorkerRemoveStationsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+
+        // Case 2: bridge swaps during hydrateAllLocalGlyphs
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager.currentFont = {
+            fontModel: fontA,
+            markDirty: jest.fn()
+        };
+        window.fontManager.hydrateAllLocalGlyphs = jest.fn(async () => {
+            window.patchSyncEngine = bridgeB;
+        });
+
+        const removedOnBridgeSwap = await fontA.removeStationsByIds(['M1']);
+
+        expect(removedOnBridgeSwap).toBe(false);
+        expect(fontA.stations).toHaveLength(2);
+        expect(
+            window.fontManager.buildWorkerRemoveStationsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
+
+    test('Font.removeStationsByIds aborts when write access is revoked before or during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        let readOnly = true;
+        const bridge = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn(() => {
+                if (readOnly) {
+                    throw new Error('Read-only session');
+                }
+            })
+        };
+
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridge;
+        window.fontManager = {
+            currentFont: { fontModel: fontA, markDirty: jest.fn() },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                readOnly = true;
+            }),
+            buildWorkerRemoveStationsBatch: jest.fn()
+        };
+
+        // Revoked before hydrateAllLocalGlyphs
+        await expect(fontA.removeStationsByIds(['M1'])).rejects.toThrow(
+            'Read-only session'
+        );
+        expect(bridge.assertLocalWriteAllowed).toHaveBeenCalledWith(
+            'edit “Remove station”'
+        );
+        expect(window.fontManager.hydrateAllLocalGlyphs).not.toHaveBeenCalled();
+        expect(fontA.stations).toHaveLength(2);
+
+        // Revoked during hydrateAllLocalGlyphs
+        readOnly = false;
+        await expect(fontA.removeStationsByIds(['M1'])).rejects.toThrow(
+            'Read-only session'
+        );
+        expect(window.fontManager.hydrateAllLocalGlyphs).toHaveBeenCalledTimes(
+            1
+        );
+        expect(fontA.stations).toHaveLength(2);
+        expect(
+            window.fontManager.buildWorkerRemoveStationsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
 });
