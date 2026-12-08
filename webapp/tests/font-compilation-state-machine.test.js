@@ -333,4 +333,99 @@ describe('FontCompilation WorkerDocCacheState state machine', () => {
         expect(fc.hasWorkerCacheDocument()).toBe(false);
         expect(fc.hasSeededWorkerDocuments()).toBe(false);
     });
+
+    test('CW-254: ownsLocalSparseFontCache: false omits preserveLocalFont even when isLocalSparseFont() is true', async () => {
+        const previousFontManager = window.fontManager;
+        window.fontManager = {
+            isLocalSparseFont: jest.fn(() => true)
+        };
+        try {
+            const fc = new FontCompilation({
+                connectInterpolation: false,
+                ownsLocalSparseFontCache: false
+            });
+            const posted = [];
+            fc.worker = {
+                postMessage: jest.fn((message) => {
+                    posted.push(message);
+                })
+            };
+            fc.isInitialized = true;
+
+            const seedPromise = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            await Promise.resolve();
+            expect(posted).toHaveLength(1);
+            expect(posted[0].type).toBe('seedYdoc');
+            expect(posted[0].preserveLocalFont).toBeUndefined();
+
+            fc.handleWorkerMessage({
+                data: { id: posted[0].id, type: posted[0].type, success: true }
+            });
+            await seedPromise;
+
+            const replacePromise = fc.replaceWorkerDocuments([
+                { documentId: 'glyph:a', bytes: new Uint8Array([7, 8, 9]) }
+            ]);
+            await Promise.resolve();
+            expect(posted).toHaveLength(2);
+            expect(posted[1].type).toBe('replaceYdocDocuments');
+            expect(posted[1].preserveLocalFont).toBeUndefined();
+
+            fc.handleWorkerMessage({
+                data: { id: posted[1].id, type: posted[1].type, success: true }
+            });
+            await replacePromise;
+        } finally {
+            window.fontManager = previousFontManager;
+        }
+    });
+
+    test('CW-254: default FontCompilation still sends preserveLocalFont: true when isLocalSparseFont() is true', async () => {
+        const previousFontManager = window.fontManager;
+        window.fontManager = {
+            isLocalSparseFont: jest.fn(() => true)
+        };
+        try {
+            const fc = new FontCompilation();
+            const posted = [];
+            fc.worker = {
+                postMessage: jest.fn((message) => {
+                    posted.push(message);
+                })
+            };
+            fc.isInitialized = true;
+
+            const seedPromise = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            await Promise.resolve();
+            expect(posted).toHaveLength(1);
+            expect(posted[0].type).toBe('seedYdoc');
+            expect(posted[0].preserveLocalFont).toBe(true);
+
+            fc.handleWorkerMessage({
+                data: { id: posted[0].id, type: posted[0].type, success: true }
+            });
+            await seedPromise;
+
+            const replacePromise = fc.replaceWorkerDocuments([
+                { documentId: 'glyph:a', bytes: new Uint8Array([7, 8, 9]) }
+            ]);
+            await Promise.resolve();
+            expect(posted).toHaveLength(2);
+            expect(posted[1].type).toBe('replaceYdocDocuments');
+            expect(posted[1].preserveLocalFont).toBe(true);
+
+            fc.handleWorkerMessage({
+                data: { id: posted[1].id, type: posted[1].type, success: true }
+            });
+            await replacePromise;
+        } finally {
+            window.fontManager = previousFontManager;
+        }
+    });
 });

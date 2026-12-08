@@ -168,6 +168,8 @@ type BinaryFontWorkerState = {
 
 type BinaryFontManagerState = {
     workerCacheUpdatePromise?: Promise<void> | null;
+    isLocalSparseFont?: () => boolean;
+    hydrateAllLocalGlyphs?: () => Promise<void>;
     buildWorkerSeedYjsState?: () => Uint8Array | null;
     buildWorkerSeedDocumentSet?: () => Array<{
         documentId: string;
@@ -839,6 +841,32 @@ async function prepareBinaryFontAnalysisWorker(
         // incremental Yjs mirror as the editing worker. Rebuilding every
         // glyph shard here is what made each compile far slower than typing.
         return;
+    }
+
+    if (fontManager.isLocalSparseFont?.()) {
+        const fontBeforeHydration = fontManager.currentFont;
+        await fontManager.hydrateAllLocalGlyphs?.();
+        if (
+            fontBeforeHydration !== undefined &&
+            fontManager.currentFont !== fontBeforeHydration
+        ) {
+            throw new Error(
+                'The active font changed while preparing binary-font analysis.'
+            );
+        }
+        await awaitStableBinaryFontWorkerState(
+            fontManager,
+            editingCompiler,
+            getFontRevisionKey
+        );
+        if (isAssistantEditPreviewActive()) {
+            throw new Error(
+                'Binary-font analysis is unavailable while an edit preview is active. Retry after the edit commits.'
+            );
+        }
+        if (analysisCompiler.hasWorkerCacheDocument?.()) {
+            return;
+        }
     }
 
     await seedCompilerFromCommittedFont(fontManager, analysisCompiler, {

@@ -1071,6 +1071,89 @@ describe('recomposeCollaboratorCascade', () => {
         );
     });
 
+    it('settles a 3-hop alternating chain (source → keyed → auto-composite → keyed) in a single pass', () => {
+        const seed = Font.fromData(loadFustat());
+        let drawingId;
+        withSuppressedModelRecording(() => {
+            const glyphO = seed.findGlyph('o');
+            const glyphP = seed.findGlyph('p');
+            const glyphOacute = seed.findGlyph('oacute');
+            const glyphN = seed.findGlyph('n');
+            drawingId = glyphO.drawings[0].id;
+
+            // Chain: o -> p (=o) -> oacute (auto-composite of p) -> n (=oacute)
+            glyphP.format_specific = {
+                ...(glyphP.format_specific ?? {}),
+                metric_left: '=o'
+            };
+            for (const drawing of glyphOacute.drawings) {
+                for (const shape of drawing.shapes) {
+                    if (
+                        shape.isComponent?.() &&
+                        shape.asComponent().reference === 'o'
+                    ) {
+                        shape.asComponent().reference = 'p';
+                    }
+                }
+            }
+            glyphN.format_specific = {
+                ...(glyphN.format_specific ?? {}),
+                metric_left: '=oacute'
+            };
+
+            // Converge the entire chain with o/M1 at LSB 20.
+            glyphO.findDrawingById(drawingId).setDirectSidebearing('left', 20);
+            seed.recomputeMetricsKeys(new Set(['o', 'p']));
+            for (const drawing of glyphOacute.drawings) {
+                drawing.invalidateContentCaches?.();
+                drawing.invalidateLayoutCache?.();
+                drawing.rebuildAutomaticComposition();
+            }
+            seed.recomputeMetricsKeys(new Set(['oacute', 'n']));
+
+            // Now move o/M1 to LSB -1 while p, oacute, and n remain stale.
+            glyphO.findDrawingById(drawingId).setDirectSidebearing('left', -1);
+        });
+
+        const fontData = JSON.parse(seed.toJSONString());
+        const bridge = new PatchSyncEngine();
+        bridge.initFromJson(JSON.parse(JSON.stringify(fontData)));
+        const fontModel = Font.fromData(fontData);
+        window.patchSyncEngine = bridge;
+        window.fontManager = {
+            currentFont: { fontModel, markDirty: () => {} }
+        };
+
+        const drawingP = fontModel.findGlyph('p').findDrawingById(drawingId);
+        const drawingOacute = fontModel
+            .findGlyph('oacute')
+            .findDrawingById(drawingId);
+        const drawingN = fontModel.findGlyph('n').findDrawingById(drawingId);
+        const oacuteBefore = JSON.stringify(drawingOacute.toJSON());
+        const nLsbBefore = drawingN.lsb;
+        expect(drawingP.lsb).toBe(20);
+        expect(nLsbBefore).toBe(drawingOacute.lsb);
+
+        const stale = recomposeStaleComposites(bridge, ['o']);
+
+        expect(stale).toContainEqual({ glyphName: 'p', layerId: drawingId });
+        expect(stale).toContainEqual({
+            glyphName: 'oacute',
+            layerId: drawingId
+        });
+        expect(stale).toContainEqual({ glyphName: 'n', layerId: drawingId });
+        expect(drawingP.lsb).toBe(-1);
+        expect(JSON.stringify(drawingOacute.toJSON())).not.toBe(oacuteBefore);
+        expect(drawingN.lsb).toBe(drawingOacute.lsb);
+        expect(drawingN.lsb).not.toBe(nLsbBefore);
+
+        // Once written, the entire 3-hop chain is settled.
+        bridge.writeLivePreviewDrawings(stale);
+        expect(
+            recomposeStaleComposites(bridge, ['o', 'p', 'oacute', 'n'])
+        ).toEqual([]);
+    });
+
     it('settles a width a metrics key sets', () => {
         const { bridge, sources } = setUpSidebearing((seed) => {
             const n = seed.findGlyph('n');

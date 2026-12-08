@@ -1989,10 +1989,11 @@ export function recomposeStaleComposites(
     const sourceDataCache = new WeakMap<object, unknown>();
     const repairAutomaticComposites = (
         seedGlyphNames: Iterable<string>
-    ): void => {
+    ): Set<string> => {
+        const mutatedGlyphs = new Set<string>();
         const names = new Set(seedGlyphNames);
         if (names.size === 0) {
-            return;
+            return mutatedGlyphs;
         }
         for (const dependent of fontModel.collectComponentDependentGlyphs?.(
             names
@@ -2068,24 +2069,30 @@ export function recomposeStaleComposites(
                         sourceDataCache.delete(cacheKey);
                     }
                     addRebuiltTarget(target);
+                    mutatedGlyphs.add(glyphName);
                 }
             }
         }
+        return mutatedGlyphs;
     };
-    repairAutomaticComposites(glyphNames);
-    if (typeof fontModel.recomputeMetricsKeys === 'function') {
-        const metricsSeeds = new Set<string>([
-            ...glyphNames,
-            ...rebuilt.map((target) => target.glyphName)
-        ]);
+    const pendingGlyphNames = new Set(
+        stillPending.map((target) => target.glyphName)
+    );
+    const repairMetricsKeys = (
+        seedGlyphNames: Iterable<string>
+    ): Set<string> => {
+        if (typeof fontModel.recomputeMetricsKeys !== 'function') {
+            return new Set<string>();
+        }
+        const metricsSeeds = new Set<string>(seedGlyphNames);
+        if (metricsSeeds.size === 0) {
+            return new Set<string>();
+        }
         const metricsCandidates = new Set<string>([
             ...metricsSeeds,
             ...(fontModel.collectMetricsKeyDependentGlyphs?.(metricsSeeds) ??
                 [])
         ]);
-        const pendingGlyphNames = new Set(
-            stillPending.map((target) => target.glyphName)
-        );
         const eligibleMetricsGlyphs = new Set<string>();
         for (const glyphName of metricsCandidates) {
             if (
@@ -2112,56 +2119,72 @@ export function recomposeStaleComposites(
                 eligibleMetricsGlyphs.add(glyphName);
             }
         }
-        if (eligibleMetricsGlyphs.size > 0) {
-            const allowedMetricsGlyphs = new Set<string>(eligibleMetricsGlyphs);
-            for (const seedGlyphName of metricsSeeds) {
-                if (isGlyphResidentInBridge(bridge, seedGlyphName)) {
-                    allowedMetricsGlyphs.add(seedGlyphName);
-                }
-            }
-            const preserveMetricsGlyphs = new Set<string>();
-            for (const glyphName of allowedMetricsGlyphs) {
-                if (!eligibleMetricsGlyphs.has(glyphName)) {
-                    preserveMetricsGlyphs.add(glyphName);
-                }
-            }
-            let recomputedMetricsGlyphs = new Set<string>();
-            withSuppressedModelRecording(() => {
-                recomputedMetricsGlyphs =
-                    fontModel.recomputeMetricsKeys(metricsSeeds, {
-                        allowedGlyphNames: allowedMetricsGlyphs,
-                        preserveGlyphNames: preserveMetricsGlyphs,
-                        skipAutomaticCompositeRebuild: true,
-                        skipInitialAutomaticCompositeRebuild: true
-                    }) ?? new Set<string>();
-            });
-            for (const glyphName of recomputedMetricsGlyphs) {
-                for (const drawing of fontModel.findGlyph?.(glyphName)
-                    ?.drawings ?? []) {
-                    const cacheKey =
-                        drawing?.getAutomaticCompositionSourceCacheKey?.();
-                    if (cacheKey && typeof cacheKey === 'object') {
-                        sourceDataCache.delete(cacheKey);
-                    }
-                    addRebuiltTarget({
-                        glyphName,
-                        layerId: String(drawing?.id ?? '')
-                    });
-                    if (
-                        typeof drawing?.background_drawing_id === 'string' &&
-                        drawing.background_drawing_id
-                    ) {
-                        addRebuiltTarget({
-                            glyphName,
-                            layerId: drawing.background_drawing_id
-                        });
-                    }
-                }
-            }
-            if (recomputedMetricsGlyphs.size > 0) {
-                repairAutomaticComposites(recomputedMetricsGlyphs);
+        if (eligibleMetricsGlyphs.size === 0) {
+            return new Set<string>();
+        }
+        const allowedMetricsGlyphs = new Set<string>(eligibleMetricsGlyphs);
+        for (const seedGlyphName of metricsSeeds) {
+            if (isGlyphResidentInBridge(bridge, seedGlyphName)) {
+                allowedMetricsGlyphs.add(seedGlyphName);
             }
         }
+        const preserveMetricsGlyphs = new Set<string>();
+        for (const glyphName of allowedMetricsGlyphs) {
+            if (!eligibleMetricsGlyphs.has(glyphName)) {
+                preserveMetricsGlyphs.add(glyphName);
+            }
+        }
+        let recomputedMetricsGlyphs = new Set<string>();
+        withSuppressedModelRecording(() => {
+            recomputedMetricsGlyphs =
+                fontModel.recomputeMetricsKeys(metricsSeeds, {
+                    allowedGlyphNames: allowedMetricsGlyphs,
+                    preserveGlyphNames: preserveMetricsGlyphs,
+                    skipAutomaticCompositeRebuild: true,
+                    skipInitialAutomaticCompositeRebuild: true
+                }) ?? new Set<string>();
+        });
+        for (const glyphName of recomputedMetricsGlyphs) {
+            for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
+                []) {
+                const cacheKey =
+                    drawing?.getAutomaticCompositionSourceCacheKey?.();
+                if (cacheKey && typeof cacheKey === 'object') {
+                    sourceDataCache.delete(cacheKey);
+                }
+                addRebuiltTarget({
+                    glyphName,
+                    layerId: String(drawing?.id ?? '')
+                });
+                if (
+                    typeof drawing?.background_drawing_id === 'string' &&
+                    drawing.background_drawing_id
+                ) {
+                    addRebuiltTarget({
+                        glyphName,
+                        layerId: drawing.background_drawing_id
+                    });
+                }
+            }
+        }
+        return recomputedMetricsGlyphs;
+    };
+    const maxPasses = 8;
+    const rebuiltComposites = repairAutomaticComposites(glyphNames);
+    let nextMetricsSeeds = new Set<string>([
+        ...glyphNames,
+        ...rebuiltComposites
+    ]);
+    for (let pass = 0; pass < maxPasses; pass++) {
+        const recomputedMetrics = repairMetricsKeys(nextMetricsSeeds);
+        if (recomputedMetrics.size === 0) {
+            break;
+        }
+        const chainedComposites = repairAutomaticComposites(recomputedMetrics);
+        if (chainedComposites.size === 0) {
+            break;
+        }
+        nextMetricsSeeds = chainedComposites;
     }
     const stale = rebuilt.filter((target) =>
         bridge.livePreviewDrawingDiffers(target)

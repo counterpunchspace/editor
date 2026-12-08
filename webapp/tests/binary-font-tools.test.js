@@ -729,4 +729,78 @@ describe('split binary-font assistant tools', () => {
         document.getElementById('assistant-info-btn').remove();
         assistant.abortController?.abort();
     });
+
+    test('CW-254: compile_binary_font hydrates all local sparse glyphs before seeding fullFontCompilation', async () => {
+        const events = [];
+        window.fontManager.isLocalSparseFont = jest.fn(() => true);
+        window.fontManager.hydrateAllLocalGlyphs = jest.fn(async () => {
+            events.push('hydrateAllLocalGlyphs');
+        });
+        window.fontManager.buildWorkerSeedDocumentSet = jest.fn(() => {
+            events.push('buildWorkerSeedDocumentSet');
+            return [
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2]) },
+                { documentId: 'glyph:A', bytes: new Uint8Array([3, 4]) }
+            ];
+        });
+        window.fullFontCompilation.seedWorkerDocumentSet = jest.fn(async () => {
+            events.push('seedWorkerDocumentSet');
+        });
+
+        const assistant = new AIAssistant();
+        const result = await assistant.executeToolCall({
+            function: {
+                name: 'compile_binary_font',
+                arguments: JSON.stringify({ target: 'full' })
+            }
+        });
+        expect(result).toBe('binary-hash-1');
+        expect(events).toEqual([
+            'hydrateAllLocalGlyphs',
+            'buildWorkerSeedDocumentSet',
+            'seedWorkerDocumentSet'
+        ]);
+        assistant.abortController?.abort();
+    });
+
+    test('CW-254: compile_binary_font aborts without seeding if active font changes during local sparse hydration', async () => {
+        const hydrationStarted = createDeferred();
+        const hydration = createDeferred();
+        window.fontManager.isLocalSparseFont = jest.fn(() => true);
+        window.fontManager.hydrateAllLocalGlyphs = jest.fn(() => {
+            hydrationStarted.resolve();
+            return hydration.promise;
+        });
+        window.fullFontCompilation.seedWorkerDocumentSet = jest.fn();
+
+        const assistant = new AIAssistant();
+        const toolCall = assistant.executeToolCall({
+            function: {
+                name: 'compile_binary_font',
+                arguments: JSON.stringify({ target: 'full' })
+            }
+        });
+
+        await hydrationStarted.promise;
+        window.fontManager.currentFont = {
+            sourcePlugin: { getId: jest.fn(() => 'memory') },
+            path: 'memory:///other-font.glyphs',
+            changeVersion: 1
+        };
+        hydration.resolve();
+
+        await expect(toolCall).rejects.toThrow(
+            'active font changed while preparing binary-font analysis'
+        );
+        expect(
+            window.fullFontCompilation.seedWorkerDocumentSet
+        ).not.toHaveBeenCalled();
+        expect(
+            window.fullFontCompilation.bootstrapWorkerCacheFromFontState
+        ).not.toHaveBeenCalled();
+        expect(
+            window.fullFontCompilation.compileBinaryFont
+        ).not.toHaveBeenCalled();
+        assistant.abortController?.abort();
+    });
 });

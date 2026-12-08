@@ -1043,4 +1043,268 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         expect(editor._lastLiveAnchorRecomposeTargets).toEqual([]);
         expect(editor._anchorDragHasCascadeDependents).toBe(false);
     });
+
+    test('onMouseUp() re-entry during anchor drag awaits in-flight commit and calls endTransaction() once (CT-332)', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.saveDrawingData = jest.fn(() => undefined);
+        editor._buildAnchorDesc = jest.fn(() => 'anchor-after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+
+        editor.isDraggingAnchor = true;
+        editor.beginPointerDragTransaction(
+            { clientX: 10, clientY: 20 },
+            {
+                dragType: 'anchor',
+                label: 'Drag anchor',
+                compileChangeSource: 'mouse-drag-anchor',
+                preDragDesc: 'anchor-before'
+            }
+        );
+        editor._hasMoved = true;
+
+        const mouseUpPromise = editor.onMouseUp({});
+        expect(editor._activeDragCommitPromise).toBeTruthy();
+        expect(editor.isDraggingAnchor).toBe(true);
+
+        // Simulate mouseleave firing onMouseUp() while the anchor drag commit is still in flight.
+        const mouseLeavePromise = editor.onMouseUp({});
+        expect(editor.drainLiveDragRefreshBeforeCommit).toHaveBeenCalledTimes(
+            1
+        );
+
+        resolveDrain();
+        await Promise.all([mouseUpPromise, mouseLeavePromise]);
+
+        expect(editor.drainLiveDragRefreshBeforeCommit).toHaveBeenCalledTimes(
+            1
+        );
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(bridge.getTxDepth()).toBe(0);
+        expect(editor._activeDragCommitPromise).toBeNull();
+        expect(editor.isDraggingAnchor).toBe(false);
+    });
+
+    test('onSingleClick() returns early when onMouseUp() fires while awaiting pending commit (CT-333)', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveFlush;
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => true);
+        editor.flushPendingKeyboardPreviewCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveFlush = resolve;
+                })
+        );
+        editor.handleAltCurveConversionGesture = jest.fn(() => true);
+        editor.syncEditToolAvailability = jest.fn();
+
+        const clickPromise = editor.onSingleClick({});
+        await Promise.resolve();
+
+        // Pointer is released before the awaited flush resolves.
+        await editor.onMouseUp({});
+
+        resolveFlush();
+        await clickPromise;
+
+        expect(editor.handleAltCurveConversionGesture).not.toHaveBeenCalled();
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+        expect(editor._hasOpenDragTransaction).toBe(false);
+
+        // Also verify when awaiting _activeDragCommitPromise.
+        let resolveDragCommit;
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => false);
+        editor._activeDragCommitPromise = new Promise((resolve) => {
+            resolveDragCommit = resolve;
+        });
+
+        const clickPromise2 = editor.onSingleClick({});
+        await Promise.resolve();
+
+        const releasePromise = editor.onMouseUp({});
+        resolveDragCommit();
+        editor._activeDragCommitPromise = null;
+        await Promise.all([clickPromise2, releasePromise]);
+
+        expect(editor.handleAltCurveConversionGesture).not.toHaveBeenCalled();
+        expect(bridge.beginTransaction).not.toHaveBeenCalled();
+    });
+
+    test('onMouseUp() open-path drag-to-close clears live preview, resets drag state, and flushes pendingRemoteRefreshAfterDrag on success (CT-334)', async () => {
+        const { editor, bridge } = createDragHarness();
+        const queueCanvasRefreshSpy = jest
+            .spyOn(changeBridgeInit, 'queueCanvasRefreshFromCommittedModel')
+            .mockImplementation(() => Promise.resolve());
+
+        try {
+            startPointDrag(editor);
+            editor.isSnappedToCloseOpenPath = true;
+            editor._snappedOpenPathEndpointTarget = {
+                shapeIndex: 0,
+                pathIndex: 0,
+                edge: 'start'
+            };
+            editor._dragConnectionSourcePoint = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            editor.getOpenPathEndpointRef = jest.fn(() => ({
+                shapeIndex: 0,
+                pathIndex: 0,
+                edge: 'end'
+            }));
+            editor.getCurrentDrawingDataFromStack = jest.fn(
+                () => editor.drawingData
+            );
+            editor.closeOpenPathByMerge = jest.fn(() => true);
+            editor.pendingRemoteRefreshAfterDrag = true;
+            editor._pointDragDeltaX = 15;
+            editor._sidebearingAffectedGlyphNames = new Set(['A']);
+            editor._anchorAffectedGlyphNames = new Set(['Adieresis']);
+            editor._metricsKeyInteractionSide = 'left';
+            editor.hoveredResizeHandle = 'nw';
+
+            await editor.onMouseUp({});
+
+            expect(editor.closeOpenPathByMerge).toHaveBeenCalledWith(0, true);
+            expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).not.toHaveBeenCalled();
+            expect(editor.liveDragEditFunnel.clearQueued).toHaveBeenCalledTimes(
+                1
+            );
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(editor._pointDragDeltaX).toBe(0);
+            expect(editor._sidebearingAffectedGlyphNames).toEqual(new Set());
+            expect(editor._anchorAffectedGlyphNames).toEqual(new Set());
+            expect(editor._metricsKeyInteractionSide).toBeNull();
+            expect(editor.hoveredResizeHandle).toBeNull();
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            queueCanvasRefreshSpy.mockRestore();
+        }
+    });
+
+    test('onMouseUp() open-path drag-to-close aborts transaction, restores model, and reports refusal on failure or throw (CT-334)', async () => {
+        const { editor, bridge } = createDragHarness();
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        const queueCanvasRefreshSpy = jest
+            .spyOn(changeBridgeInit, 'queueCanvasRefreshFromCommittedModel')
+            .mockImplementation(() => Promise.resolve());
+
+        try {
+            // Case 1: closeOpenPathByMerge returns false (refused / no-op)
+            startPointDrag(editor);
+            editor.isSnappedToCloseOpenPath = true;
+            editor._snappedOpenPathEndpointTarget = {
+                shapeIndex: 0,
+                pathIndex: 0,
+                edge: 'start'
+            };
+            editor._dragConnectionSourcePoint = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            editor.getOpenPathEndpointRef = jest.fn(() => ({
+                shapeIndex: 0,
+                pathIndex: 0,
+                edge: 'end'
+            }));
+            editor.getCurrentDrawingDataFromStack = jest.fn(
+                () => editor.drawingData
+            );
+            editor.closeOpenPathByMerge = jest.fn(() => false);
+            editor.drainLiveDragRefreshBeforeCommit = jest.fn();
+            editor.pendingRemoteRefreshAfterDrag = true;
+
+            await editor.onMouseUp({});
+
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalled();
+            expect(editor.liveDragEditFunnel.clearQueued).toHaveBeenCalledTimes(
+                1
+            );
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
+            expect(
+                editor.drainLiveDragRefreshBeforeCommit
+            ).not.toHaveBeenCalled();
+
+            // Case 2: completeOpenPathEndpointConnection throws an error
+            bridge.abortTransaction.mockClear();
+            bridge.endTransaction.mockClear();
+            editor.syncCurrentExactDrawingDataFromModel.mockClear();
+            editor.liveDragEditFunnel.clearQueued.mockClear();
+            clearLiveDragPreviewSpy.mockClear();
+            queueCanvasRefreshSpy.mockClear();
+
+            startPointDrag(editor);
+            editor.isSnappedToCloseOpenPath = true;
+            editor._snappedOpenPathEndpointTarget = {
+                shapeIndex: 1,
+                pathIndex: 1,
+                edge: 'start'
+            };
+            editor._dragConnectionSourcePoint = {
+                contourIndex: 0,
+                nodeIndex: 3
+            };
+            editor.getOpenPathEndpointRef = jest.fn(() => ({
+                shapeIndex: 0,
+                pathIndex: 0,
+                edge: 'end'
+            }));
+            const refusalError = new Error('Read-only room');
+            editor.completeOpenPathEndpointConnection = jest.fn(() => {
+                throw refusalError;
+            });
+            editor.pendingRemoteRefreshAfterDrag = true;
+
+            await editor.onMouseUp({});
+
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalled();
+            expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalled();
+            expect(editor.glyphCanvas.render).toHaveBeenCalled();
+            expect(editor.liveDragEditFunnel.clearQueued).toHaveBeenCalledTimes(
+                1
+            );
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
+            expect(
+                editor.drainLiveDragRefreshBeforeCommit
+            ).not.toHaveBeenCalled();
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+            queueCanvasRefreshSpy.mockRestore();
+        }
+    });
 });

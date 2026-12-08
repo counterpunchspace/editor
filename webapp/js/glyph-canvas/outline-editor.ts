@@ -1699,6 +1699,7 @@ export class OutlineEditor {
         | null = null;
     private _hasOpenDragTransaction = false;
     private _dragTransactionGeneration = 0;
+    private _pointerReleaseGeneration = 0;
     private _activeDragCommitPromise: Promise<void> | null = null;
     currentGlyphName: string | null = null;
     private authoringRootGlyphName: string | null = null;
@@ -11047,6 +11048,8 @@ export class OutlineEditor {
     }
 
     clearState() {
+        this._pointerReleaseGeneration =
+            (this._pointerReleaseGeneration ?? 0) + 1;
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         if (this._hasOpenDragTransaction) {
@@ -11723,11 +11726,15 @@ export class OutlineEditor {
     }
 
     async onSingleClick(e: MouseEvent) {
+        const releaseGen = this._pointerReleaseGeneration ?? 0;
         if (this.hasPendingKeyboardPreviewCommit()) {
             await this.flushPendingKeyboardPreviewCommit();
         }
         if (this._activeDragCommitPromise) {
             await this._activeDragCommitPromise;
+        }
+        if ((this._pointerReleaseGeneration ?? 0) !== releaseGen) {
+            return;
         }
 
         if (
@@ -14570,6 +14577,8 @@ export class OutlineEditor {
     }
 
     private cancelActivePointerDrag(): void {
+        this._pointerReleaseGeneration =
+            (this._pointerReleaseGeneration ?? 0) + 1;
         this._dragTransactionGeneration =
             (this._dragTransactionGeneration ?? 0) + 1;
         this.abortActiveDragTransaction();
@@ -14945,6 +14954,12 @@ export class OutlineEditor {
     }
 
     async onMouseUp(e: MouseEvent): Promise<void> {
+        this._pointerReleaseGeneration =
+            (this._pointerReleaseGeneration ?? 0) + 1;
+        if (this._activeDragCommitPromise) {
+            await this._activeDragCommitPromise;
+            return;
+        }
         if (this.isMarqueeSelecting) {
             if (!this.marqueeToggleMode && !this.hasMarqueeDragged()) {
                 this.clearAllSelections();
@@ -15041,6 +15056,7 @@ export class OutlineEditor {
         const endDragTransaction = () => {
             if (
                 dragTransactionEnded ||
+                !this._hasOpenDragTransaction ||
                 (this._dragTransactionGeneration ?? 0) !== dragGen
             ) {
                 return;
@@ -15118,6 +15134,7 @@ export class OutlineEditor {
             (wasSnappedToClose && wasDragging && snappedEndpointTarget) ||
             endedOnCoincidentOpenEndpoint
         ) {
+            let completed = false;
             try {
                 if (!sourceEndpoint) {
                     return;
@@ -15135,13 +15152,16 @@ export class OutlineEditor {
                             snappedEndpointTarget.pathIndex &&
                         sourceEndpoint.edge !== snappedEndpointTarget.edge)
                 ) {
-                    this.closeOpenPathByMerge(sourceEndpoint.shapeIndex, true);
+                    completed = this.closeOpenPathByMerge(
+                        sourceEndpoint.shapeIndex,
+                        true
+                    );
                     return;
                 }
                 if (!snappedEndpointTarget) {
                     return;
                 }
-                this.completeOpenPathEndpointConnection(
+                completed = this.completeOpenPathEndpointConnection(
                     sourceEndpoint,
                     snappedEndpointTarget,
                     {
@@ -15155,9 +15175,36 @@ export class OutlineEditor {
                     }
                 );
                 return;
+            } catch (error) {
+                abortDragTransaction();
+                reportRefusedEdit(error);
+                this.syncCurrentExactDrawingDataFromModel();
+                this.glyphCanvas.updatePropertyPanel();
+                this.glyphCanvas.render();
             } finally {
-                endDragTransaction();
+                if (completed) {
+                    endDragTransaction();
+                } else {
+                    abortDragTransaction();
+                    this.syncCurrentExactDrawingDataFromModel();
+                }
+                this.liveDragEditFunnel?.clearQueued?.();
+                fontManager.clearLiveDragPreview?.();
+                this._pointDragDeltaX = 0;
+                this._componentDragDeltaX = 0;
+                this._sidebearingAffectedGlyphNames = new Set();
+                this._anchorAffectedGlyphNames = new Set();
+                this._hasMoved = false;
+                this._preDragDesc = null;
+                this._dragType = null;
+                this._metricsKeyInteractionSide = null;
+                this.hoveredResizeHandle = null;
+                if (this.pendingRemoteRefreshAfterDrag) {
+                    this.pendingRemoteRefreshAfterDrag = false;
+                    void queueCanvasRefreshFromCommittedModel();
+                }
             }
+            return;
         }
 
         // Update worker font cache after dragging ends

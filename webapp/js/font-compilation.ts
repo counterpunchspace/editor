@@ -741,6 +741,7 @@ type WorkerDocumentMutationType =
 export class FontCompilation {
     private _workerRuntimeState: WorkerRuntimeState;
     connectInterpolation: boolean;
+    private _ownsLocalSparseFontCache: boolean;
     pendingCompilations: Map<
         number,
         {
@@ -776,9 +777,14 @@ export class FontCompilation {
     } | null;
     compileFeatureOverlay: string;
 
-    constructor(options?: { connectInterpolation?: boolean }) {
+    constructor(options?: {
+        connectInterpolation?: boolean;
+        ownsLocalSparseFontCache?: boolean;
+    }) {
         this._workerRuntimeState = { kind: 'uninitialized' };
         this.connectInterpolation = options?.connectInterpolation ?? true;
+        this._ownsLocalSparseFontCache =
+            options?.ownsLocalSparseFontCache !== false;
         this.pendingCompilations = new Map();
         this.compilationId = 0;
         this._lastStoredFontFingerprint = null;
@@ -1675,7 +1681,8 @@ export class FontCompilation {
     ): Record<string, unknown> {
         const preserveLocalFont =
             options?.preserveLocalFont ??
-            window.fontManager?.isLocalSparseFont?.() === true;
+            (this._ownsLocalSparseFontCache &&
+                window.fontManager?.isLocalSparseFont?.() === true);
         return {
             type,
             ...(preserveLocalFont ? { preserveLocalFont: true } : undefined),
@@ -3273,7 +3280,8 @@ const fontCompilation = new FontCompilation({
 });
 
 const fullFontCompilation = new FontCompilation({
-    connectInterpolation: false
+    connectInterpolation: false,
+    ownsLocalSparseFontCache: false
 });
 
 // Initialize when DOM is ready
