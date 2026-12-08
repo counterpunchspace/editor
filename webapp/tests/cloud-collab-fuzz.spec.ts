@@ -6568,14 +6568,16 @@ test.describe('cloud collaboration fuzz', () => {
                             }> = [];
                             let restored = false;
 
+                            const shouldBufferDoc = (documentId: unknown) =>
+                                typeof documentId === 'string' &&
+                                (documentId === 'font-core' ||
+                                    documentId.startsWith('catalog:'));
+
                             engine.applyRemoteUpdate = function (
                                 ...args: any[]
                             ) {
-                                const documentId = args[3];
-                                if (
-                                    typeof documentId === 'string' &&
-                                    documentId.startsWith('catalog:')
-                                ) {
+                                const documentId = args[3] ?? 'font-core';
+                                if (shouldBufferDoc(documentId)) {
                                     buffered.push({
                                         fn: origApplyRemoteUpdate,
                                         args
@@ -6588,10 +6590,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ...args: any[]
                             ) {
                                 const documentId = args[0];
-                                if (
-                                    typeof documentId === 'string' &&
-                                    documentId.startsWith('catalog:')
-                                ) {
+                                if (shouldBufferDoc(documentId)) {
                                     buffered.push({
                                         fn: origApplyDocumentCatchUp,
                                         args
@@ -6607,10 +6606,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 ...args: any[]
                             ) {
                                 const documentId = args[0];
-                                if (
-                                    typeof documentId === 'string' &&
-                                    documentId.startsWith('catalog:')
-                                ) {
+                                if (shouldBufferDoc(documentId)) {
                                     buffered.push({
                                         fn: origApplyDocumentCheckpoint,
                                         args
