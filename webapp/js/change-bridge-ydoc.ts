@@ -385,6 +385,37 @@ function coerceNumericPath(path: (string | number)[]): (string | number)[] {
     );
 }
 
+function commitDrawingGeometry(
+    drawingMap: Y.Map<unknown>,
+    shapes: unknown[]
+): void {
+    writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+}
+
+function requireDrawingSubMap(
+    drawingMap: Y.Map<unknown>,
+    key: string
+): Y.Map<unknown> {
+    const subMap = yMapGet(drawingMap, key);
+    if (!isYMap(subMap)) {
+        throw new DrawingGeometryIntegrityError(
+            subMap === undefined
+                ? `The drawing’s geometry has no ${key} map.`
+                : `The drawing’s ${key} is not a map.`
+        );
+    }
+    return subMap;
+}
+
+function isNormalizedShapeDataPath(rest: (string | number)[]): boolean {
+    return (
+        rest.length >= 3 &&
+        rest[2] !== 'nodes' &&
+        rest[2] !== 'closed' &&
+        rest[2] !== 'id'
+    );
+}
+
 // ── JSON → Y.Doc ────────────────────────────────────────────────────
 
 /**
@@ -432,11 +463,9 @@ export function drawingToYMap(
     // even when it starts empty: a map created later by the first entry
     // races a collaborator's first entry, and every entry in the map that
     // loses disappears. The geometry maps come with the topology.
-    writeDrawingGeometry(
+    commitDrawingGeometry(
         map,
-        Array.isArray(drawingData.shapes) ? drawingData.shapes : [],
-        toYType,
-        replaceYMapContents
+        Array.isArray(drawingData.shapes) ? drawingData.shapes : []
     );
 
     // anchors → anchorsById + anchorOrder, guides → guidesById + guideOrder
@@ -695,12 +724,7 @@ export function mergeDrawingDeltaIntoYMap(
                 continue;
             }
             if (key === 'shapes') {
-                writeDrawingGeometry(
-                    drawingMap,
-                    [],
-                    toYType,
-                    replaceYMapContents
-                );
+                commitDrawingGeometry(drawingMap, []);
                 continue;
             }
             if (key === 'anchors' || key === 'guides') {
@@ -718,12 +742,7 @@ export function mergeDrawingDeltaIntoYMap(
         } else if (key === DRAWING_FORMAT_SPECIFIC_KEY) {
             writeDrawingFormatSpecific(drawingMap, value);
         } else if (key === 'shapes' && Array.isArray(value)) {
-            writeDrawingGeometry(
-                drawingMap,
-                value,
-                toYType,
-                replaceYMapContents
-            );
+            commitDrawingGeometry(drawingMap, value);
         } else if (
             (key === 'anchors' || key === 'guides') &&
             Array.isArray(value)
@@ -1040,12 +1059,7 @@ function replaceYMapContentsInternal(
                 value as Record<string, unknown>
             );
         } else if (key === 'shapes' && Array.isArray(value)) {
-            writeDrawingGeometry(
-                targetMap,
-                value,
-                toYType,
-                replaceYMapContents
-            );
+            commitDrawingGeometry(targetMap, value);
         } else if (key === 'nodes' && !Array.isArray(value)) {
             throw new TypeError('Y.Doc path nodes must be arrays.');
         } else if (isYMap(current) && isPlainObject(value)) {
@@ -2865,14 +2879,10 @@ function mutateNormalizedShapeData(
         return false;
     }
     const topoShape = topology.shapes[shapeIndex];
-    const shapeDataMap = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
-    if (!isYMap(shapeDataMap)) {
-        throw new DrawingGeometryIntegrityError(
-            shapeDataMap === undefined
-                ? `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
-                : `The drawing’s ${DRAWING_SHAPE_DATA_KEY} is not a map.`
-        );
-    }
+    const shapeDataMap = requireDrawingSubMap(
+        drawingMap,
+        DRAWING_SHAPE_DATA_KEY
+    );
     const currentEntry = yMapGet(shapeDataMap, topoShape.id);
     const currentPlain =
         currentEntry === undefined ? undefined : fromYType(currentEntry);
@@ -2922,12 +2932,7 @@ function deleteNormalizedShapePath(
         return true;
     }
 
-    if (
-        rest.length >= 3 &&
-        rest[2] !== 'nodes' &&
-        rest[2] !== 'closed' &&
-        rest[2] !== 'id'
-    ) {
+    if (isNormalizedShapeDataPath(rest)) {
         return mutateNormalizedShapeData(
             drawingMap,
             rest,
@@ -2950,7 +2955,7 @@ function deleteNormalizedShapePath(
     }
     if (rest.length === 2) {
         shapes.splice(shapeIndex, 1);
-        writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+        commitDrawingGeometry(drawingMap, shapes);
         return true;
     }
     if (rest.length === 4 && rest[2] === 'nodes') {
@@ -2969,7 +2974,7 @@ function deleteNormalizedShapePath(
         }
         nodes.splice(nodeIndex, 1);
         shape.nodes = nodes;
-        writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+        commitDrawingGeometry(drawingMap, shapes);
         return true;
     }
     if (rest.length >= 3) {
@@ -2978,12 +2983,7 @@ function deleteNormalizedShapePath(
         };
         if (deleteDeepValue(shape, rest.slice(2))) {
             shapes[shapeIndex] = shape;
-            writeDrawingGeometry(
-                drawingMap,
-                shapes,
-                toYType,
-                replaceYMapContents
-            );
+            commitDrawingGeometry(drawingMap, shapes);
         }
         return true;
     }
@@ -3061,27 +3061,13 @@ function writeNormalizedShapePath(
         return false;
     }
     if (rest.length === 1) {
-        if (!geometryHasNormalizedStorage(drawingMap)) {
-            if (Array.isArray(value)) {
-                writeDrawingGeometry(
-                    drawingMap,
-                    value as unknown[],
-                    toYType,
-                    replaceYMapContents
-                );
-                return true;
+        if (!Array.isArray(value)) {
+            if (geometryHasNormalizedStorage(drawingMap)) {
+                throw new TypeError('Drawing shapes must be an array.');
             }
             return false;
         }
-        if (!Array.isArray(value)) {
-            throw new TypeError('Drawing shapes must be an array.');
-        }
-        writeDrawingGeometry(
-            drawingMap,
-            value as unknown[],
-            toYType,
-            replaceYMapContents
-        );
+        commitDrawingGeometry(drawingMap, value);
         return true;
     }
     if (!geometryHasNormalizedStorage(drawingMap)) {
@@ -3127,14 +3113,10 @@ function writeNormalizedShapePath(
             );
         }
         const nodeId = topoShape.n[nodeIndex];
-        const positionMap = yMapGet(drawingMap, DRAWING_NODE_POSITIONS_KEY);
-        if (!isYMap(positionMap)) {
-            throw new DrawingGeometryIntegrityError(
-                positionMap === undefined
-                    ? `The drawing’s geometry has no ${DRAWING_NODE_POSITIONS_KEY} map.`
-                    : `The drawing’s ${DRAWING_NODE_POSITIONS_KEY} is not a map.`
-            );
-        }
+        const positionMap = requireDrawingSubMap(
+            drawingMap,
+            DRAWING_NODE_POSITIONS_KEY
+        );
         const packed = yMapGet(positionMap, nodeId);
         if (packed === undefined) {
             throw new DrawingGeometryIntegrityError(
@@ -3149,12 +3131,7 @@ function writeNormalizedShapePath(
         return true;
     }
 
-    if (
-        rest.length >= 3 &&
-        rest[2] !== 'nodes' &&
-        rest[2] !== 'closed' &&
-        rest[2] !== 'id'
-    ) {
+    if (isNormalizedShapeDataPath(rest)) {
         return mutateNormalizedShapeData(
             drawingMap,
             rest,
@@ -3188,7 +3165,7 @@ function writeNormalizedShapePath(
         } else {
             shapes[shapeIndex] = value as Record<string, unknown>;
         }
-        writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+        commitDrawingGeometry(drawingMap, shapes);
         return true;
     }
 
@@ -3196,12 +3173,7 @@ function writeNormalizedShapePath(
         const shape = shapes[shapeIndex] as Record<string, unknown>;
         if (rest.length === 3) {
             shape.nodes = value;
-            writeDrawingGeometry(
-                drawingMap,
-                shapes,
-                toYType,
-                replaceYMapContents
-            );
+            commitDrawingGeometry(drawingMap, shapes);
             return true;
         }
         const nodeIndex = Number(rest[3]);
@@ -3228,12 +3200,7 @@ function writeNormalizedShapePath(
                 nodes[nodeIndex] = value as Record<string, unknown>;
             }
             shape.nodes = nodes;
-            writeDrawingGeometry(
-                drawingMap,
-                shapes,
-                toYType,
-                replaceYMapContents
-            );
+            commitDrawingGeometry(drawingMap, shapes);
             return true;
         }
         const property = String(rest[4]);
@@ -3245,7 +3212,7 @@ function writeNormalizedShapePath(
         }
         nodes[nodeIndex] = node;
         shape.nodes = nodes;
-        writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+        commitDrawingGeometry(drawingMap, shapes);
         return true;
     }
 
@@ -3254,7 +3221,7 @@ function writeNormalizedShapePath(
     };
     setDeepValue(shape, rest.slice(2), value);
     shapes[shapeIndex] = shape;
-    writeDrawingGeometry(drawingMap, shapes, toYType, replaceYMapContents);
+    commitDrawingGeometry(drawingMap, shapes);
     return true;
 }
 

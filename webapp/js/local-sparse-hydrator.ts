@@ -341,19 +341,38 @@ export class LocalSparseHydrator {
         return this.bootstrap;
     }
 
+    private async runSerialized(task: () => Promise<void>): Promise<void> {
+        if (this.disposed || this.allHydrated) {
+            return;
+        }
+        const work = this.queue.then(async () => {
+            if (this.disposed || this.allHydrated) {
+                return;
+            }
+            await task();
+        });
+        this.queue = work.catch(() => undefined);
+        await work;
+    }
+
+    private isGlyphDocumentMissing(
+        bridge: typeof window.patchSyncEngine,
+        glyphId: string
+    ): boolean {
+        const docId = glyphDocumentId(glyphId);
+        return (
+            !bridge?.isTombstonedGlyphDocument?.(docId) &&
+            !bridge?.hasResidentGlyphDocument?.(docId)
+        );
+    }
+
     async ensureHydrated(input: {
         text?: string;
         glyphNames?: string[];
         purpose?: 'ui' | 'compile';
     }): Promise<string[]> {
-        if (this.disposed || this.allHydrated) {
-            return [];
-        }
         let hydratedNames: string[] = [];
-        const work = this.queue.then(async () => {
-            if (this.disposed || this.allHydrated) {
-                return;
-            }
+        await this.runSerialized(async () => {
             const includeReverse = input.purpose !== 'compile';
             const closureNames = computeLocalWorkingSetNames(
                 this.bootstrap,
@@ -364,12 +383,9 @@ export class LocalSparseHydrator {
             const bridge = window.patchSyncEngine;
             const missing = closureNames.filter((name) => {
                 const glyphId = this.bootstrap.glyphIdByName.get(name);
-                if (!glyphId) return false;
-                const docId = glyphDocumentId(glyphId);
-                if (bridge?.isTombstonedGlyphDocument?.(docId)) {
-                    return false;
-                }
-                return !bridge?.hasResidentGlyphDocument?.(docId);
+                return (
+                    !!glyphId && this.isGlyphDocumentMissing(bridge, glyphId)
+                );
             });
             if (!missing.length) {
                 return;
@@ -379,27 +395,15 @@ export class LocalSparseHydrator {
                 hydratedNames = missing;
             }
         });
-        this.queue = work.catch(() => undefined);
-        await work;
         return hydratedNames;
     }
 
     async hydrateAll(): Promise<void> {
-        if (this.disposed || this.allHydrated) {
-            return;
-        }
-        const work = this.queue.then(async () => {
-            if (this.disposed || this.allHydrated) {
-                return;
-            }
+        await this.runSerialized(async () => {
             const bridge = window.patchSyncEngine;
             const missing: string[] = [];
             for (const [name, glyphId] of this.bootstrap.glyphIdByName) {
-                const docId = glyphDocumentId(glyphId);
-                if (
-                    !bridge?.isTombstonedGlyphDocument?.(docId) &&
-                    !bridge?.hasResidentGlyphDocument?.(docId)
-                ) {
+                if (this.isGlyphDocumentMissing(bridge, glyphId)) {
                     missing.push(name);
                 }
             }
@@ -413,8 +417,6 @@ export class LocalSparseHydrator {
                 this.allHydrated = true;
             }
         });
-        this.queue = work.catch(() => undefined);
-        await work;
     }
 
     private async hydrateMissingNames(missing: string[]): Promise<boolean> {

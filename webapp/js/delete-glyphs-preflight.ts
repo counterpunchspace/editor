@@ -123,19 +123,20 @@ export function buildAffectedKerningKeys(
     };
 }
 
-/**
- * Walk nested or flat kerning maps. Flat entries use "left:right" keys.
- */
-export function forEachKerningPair(
+function forEachKerningEntry(
     kerning: unknown,
+    acceptMap: boolean,
     onPair: (left: string, right: string, value: number) => void
 ): void {
     if (!kerning || typeof kerning !== 'object') {
         return;
     }
-    for (const [key, value] of Object.entries(
-        kerning as Record<string, unknown>
-    )) {
+    const entries: Iterable<[unknown, unknown]> =
+        acceptMap && kerning instanceof Map
+            ? kerning.entries()
+            : Object.entries(kerning as Record<string, unknown>);
+    for (const [rawKey, value] of entries) {
+        const key = String(rawKey);
         if (typeof value === 'number') {
             const separator = key.indexOf(':');
             if (separator < 0) {
@@ -147,14 +148,26 @@ export function forEachKerningPair(
         if (!value || typeof value !== 'object') {
             continue;
         }
-        for (const [right, pairValue] of Object.entries(
-            value as Record<string, unknown>
-        )) {
+        const rowEntries: Iterable<[unknown, unknown]> =
+            acceptMap && value instanceof Map
+                ? value.entries()
+                : Object.entries(value as Record<string, unknown>);
+        for (const [right, pairValue] of rowEntries) {
             if (typeof pairValue === 'number') {
-                onPair(key, right, pairValue);
+                onPair(key, String(right), pairValue);
             }
         }
     }
+}
+
+/**
+ * Walk nested or flat kerning maps. Flat entries use "left:right" keys.
+ */
+export function forEachKerningPair(
+    kerning: unknown,
+    onPair: (left: string, right: string, value: number) => void
+): void {
+    forEachKerningEntry(kerning, false, onPair);
 }
 
 export function kerningPairIsAffected(
@@ -169,31 +182,7 @@ export function kerningPairIsAffected(
 /** Convert nested `{left: {right: n}}` maps to `"left:right"` pair keys. */
 export function flattenKerningMap(kerning: unknown): Record<string, number> {
     const next: Record<string, number> = {};
-    if (kerning instanceof Map) {
-        for (const [key, value] of kerning.entries()) {
-            if (typeof value === 'number') {
-                const pairKey = String(key);
-                if (pairKey.includes(':')) {
-                    next[pairKey] = value;
-                }
-                continue;
-            }
-            if (!value || typeof value !== 'object') {
-                continue;
-            }
-            const rowEntries =
-                value instanceof Map
-                    ? value.entries()
-                    : Object.entries(value as Record<string, unknown>);
-            for (const [right, pairValue] of rowEntries) {
-                if (typeof pairValue === 'number') {
-                    next[`${key}:${right}`] = pairValue;
-                }
-            }
-        }
-        return next;
-    }
-    forEachKerningPair(kerning, (left, right, value) => {
+    forEachKerningEntry(kerning, true, (left, right, value) => {
         next[`${left}:${right}`] = value;
     });
     return next;

@@ -1528,6 +1528,44 @@ export class WindowSync {
         return !documentIsLoaded(this._bridge, documentId);
     }
 
+    private _armMissingGlyphHydrationTimer(
+        kind: 'scheduled' | 'retry-waiting',
+        delayMs: number,
+        pendingGlyphIds: Set<string>,
+        attempt = 0
+    ): void {
+        const timer = setTimeout(() => {
+            const state = this._missingGlyphHydration;
+            if (
+                this._destroyed ||
+                (state.kind !== 'scheduled' &&
+                    state.kind !== 'retry-waiting') ||
+                state.kind !== kind ||
+                state.timer !== timer
+            ) {
+                return;
+            }
+            const nextIds = new Set(state.pendingGlyphIds);
+            const nextAttempt =
+                state.kind === 'retry-waiting' ? state.attempt : 0;
+            this._missingGlyphHydration = { kind: 'idle' };
+            this._flushMissingGlyphHydration(nextIds, nextAttempt);
+        }, delayMs);
+        this._missingGlyphHydration =
+            kind === 'retry-waiting'
+                ? { kind, timer, pendingGlyphIds, attempt, delayMs }
+                : { kind, timer, pendingGlyphIds };
+    }
+
+    private _getReceivingFullStateBootstrap(
+        transferId: string
+    ): Extract<FullStateBootstrapState, { kind: 'receiving' }> | null {
+        const state = this._fullStateBootstrap;
+        return state.kind === 'receiving' && state.transferId === transferId
+            ? state
+            : null;
+    }
+
     private _resetMissingGlyphHydration(): void {
         const current = this._missingGlyphHydration;
         if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
@@ -1606,25 +1644,11 @@ export class WindowSync {
         if (current.kind === 'scheduled' || current.kind === 'retry-waiting') {
             clearTimeout(current.timer);
         }
-        const timer = setTimeout(() => {
-            if (
-                this._destroyed ||
-                this._missingGlyphHydration.kind !== 'scheduled' ||
-                this._missingGlyphHydration.timer !== timer
-            ) {
-                return;
-            }
-            const nextIds = new Set(
-                this._missingGlyphHydration.pendingGlyphIds
-            );
-            this._missingGlyphHydration = { kind: 'idle' };
-            this._flushMissingGlyphHydration(nextIds, 0);
-        }, MISSING_GLYPH_HYDRATION_DELAY_MS);
-        this._missingGlyphHydration = {
-            kind: 'scheduled',
-            timer,
-            pendingGlyphIds: merged
-        };
+        this._armMissingGlyphHydrationTimer(
+            'scheduled',
+            MISSING_GLYPH_HYDRATION_DELAY_MS,
+            merged
+        );
     }
 
     private _flushMissingGlyphHydration(
@@ -1707,28 +1731,12 @@ export class WindowSync {
                         Math.pow(2, state.attempt),
                     MISSING_GLYPH_HYDRATION_RETRY_MAX_MS
                 );
-                const timer = setTimeout(() => {
-                    if (
-                        this._destroyed ||
-                        this._missingGlyphHydration.kind !== 'retry-waiting' ||
-                        this._missingGlyphHydration.timer !== timer
-                    ) {
-                        return;
-                    }
-                    const nextIds = new Set(
-                        this._missingGlyphHydration.pendingGlyphIds
-                    );
-                    const retryAttempt = this._missingGlyphHydration.attempt;
-                    this._missingGlyphHydration = { kind: 'idle' };
-                    this._flushMissingGlyphHydration(nextIds, retryAttempt);
-                }, delayMs);
-                this._missingGlyphHydration = {
-                    kind: 'retry-waiting',
-                    timer,
-                    pendingGlyphIds: retryIds,
-                    attempt: nextAttempt,
-                    delayMs
-                };
+                this._armMissingGlyphHydrationTimer(
+                    'retry-waiting',
+                    delayMs,
+                    retryIds,
+                    nextAttempt
+                );
             });
     }
 
@@ -3067,10 +3075,7 @@ export class WindowSync {
                 if (msg.windowId === this._bridge.windowId) return;
                 // Only `full-state-begin` may transition `requested -> receiving`.
                 // Ignore mid-stream glyph batches for another peer's transfer.
-                if (
-                    this._fullStateBootstrap.kind !== 'receiving' ||
-                    this._fullStateBootstrap.transferId !== msg.transferId
-                ) {
+                if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
                     return;
                 }
                 this._armFullStateTimeout();
@@ -3079,13 +3084,13 @@ export class WindowSync {
 
             case 'full-state-end': {
                 if (msg.windowId === this._bridge.windowId) return;
-                if (
-                    this._fullStateBootstrap.kind !== 'receiving' ||
-                    this._fullStateBootstrap.transferId !== msg.transferId
-                ) {
+                const receiving = this._getReceivingFullStateBootstrap(
+                    msg.transferId
+                );
+                if (!receiving) {
                     return;
                 }
-                if (msg.glyphCount !== this._fullStateBootstrap.glyphCount) {
+                if (msg.glyphCount !== receiving.glyphCount) {
                     this._failFullStateTransfer(
                         new Error(
                             'Linked-window snapshot glyph count did not match'
@@ -3094,7 +3099,7 @@ export class WindowSync {
                     return;
                 }
                 const { residency, seedDocuments, resolve, reject, timer } =
-                    this._fullStateBootstrap;
+                    receiving;
                 if (timer !== null) {
                     clearTimeout(timer);
                 }
@@ -3130,10 +3135,7 @@ export class WindowSync {
 
             case 'full-state-abort':
                 if (msg.windowId === this._bridge.windowId) return;
-                if (
-                    this._fullStateBootstrap.kind !== 'receiving' ||
-                    this._fullStateBootstrap.transferId !== msg.transferId
-                ) {
+                if (!this._getReceivingFullStateBootstrap(msg.transferId)) {
                     return;
                 }
                 this._failFullStateTransfer(new Error(msg.error));

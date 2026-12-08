@@ -178,10 +178,7 @@ export class LiveDragEditFunnel {
             try {
                 prepareResult = request.prepare?.();
             } catch (error) {
-                const normalizedError =
-                    error instanceof Error ? error : new Error(String(error));
-                request.onError?.(normalizedError);
-                this.clearMatchingCompileContext(request);
+                this.handleRequestError(request, error);
                 return;
             }
             if (isThenable(prepareResult)) {
@@ -229,10 +226,7 @@ export class LiveDragEditFunnel {
                 return;
             }
         } catch (error) {
-            const normalizedError =
-                error instanceof Error ? error : new Error(String(error));
-            request.onError?.(normalizedError);
-            this.clearMatchingCompileContext(request);
+            this.handleRequestError(request, error);
             return;
         }
         this.finishLocalPrepare(request);
@@ -289,10 +283,7 @@ export class LiveDragEditFunnel {
         try {
             shouldCompile = await request.run();
         } catch (error) {
-            const normalizedError =
-                error instanceof Error ? error : new Error(String(error));
-            request.onError?.(normalizedError);
-            this.clearMatchingCompileContext(request);
+            this.handleRequestError(request, error);
             return;
         }
 
@@ -308,6 +299,16 @@ export class LiveDragEditFunnel {
         }
 
         this.requestLiveCompile(request);
+    }
+
+    private handleRequestError(
+        request: LiveDragEditRequest,
+        error: unknown
+    ): void {
+        const normalizedError =
+            error instanceof Error ? error : new Error(String(error));
+        request.onError?.(normalizedError);
+        this.clearMatchingCompileContext(request);
     }
 
     private clearOrphanedPreviewOverlay(request: LiveDragEditRequest): void {
