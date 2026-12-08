@@ -26434,8 +26434,8 @@ test.describe('cloud collaboration fuzz', () => {
                     preDrag,
                     `pointer drag Escape abort (FH-204): resolved pre-drag node & viewport state on ${dragGlyph}/M1`
                 ).not.toBeNull();
-                const startX = preDrag!.clientX;
-                const startY = preDrag!.clientY;
+                let startX = preDrag!.clientX;
+                let startY = preDrag!.clientY;
                 const width0 = preDrag!.width0;
                 const changeLogLenBefore = preDrag!.changeLogLen;
                 const historyItemCountBefore = preDrag!.historyItemCount;
@@ -26445,7 +26445,6 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `pointer drag Escape abort (FH-204): M drags node on ${dragGlyph}/M1 while O2 commits width +13, then M presses Escape`
                     );
-                    await mainPage.mouse.move(startX, startY);
 
                     let draggedRef: {
                         contourIndex: number;
@@ -26456,6 +26455,41 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             async () => {
+                                // Re-read live node screen coordinates on each
+                                // poll so any viewport pan animation from
+                                // selectGlyphByIndex cannot shift the target
+                                // away from the cursor before hover lands.
+                                const livePt = await mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const vm = gc?.viewportManager;
+                                    const node =
+                                        oe?.drawingData?.shapes?.[0]
+                                            ?.nodes?.[0];
+                                    if (!gc?.canvas || !oe || !vm || !node) {
+                                        return null;
+                                    }
+                                    const origin =
+                                        oe.getActiveGlyphRunOrigin?.() ?? {
+                                            x: 0,
+                                            y: 0
+                                        };
+                                    const sc = vm.fontToScreenCoordinates(
+                                        origin.x + node.x,
+                                        (origin.y || 0) + node.y
+                                    );
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + sc.x,
+                                        clientY: rect.top + sc.y
+                                    };
+                                });
+                                if (!livePt) return false;
+                                startX = livePt.clientX;
+                                startY = livePt.clientY;
+                                await mainPage.mouse.move(startX, startY);
                                 draggedRef = await mainPage.evaluate((name) => {
                                     const w = window as any;
                                     const oe = w.glyphCanvas?.outlineEditor;
@@ -26478,7 +26512,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 10000,
-                                intervals: [20, 50, 100],
+                                intervals: [50, 100, 200],
                                 message: `pointer drag Escape abort (FH-204): real mouse hover hit a node on ${dragGlyph}/M1`
                             }
                         )
