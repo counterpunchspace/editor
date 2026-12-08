@@ -26330,43 +26330,63 @@ test.describe('cloud collaboration fuzz', () => {
             // preview, applies O2's concurrent edit, and converges all 5
             // windows identically. Zero private-method monkey-patching.
             {
-                const dragGlyph = 'beh-ar';
+                const dragGlyph = 'a';
                 const o2Page = windows[2].page;
-                await focusView(
-                    mainPage,
-                    'ControlOrMeta+Shift+E',
-                    'view-editor'
-                );
-                await focusView(
-                    linkedPage,
-                    'ControlOrMeta+Shift+E',
-                    'view-editor'
-                );
-                await openFuzzGlyph(mainPage, dragGlyph, 'M1');
-                await openFuzzGlyph(linkedPage, dragGlyph, 'M1');
-                await openFuzzGlyph(o2Page, dragGlyph, 'M1');
+                await Promise.all([
+                    focusView(mainPage, 'ControlOrMeta+Shift+E', 'view-editor'),
+                    focusView(
+                        linkedPage,
+                        'ControlOrMeta+Shift+E',
+                        'view-editor'
+                    )
+                ]);
+                await Promise.all([
+                    openFuzzGlyph(mainPage, dragGlyph, 'M1'),
+                    openFuzzGlyph(linkedPage, dragGlyph, 'M1'),
+                    openFuzzGlyph(o2Page, dragGlyph, 'M1')
+                ]);
                 await Promise.all([
                     waitForCloudLiveIdle(mainPage),
                     waitForCloudLiveIdle(linkedPage),
                     waitForCloudLiveIdle(o2Page)
                 ]);
 
-                const preDrag = await mainPage.evaluate((name) => {
+                const preDrag = await mainPage.evaluate(async (name) => {
                     const w = window as any;
                     const gc = w.glyphCanvas;
                     const oe = gc?.outlineEditor;
                     const vm = gc?.viewportManager;
+                    const tre = gc?.textRunEditor;
                     const bridge = w.patchSyncEngine;
+                    if (!gc?.canvas || !oe || !vm || !tre) {
+                        return null;
+                    }
+                    // Ensure the glyph is selected in the text run so
+                    // OutlineEditor renders & hit-tests its nodes at the
+                    // exact shaped run origin.
+                    const shapedIdx = (tre.shapedGlyphs ?? []).findIndex(
+                        (sg: any) => sg?.glyphName === name || sg?.name === name
+                    );
+                    if (
+                        shapedIdx >= 0 &&
+                        tre.selectedGlyphIndex !== shapedIdx
+                    ) {
+                        await tre.selectGlyphByIndex?.(shapedIdx, true);
+                        await gc.doUIUpdateAsync?.();
+                    }
                     const drawing = w.currentFontModel
                         ?.findGlyph?.(name)
                         ?.findDrawingById?.('M1');
                     const contour = oe?.drawingData?.shapes?.[0];
                     const node = contour?.nodes?.[0];
-                    if (!gc?.canvas || !oe || !vm || !drawing || !node) {
+                    if (!drawing || !node) {
                         return null;
                     }
-                    // Ensure plain select mode and clear selections so real
-                    // pointer hover hits node 0:0 cleanly.
+                    // Ensure plain select mode (non-preview) and clear
+                    // selections so real pointer hover hits node 0:0 cleanly.
+                    if (oe.isPreviewMode) {
+                        oe.isPreviewMode = false;
+                    }
                     if (oe.activeEditTool && oe.activeEditTool !== 'select') {
                         oe.activeEditTool = 'select';
                     }
@@ -26388,22 +26408,13 @@ test.describe('cloud collaboration fuzz', () => {
                         width: gc.canvas.clientWidth,
                         height: gc.canvas.clientHeight
                     };
-                    const inset = 64;
-                    const minX = frame.left + inset;
-                    const maxX = frame.left + frame.width - inset;
-                    const minY = frame.top + inset;
-                    const maxY = frame.top + frame.height - inset;
+                    // Center the target node in the canvas frame so there is
+                    // ample room for both hover hit-testing and (+35, +15) drag.
+                    const targetScreenX = frame.left + frame.width * 0.5;
+                    const targetScreenY = frame.top + frame.height * 0.5;
                     let sc = vm.fontToScreenCoordinates(fontX, fontY);
-                    if (sc.x < minX) {
-                        vm.panX += minX - sc.x;
-                    } else if (sc.x > maxX) {
-                        vm.panX -= sc.x - maxX;
-                    }
-                    if (sc.y < minY) {
-                        vm.panY += minY - sc.y;
-                    } else if (sc.y > maxY) {
-                        vm.panY -= sc.y - maxY;
-                    }
+                    vm.panX += targetScreenX - sc.x;
+                    vm.panY += targetScreenY - sc.y;
                     gc.render();
                     sc = vm.fontToScreenCoordinates(fontX, fontY);
                     const rect = gc.canvas.getBoundingClientRect();
@@ -26707,10 +26718,6 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         });
 
-                    await converge(
-                        'after Escape-aborted pointer drag during remote edit (FH-204)',
-                        90000
-                    );
                     snapshot = await checkAll(
                         'after Escape-aborted pointer drag during remote edit (FH-204)',
                         { convergeTimeout: 90000, expectChange: true }
