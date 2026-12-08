@@ -1955,6 +1955,35 @@ export class WindowSync {
         const serve = this._hydrationServeChain.then(async () => {
             try {
                 const requested = msg.glyphNames || [];
+                if (
+                    this._bridge.hasSparseWorkingSet?.() === false &&
+                    Boolean((window.cloudPlugin as any)?._liveSession)
+                ) {
+                    // Full-mode main windows already fetch every new glyph via
+                    // normal catch-up (`GET /state`); never issue a redundant
+                    // `POST /pack` for a linked window’s missing-glyph probe.
+                    // Relay any already-resident requested glyphs immediately
+                    // over BroadcastChannel instead.
+                    this._bridge.refreshOwnedCatalogFromYDoc?.();
+                    const residentNames = requested.filter((name) => {
+                        const glyphId = this._glyphIdForName(name);
+                        return (
+                            !!glyphId &&
+                            this._bridge.hasResidentGlyphDocument?.(
+                                glyphDocumentId(glyphId)
+                            ) === true
+                        );
+                    });
+                    if (residentNames.length > 0) {
+                        this._relayResidentGlyphs(residentNames);
+                    }
+                    this._send({
+                        type: 'hydration-result',
+                        requestId: msg.requestId,
+                        glyphNames: residentNames
+                    });
+                    return;
+                }
                 let names: string[] = [];
                 let lastError: unknown = null;
                 for (let attempt = 0; attempt < 8; attempt += 1) {
