@@ -4224,17 +4224,7 @@ function recordAndMarkDirty(
     oldVal: unknown,
     newVal: unknown
 ): void {
-    if (suppressModelRecordingDepth > 0) {
-        return;
-    }
-
-    const bridge = getPatchSyncEngine();
-    if (bridgeHasRecording(bridge)) {
-        const path = modelObj.getPath();
-        (bridge as any).recordChange(path, prop, oldVal, newVal);
-        return;
-    }
-    markFontDirty();
+    recordPathChangeAndMarkDirty([...modelObj.getPath(), prop], oldVal, newVal);
 }
 
 function recordPathChangeAndMarkDirty(
@@ -10331,32 +10321,15 @@ export class Drawing extends ArrayElementBase {
                 );
             }
             this.ensureMaterializedBackgroundDrawing();
-            const hadShapes = Array.isArray(this.data.shapes);
-            if (!this.data.shapes) {
-                this.data.shapes = [];
-            }
-            assertModelMutationAllowed();
-            this.data.shapes.push(shape);
-            this._shapeWrappers = null; // Invalidate cache
-            const index = this.data.shapes.length - 1;
             const { id: _id, ...storedShape } = shape as unknown as Record<
                 string,
                 unknown
             >;
-            try {
-                recordAddAndMarkDirty(
-                    [...this.getPath(), 'shapes', index],
-                    storedShape
-                );
-            } catch (error) {
-                this.data.shapes.splice(index, 1);
-                if (!hadShapes) {
-                    delete this.data.shapes;
-                }
-                this._shapeWrappers = null;
-                throw error;
-            }
-            return new Shape(this.data.shapes, index, this);
+            return this._insertShapeRecordAt(
+                this.data.shapes?.length ?? 0,
+                shape,
+                storedShape
+            );
         });
     }
 
@@ -10502,6 +10475,38 @@ export class Drawing extends ArrayElementBase {
         return shape?.isPath() ? shapeIndex : null;
     }
 
+    private _insertShapeRecordAt(
+        index: number,
+        shape: Babelfont.Shape,
+        recordedValue: unknown
+    ): Shape {
+        const hadShapes = Array.isArray(this.data.shapes);
+        if (!this.data.shapes) {
+            this.data.shapes = [];
+        }
+        const boundedIndex = Math.max(
+            0,
+            Math.min(index, this.data.shapes.length)
+        );
+        assertModelMutationAllowed();
+        this.data.shapes.splice(boundedIndex, 0, shape);
+        this._shapeWrappers = null;
+        try {
+            recordAddAndMarkDirty(
+                [...this.getPath(), 'shapes', boundedIndex],
+                recordedValue
+            );
+        } catch (error) {
+            this.data.shapes.splice(boundedIndex, 1);
+            if (!hadShapes) {
+                delete this.data.shapes;
+            }
+            this._shapeWrappers = null;
+            throw error;
+        }
+        return new Shape(this.data.shapes, boundedIndex, this);
+    }
+
     /**
      * Insert a new shape at the specified index
      */
@@ -10509,32 +10514,7 @@ export class Drawing extends ArrayElementBase {
         assertModelMutationAllowed();
         return this.withFingerprintChangeEvent(() => {
             assertModelMutationAllowed();
-            const hadShapes = Array.isArray(this.data.shapes);
-            if (!this.data.shapes) {
-                this.data.shapes = [];
-            }
-
-            const boundedIndex = Math.max(
-                0,
-                Math.min(index, this.data.shapes.length)
-            );
-            assertModelMutationAllowed();
-            this.data.shapes.splice(boundedIndex, 0, shape);
-            this._shapeWrappers = null;
-            try {
-                recordAddAndMarkDirty(
-                    [...this.getPath(), 'shapes', boundedIndex],
-                    shape
-                );
-            } catch (error) {
-                this.data.shapes.splice(boundedIndex, 1);
-                if (!hadShapes) {
-                    delete this.data.shapes;
-                }
-                this._shapeWrappers = null;
-                throw error;
-            }
-            return new Shape(this.data.shapes, boundedIndex, this);
+            return this._insertShapeRecordAt(index, shape, shape);
         });
     }
 
@@ -16935,16 +16915,14 @@ export class Font extends ModelBase {
         });
     }
 
-    async addStation(
-        station?: Babelfont.Master,
-        options?: AddStationOptions
-    ): Promise<Station | null> {
+    private async prepareStationTopologyMutation(
+        actionLabel: string
+    ): Promise<boolean> {
         assertModelMutationAllowed();
-        const windowFontAtStart = getCurrentWindowFontModel();
+        const wasCurrentWindowFont = getCurrentWindowFontModel() === this;
         const bridgeAtStart = getWorkerUpdateBridge();
-        const wasCurrentWindowFont = windowFontAtStart === this;
         if (wasCurrentWindowFont) {
-            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Add station”');
+            bridgeAtStart?.assertLocalWriteAllowed?.(actionLabel);
         }
         if (typeof window !== 'undefined') {
             await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
@@ -16954,13 +16932,25 @@ export class Font extends ModelBase {
             (getCurrentWindowFontModel() !== this ||
                 getWorkerUpdateBridge() !== bridgeAtStart)
         ) {
-            return null;
+            return false;
         }
         assertModelMutationAllowed();
         if (wasCurrentWindowFont) {
-            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Add station”');
+            bridgeAtStart?.assertLocalWriteAllowed?.(actionLabel);
         }
         assertStationTopologyChangeAllowed(this);
+        return true;
+    }
+
+    async addStation(
+        station?: Babelfont.Master,
+        options?: AddStationOptions
+    ): Promise<Station | null> {
+        if (
+            !(await this.prepareStationTopologyMutation('edit “Add station”'))
+        ) {
+            return null;
+        }
         const clonedStation = this.clonePlainValue(
             station ?? this.buildDefaultStationRecord(options)
         );
@@ -17318,28 +17308,13 @@ export class Font extends ModelBase {
     }
 
     async removeStationsByIds(stationIds: string[]): Promise<boolean> {
-        assertModelMutationAllowed();
-        const windowFontAtStart = getCurrentWindowFontModel();
-        const bridgeAtStart = getWorkerUpdateBridge();
-        const wasCurrentWindowFont = windowFontAtStart === this;
-        if (wasCurrentWindowFont) {
-            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Remove station”');
-        }
-        if (typeof window !== 'undefined') {
-            await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
-        }
         if (
-            wasCurrentWindowFont &&
-            (getCurrentWindowFontModel() !== this ||
-                getWorkerUpdateBridge() !== bridgeAtStart)
+            !(await this.prepareStationTopologyMutation(
+                'edit “Remove station”'
+            ))
         ) {
             return false;
         }
-        assertModelMutationAllowed();
-        if (wasCurrentWindowFont) {
-            bridgeAtStart?.assertLocalWriteAllowed?.('edit “Remove station”');
-        }
-        assertStationTopologyChangeAllowed(this);
         const normalizedStationIds = Array.from(
             new Set(
                 stationIds.filter(

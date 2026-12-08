@@ -210,74 +210,42 @@ export function deriveEditKindsFromOperations(
 
     for (const operation of operations) {
         const path = operation.applyPath ?? operation.path ?? [];
-        if (
-            path.length === 5 &&
-            path[0] === 'glyphs' &&
-            path[2] === 'layers' &&
-            path[4] === 'width'
-        ) {
-            kinds.add('sidebearing');
+        if (path.length < 4 || path[0] !== 'glyphs' || path[2] !== 'layers') {
             continue;
         }
-        if (
-            path.length >= 5 &&
-            path[0] === 'glyphs' &&
-            path[2] === 'layers' &&
-            (path[4] === 'anchors' ||
-                path[4] === 'anchorsById' ||
-                path[4] === 'anchorOrder')
-        ) {
-            kinds.add('anchor');
-            continue;
-        }
-        if (
-            path.length >= 5 &&
-            path[0] === 'glyphs' &&
-            path[2] === 'layers' &&
-            (path[4] === 'nodes' || path[4] === 'nodePositionsById')
-        ) {
-            kinds.add('outline');
-            continue;
-        }
-        if (
-            path.length >= 5 &&
-            path[0] === 'glyphs' &&
-            path[2] === 'layers' &&
-            (path[4] === 'shapes' ||
-                path[4] === 'geometryTopology' ||
-                path[4] === 'shapeDataById' ||
-                path[4] === 'shapeOrder')
-        ) {
-            // Shape ops may be path geometry or component transforms.
-            kinds.add('outline');
-            kinds.add('component');
-            continue;
-        }
-
-        if (
-            operation.applyMode === 'drawing-snapshot' &&
-            path.length === 4 &&
-            path[0] === 'glyphs' &&
-            path[2] === 'layers'
-        ) {
-            const oldValue = operation.applyOldValue ?? operation.oldValue;
-            const newValue = operation.applyNewValue ?? operation.newValue;
-            if (
-                drawingSnapshotTouchesField(oldValue, 'width') ||
-                drawingSnapshotTouchesField(newValue, 'width')
-            ) {
+        if (path.length >= 5) {
+            const field = path[4];
+            if (path.length === 5 && field === 'width') {
                 kinds.add('sidebearing');
-            }
-            if (
-                drawingSnapshotTouchesField(oldValue, 'anchors') ||
-                drawingSnapshotTouchesField(newValue, 'anchors')
+            } else if (
+                field === 'anchors' ||
+                field === 'anchorsById' ||
+                field === 'anchorOrder'
             ) {
                 kinds.add('anchor');
-            }
-            if (
-                drawingSnapshotTouchesField(oldValue, 'shapes') ||
-                drawingSnapshotTouchesField(newValue, 'shapes')
+            } else if (field === 'nodes' || field === 'nodePositionsById') {
+                kinds.add('outline');
+            } else if (
+                field === 'shapes' ||
+                field === 'geometryTopology' ||
+                field === 'shapeDataById' ||
+                field === 'shapeOrder'
             ) {
+                // Shape ops may be path geometry or component transforms.
+                kinds.add('outline');
+                kinds.add('component');
+            }
+            continue;
+        }
+        if (operation.applyMode === 'drawing-snapshot') {
+            const oldValue = operation.applyOldValue ?? operation.oldValue;
+            const newValue = operation.applyNewValue ?? operation.newValue;
+            const touches = (field: string) =>
+                drawingSnapshotTouchesField(oldValue, field) ||
+                drawingSnapshotTouchesField(newValue, field);
+            if (touches('width')) kinds.add('sidebearing');
+            if (touches('anchors')) kinds.add('anchor');
+            if (touches('shapes')) {
                 kinds.add('outline');
                 kinds.add('component');
             }
@@ -287,15 +255,17 @@ export function deriveEditKindsFromOperations(
     return kinds;
 }
 
+type ChangeLogEntryLike = {
+    path: string;
+    oldValue?: unknown;
+    newValue?: unknown;
+    replayOldValue?: unknown;
+    replayNewValue?: unknown;
+    compileEditType?: string | null;
+};
+
 export function deriveEditKindsFromChangeLogEntries(
-    entries: Array<{
-        path: string;
-        oldValue?: unknown;
-        newValue?: unknown;
-        replayOldValue?: unknown;
-        replayNewValue?: unknown;
-        compileEditType?: string | null;
-    }>
+    entries: ChangeLogEntryLike[]
 ): Set<RecompositionEditKind> {
     const kinds = deriveEditKindsFromOperations(
         entries.map((entry) => {
@@ -359,14 +329,7 @@ function originEntriesForHistoryItem(item: {
 export function shouldResettleDerivedDrawingsOnHistoryReplay(
     item: {
         originatingGlyphName?: string | null;
-        entries: Array<{
-            path: string;
-            oldValue?: unknown;
-            newValue?: unknown;
-            replayOldValue?: unknown;
-            replayNewValue?: unknown;
-            compileEditType?: string | null;
-        }>;
+        entries: ChangeLogEntryLike[];
         workerReplayTargets?: WorkerReplayTarget[] | null;
     },
     hasFontModel: boolean

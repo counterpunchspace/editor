@@ -409,6 +409,15 @@ function buildContextFromObservations(
     };
 }
 
+function observedBySlot(
+    observation: QaGlyphObservation
+): Record<SlotKind, Set<string>> {
+    return {
+        components: new Set(observation.components),
+        anchors: new Set(observation.anchors)
+    };
+}
+
 function labelsForObservation(
     observation: QaGlyphObservation,
     context: QaFontMatchContext
@@ -420,8 +429,7 @@ function labelsForObservation(
         return [];
     }
     const labels: QaLabel[] = [];
-    const observedComponents = new Set(observation.components);
-    const observedAnchors = new Set(observation.anchors);
+    const observed = observedBySlot(observation);
 
     for (const candidate of candidateSlots(
         row,
@@ -429,11 +437,7 @@ function labelsForObservation(
         markAnchorNames,
         hasMarkSystem
     )) {
-        const observed =
-            candidate.slot === 'components'
-                ? observedComponents
-                : observedAnchors;
-        if (observed.has(candidate.missing)) {
+        if (observed[candidate.slot].has(candidate.missing)) {
             continue;
         }
         if (
@@ -474,46 +478,43 @@ function candidateSlots(
     hasMarkSystem: boolean
 ): CandidateSlot[] {
     const slots: CandidateSlot[] = [];
-    if (usuallyHas(row.k_has_any_component, row.n, options.roleShare)) {
-        for (const [missing, k] of Object.entries(row.components || {})) {
-            const markRelated = isCombiningMarkIdentity(missing);
-            if (markRelated && !hasMarkSystem) {
-                continue;
-            }
-            const candidate = slotIfViable(
+    const collect = (
+        kHasAny: number,
+        counts: Record<string, number> | undefined,
+        kind: QaLabelKind,
+        slot: SlotKind,
+        isMarkRelated: (missing: string) => boolean
+    ) => {
+        if (!usuallyHas(kHasAny, row.n, options.roleShare)) return;
+        for (const [missing, k] of Object.entries(counts || {})) {
+            const markRelated = isMarkRelated(missing);
+            if (markRelated && !hasMarkSystem) continue;
+            const c = slotIfViable(
                 row,
-                'missing_component',
-                'components',
+                kind,
+                slot,
                 missing,
                 k,
                 markRelated,
                 options.softX
             );
-            if (candidate) {
-                slots.push(candidate);
-            }
+            if (c) slots.push(c);
         }
-    }
-    if (usuallyHas(row.k_has_any_anchor, row.n, options.roleShare)) {
-        for (const [missing, k] of Object.entries(row.anchors || {})) {
-            const markRelated = markAnchorNames.has(missing);
-            if (markRelated && !hasMarkSystem) {
-                continue;
-            }
-            const candidate = slotIfViable(
-                row,
-                'missing_anchor',
-                'anchors',
-                missing,
-                k,
-                markRelated,
-                options.softX
-            );
-            if (candidate) {
-                slots.push(candidate);
-            }
-        }
-    }
+    };
+    collect(
+        row.k_has_any_component,
+        row.components,
+        'missing_component',
+        'components',
+        isCombiningMarkIdentity
+    );
+    collect(
+        row.k_has_any_anchor,
+        row.anchors,
+        'missing_anchor',
+        'anchors',
+        (m) => markAnchorNames.has(m)
+    );
     return slots;
 }
 
@@ -550,8 +551,7 @@ function buildPeerStats(
         if (!row || row.n < options.nMin) {
             continue;
         }
-        const observedComponents = new Set(observation.components);
-        const observedAnchors = new Set(observation.anchors);
+        const observed = observedBySlot(observation);
         for (const candidate of candidateSlots(
             row,
             options,
@@ -561,11 +561,7 @@ function buildPeerStats(
             const key = peerKey(candidate.slot, candidate.missing);
             const tally = tallies.get(key) || { peerCount: 0, have: 0 };
             tally.peerCount += 1;
-            const observed =
-                candidate.slot === 'components'
-                    ? observedComponents
-                    : observedAnchors;
-            if (observed.has(candidate.missing)) {
+            if (observed[candidate.slot].has(candidate.missing)) {
                 tally.have += 1;
             }
             tallies.set(key, tally);
