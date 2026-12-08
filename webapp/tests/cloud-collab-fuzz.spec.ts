@@ -26452,6 +26452,7 @@ test.describe('cloud collaboration fuzz', () => {
                         x0: number;
                         y0: number;
                     } | null = null;
+                    let lastHoverDiag: Record<string, unknown> | null = null;
                     await expect
                         .poll(
                             async () => {
@@ -26489,25 +26490,100 @@ test.describe('cloud collaboration fuzz', () => {
                                 if (!livePt) return false;
                                 startX = livePt.clientX;
                                 startY = livePt.clientY;
+                                await mainPage.mouse.move(
+                                    startX - 3,
+                                    startY - 3
+                                );
                                 await mainPage.mouse.move(startX, startY);
-                                draggedRef = await mainPage.evaluate((name) => {
-                                    const w = window as any;
-                                    const oe = w.glyphCanvas?.outlineEditor;
-                                    const hovered = oe?.hoveredPointIndex;
-                                    if (!hovered) return null;
-                                    const modelNode = w.currentFontModel
-                                        ?.findGlyph?.(name)
-                                        ?.findDrawingById?.('M1')?.shapes?.[
-                                        hovered.contourIndex
-                                    ]?.nodes?.[hovered.nodeIndex];
-                                    if (!modelNode) return null;
-                                    return {
-                                        contourIndex: hovered.contourIndex,
-                                        nodeIndex: hovered.nodeIndex,
-                                        x0: Number(modelNode.x),
-                                        y0: Number(modelNode.y)
-                                    };
-                                }, dragGlyph);
+                                const hoverCheck = await mainPage.evaluate(
+                                    async ({ name, cx, cy }) => {
+                                        // Flush pointerMoves LatestSamplePump (rAF-driven).
+                                        await new Promise<void>((resolve) =>
+                                            requestAnimationFrame(() =>
+                                                requestAnimationFrame(() =>
+                                                    resolve()
+                                                )
+                                            )
+                                        );
+                                        const w = window as any;
+                                        const gc = w.glyphCanvas;
+                                        const oe = gc?.outlineEditor;
+                                        const hovered = oe?.hoveredPointIndex;
+                                        if (hovered) {
+                                            const modelNode = w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1')
+                                                ?.shapes?.[hovered.contourIndex]
+                                                ?.nodes?.[hovered.nodeIndex];
+                                            if (modelNode) {
+                                                return {
+                                                    hit: {
+                                                        contourIndex:
+                                                            hovered.contourIndex,
+                                                        nodeIndex:
+                                                            hovered.nodeIndex,
+                                                        x0: Number(modelNode.x),
+                                                        y0: Number(modelNode.y)
+                                                    },
+                                                    diag: null
+                                                };
+                                            }
+                                        }
+                                        const topEl = document.elementFromPoint(
+                                            cx,
+                                            cy
+                                        );
+                                        return {
+                                            hit: null,
+                                            diag: {
+                                                cx: Math.round(cx),
+                                                cy: Math.round(cy),
+                                                mouseX: Math.round(
+                                                    gc?.mouseX ?? -1
+                                                ),
+                                                mouseY: Math.round(
+                                                    gc?.mouseY ?? -1
+                                                ),
+                                                active: oe?.active === true,
+                                                preview:
+                                                    oe?.isPreviewMode === true,
+                                                dragging:
+                                                    oe?.draggingSomething ===
+                                                    true,
+                                                selectedIdx:
+                                                    gc?.textRunEditor
+                                                        ?.selectedGlyphIndex ??
+                                                    null,
+                                                topTag: topEl?.tagName ?? null,
+                                                topId: topEl?.id ?? null,
+                                                topClass:
+                                                    typeof topEl?.className ===
+                                                    'string'
+                                                        ? topEl.className.slice(
+                                                              0,
+                                                              60
+                                                          )
+                                                        : null,
+                                                isCanvas: topEl === gc?.canvas,
+                                                hovAnchor:
+                                                    oe?.hoveredAnchorIndex ??
+                                                    null,
+                                                hovTransient:
+                                                    oe?.hoveredTransientAnchor
+                                                        ?.name ?? null,
+                                                hovSidebearing:
+                                                    oe?.hoveredSidebearingHandle ??
+                                                    null,
+                                                hovResize:
+                                                    oe?.hoveredResizeHandle ??
+                                                    null
+                                            }
+                                        };
+                                    },
+                                    { name: dragGlyph, cx: startX, cy: startY }
+                                );
+                                draggedRef = hoverCheck.hit;
+                                lastHoverDiag = hoverCheck.diag;
                                 return draggedRef !== null;
                             },
                             {
@@ -26516,7 +26592,12 @@ test.describe('cloud collaboration fuzz', () => {
                                 message: `pointer drag Escape abort (FH-204): real mouse hover hit a node on ${dragGlyph}/M1`
                             }
                         )
-                        .toBe(true);
+                        .toBe(true)
+                        .catch((err) => {
+                            throw new Error(
+                                `${err.message} | diag=${JSON.stringify(lastHoverDiag)}`
+                            );
+                        });
 
                     const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
 
