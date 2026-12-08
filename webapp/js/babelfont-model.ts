@@ -1580,37 +1580,10 @@ function buildInsertedSegmentNodeArray(
         );
     }
 
-    const runControlPoints = descriptor.runControlNodeIndices.map((index) =>
-        getNodePoint(nodes[index])
+    const explicitRunNodes = expandQuadraticRunToExplicitNodes(
+        nodes,
+        descriptor
     );
-    const explicitRunEndPoints = runControlPoints.map((controlPoint, index) =>
-        index === runControlPoints.length - 1
-            ? getNodePoint(nodes[descriptor.runEndNodeIndex])
-            : midpoint(controlPoint, runControlPoints[index + 1])
-    );
-
-    const explicitRunNodes: Babelfont.Node[] = [];
-    for (let index = 0; index < runControlPoints.length; index++) {
-        explicitRunNodes.push({
-            x: runControlPoints[index].x,
-            y: runControlPoints[index].y,
-            nodetype: 'OffCurve' as Babelfont.NodeType
-        });
-        explicitRunNodes.push(
-            index === runControlPoints.length - 1
-                ? cloneNodeData(nodes[descriptor.runEndNodeIndex], {
-                      x: explicitRunEndPoints[index].x,
-                      y: explicitRunEndPoints[index].y,
-                      nodetype: 'QCurve' as Babelfont.NodeType
-                  })
-                : {
-                      x: explicitRunEndPoints[index].x,
-                      y: explicitRunEndPoints[index].y,
-                      nodetype: 'QCurve' as Babelfont.NodeType,
-                      smooth: true
-                  }
-        );
-    }
 
     const targetPairIndex = descriptor.segmentIndexInRun * 2;
     const [leftPoints, rightPoints] = splitSegmentPoints(
@@ -1654,6 +1627,44 @@ function buildInsertedSegmentNodeArray(
     );
 }
 
+function expandQuadraticRunToExplicitNodes(
+    nodes: Babelfont.Node[],
+    descriptor: PathSegmentDescriptor
+): Babelfont.Node[] {
+    const runControlPoints = descriptor.runControlNodeIndices.map((index) =>
+        getNodePoint(nodes[index])
+    );
+    const explicitRunEndPoints = runControlPoints.map((controlPoint, index) =>
+        index === runControlPoints.length - 1
+            ? getNodePoint(nodes[descriptor.runEndNodeIndex])
+            : midpoint(controlPoint, runControlPoints[index + 1])
+    );
+
+    const explicitRunNodes: Babelfont.Node[] = [];
+    for (let index = 0; index < runControlPoints.length; index++) {
+        explicitRunNodes.push({
+            x: runControlPoints[index].x,
+            y: runControlPoints[index].y,
+            nodetype: 'OffCurve' as Babelfont.NodeType
+        });
+        explicitRunNodes.push(
+            index === runControlPoints.length - 1
+                ? cloneNodeData(nodes[descriptor.runEndNodeIndex], {
+                      x: explicitRunEndPoints[index].x,
+                      y: explicitRunEndPoints[index].y,
+                      nodetype: 'QCurve' as Babelfont.NodeType
+                  })
+                : {
+                      x: explicitRunEndPoints[index].x,
+                      y: explicitRunEndPoints[index].y,
+                      nodetype: 'QCurve' as Babelfont.NodeType,
+                      smooth: true
+                  }
+        );
+    }
+    return explicitRunNodes;
+}
+
 function buildLineCollapsedSegmentNodeArray(
     nodes: Babelfont.Node[],
     descriptor: PathSegmentDescriptor,
@@ -1678,37 +1689,10 @@ function buildLineCollapsedSegmentNodeArray(
         ).nodes;
     }
 
-    const runControlPoints = descriptor.runControlNodeIndices.map((index) =>
-        getNodePoint(clonedNodes[index])
+    const explicitRunNodes = expandQuadraticRunToExplicitNodes(
+        clonedNodes,
+        descriptor
     );
-    const explicitRunEndPoints = runControlPoints.map((controlPoint, index) =>
-        index === runControlPoints.length - 1
-            ? getNodePoint(clonedNodes[descriptor.runEndNodeIndex])
-            : midpoint(controlPoint, runControlPoints[index + 1])
-    );
-
-    const explicitRunNodes: Babelfont.Node[] = [];
-    for (let index = 0; index < runControlPoints.length; index++) {
-        explicitRunNodes.push({
-            x: runControlPoints[index].x,
-            y: runControlPoints[index].y,
-            nodetype: 'OffCurve' as Babelfont.NodeType
-        });
-        explicitRunNodes.push(
-            index === runControlPoints.length - 1
-                ? cloneNodeData(clonedNodes[descriptor.runEndNodeIndex], {
-                      x: explicitRunEndPoints[index].x,
-                      y: explicitRunEndPoints[index].y,
-                      nodetype: 'QCurve' as Babelfont.NodeType
-                  })
-                : {
-                      x: explicitRunEndPoints[index].x,
-                      y: explicitRunEndPoints[index].y,
-                      nodetype: 'QCurve' as Babelfont.NodeType,
-                      smooth: true
-                  }
-        );
-    }
 
     const targetPairIndex = descriptor.segmentIndexInRun * 2;
     const segmentEndNode = explicitRunNodes[targetPairIndex + 1];
@@ -2584,125 +2568,75 @@ function canNodeRemainSmooth(
     );
 }
 
+function expectedOnCurveNodeType(offCurveCount: number): Babelfont.NodeType {
+    return (
+        offCurveCount === 0 ? 'Line' : offCurveCount === 2 ? 'Curve' : 'QCurve'
+    ) as Babelfont.NodeType;
+}
+
 function normalizePathNodeArray<T extends Babelfont.Node>(
     nodes: T[],
     closed: boolean
 ): T[] {
     const normalizedNodes = nodes.map((node) => cloneNodeData(node));
 
-    if (closed) {
-        for (let index = 0; index < normalizedNodes.length; index++) {
-            const node = normalizedNodes[index];
-            if (isOffCurveNodeType(node.nodetype)) {
-                continue;
-            }
-
-            let offCurveCount = 0;
-            let previousIndex =
-                (((index - 1) % normalizedNodes.length) +
-                    normalizedNodes.length) %
-                normalizedNodes.length;
-
-            while (
-                offCurveCount < normalizedNodes.length &&
-                isOffCurveNodeType(normalizedNodes[previousIndex].nodetype)
-            ) {
-                offCurveCount++;
-                previousIndex =
-                    (((previousIndex - 1) % normalizedNodes.length) +
-                        normalizedNodes.length) %
-                    normalizedNodes.length;
-            }
-
-            const expectedNodeType =
-                offCurveCount === 0
-                    ? ('Line' as Babelfont.NodeType)
-                    : offCurveCount === 2
-                      ? ('Curve' as Babelfont.NodeType)
-                      : ('QCurve' as Babelfont.NodeType);
-
-            if (node.nodetype !== expectedNodeType) {
-                normalizedNodes[index] = cloneNodeData(node, {
-                    nodetype: expectedNodeType
-                } as Partial<T>);
-            }
+    if (!closed) {
+        const firstOnCurveIndex = normalizedNodes.findIndex(
+            (node) => !isOffCurveNodeType(node.nodetype)
+        );
+        if (firstOnCurveIndex === -1) {
+            return [];
+        }
+        if (firstOnCurveIndex > 0) {
+            normalizedNodes.splice(0, firstOnCurveIndex);
+        }
+        if (
+            normalizedNodes.length &&
+            !isOffCurveNodeType(normalizedNodes[0].nodetype) &&
+            normalizedNodes[0].nodetype !== 'Move'
+        ) {
+            normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
+                nodetype: 'Move' as Babelfont.NodeType
+            } as Partial<T>);
         }
 
-        for (let index = 0; index < normalizedNodes.length; index++) {
-            const node = normalizedNodes[index];
-            if (
-                node?.smooth &&
-                !canNodeRemainSmooth(normalizedNodes, index, true)
-            ) {
-                normalizedNodes[index] = cloneNodeData(node, {
-                    smooth: false
-                } as Partial<T>);
+        let lastOnCurveIndex = -1;
+        for (let index = normalizedNodes.length - 1; index >= 0; index--) {
+            if (!isOffCurveNodeType(normalizedNodes[index].nodetype)) {
+                lastOnCurveIndex = index;
+                break;
             }
         }
-
-        return normalizedNodes;
-    }
-
-    const firstOnCurveIndex = normalizedNodes.findIndex(
-        (node) => !isOffCurveNodeType(node.nodetype)
-    );
-
-    if (firstOnCurveIndex === -1) {
-        return [];
-    }
-
-    if (firstOnCurveIndex > 0) {
-        normalizedNodes.splice(0, firstOnCurveIndex);
-    }
-
-    if (
-        normalizedNodes.length &&
-        !isOffCurveNodeType(normalizedNodes[0].nodetype) &&
-        normalizedNodes[0].nodetype !== 'Move'
-    ) {
-        normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
-            nodetype: 'Move' as Babelfont.NodeType
-        } as Partial<T>);
-    }
-
-    let lastOnCurveIndex = -1;
-    for (let index = normalizedNodes.length - 1; index >= 0; index--) {
-        if (!isOffCurveNodeType(normalizedNodes[index].nodetype)) {
-            lastOnCurveIndex = index;
-            break;
+        if (
+            lastOnCurveIndex !== -1 &&
+            lastOnCurveIndex < normalizedNodes.length - 1
+        ) {
+            normalizedNodes.splice(lastOnCurveIndex + 1);
         }
     }
 
-    if (
-        lastOnCurveIndex !== -1 &&
-        lastOnCurveIndex < normalizedNodes.length - 1
-    ) {
-        normalizedNodes.splice(lastOnCurveIndex + 1);
-    }
-
-    for (let index = 1; index < normalizedNodes.length; index++) {
+    const nodeCount = normalizedNodes.length;
+    for (let index = closed ? 0 : 1; index < nodeCount; index++) {
         const node = normalizedNodes[index];
         if (!node || isOffCurveNodeType(node.nodetype)) {
             continue;
         }
 
         let offCurveCount = 0;
-        let previousIndex = index - 1;
+        let previousIndex = closed
+            ? (((index - 1) % nodeCount) + nodeCount) % nodeCount
+            : index - 1;
         while (
-            previousIndex >= 0 &&
+            (closed ? offCurveCount < nodeCount : previousIndex >= 0) &&
             isOffCurveNodeType(normalizedNodes[previousIndex].nodetype)
         ) {
             offCurveCount++;
-            previousIndex--;
+            previousIndex = closed
+                ? (((previousIndex - 1) % nodeCount) + nodeCount) % nodeCount
+                : previousIndex - 1;
         }
 
-        const expectedNodeType =
-            offCurveCount === 0
-                ? ('Line' as Babelfont.NodeType)
-                : offCurveCount === 2
-                  ? ('Curve' as Babelfont.NodeType)
-                  : ('QCurve' as Babelfont.NodeType);
-
+        const expectedNodeType = expectedOnCurveNodeType(offCurveCount);
         if (node.nodetype !== expectedNodeType) {
             normalizedNodes[index] = cloneNodeData(node, {
                 nodetype: expectedNodeType
@@ -2710,25 +2644,25 @@ function normalizePathNodeArray<T extends Babelfont.Node>(
         }
     }
 
-    if (normalizedNodes.length) {
-        normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
-            smooth: false
-        } as Partial<T>);
-    }
-    if (normalizedNodes.length > 1) {
-        normalizedNodes[normalizedNodes.length - 1] = cloneNodeData(
-            normalizedNodes[normalizedNodes.length - 1],
-            {
+    if (!closed) {
+        if (normalizedNodes.length) {
+            normalizedNodes[0] = cloneNodeData(normalizedNodes[0], {
                 smooth: false
-            } as Partial<T>
-        );
+            } as Partial<T>);
+        }
+        if (normalizedNodes.length > 1) {
+            normalizedNodes[normalizedNodes.length - 1] = cloneNodeData(
+                normalizedNodes[normalizedNodes.length - 1],
+                { smooth: false } as Partial<T>
+            );
+        }
     }
 
     for (let index = 0; index < normalizedNodes.length; index++) {
         const node = normalizedNodes[index];
         if (
             node?.smooth &&
-            !canNodeRemainSmooth(normalizedNodes, index, false)
+            !canNodeRemainSmooth(normalizedNodes, index, closed)
         ) {
             normalizedNodes[index] = cloneNodeData(node, {
                 smooth: false
@@ -4492,7 +4426,8 @@ function recomputeMetricsKeysForSelectableObject(
     );
 }
 
-function recordAddAndMarkDirty(
+function recordMutationAndMarkDirty(
+    kind: 'add' | 'remove',
     path: (string | number)[],
     value: unknown
 ): void {
@@ -4501,27 +4436,26 @@ function recordAddAndMarkDirty(
     }
 
     const bridge = getPatchSyncEngine();
-    if (bridge && typeof (bridge as any).recordAdd === 'function') {
-        (bridge as any).recordAdd(path, cloneForHistory(value));
+    const method = kind === 'add' ? 'recordAdd' : 'recordRemove';
+    if (bridge && typeof (bridge as any)[method] === 'function') {
+        (bridge as any)[method](path, cloneForHistory(value));
         return;
     }
     markFontDirty();
+}
+
+function recordAddAndMarkDirty(
+    path: (string | number)[],
+    value: unknown
+): void {
+    recordMutationAndMarkDirty('add', path, value);
 }
 
 function recordRemoveAndMarkDirty(
     path: (string | number)[],
     oldValue: unknown
 ): void {
-    if (suppressModelRecordingDepth > 0) {
-        return;
-    }
-
-    const bridge = getPatchSyncEngine();
-    if (bridge && typeof (bridge as any).recordRemove === 'function') {
-        (bridge as any).recordRemove(path, cloneForHistory(oldValue));
-        return;
-    }
-    markFontDirty();
+    recordMutationAndMarkDirty('remove', path, oldValue);
 }
 
 function withBridgeTransaction<T>(
@@ -4827,6 +4761,22 @@ export function metricsKeyInputRejection(
         return `There is no glyph “${name}” in this font, so the metrics key was not changed.`;
     }
     return `“${input}” is not a valid metrics key, so it was not changed.`;
+}
+
+function metricsKeyReferencesAnyGlyph(
+    font: Font,
+    rawKey: string | undefined,
+    targetNames: ReadonlySet<string>
+): boolean {
+    if (!rawKey) return false;
+    const parsed = parseMetricsKey(font, rawKey);
+    if ('error' in parsed) return false;
+    if (parsed.kind === 'reference' && parsed.glyphName) {
+        return targetNames.has(parsed.glyphName);
+    }
+    return (parsed.referencedGlyphNames || []).some((name) =>
+        targetNames.has(name)
+    );
 }
 
 function parseMetricsKey(
@@ -5164,27 +5114,40 @@ function getPreciseLiveMutableValue<T>(
             set(target, key, nextValue, receiver) {
                 assertModelMutationAllowed();
                 const unwrappedValue = unwrapLiveMutableValue(nextValue);
+                const applyAndRecordProxySet = (
+                    path: (string | number)[],
+                    oldValue: unknown,
+                    readNext: () => unknown,
+                    rollback: () => void
+                ): boolean => {
+                    const success = Reflect.set(
+                        target,
+                        key,
+                        unwrappedValue,
+                        receiver
+                    );
+                    try {
+                        recordPathChangeAndMarkDirty(
+                            path,
+                            oldValue,
+                            cloneForHistory(readNext())
+                        );
+                    } catch (error) {
+                        rollback();
+                        throw error;
+                    }
+                    return success;
+                };
 
                 if (Array.isArray(target)) {
                     if (key === 'length') {
                         const oldArray = cloneForHistory(target);
-                        const success = Reflect.set(
-                            target,
-                            key,
-                            unwrappedValue,
-                            receiver
+                        return applyAndRecordProxySet(
+                            currentPath,
+                            oldArray,
+                            () => target,
+                            () => restoreArrayContents(target, oldArray)
                         );
-                        try {
-                            recordPathChangeAndMarkDirty(
-                                currentPath,
-                                oldArray,
-                                cloneForHistory(target)
-                            );
-                        } catch (error) {
-                            restoreArrayContents(target, oldArray);
-                            throw error;
-                        }
-                        return success;
                     }
 
                     if (isArrayIndexKey(key)) {
@@ -5194,56 +5157,20 @@ function getPreciseLiveMutableValue<T>(
                         const oldElement = cloneForHistory(
                             (target as unknown[])[index]
                         );
-                        const success = Reflect.set(
-                            target,
-                            key,
-                            unwrappedValue,
-                            receiver
-                        );
-                        try {
-                            recordPathChangeAndMarkDirty(
-                                currentPath.concat(index),
-                                oldElement,
-                                cloneForHistory((target as unknown[])[index])
-                            );
-                        } catch (error) {
-                            if (hadIndex) {
-                                (target as unknown[])[index] = oldElement;
-                            } else {
-                                delete (target as unknown[])[index];
+                        return applyAndRecordProxySet(
+                            currentPath.concat(index),
+                            oldElement,
+                            () => (target as unknown[])[index],
+                            () => {
+                                if (hadIndex) {
+                                    (target as unknown[])[index] = oldElement;
+                                } else {
+                                    delete (target as unknown[])[index];
+                                }
+                                target.length = oldLength;
                             }
-                            target.length = oldLength;
-                            throw error;
-                        }
-                        return success;
-                    }
-
-                    const hadProp = Object.prototype.hasOwnProperty.call(
-                        target,
-                        key
-                    );
-                    const oldProp = cloneForHistory((target as Unsafe)[key]);
-                    const success = Reflect.set(
-                        target,
-                        key,
-                        unwrappedValue,
-                        receiver
-                    );
-                    try {
-                        recordPathChangeAndMarkDirty(
-                            currentPath.concat(String(key)),
-                            oldProp,
-                            cloneForHistory((target as Unsafe)[key])
                         );
-                    } catch (error) {
-                        if (hadProp) {
-                            Reflect.set(target, key, oldProp, receiver);
-                        } else {
-                            Reflect.deleteProperty(target, key);
-                        }
-                        throw error;
                     }
-                    return success;
                 }
 
                 const propPath = currentPath.concat(String(key));
@@ -5251,30 +5178,23 @@ function getPreciseLiveMutableValue<T>(
                     target,
                     key
                 );
-                const oldValue = cloneForHistory(
-                    Reflect.get(target, key, receiver)
-                );
-                const success = Reflect.set(
-                    target,
-                    key,
-                    unwrappedValue,
-                    receiver
-                );
-                try {
-                    recordPathChangeAndMarkDirty(
-                        propPath,
-                        oldValue,
-                        cloneForHistory(Reflect.get(target, key, receiver))
-                    );
-                } catch (error) {
-                    if (hadKey) {
-                        Reflect.set(target, key, oldValue, receiver);
-                    } else {
-                        Reflect.deleteProperty(target, key);
+                const readProp = () =>
+                    Array.isArray(target)
+                        ? (target as Unsafe)[key]
+                        : Reflect.get(target, key, receiver);
+                const oldValue = cloneForHistory(readProp());
+                return applyAndRecordProxySet(
+                    propPath,
+                    oldValue,
+                    readProp,
+                    () => {
+                        if (hadKey) {
+                            Reflect.set(target, key, oldValue, receiver);
+                        } else {
+                            Reflect.deleteProperty(target, key);
+                        }
                     }
-                    throw error;
-                }
-                return success;
+                );
             },
 
             deleteProperty(target, key) {
@@ -7447,58 +7367,49 @@ export class Shape extends ArrayElementBase {
         return 'Path' in this.data || 'nodes' in this.data;
     }
 
-    /**
-     * Get as Component (throws if not a component)
-     */
-    asComponent(): Component {
-        if (!this.isComponent()) {
-            throw new Error('Shape is not a Component');
+    private _wrapAsShapeKind<T>(
+        kind: 'Component' | 'Path',
+        isKind: boolean,
+        Ctor: new (array: Unsafe, index: number, parent: Shape) => T
+    ): T {
+        if (!isKind) {
+            throw new Error(`Shape is not a ${kind}`);
         }
-        // Handle both nested {Component: {...}} and flat {reference: ...} formats
-        const componentData =
-            'Component' in this.data ? this.data.Component : this.data;
-        // Create a fake array with single element to satisfy Component's constructor
-        const fakeArray = [componentData];
+        // Handle both nested {Component/Path: {...}} and flat formats
+        const shapeData = kind in this.data ? this.data[kind] : this.data;
+        // Create a fake array with single element to satisfy Component/Path constructor
+        const fakeArray = [shapeData];
         Object.defineProperty(fakeArray, '0', {
-            get: () =>
-                'Component' in this.data ? this.data.Component : this.data,
+            get: () => (kind in this.data ? this.data[kind] : this.data),
             set: (value) => {
                 assertModelMutationAllowed();
-                if ('Component' in this.data) {
-                    this.data.Component = value;
+                if (kind in this.data) {
+                    this.data[kind] = value;
                 } else {
                     // Update the entire shape data for flat format
                     Object.assign(this.data, value);
                 }
             }
         });
-        return new Component(fakeArray as Unsafe, 0, this);
+        return new Ctor(fakeArray as Unsafe, 0, this);
+    }
+
+    /**
+     * Get as Component (throws if not a component)
+     */
+    asComponent(): Component {
+        return this._wrapAsShapeKind(
+            'Component',
+            this.isComponent(),
+            Component
+        );
     }
 
     /**
      * Get as Path (throws if not a path)
      */
     asPath(): Path {
-        if (!this.isPath()) {
-            throw new Error('Shape is not a Path');
-        }
-        // Handle both nested {Path: {...}} and flat {nodes: ...} formats
-        const pathData = 'Path' in this.data ? this.data.Path : this.data;
-        // Create a fake array with single element to satisfy Path's constructor
-        const fakeArray = [pathData];
-        Object.defineProperty(fakeArray, '0', {
-            get: () => ('Path' in this.data ? this.data.Path : this.data),
-            set: (value) => {
-                assertModelMutationAllowed();
-                if ('Path' in this.data) {
-                    this.data.Path = value;
-                } else {
-                    // Update the entire shape data for flat format
-                    Object.assign(this.data, value);
-                }
-            }
-        });
-        return new Path(fakeArray as Unsafe, 0, this);
+        return this._wrapAsShapeKind('Path', this.isPath(), Path);
     }
 
     get [Symbol.toStringTag](): string {
@@ -13340,23 +13251,24 @@ export class Glyph extends ArrayElementBase {
         if (!Array.isArray(this.data.layers) || deletedNames.size === 0) {
             return;
         }
-        const shouldClear = (rawKey: string | undefined): boolean => {
-            if (!rawKey) return false;
-            const parsed = parseMetricsKey(font, rawKey);
-            if ('error' in parsed) return false;
-            if (parsed.kind === 'reference' && parsed.glyphName) {
-                return deletedNames.has(parsed.glyphName);
-            }
-            return (parsed.referencedGlyphNames || []).some((name) =>
-                deletedNames.has(name)
-            );
-        };
         for (let index = 0; index < this.data.layers.length; index++) {
             const drawing = new Drawing(this.data.layers, index, this);
-            if (shouldClear(drawing.leftMetricsKey)) {
+            if (
+                metricsKeyReferencesAnyGlyph(
+                    font,
+                    drawing.leftMetricsKey,
+                    deletedNames
+                )
+            ) {
                 drawing.leftMetricsKey = undefined;
             }
-            if (shouldClear(drawing.rightMetricsKey)) {
+            if (
+                metricsKeyReferencesAnyGlyph(
+                    font,
+                    drawing.rightMetricsKey,
+                    deletedNames
+                )
+            ) {
                 drawing.rightMetricsKey = undefined;
             }
         }
@@ -14841,6 +14753,35 @@ export class Font extends ModelBase {
         return reverseIndex.get(key) ?? new Set();
     }
 
+    private rebuildAutomaticCompositesFromCandidates(
+        candidateNames: Iterable<string>,
+        predicate: (drawing: Drawing) => boolean
+    ): Set<string> {
+        const seeds = new Set<string>();
+        for (const candidateName of candidateNames) {
+            const glyph = this.findGlyph(candidateName);
+            if (!glyph) {
+                continue;
+            }
+            for (const drawing of glyph.drawings || []) {
+                if (predicate(drawing)) {
+                    seeds.add(glyph.name);
+                    break;
+                }
+            }
+        }
+        if (seeds.size === 0) {
+            return new Set();
+        }
+        const rebuiltGlyphNames = this.rebuildAutomaticComposites(seeds);
+        if (rebuiltGlyphNames.size > 0) {
+            this.recomputeMetricsKeys(rebuiltGlyphNames, {
+                skipInitialAutomaticCompositeRebuild: true
+            });
+        }
+        return rebuiltGlyphNames;
+    }
+
     /**
      * Rebuild automatic ligatures whose unattached consecutive bases resolve
      * to this kerning pair (glyph or `@group` keys, overlay precedence).
@@ -14872,37 +14813,14 @@ export class Font extends ModelBase {
             firstCandidates.size <= secondCandidates.size
                 ? [firstCandidates, secondCandidates]
                 : [secondCandidates, firstCandidates];
-        const seeds = new Set<string>();
-        for (const candidateName of smaller) {
-            if (!larger.has(candidateName)) {
-                continue;
-            }
-            const glyph = this.findGlyph(candidateName);
-            if (!glyph) {
-                continue;
-            }
-            for (const drawing of glyph.drawings || []) {
-                if (
-                    drawing.usesAutomaticLigatureKerningPair(
-                        firstKey,
-                        secondKey
-                    )
-                ) {
-                    seeds.add(glyph.name);
-                    break;
-                }
-            }
-        }
-        if (seeds.size === 0) {
-            return new Set();
-        }
-        const rebuiltGlyphNames = this.rebuildAutomaticComposites(seeds);
-        if (rebuiltGlyphNames.size > 0) {
-            this.recomputeMetricsKeys(rebuiltGlyphNames, {
-                skipInitialAutomaticCompositeRebuild: true
-            });
-        }
-        return rebuiltGlyphNames;
+        const sharedCandidates = [...smaller].filter((name) =>
+            larger.has(name)
+        );
+        return this.rebuildAutomaticCompositesFromCandidates(
+            sharedCandidates,
+            (drawing) =>
+                drawing.usesAutomaticLigatureKerningPair(firstKey, secondKey)
+        );
     }
 
     /**
@@ -14936,34 +14854,14 @@ export class Font extends ModelBase {
         if (candidateNames.size === 0) {
             return new Set();
         }
-        const seeds = new Set<string>();
-        for (const candidateName of candidateNames) {
-            const glyph = this.findGlyph(candidateName);
-            if (!glyph) {
-                continue;
-            }
-            for (const drawing of glyph.drawings || []) {
-                if (
-                    drawing.usesAutomaticLigatureKerningGroupMembership(
-                        pairSide,
-                        normalizedGlyphNames
-                    )
-                ) {
-                    seeds.add(glyph.name);
-                    break;
-                }
-            }
-        }
-        if (seeds.size === 0) {
-            return new Set();
-        }
-        const rebuiltGlyphNames = this.rebuildAutomaticComposites(seeds);
-        if (rebuiltGlyphNames.size > 0) {
-            this.recomputeMetricsKeys(rebuiltGlyphNames, {
-                skipInitialAutomaticCompositeRebuild: true
-            });
-        }
-        return rebuiltGlyphNames;
+        return this.rebuildAutomaticCompositesFromCandidates(
+            candidateNames,
+            (drawing) =>
+                drawing.usesAutomaticLigatureKerningGroupMembership(
+                    pairSide,
+                    normalizedGlyphNames
+                )
+        );
     }
 
     /**
@@ -17777,17 +17675,8 @@ export class Font extends ModelBase {
             return result;
         }
 
-        const metricsKeyHits = (rawKey: string | undefined): boolean => {
-            if (!rawKey) return false;
-            const parsed = parseMetricsKey(this, rawKey);
-            if ('error' in parsed) return false;
-            if (parsed.kind === 'reference' && parsed.glyphName) {
-                return deletedNames.has(parsed.glyphName);
-            }
-            return (parsed.referencedGlyphNames || []).some((name) =>
-                deletedNames.has(name)
-            );
-        };
+        const metricsKeyHits = (rawKey: string | undefined): boolean =>
+            metricsKeyReferencesAnyGlyph(this, rawKey, deletedNames);
 
         const pushFeatureHit = (
             kind: 'feature' | 'class' | 'prefix',
@@ -18107,17 +17996,8 @@ export class Font extends ModelBase {
             codepointsByDeletedName.set(name, codepoints);
         }
 
-        const shouldClearMetricsKey = (rawKey: string | undefined): boolean => {
-            if (!rawKey) return false;
-            const parsed = parseMetricsKey(this, rawKey);
-            if ('error' in parsed) return false;
-            if (parsed.kind === 'reference' && parsed.glyphName) {
-                return deletedNames.has(parsed.glyphName);
-            }
-            return (parsed.referencedGlyphNames || []).some((name) =>
-                deletedNames.has(name)
-            );
-        };
+        const shouldClearMetricsKey = (rawKey: string | undefined): boolean =>
+            metricsKeyReferencesAnyGlyph(this, rawKey, deletedNames);
 
         withBridgeTransaction(
             deletedNames.size === 1

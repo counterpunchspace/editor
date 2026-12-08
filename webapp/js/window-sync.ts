@@ -260,22 +260,23 @@ type CloudConnectionRelayState = {
 
 // ── Protocol message types ──────────────────────────────────────────
 
-interface YjsUpdateMsg {
-    type: 'yjs-update';
-    updates: YjsUpdatePacket[];
+interface SyncMsgBase {
     windowId: string;
     sessionId: string;
 }
 
-interface FullStateRequestMsg {
+interface YjsUpdateMsg extends SyncMsgBase {
+    type: 'yjs-update';
+    updates: YjsUpdatePacket[];
+}
+
+interface FullStateRequestMsg extends SyncMsgBase {
     type: 'full-state-request';
-    windowId: string;
-    sessionId: string;
 }
 
 type SnapshotDocument = { documentId: string; state: BinaryPayload };
 
-interface FullStateBeginMsg {
+interface FullStateBeginMsg extends SyncMsgBase {
     type: 'full-state-begin';
     documents: SnapshotDocument[];
     changeLog: ChangeLogEntry[];
@@ -284,120 +285,88 @@ interface FullStateBeginMsg {
     cloudRelayState?: CloudConnectionRelayState;
     residency: SparseResidencyRelay;
     transferId: string;
-    windowId: string;
-    sessionId: string;
 }
 
-interface FullStateGlyphsMsg {
+interface FullStateGlyphsMsg extends SyncMsgBase {
     type: 'full-state-glyphs';
     documents: SnapshotDocument[];
     transferId: string;
-    windowId: string;
-    sessionId: string;
 }
 
-interface FullStateEndMsg {
+interface FullStateEndMsg extends SyncMsgBase {
     type: 'full-state-end';
     transferId: string;
     glyphCount: number;
-    windowId: string;
-    sessionId: string;
 }
 
-interface FullStateAbortMsg {
+interface FullStateAbortMsg extends SyncMsgBase {
     type: 'full-state-abort';
     transferId: string;
     error: string;
-    windowId: string;
-    sessionId: string;
 }
 
-interface HydrationRequestMsg {
+interface HydrationRequestMsg extends SyncMsgBase {
     type: 'hydration-request';
     requestId: string;
     text?: string;
     glyphNames?: string[];
     purpose?: 'ui' | 'compile';
-    windowId: string;
-    sessionId: string;
 }
 
-interface HydrationResultMsg {
+interface HydrationResultMsg extends SyncMsgBase {
     type: 'hydration-result';
     requestId: string;
     glyphNames: string[];
     error?: string;
-    windowId: string;
-    sessionId: string;
 }
 
-interface SparseResidencyMsg {
+interface SparseResidencyMsg extends SyncMsgBase {
     type: 'sparse-residency';
     residency: SparseResidencyRelay;
-    windowId: string;
-    sessionId: string;
 }
 
 /** Glyph revision tokens main received from the room's feed. */
-interface GlyphRevisionsMsg {
+interface GlyphRevisionsMsg extends SyncMsgBase {
     type: 'glyph-revisions';
     revisions: Array<{ glyphId: string; revision: string }>;
-    windowId: string;
-    sessionId: string;
 }
 
-interface WindowClosingMsg {
+interface WindowClosingMsg extends SyncMsgBase {
     type: 'window-closing';
-    windowId: string;
-    sessionId: string;
 }
 
-interface MainWindowClosingMsg {
+interface MainWindowClosingMsg extends SyncMsgBase {
     type: 'main-window-closing';
-    windowId: string;
-    sessionId: string;
 }
 
-interface CloudConnectionStatusMsg {
+interface CloudConnectionStatusMsg extends SyncMsgBase {
     type: 'cloud-connection-status';
     state: CloudConnectionRelayState;
-    windowId: string;
-    sessionId: string;
 }
 
 /** Main could not store an edit for the cloud; linked windows show it too. */
-interface CloudPersistFailedMsg {
+interface CloudPersistFailedMsg extends SyncMsgBase {
     type: 'cloud-persist-failed';
     detail: { documentId?: string; reason?: string; storageFull?: boolean };
-    windowId: string;
-    sessionId: string;
 }
 
 /** Main's answer to `main-ping` (liveness fallback without Web Locks). */
-interface MainHeartbeatMsg {
+interface MainHeartbeatMsg extends SyncMsgBase {
     type: 'main-heartbeat';
-    windowId: string;
-    sessionId: string;
     at: number;
 }
 
-interface MainPingMsg {
+interface MainPingMsg extends SyncMsgBase {
     type: 'main-ping';
-    windowId: string;
-    sessionId: string;
 }
 
 /** Main dropped this document (it opens another font); linked windows wait read-only. */
-interface MainDetachedMsg {
+interface MainDetachedMsg extends SyncMsgBase {
     type: 'main-detached';
-    windowId: string;
-    sessionId: string;
 }
 
-interface ClaimMainMsg {
+interface ClaimMainMsg extends SyncMsgBase {
     type: 'claim-main';
-    windowId: string;
-    sessionId: string;
 }
 
 /**
@@ -438,27 +407,21 @@ type HistoryTakeBackEngine = {
     takeBackHistoryEntry?: (takeBack: HistoryEntryTakeBack) => boolean;
 };
 
-interface HistoryEntryTakenBackMsg {
+interface HistoryEntryTakenBackMsg extends SyncMsgBase {
     type: 'history-entry-taken-back';
     takeBack: HistoryEntryTakeBack;
-    windowId: string;
-    sessionId: string;
 }
 
 /** A drag or key burst in progress; the commit follows as a `yjs-update`. */
-interface LivePreviewMsg {
+interface LivePreviewMsg extends SyncMsgBase {
     type: 'live-preview';
     previewId: string;
     payload: LivePreviewPayload;
-    windowId: string;
-    sessionId: string;
 }
 
-interface LivePreviewEndMsg {
+interface LivePreviewEndMsg extends SyncMsgBase {
     type: 'live-preview-end';
     previewId: string;
-    windowId: string;
-    sessionId: string;
 }
 
 type SyncMessage =
@@ -483,6 +446,9 @@ type SyncMessage =
     | MainPingMsg
     | MainDetachedMsg
     | ClaimMainMsg;
+
+type SyncMessageBody<M extends SyncMessage = SyncMessage> =
+    M extends SyncMessage ? Omit<M, 'windowId' | 'sessionId'> : never;
 
 /**
  * Lets other tasks run between snapshot batches. A hidden main window
@@ -603,9 +569,7 @@ export class WindowSync {
             this._send({
                 type: 'live-preview',
                 previewId: this._livePreviewSender.previewId,
-                payload,
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
+                payload
             });
         },
         APP_SETTINGS.LINKED_LIVE_PACE_MS
@@ -769,9 +733,7 @@ export class WindowSync {
         this._flushOutboundBroadcast();
         const sent = this._send({
             type: 'history-entry-taken-back',
-            takeBack,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            takeBack
         });
         recordCollabTrace('history-take-back-sent', [], {
             ...takeBack,
@@ -987,11 +949,7 @@ export class WindowSync {
     }
 
     private _becomeMainWindow(): void {
-        this._send({
-            type: 'claim-main',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
+        this._send({ type: 'claim-main' });
         const url = new URL(window.location.href);
         url.searchParams.delete('linked');
         url.searchParams.delete('sync');
@@ -1016,11 +974,7 @@ export class WindowSync {
         ) {
             // Preserve the active in-flight bootstrap promise/timer; just
             // re-send the request so main can answer if the first was missed.
-            this._send({
-                type: 'full-state-request',
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
-            });
+            this._send({ type: 'full-state-request' });
             return;
         }
         if (this._fullStateBootstrap.kind === 'seeding') {
@@ -1061,11 +1015,7 @@ export class WindowSync {
             this._armFullStateTimeout();
         }
 
-        this._send({
-            type: 'full-state-request',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
+        this._send({ type: 'full-state-request' });
     }
 
     /** Called once the resident snapshot has been materialized into font JSON. */
@@ -1077,11 +1027,7 @@ export class WindowSync {
 
     /** Announce that this window is closing. */
     announceClose(): void {
-        this._send({
-            type: 'window-closing',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
+        this._send({ type: 'window-closing' });
     }
 
     /**
@@ -1148,11 +1094,7 @@ export class WindowSync {
     }
 
     announceMainWindowClosing(): void {
-        this._send({
-            type: 'main-window-closing',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
+        this._send({ type: 'main-window-closing' });
     }
 
     broadcastDocumentCatchUp(documentId: string, update: Uint8Array): void {
@@ -1219,9 +1161,7 @@ export class WindowSync {
     broadcastCloudConnectionStatus(state: CloudConnectionRelayState): void {
         this._send({
             type: 'cloud-connection-status',
-            state,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            state
         });
     }
 
@@ -1230,9 +1170,7 @@ export class WindowSync {
     ): void {
         this._send({
             type: 'cloud-persist-failed',
-            detail,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            detail
         });
     }
 
@@ -1295,9 +1233,7 @@ export class WindowSync {
                 requestId,
                 text: input.text,
                 glyphNames: input.glyphNames,
-                purpose: input.purpose,
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
+                purpose: input.purpose
             });
         }).finally(() => {
             if (this._inFlightHydrationByKey.get(key) === promise) {
@@ -1320,18 +1256,14 @@ export class WindowSync {
         }
         this._send({
             type: 'glyph-revisions',
-            revisions,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            revisions
         });
     }
 
     broadcastSparseResidency(residency: SparseResidencyRelay): void {
         this._send({
             type: 'sparse-residency',
-            residency,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            residency
         });
     }
 
@@ -1456,9 +1388,7 @@ export class WindowSync {
                         ? window.cloudPlugin.getRelayConnectionState()
                         : undefined,
                 residency,
-                transferId,
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
+                transferId
             });
             if (!postedBegin) {
                 this._abortFullStateSnapshot(
@@ -1489,9 +1419,7 @@ export class WindowSync {
                 const posted = this._send({
                     type: 'full-state-glyphs',
                     documents,
-                    transferId,
-                    windowId: this._bridge.windowId,
-                    sessionId: this._sessionId
+                    transferId
                 });
                 if (!posted) {
                     this._abortFullStateSnapshot(
@@ -1506,9 +1434,7 @@ export class WindowSync {
             const postedEnd = this._send({
                 type: 'full-state-end',
                 transferId,
-                glyphCount: postedGlyphCount,
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
+                glyphCount: postedGlyphCount
             });
             if (!postedEnd) {
                 this._abortFullStateSnapshot(
@@ -1529,9 +1455,7 @@ export class WindowSync {
         this._send({
             type: 'full-state-abort',
             transferId,
-            error,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            error
         });
     }
 
@@ -2137,9 +2061,7 @@ export class WindowSync {
                 this._send({
                     type: 'hydration-result',
                     requestId: msg.requestId,
-                    glyphNames: names,
-                    windowId: this._bridge.windowId,
-                    sessionId: this._sessionId
+                    glyphNames: names
                 });
             } catch (error) {
                 this._send({
@@ -2147,9 +2069,7 @@ export class WindowSync {
                     requestId: msg.requestId,
                     glyphNames: [],
                     error:
-                        error instanceof Error ? error.message : String(error),
-                    windowId: this._bridge.windowId,
-                    sessionId: this._sessionId
+                        error instanceof Error ? error.message : String(error)
                 });
             }
         });
@@ -2372,11 +2292,7 @@ export class WindowSync {
         this._livePreviewReceiver = null;
         this._flushOutboundBroadcast();
         if (window.windowRole?.isMainWindow?.() === true) {
-            this._send({
-                type: 'main-detached',
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
-            });
+            this._send({ type: 'main-detached' });
         }
         this.announceClose();
         if (
@@ -2412,12 +2328,17 @@ export class WindowSync {
 
     // ── Internal ─────────────────────────────────────────────────
 
-    private _send(msg: SyncMessage): boolean {
+    private _send(msg: SyncMessageBody): boolean {
         if (!this._channel) {
             return false;
         }
         try {
-            this._channel.postMessage(msg);
+            const wire: SyncMessage = {
+                ...msg,
+                windowId: this._bridge.windowId,
+                sessionId: this._sessionId
+            };
+            this._channel.postMessage(wire);
             return true;
         } catch (error) {
             console.warn('WindowSync: failed to postMessage', error);
@@ -2453,9 +2374,7 @@ export class WindowSync {
                 this._livePreviewThrottle.cancel();
                 this._send({
                     type: 'live-preview-end',
-                    previewId: prev.previewId,
-                    windowId: this._bridge.windowId,
-                    sessionId: this._sessionId
+                    previewId: prev.previewId
                 });
             }
             this._livePreviewSender = {
@@ -2489,9 +2408,7 @@ export class WindowSync {
         if (previewId) {
             this._send({
                 type: 'live-preview-end',
-                previewId,
-                windowId: this._bridge.windowId,
-                sessionId: this._sessionId
+                previewId
             });
         }
     }
@@ -2572,9 +2489,7 @@ export class WindowSync {
     private _sendYjsUpdate(packets: YjsUpdatePacket[]): void {
         this._send({
             type: 'yjs-update',
-            updates: packets,
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
+            updates: packets
         });
     }
 
@@ -3492,18 +3407,12 @@ export class WindowSync {
     }
 
     private _sendMainPing(): void {
-        this._send({
-            type: 'main-ping',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId
-        });
+        this._send({ type: 'main-ping' });
     }
 
     private _sendMainHeartbeat(): void {
         this._send({
             type: 'main-heartbeat',
-            windowId: this._bridge.windowId,
-            sessionId: this._sessionId,
             at: Date.now()
         });
     }

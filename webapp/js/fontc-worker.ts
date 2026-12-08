@@ -1128,6 +1128,76 @@ function runWorkerHandler(
     }
 }
 
+type TypedWorkerHandlerOptions = {
+    spanName?: string | null;
+    initWasm?: boolean;
+    errorExtra?:
+        Record<string, unknown> | ((data: any) => Record<string, unknown>);
+    errorLogLabel?: string | ((data: any) => string);
+    markStarted?: boolean;
+    onErrorBeforePost?: () => void;
+    suppressErrorLog?: (errorText: string) => boolean;
+};
+
+const suppressNoFontLoadedError = (msg: string): boolean =>
+    msg.includes('No font loaded');
+
+function compileWorkerHandler(
+    type: string,
+    handler: (data: any) => void
+): WorkerMessageHandler {
+    const spanName = `font.worker.${type}`;
+    return (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName,
+                requireInit: true,
+                errorMode: 'worker'
+            },
+            () => handler(ctx.data)
+        );
+}
+
+function typedWorkerHandler(
+    type: string,
+    handler: (data: any) => Record<string, unknown> | void,
+    opts: TypedWorkerHandlerOptions = {}
+): WorkerMessageHandler {
+    const spanName =
+        opts.spanName === null
+            ? undefined
+            : (opts.spanName ??
+              (opts.initWasm ? undefined : `font.worker.${type}`));
+    return (ctx) =>
+        runWorkerHandler(
+            ctx,
+            {
+                spanName,
+                initWasm: opts.initWasm,
+                errorMode: 'typed',
+                errorExtra:
+                    typeof opts.errorExtra === 'function'
+                        ? opts.errorExtra(ctx.data)
+                        : opts.errorExtra,
+                errorLogLabel:
+                    typeof opts.errorLogLabel === 'function'
+                        ? opts.errorLogLabel(ctx.data)
+                        : (opts.errorLogLabel ??
+                          (opts.initWasm ? undefined : `${type} error`)),
+                markStarted: opts.markStarted,
+                onErrorBeforePost: opts.onErrorBeforePost,
+                suppressErrorLog: opts.suppressErrorLog
+            },
+            () => {
+                const payload = handler(ctx.data);
+                if (payload !== undefined) {
+                    self.postMessage({ id: ctx.data.id, type, ...payload });
+                }
+            }
+        );
+}
+
 async function handleInitMessage(ctx: WorkerMessageContext): Promise<void> {
     const { messageTraceContext, messageSpanId } = ctx;
     try {
@@ -1472,143 +1542,102 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
     }
 }
 
-function handleCompileDebugCachedMessage(ctx: WorkerMessageContext): void {
-    runWorkerHandler(
-        ctx,
-        {
-            spanName: 'font.worker.compileDebugCached',
-            requireInit: true,
-            errorMode: 'worker'
-        },
-        () => {
-            const { data } = ctx;
-            const startTime = performance.now();
-            applyCompileFeatureOverlay(data);
-            const { id, options, subsetGlyphs, filename, memoryBudgetBytes } =
-                data;
-            const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
-                ? subsetGlyphs
-                : null;
+const handleCompileDebugCachedMessage = compileWorkerHandler(
+    'compileDebugCached',
+    (data) => {
+        const startTime = performance.now();
+        applyCompileFeatureOverlay(data);
+        const { id, options, subsetGlyphs, filename, memoryBudgetBytes } = data;
+        const baseSubsetGlyphs = Array.isArray(subsetGlyphs)
+            ? subsetGlyphs
+            : null;
 
-            if (!baseSubsetGlyphs) {
-                throw new Error('compileDebugCached requires subsetGlyphs.');
-            }
-
-            applyDebugMemoryBudget(memoryBudgetBytes);
-
-            let closureGlyphCount = prime_debug_layout_closure_cache(
-                JSON.stringify(baseSubsetGlyphs)
-            );
-            const fontHash = compileFromLastLayoutClosureWithReprime(
-                options || {},
-                '',
-                baseSubsetGlyphs,
-                compile_debug_cached_font_from_last_layout_closure,
-                (_subsetKey, subsetGlyphsJson) =>
-                    prime_debug_layout_closure_cache(subsetGlyphsJson),
-                (reprimedCount) => {
-                    closureGlyphCount = reprimedCount;
-                }
-            );
-
-            const compiledBytes = get_debug_cached_font_bytes(fontHash);
-            const endTime = performance.now();
-
-            postCompiledResult(
-                {
-                    id,
-                    filename: filename || 'debug-font.ttf',
-                    time_taken: endTime - startTime,
-                    fontHash,
-                    closureGlyphCount
-                },
-                compiledBytes
-            );
+        if (!baseSubsetGlyphs) {
+            throw new Error('compileDebugCached requires subsetGlyphs.');
         }
-    );
-}
+
+        applyDebugMemoryBudget(memoryBudgetBytes);
+
+        let closureGlyphCount = prime_debug_layout_closure_cache(
+            JSON.stringify(baseSubsetGlyphs)
+        );
+        const fontHash = compileFromLastLayoutClosureWithReprime(
+            options || {},
+            '',
+            baseSubsetGlyphs,
+            compile_debug_cached_font_from_last_layout_closure,
+            (_subsetKey, subsetGlyphsJson) =>
+                prime_debug_layout_closure_cache(subsetGlyphsJson),
+            (reprimedCount) => {
+                closureGlyphCount = reprimedCount;
+            }
+        );
+
+        const compiledBytes = get_debug_cached_font_bytes(fontHash);
+        const endTime = performance.now();
+
+        postCompiledResult(
+            {
+                id,
+                filename: filename || 'debug-font.ttf',
+                time_taken: endTime - startTime,
+                fontHash,
+                closureGlyphCount
+            },
+            compiledBytes
+        );
+    }
+);
 
 const COMPILE_AND_DEBUG_HANDLERS: Record<string, WorkerMessageHandler> = {
     init: handleInitMessage,
     compileEditingCached: handleCompileEditingCachedMessage,
     previewOverlayAndCompile: handleCompileEditingCachedMessage,
     compileDebugCached: handleCompileDebugCachedMessage,
-    compileCached: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.compileCached',
-                requireInit: true,
-                errorMode: 'worker'
-            },
-            () => {
-                const { data } = ctx;
-                const startTime = performance.now();
-                applyCompileFeatureOverlay(data);
-                const compiledBytes = compile_cached_font(data.options || {});
-                const endTime = performance.now();
+    compileCached: compileWorkerHandler('compileCached', (data) => {
+        const startTime = performance.now();
+        applyCompileFeatureOverlay(data);
+        const compiledBytes = compile_cached_font(data.options || {});
+        const endTime = performance.now();
 
-                postCompiledResult(
-                    {
-                        id: data.id,
-                        time_taken: endTime - startTime,
-                        filename: data.filename || 'font.ttf'
-                    },
-                    compiledBytes
-                );
-            }
-        ),
-    compileBinaryFont: (ctx) =>
-        runWorkerHandler(
-            ctx,
+        postCompiledResult(
             {
-                spanName: 'font.worker.compileBinaryFont',
-                requireInit: true,
-                errorMode: 'worker'
+                id: data.id,
+                time_taken: endTime - startTime,
+                filename: data.filename || 'font.ttf'
             },
-            () => {
-                const { data } = ctx;
-                const startTime = performance.now();
-                applyCompileFeatureOverlay(data);
-                applyDebugMemoryBudget(data.memoryBudgetBytes);
-                const fontHash = compile_cached_font_to_debug_hash(
-                    data.options || {}
-                );
-                const endTime = performance.now();
-                postFontHashResult({
-                    id: data.id,
-                    filename: data.filename || 'analysis-font.ttf',
-                    time_taken: endTime - startTime,
-                    fontHash
-                });
-            }
-        ),
-    getDebugCachedFont: (ctx) =>
-        runWorkerHandler(
-            ctx,
+            compiledBytes
+        );
+    }),
+    compileBinaryFont: compileWorkerHandler('compileBinaryFont', (data) => {
+        const startTime = performance.now();
+        applyCompileFeatureOverlay(data);
+        applyDebugMemoryBudget(data.memoryBudgetBytes);
+        const fontHash = compile_cached_font_to_debug_hash(data.options || {});
+        const endTime = performance.now();
+        postFontHashResult({
+            id: data.id,
+            filename: data.filename || 'analysis-font.ttf',
+            time_taken: endTime - startTime,
+            fontHash
+        });
+    }),
+    getDebugCachedFont: compileWorkerHandler('getDebugCachedFont', (data) => {
+        const fontHash = String(data.fontHash || '').trim();
+        if (!fontHash) {
+            throw new Error('fontHash is required.');
+        }
+        const compiledBytes = get_debug_cached_font_bytes(fontHash);
+        postCompiledResult(
             {
-                spanName: 'font.worker.getDebugCachedFont',
-                requireInit: true,
-                errorMode: 'worker'
+                id: data.id,
+                filename: 'analysis-font.ttf',
+                time_taken: 0,
+                fontHash
             },
-            () => {
-                const { data } = ctx;
-                const fontHash = String(data.fontHash || '').trim();
-                if (!fontHash) {
-                    throw new Error('fontHash is required.');
-                }
-                const compiledBytes = get_debug_cached_font_bytes(fontHash);
-                postCompiledResult(
-                    {
-                        id: data.id,
-                        filename: 'analysis-font.ttf',
-                        time_taken: 0,
-                        fontHash
-                    },
-                    compiledBytes
-                );
-            }
-        ),
+            compiledBytes
+        );
+    }),
     inspectDebugCachedFont: (ctx) =>
         handleDebugFontQuery(
             ctx.data,
@@ -1727,95 +1756,15 @@ function handleStoreFontJsonMessage(
     );
 }
 
-function handleSeedYdocMessage(
-    ctx: WorkerMessageContext
-): Promise<void> | void {
-    const { id, state, documents, preserveLocalFont } = ctx.data;
-    return runWorkerHandler(
-        ctx,
-        {
-            initWasm: true,
-            errorMode: 'typed',
-            errorExtra: { success: false },
-            onErrorBeforePost: resetRustYdocBestEffort
-        },
-        () => {
-            resetWorkerClosureSentinels('bump');
-            if (Array.isArray(documents) && documents.length) {
-                if (preserveLocalFont === true) {
-                    reset_ydoc_set_preserving_font_cache();
-                } else {
-                    reset_ydoc_set();
-                }
-                for (const document of documents) {
-                    seed_ydoc_document(
-                        document.documentId,
-                        normalizeSeedDocumentBytes(
-                            document.documentId,
-                            document.state
-                        )
-                    );
-                }
-                if (preserveLocalFont === true) {
-                    merge_ydoc_set_into_font_cache();
-                } else {
-                    rebuild_caches_from_ydoc_set();
-                }
+const handleSeedYdocMessage = typedWorkerHandler(
+    'seedYdoc',
+    ({ state, documents, preserveLocalFont }) => {
+        resetWorkerClosureSentinels('bump');
+        if (Array.isArray(documents) && documents.length) {
+            if (preserveLocalFont === true) {
+                reset_ydoc_set_preserving_font_cache();
             } else {
-                const raw =
-                    state instanceof Uint8Array ? state : new Uint8Array(state);
-                init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
-            }
-            self.postMessage({ id, type: 'seedYdoc', success: true });
-        }
-    );
-}
-
-function handleReplaceYdocDocumentsMessage(
-    ctx: WorkerMessageContext
-): Promise<void> | void {
-    const { id, documents, preserveLocalFont } = ctx.data;
-    return runWorkerHandler(
-        ctx,
-        {
-            initWasm: true,
-            errorMode: 'typed',
-            errorExtra: { success: false },
-            onErrorBeforePost: () => {
-                resetWorkerClosureSentinels('bump');
-                resetRustYdocBestEffort();
-            }
-        },
-        () => {
-            if (!Array.isArray(documents) || !documents.length) {
-                throw new Error(
-                    'replaceYdocDocuments requires at least one shard'
-                );
-            }
-            const seededGlyphIds: string[] = [];
-            let hasNonGlyphShard = false;
-            for (const document of documents) {
-                if (
-                    typeof document.documentId === 'string' &&
-                    document.documentId.startsWith('glyph:')
-                ) {
-                    seededGlyphIds.push(
-                        document.documentId.slice('glyph:'.length)
-                    );
-                } else {
-                    hasNonGlyphShard = true;
-                }
-            }
-            // Glyph-only shard replaces keep `mainClosure` warm so steady-state
-            // outline shard catch-up skips re-priming (enforced by
-            // `fontc-worker-layout-closure.test.js`); if Rust cleared
-            // `LAST_LAYOUT_CLOSURE_CACHE_KEY`, `compileFromLastLayoutClosureWithReprime`
-            // recovers cleanly.
-            if (hasNonGlyphShard) {
-                resetWorkerClosureSentinels('bump');
-            } else {
-                workerCacheState.cachedBabelfontJsonFingerprint = null;
-                resetPreviewOverlaySentinels();
+                reset_ydoc_set();
             }
             for (const document of documents) {
                 seed_ydoc_document(
@@ -1826,66 +1775,107 @@ function handleReplaceYdocDocumentsMessage(
                     )
                 );
             }
-            if (hasNonGlyphShard) {
-                if (preserveLocalFont === true) {
-                    merge_ydoc_set_into_font_cache();
-                } else {
-                    rebuild_caches_from_ydoc_set();
-                }
-            } else if (seededGlyphIds.length > 0) {
-                patch_seeded_glyph_shards_into_font_cache(
-                    JSON.stringify(seededGlyphIds)
-                );
+            if (preserveLocalFont === true) {
+                merge_ydoc_set_into_font_cache();
+            } else {
+                rebuild_caches_from_ydoc_set();
             }
-            self.postMessage({
-                id,
-                type: 'replaceYdocDocuments',
-                success: true
-            });
+        } else {
+            const raw =
+                state instanceof Uint8Array ? state : new Uint8Array(state);
+            init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
         }
-    );
-}
+        return { success: true };
+    },
+    {
+        initWasm: true,
+        errorExtra: { success: false },
+        onErrorBeforePost: resetRustYdocBestEffort
+    }
+);
 
-function handleUnloadYdocDocumentsMessage(ctx: WorkerMessageContext): void {
-    runWorkerHandler(
-        ctx,
-        {
-            spanName: 'font.worker.unloadYdocDocuments',
-            errorMode: 'typed',
-            errorExtra: { success: false },
-            errorLogLabel: 'unloadYdocDocuments error'
-        },
-        () => {
-            const { id, documentIds } = ctx.data;
-            const ids = Array.isArray(documentIds)
-                ? documentIds.filter(
-                      (docId): docId is string =>
-                          typeof docId === 'string' &&
-                          docId.startsWith('glyph:')
-                  )
-                : [];
-            const removedCount =
-                isWasmInitialized() && ids.length
-                    ? unload_ydoc_documents(JSON.stringify(ids))
-                    : 0;
-            if (removedCount > 0) {
-                resetWorkerClosureSentinels('bump');
+const handleReplaceYdocDocumentsMessage = typedWorkerHandler(
+    'replaceYdocDocuments',
+    ({ documents, preserveLocalFont }) => {
+        if (!Array.isArray(documents) || !documents.length) {
+            throw new Error('replaceYdocDocuments requires at least one shard');
+        }
+        const seededGlyphIds: string[] = [];
+        let hasNonGlyphShard = false;
+        for (const document of documents) {
+            if (
+                typeof document.documentId === 'string' &&
+                document.documentId.startsWith('glyph:')
+            ) {
+                seededGlyphIds.push(document.documentId.slice('glyph:'.length));
+            } else {
+                hasNonGlyphShard = true;
             }
-            self.postMessage({
-                id,
-                type: 'unloadYdocDocuments',
-                success: true,
-                removedCount
-            });
         }
-    );
-}
+        // Glyph-only shard replaces keep `mainClosure` warm so steady-state
+        // outline shard catch-up skips re-priming (enforced by
+        // `fontc-worker-layout-closure.test.js`); if Rust cleared
+        // `LAST_LAYOUT_CLOSURE_CACHE_KEY`, `compileFromLastLayoutClosureWithReprime`
+        // recovers cleanly.
+        if (hasNonGlyphShard) {
+            resetWorkerClosureSentinels('bump');
+        } else {
+            workerCacheState.cachedBabelfontJsonFingerprint = null;
+            resetPreviewOverlaySentinels();
+        }
+        for (const document of documents) {
+            seed_ydoc_document(
+                document.documentId,
+                normalizeSeedDocumentBytes(document.documentId, document.state)
+            );
+        }
+        if (hasNonGlyphShard) {
+            if (preserveLocalFont === true) {
+                merge_ydoc_set_into_font_cache();
+            } else {
+                rebuild_caches_from_ydoc_set();
+            }
+        } else if (seededGlyphIds.length > 0) {
+            patch_seeded_glyph_shards_into_font_cache(
+                JSON.stringify(seededGlyphIds)
+            );
+        }
+        return { success: true };
+    },
+    {
+        initWasm: true,
+        errorExtra: { success: false },
+        onErrorBeforePost: () => {
+            resetWorkerClosureSentinels('bump');
+            resetRustYdocBestEffort();
+        }
+    }
+);
 
-function handleApplyYjsUpdateMessage(
-    ctx: WorkerMessageContext
-): Promise<void> | void {
-    const {
-        id,
+const handleUnloadYdocDocumentsMessage = typedWorkerHandler(
+    'unloadYdocDocuments',
+    ({ documentIds }) => {
+        const ids = Array.isArray(documentIds)
+            ? documentIds.filter(
+                  (docId): docId is string =>
+                      typeof docId === 'string' && docId.startsWith('glyph:')
+              )
+            : [];
+        const removedCount =
+            isWasmInitialized() && ids.length
+                ? unload_ydoc_documents(JSON.stringify(ids))
+                : 0;
+        if (removedCount > 0) {
+            resetWorkerClosureSentinels('bump');
+        }
+        return { success: true, removedCount };
+    },
+    { errorExtra: { success: false } }
+);
+
+const handleApplyYjsUpdateMessage = typedWorkerHandler(
+    'applyYjsUpdate',
+    ({
         update,
         changedGlyphs,
         layerTargets: drawingTargets,
@@ -1893,112 +1883,92 @@ function handleApplyYjsUpdateMessage(
         glyphRenames,
         invalidateLayoutClosure,
         documentId
-    } = ctx.data;
-    return runWorkerHandler(
-        ctx,
-        {
-            initWasm: true,
-            errorMode: 'typed',
-            errorExtra: { success: false },
-            // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
-            // dropping closure and preview caches; mirror that reset here.
-            onErrorBeforePost: () => resetWorkerClosureSentinels('bump')
-        },
-        () => {
-            const startTime = performance.now();
-            const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
-                changedGlyphs,
-                nonGlyphChangeHints,
-                layerTargets: drawingTargets,
-                glyphRenames,
-                invalidateLayoutClosure,
-                documentId
-            });
-            const resultJson = apply_yjs_update(
-                update instanceof Uint8Array ? update : new Uint8Array(update),
-                updateMetadataJson
-            );
-            const parsedResult = parseRustResultJson<{
-                skipped?: string;
-                changedGlyphs?: unknown;
-                workerCacheStatus?: {
-                    layoutClosureCleared?: boolean;
-                    cacheNeutral?: boolean;
-                    [key: string]: unknown;
-                };
-            } | null>(resultJson, 'apply_yjs_update');
-            const wasSkipped = parsedResult?.skipped != null;
-            if (!wasSkipped) {
-                workerCacheState.cachedBabelfontJsonFingerprint = null;
-                if (parsedResult?.workerCacheStatus?.cacheNeutral !== true) {
-                    resetPreviewOverlaySentinels();
-                }
-                if (
-                    invalidateLayoutClosure !== false ||
-                    parsedResult?.workerCacheStatus?.layoutClosureCleared ===
-                        true
-                ) {
-                    workerCacheState.mainClosure = null;
-                    workerCacheState.fontCacheEpoch += 1;
-                }
+    }) => {
+        const startTime = performance.now();
+        const updateMetadataJson = buildApplyYjsUpdateMetadataJson({
+            changedGlyphs,
+            nonGlyphChangeHints,
+            layerTargets: drawingTargets,
+            glyphRenames,
+            invalidateLayoutClosure,
+            documentId
+        });
+        const resultJson = apply_yjs_update(
+            update instanceof Uint8Array ? update : new Uint8Array(update),
+            updateMetadataJson
+        );
+        const parsedResult = parseRustResultJson<{
+            skipped?: string;
+            changedGlyphs?: unknown;
+            workerCacheStatus?: {
+                layoutClosureCleared?: boolean;
+                cacheNeutral?: boolean;
+                [key: string]: unknown;
+            };
+        } | null>(resultJson, 'apply_yjs_update');
+        const wasSkipped = parsedResult?.skipped != null;
+        if (!wasSkipped) {
+            workerCacheState.cachedBabelfontJsonFingerprint = null;
+            if (parsedResult?.workerCacheStatus?.cacheNeutral !== true) {
+                resetPreviewOverlaySentinels();
             }
-            self.postMessage({
-                id,
-                type: 'applyYjsUpdate',
-                success: true,
-                result: resultJson,
-                time_taken: performance.now() - startTime,
-                workerCacheStatus:
-                    parsedResult &&
-                    typeof parsedResult === 'object' &&
-                    parsedResult.workerCacheStatus &&
-                    typeof parsedResult.workerCacheStatus === 'object'
-                        ? parsedResult.workerCacheStatus
-                        : undefined,
-                skipped: wasSkipped ? parsedResult!.skipped : undefined
-            });
+            if (
+                invalidateLayoutClosure !== false ||
+                parsedResult?.workerCacheStatus?.layoutClosureCleared === true
+            ) {
+                workerCacheState.mainClosure = null;
+                workerCacheState.fontCacheEpoch += 1;
+            }
         }
-    );
-}
+        return {
+            success: true,
+            result: resultJson,
+            time_taken: performance.now() - startTime,
+            workerCacheStatus:
+                parsedResult &&
+                typeof parsedResult === 'object' &&
+                parsedResult.workerCacheStatus &&
+                typeof parsedResult.workerCacheStatus === 'object'
+                    ? parsedResult.workerCacheStatus
+                    : undefined,
+            skipped: wasSkipped ? parsedResult!.skipped : undefined
+        };
+    },
+    {
+        initWasm: true,
+        errorExtra: { success: false },
+        // Rust's apply_yjs_update calls reset_ydoc_set() on rejection,
+        // dropping closure and preview caches; mirror that reset here.
+        onErrorBeforePost: () => resetWorkerClosureSentinels('bump')
+    }
+);
 
-function handleApplyPreviewDrawingOverlayMessage(
-    ctx: WorkerMessageContext
-): Promise<void> | void {
-    const {
-        id,
+const handleApplyPreviewDrawingOverlayMessage = typedWorkerHandler(
+    'applyPreviewDrawingOverlay',
+    ({
         layerUpdates: drawingUpdates,
         changedGlyphs,
         layerTargets: drawingTargets,
         nonGlyphChangeHints,
         invalidateLayoutClosure
-    } = ctx.data;
-    return runWorkerHandler(
-        ctx,
-        {
-            initWasm: true,
-            errorMode: 'typed',
-            errorExtra: { success: false }
-        },
-        () => {
-            const startTime = performance.now();
-            const { resultJson, skipped } = stagePreviewDrawingOverlayInWorker({
-                layerUpdates: drawingUpdates,
-                changedGlyphs,
-                layerTargets: drawingTargets,
-                nonGlyphChangeHints,
-                invalidateLayoutClosure
-            });
-            self.postMessage({
-                id,
-                type: 'applyPreviewDrawingOverlay',
-                success: true,
-                result: resultJson,
-                time_taken: performance.now() - startTime,
-                skipped
-            });
-        }
-    );
-}
+    }) => {
+        const startTime = performance.now();
+        const { resultJson, skipped } = stagePreviewDrawingOverlayInWorker({
+            layerUpdates: drawingUpdates,
+            changedGlyphs,
+            layerTargets: drawingTargets,
+            nonGlyphChangeHints,
+            invalidateLayoutClosure
+        });
+        return {
+            success: true,
+            result: resultJson,
+            time_taken: performance.now() - startTime,
+            skipped
+        };
+    },
+    { initWasm: true, errorExtra: { success: false } }
+);
 
 function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {
     const statsSpanId = timelineSpanStart('font.worker.getMemoryStats');
@@ -2053,85 +2023,55 @@ const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
     unloadYdocDocuments: handleUnloadYdocDocumentsMessage,
     applyYjsUpdate: handleApplyYjsUpdateMessage,
     applyPreviewDrawingOverlay: handleApplyPreviewDrawingOverlayMessage,
-    clearPreviewDrawingOverlay: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.clearPreviewDrawingOverlay',
-                errorMode: 'typed',
-                errorExtra: { success: false },
-                errorLogLabel: 'clearPreviewDrawingOverlay error'
-            },
-            () => {
-                if (isWasmInitialized()) {
-                    clear_preview_layer_overlay();
-                }
-                resetPreviewOverlaySentinels();
-                self.postMessage({
-                    id: ctx.data.id,
-                    type: 'clearPreviewDrawingOverlay',
-                    success: true
-                });
+    clearPreviewDrawingOverlay: typedWorkerHandler(
+        'clearPreviewDrawingOverlay',
+        () => {
+            if (isWasmInitialized()) {
+                clear_preview_layer_overlay();
             }
-        ),
-    clearCache: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.clearCache',
-                errorMode: 'typed',
-                errorLogLabel: 'Error clearing cache',
-                markStarted: true
-            },
-            () => {
-                if (isWasmInitialized()) {
-                    reset_ydoc_set();
-                }
-                resetWorkerClosureSentinels('zero');
-                self.postMessage({
-                    id: ctx.data.id,
-                    type: 'clearCache',
-                    success: true
-                });
+            resetPreviewOverlaySentinels();
+            return { success: true };
+        },
+        { errorExtra: { success: false } }
+    ),
+    clearCache: typedWorkerHandler(
+        'clearCache',
+        () => {
+            if (isWasmInitialized()) {
+                reset_ydoc_set();
             }
-        ),
+            resetWorkerClosureSentinels('zero');
+            return { success: true };
+        },
+        { errorLogLabel: 'Error clearing cache', markStarted: true }
+    ),
     getMemoryStats: handleGetMemoryStatsMessage
 };
 
 const AUTO_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
-    interpolate: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.interpolate',
-                errorMode: 'typed',
-                errorExtra: { glyphName: ctx.data.glyphName },
-                errorLogLabel: 'Interpolation error',
-                markStarted: true
-            },
-            () => {
-                const {
-                    id,
-                    glyphName,
-                    location,
-                    extrapolate,
-                    rootLayerIds: rootDrawingIds
-                } = ctx.data;
-                const locationJson = serializeLocationJson(location);
-                const drawingJson = interpolate_glyph(
-                    glyphName,
-                    locationJson,
-                    extrapolate === true,
-                    JSON.stringify(rootDrawingIds || [])
-                );
-                self.postMessage({
-                    id,
-                    type: 'interpolate',
-                    result: drawingJson,
-                    glyphName
-                });
-            }
-        ),
+    interpolate: typedWorkerHandler(
+        'interpolate',
+        ({
+            glyphName,
+            location,
+            extrapolate,
+            rootLayerIds: rootDrawingIds
+        }) => {
+            const locationJson = serializeLocationJson(location);
+            const drawingJson = interpolate_glyph(
+                glyphName,
+                locationJson,
+                extrapolate === true,
+                JSON.stringify(rootDrawingIds || [])
+            );
+            return { result: drawingJson, glyphName };
+        },
+        {
+            errorExtra: (data) => ({ glyphName: data.glyphName }),
+            errorLogLabel: 'Interpolation error',
+            markStarted: true
+        }
+    ),
     reinterpolateDrawingYjs: (ctx) => {
         const { id, glyphName, layerId: drawingId } = ctx.data;
         handleRustYjsBatchMessage(
@@ -2241,203 +2181,101 @@ const AUTO_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
             wasmOpen: open_font_file_sparse,
             resultField: 'envelopeJson'
         }),
-    getGlyphsJsonBatch: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.getGlyphsJsonBatch',
-                errorMode: 'typed',
-                errorLogLabel: 'Error hydrating glyph batch'
-            },
-            () => {
-                const { id, glyphNames } = ctx.data as {
-                    id: number;
-                    glyphNames: string[];
-                };
-                const glyphsJson = get_glyphs_json_batch(
-                    JSON.stringify(Array.isArray(glyphNames) ? glyphNames : [])
-                );
-                self.postMessage({
+    getGlyphsJsonBatch: typedWorkerHandler(
+        'getGlyphsJsonBatch',
+        ({ glyphNames }: { glyphNames: string[] }) => ({
+            glyphsJson: get_glyphs_json_batch(
+                JSON.stringify(Array.isArray(glyphNames) ? glyphNames : [])
+            )
+        }),
+        { errorLogLabel: 'Error hydrating glyph batch' }
+    ),
+    getGlyphOutlines: typedWorkerHandler(
+        'getGlyphOutlines',
+        ({ glyphNames, location, flattenComponents }) => ({
+            outlinesJson: get_glyphs_outlines(
+                JSON.stringify(glyphNames),
+                serializeLocationJson(location),
+                flattenComponents
+            )
+        }),
+        {
+            errorLogLabel: 'Error getting glyph outlines',
+            markStarted: true,
+            suppressErrorLog: suppressNoFontLoadedError
+        }
+    ),
+    getGlyphOutlinesBinary: typedWorkerHandler(
+        'getGlyphOutlinesBinary',
+        ({ id, glyphNames, location }) => {
+            const bytes = get_glyphs_overview_binary(
+                JSON.stringify(glyphNames),
+                serializeLocationJson(location)
+            );
+            const buffer = toTransferableArrayBuffer(bytes);
+            self.postMessage(
+                {
                     id,
-                    type: 'getGlyphsJsonBatch',
-                    glyphsJson
-                });
+                    type: 'getGlyphOutlinesBinary',
+                    buffer,
+                    byteOffset: 0,
+                    byteLength: buffer.byteLength
+                },
+                { transfer: [buffer] }
+            );
+        },
+        {
+            errorLogLabel: 'Error getting binary glyph outlines',
+            suppressErrorLog: suppressNoFontLoadedError
+        }
+    ),
+    dumpDrawingState: typedWorkerHandler(
+        'dumpDrawingState',
+        ({ layerTargets: drawingTargets }) => ({
+            dumpJson: dump_layer_state_json(
+                JSON.stringify(sanitizeDumpLayerTargets(drawingTargets))
+            )
+        })
+    ),
+    dumpWorkerCacheState: typedWorkerHandler('dumpWorkerCacheState', () => ({
+        dumpJson: dump_worker_cache_state_json()
+    })),
+    booleanOpPaths: typedWorkerHandler(
+        'booleanOpPaths',
+        ({ op, pathSets: rawPathSets, pathsJson }) => {
+            const pathSets = Array.isArray(rawPathSets)
+                ? rawPathSets
+                : typeof pathsJson === 'string'
+                  ? JSON.parse(pathsJson)
+                  : null;
+            if (!Array.isArray(pathSets)) {
+                throw new Error('Boolean operation expected a path-set list');
             }
-        ),
-    getGlyphOutlines: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.getGlyphOutlines',
-                errorMode: 'typed',
-                errorLogLabel: 'Error getting glyph outlines',
-                markStarted: true,
-                suppressErrorLog: (msg) => msg.includes('No font loaded')
-            },
-            () => {
-                const { id, glyphNames, location, flattenComponents } =
-                    ctx.data;
-                const locationJson = serializeLocationJson(location);
-                const glyphNamesJson = JSON.stringify(glyphNames);
-                const outlinesJson = get_glyphs_outlines(
-                    glyphNamesJson,
-                    locationJson,
-                    flattenComponents
-                );
-                self.postMessage({
-                    id,
-                    type: 'getGlyphOutlines',
-                    outlinesJson
-                });
+            const results = pathSets.map((paths) =>
+                JSON.parse(boolean_op_paths(op, JSON.stringify(paths)))
+            );
+            return { paths: results };
+        }
+    ),
+    filteredBooleanFingerprints: typedWorkerHandler(
+        'filteredBooleanFingerprints',
+        ({ glyphName }) => ({
+            fingerprints: filtered_boolean_fingerprints(glyphName)
+        })
+    ),
+    sourceWasmOp: typedWorkerHandler(
+        'sourceWasmOp',
+        ({ op, args }: { op: string; args: string[] }) => {
+            const fn = Object.prototype.hasOwnProperty.call(SOURCE_WASM_OPS, op)
+                ? SOURCE_WASM_OPS[op]
+                : undefined;
+            if (!fn) {
+                throw new Error(`Unknown sourceWasmOp: ${op}`);
             }
-        ),
-    getGlyphOutlinesBinary: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.getGlyphOutlinesBinary',
-                errorMode: 'typed',
-                errorLogLabel: 'Error getting binary glyph outlines',
-                suppressErrorLog: (msg) => msg.includes('No font loaded')
-            },
-            () => {
-                const { id, glyphNames, location } = ctx.data;
-                const locationJson = serializeLocationJson(location);
-                const glyphNamesJson = JSON.stringify(glyphNames);
-                const bytes = get_glyphs_overview_binary(
-                    glyphNamesJson,
-                    locationJson
-                );
-                const buffer = toTransferableArrayBuffer(bytes);
-                self.postMessage(
-                    {
-                        id,
-                        type: 'getGlyphOutlinesBinary',
-                        buffer,
-                        byteOffset: 0,
-                        byteLength: buffer.byteLength
-                    },
-                    { transfer: [buffer] }
-                );
-            }
-        ),
-    dumpDrawingState: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.dumpDrawingState',
-                errorMode: 'typed',
-                errorLogLabel: 'dumpDrawingState error'
-            },
-            () => {
-                const { id, layerTargets: drawingTargets } = ctx.data;
-                const sanitizedDrawingTargets =
-                    sanitizeDumpLayerTargets(drawingTargets);
-                const dumpJson = dump_layer_state_json(
-                    JSON.stringify(sanitizedDrawingTargets)
-                );
-                self.postMessage({
-                    id,
-                    type: 'dumpDrawingState',
-                    dumpJson
-                });
-            }
-        ),
-    dumpWorkerCacheState: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.dumpWorkerCacheState',
-                errorMode: 'typed',
-                errorLogLabel: 'dumpWorkerCacheState error'
-            },
-            () => {
-                self.postMessage({
-                    id: ctx.data.id,
-                    type: 'dumpWorkerCacheState',
-                    dumpJson: dump_worker_cache_state_json()
-                });
-            }
-        ),
-    booleanOpPaths: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.booleanOpPaths',
-                errorMode: 'typed',
-                errorLogLabel: 'booleanOpPaths error'
-            },
-            () => {
-                const { id, op, pathSets: rawPathSets, pathsJson } = ctx.data;
-                const pathSets = Array.isArray(rawPathSets)
-                    ? rawPathSets
-                    : typeof pathsJson === 'string'
-                      ? JSON.parse(pathsJson)
-                      : null;
-                if (!Array.isArray(pathSets)) {
-                    throw new Error(
-                        'Boolean operation expected a path-set list'
-                    );
-                }
-                const results = pathSets.map((paths) =>
-                    JSON.parse(boolean_op_paths(op, JSON.stringify(paths)))
-                );
-                self.postMessage({
-                    id,
-                    type: 'booleanOpPaths',
-                    paths: results
-                });
-            }
-        ),
-    filteredBooleanFingerprints: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.filteredBooleanFingerprints',
-                errorMode: 'typed',
-                errorLogLabel: 'filteredBooleanFingerprints error'
-            },
-            () => {
-                const { id, glyphName } = ctx.data;
-                const fingerprints = filtered_boolean_fingerprints(glyphName);
-                self.postMessage({
-                    id,
-                    type: 'filteredBooleanFingerprints',
-                    fingerprints
-                });
-            }
-        ),
-    sourceWasmOp: (ctx) =>
-        runWorkerHandler(
-            ctx,
-            {
-                spanName: 'font.worker.sourceWasmOp',
-                errorMode: 'typed',
-                errorLogLabel: `sourceWasmOp(${String(ctx.data.op)}) error`
-            },
-            () => {
-                const { id, op, args } = ctx.data as {
-                    id: number;
-                    op: string;
-                    args: string[];
-                };
-                const fn = Object.prototype.hasOwnProperty.call(
-                    SOURCE_WASM_OPS,
-                    op
-                )
-                    ? SOURCE_WASM_OPS[op]
-                    : undefined;
-                if (!fn) {
-                    throw new Error(`Unknown sourceWasmOp: ${op}`);
-                }
-                const result = fn(...(Array.isArray(args) ? args : []));
-                self.postMessage({
-                    id,
-                    type: 'sourceWasmOp',
-                    result
-                });
-            }
-        )
+            return { result: fn(...(Array.isArray(args) ? args : [])) };
+        },
+        { errorLogLabel: (data) => `sourceWasmOp(${String(data.op)}) error` }
+    )
 };
 
 async function handleWorkerMessage(event: MessageEvent): Promise<void> {

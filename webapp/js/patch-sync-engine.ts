@@ -1093,6 +1093,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+function asPlainRecord(value: unknown): Record<string, unknown> {
+    return isPlainRecord(value) ? value : {};
+}
+
 /** What makes a node interpolation-compatible: its type. Null when unknown. */
 function nodeStructureSignature(node: unknown): string | null {
     if (!isPlainRecord(node)) {
@@ -3169,19 +3173,26 @@ export class PatchSyncEngine {
                 this._stateLoadedDocumentIds.add(documentId);
             }
         }
-        for (const documentId of [
+        this._notifyWorkerDocumentReplace([
             FONT_CORE_DOCUMENT_ID,
             ...kerningRoomIds(next)
-        ]) {
+        ]);
+        return true;
+    }
+
+    private _notifyWorkerDocumentReplace(documentIds: string[]): void {
+        if (!this._workerDocumentReplaceCallback) {
+            return;
+        }
+        for (const documentId of documentIds) {
             const doc = this._docForId(documentId);
             if (doc) {
-                this._workerDocumentReplaceCallback?.(
+                this._workerDocumentReplaceCallback(
                     documentId,
                     Y.encodeStateAsUpdate(doc)
                 );
             }
         }
-        return true;
     }
 
     private _destroyLayoutDocs(): void {
@@ -3444,13 +3455,10 @@ export class PatchSyncEngine {
 
     /** A station as stored in core under layout 2: without its kerning. */
     private _withoutKerning(station: unknown): unknown {
-        if (!station || typeof station !== 'object' || Array.isArray(station)) {
+        if (!isPlainRecord(station)) {
             return station;
         }
-        const { kerning, kerning_rtl, ...rest } = station as Record<
-            string,
-            unknown
-        >;
+        const { kerning, kerning_rtl, ...rest } = station;
         void kerning;
         void kerning_rtl;
         return rest;
@@ -3458,21 +3466,20 @@ export class PatchSyncEngine {
 
     /** Move a station value's kerning fields into the kerning rooms. */
     private _writeStationKerningFromValue(station: unknown): void {
-        if (!station || typeof station !== 'object' || Array.isArray(station)) {
+        if (!isPlainRecord(station)) {
             return;
         }
-        const record = station as Record<string, unknown>;
-        const stationId = typeof record.id === 'string' ? record.id : null;
+        const stationId = typeof station.id === 'string' ? station.id : null;
         if (!stationId) {
             return;
         }
         for (const direction of ['l', 'r'] as const) {
             const field = kerningFieldForDirection(direction);
-            if (field in record) {
+            if (field in station) {
                 this._writeKerningPairs(
                     stationId,
                     direction,
-                    flattenKerningMap(record[field])
+                    flattenKerningMap(station[field])
                 );
             }
         }
@@ -3505,10 +3512,7 @@ export class PatchSyncEngine {
             return true;
         }
         if (root === CORE_GLYPH_CATALOG_KEY && path.length === 1) {
-            const next =
-                value && typeof value === 'object' && !Array.isArray(value)
-                    ? (value as Record<string, unknown>)
-                    : {};
+            const next = asPlainRecord(value);
             for (const map of this._catalogBucketMaps()) {
                 for (const glyphId of [...map.keys()]) {
                     if (!(glyphId in next)) {
@@ -3924,19 +3928,11 @@ export class PatchSyncEngine {
             this._noteWholeStateDelivered(FONT_CORE_DOCUMENT_ID);
             this._layoutCoreOutbox = null;
         }
-        for (const documentId of [
+        this._notifyWorkerDocumentReplace([
             FONT_CORE_DOCUMENT_ID,
             FONT_FEATURES_DOCUMENT_ID,
             ...kerningRoomIds(layout)
-        ]) {
-            const doc = this._docForId(documentId);
-            if (doc) {
-                this._workerDocumentReplaceCallback?.(
-                    documentId,
-                    Y.encodeStateAsUpdate(doc)
-                );
-            }
-        }
+        ]);
         return true;
     }
 
@@ -4545,23 +4541,34 @@ export class PatchSyncEngine {
         this._pendingDestroyedGlyphIds.delete(glyphId);
     }
 
+    private _wakeOrCreateGlyphDoc(
+        glyphId: string,
+        markStateLoaded = false
+    ): Y.Doc {
+        let doc = this._wakeGlyphDoc(glyphId);
+        if (!doc) {
+            const docId = glyphDocumentId(glyphId);
+            this._assertDocumentIdWritable(docId);
+            doc = new Y.Doc({ gc: true });
+            this._setLiveGlyphShard(glyphId, doc);
+            this._allocateResidencyToken(docId);
+            this._bindDocUpdates(doc, docId);
+            this._noteDocumentLoaded(docId);
+            if (markStateLoaded) {
+                this._stateLoadedDocumentIds.add(docId);
+            }
+        }
+        return doc;
+    }
+
     private _ensureGlyphDoc(
         glyphId: string,
         glyphName: string,
         glyphJson?: Record<string, unknown>
     ): Y.Doc {
-        let doc = this._wakeGlyphDoc(glyphId);
-        if (!doc) {
-            this._assertDocumentIdWritable(glyphDocumentId(glyphId));
-            doc = new Y.Doc({ gc: true });
-            this._setLiveGlyphShard(glyphId, doc);
-            this._allocateResidencyToken(glyphDocumentId(glyphId));
-            this._bindDocUpdates(doc, glyphDocumentId(glyphId));
-            this._noteDocumentLoaded(glyphDocumentId(glyphId));
-            // Every caller fills it with the glyph's whole state: the font,
-            // a new glyph, or a complete state checked before this.
-            this._stateLoadedDocumentIds.add(glyphDocumentId(glyphId));
-        }
+        // Every caller fills it with the glyph's whole state: the font,
+        // a new glyph, or a complete state checked before this.
+        const doc = this._wakeOrCreateGlyphDoc(glyphId, true);
         this._glyphIdByName.set(glyphName, glyphId);
         this._glyphNameById.set(glyphId, glyphName);
         this._retiredGlyphIdByName.delete(glyphName);
@@ -4900,18 +4907,8 @@ export class PatchSyncEngine {
             if (path.length >= 4 && typeof path[3] === 'string') {
                 changedPairs.push(path[3]);
             } else {
-                const prevMap =
-                    oldVal &&
-                    typeof oldVal === 'object' &&
-                    !Array.isArray(oldVal)
-                        ? (oldVal as Record<string, unknown>)
-                        : {};
-                const nextMap =
-                    newVal &&
-                    typeof newVal === 'object' &&
-                    !Array.isArray(newVal)
-                        ? (newVal as Record<string, unknown>)
-                        : {};
+                const prevMap = asPlainRecord(oldVal);
+                const nextMap = asPlainRecord(newVal);
                 const pairKeys = new Set([
                     ...Object.keys(prevMap),
                     ...Object.keys(nextMap)
@@ -4993,18 +4990,8 @@ export class PatchSyncEngine {
             if (path.length >= 2) {
                 diffMembers(oldVal, newVal);
             } else {
-                const prevMap =
-                    oldVal &&
-                    typeof oldVal === 'object' &&
-                    !Array.isArray(oldVal)
-                        ? (oldVal as Record<string, unknown>)
-                        : {};
-                const nextMap =
-                    newVal &&
-                    typeof newVal === 'object' &&
-                    !Array.isArray(newVal)
-                        ? (newVal as Record<string, unknown>)
-                        : {};
+                const prevMap = asPlainRecord(oldVal);
+                const nextMap = asPlainRecord(newVal);
                 for (const key of new Set([
                     ...Object.keys(prevMap),
                     ...Object.keys(nextMap)
@@ -7336,16 +7323,7 @@ export class PatchSyncEngine {
         const glyphId = shard.documentId.startsWith('glyph:')
             ? shard.documentId.slice('glyph:'.length)
             : shard.documentId;
-        let doc = this._wakeGlyphDoc(glyphId);
-        if (!doc) {
-            this._assertDocumentIdWritable(glyphDocumentId(glyphId));
-            doc = new Y.Doc({ gc: true });
-            this._setLiveGlyphShard(glyphId, doc);
-            this._allocateResidencyToken(glyphDocumentId(glyphId));
-            this._bindDocUpdates(doc, glyphDocumentId(glyphId));
-            this._noteDocumentLoaded(glyphDocumentId(glyphId));
-        }
-        return doc;
+        return this._wakeOrCreateGlyphDoc(glyphId);
     }
 
     private _rebuildGlyphNameIndexFromDocs(
@@ -7375,9 +7353,7 @@ export class PatchSyncEngine {
             const liveCatalog = this._readTopLevelJsonFromY(
                 CORE_GLYPH_CATALOG_KEY
             );
-            return liveCatalog &&
-                typeof liveCatalog === 'object' &&
-                !Array.isArray(liveCatalog)
+            return isPlainRecord(liveCatalog)
                 ? catalogFromCoreJson({
                       [CORE_GLYPH_CATALOG_KEY]: liveCatalog
                   })?.glyphCatalog
@@ -7456,14 +7432,11 @@ export class PatchSyncEngine {
             const liveCatalog = this._readTopLevelJsonFromY(
                 CORE_GLYPH_CATALOG_KEY
             );
-            catalog =
-                liveCatalog &&
-                typeof liveCatalog === 'object' &&
-                !Array.isArray(liveCatalog)
-                    ? catalogFromCoreJson({
-                          [CORE_GLYPH_CATALOG_KEY]: liveCatalog
-                      })?.glyphCatalog
-                    : undefined;
+            catalog = isPlainRecord(liveCatalog)
+                ? catalogFromCoreJson({
+                      [CORE_GLYPH_CATALOG_KEY]: liveCatalog
+                  })?.glyphCatalog
+                : undefined;
         }
         if (
             isCatalogTombstone(catalog, glyphId) ||
@@ -10461,10 +10434,7 @@ export class PatchSyncEngine {
                     operation.op === 'set'
                         ? this._stabilizeRecordedPath(operation.path)
                         : operation.path;
-                const isObjectValue =
-                    !!operation.newValue &&
-                    typeof operation.newValue === 'object' &&
-                    !Array.isArray(operation.newValue);
+                const isObjectValue = isPlainRecord(operation.newValue);
                 const isGlyphRoot = this._isGlyphRootPath(path);
                 const isDrawingRoot =
                     path.length === 4 &&
@@ -10628,10 +10598,7 @@ export class PatchSyncEngine {
                     forward.op === 'remove' ? undefined : forward.value;
                 const oldValue =
                     inverse.op === 'remove' ? undefined : inverse.value;
-                const isObjectValue =
-                    !!newValue &&
-                    typeof newValue === 'object' &&
-                    !Array.isArray(newValue);
+                const isObjectValue = isPlainRecord(newValue);
                 const isGlyphRoot = this._isGlyphRootPath(path);
                 const isDrawingRoot =
                     path.length === 4 &&
@@ -10698,26 +10665,19 @@ export class PatchSyncEngine {
             const normalizedRecord = isShapeEntry
                 ? normalizeValueForYDocWrite(record)
                 : { ...record };
-            if (
-                !normalizedRecord ||
-                typeof normalizedRecord !== 'object' ||
-                Array.isArray(normalizedRecord)
-            ) {
+            if (!isPlainRecord(normalizedRecord)) {
                 throw new TypeError(
                     'Expected a normalized shape record for external reload.'
                 );
             }
             // Source converters leave out `smooth: false`; the live document
             // spells it out, and an unchanged node must compare equal.
-            const shapeRecord = normalizedRecord as Record<string, unknown>;
-            if (isShapeEntry && Array.isArray(shapeRecord.nodes)) {
-                shapeRecord.nodes = shapeRecord.nodes.map((node: unknown) =>
-                    node &&
-                    typeof node === 'object' &&
-                    !Array.isArray(node) &&
-                    !('smooth' in node)
-                        ? { ...node, smooth: false }
-                        : node
+            if (isShapeEntry && Array.isArray(normalizedRecord.nodes)) {
+                normalizedRecord.nodes = normalizedRecord.nodes.map(
+                    (node: unknown) =>
+                        isPlainRecord(node) && !('smooth' in node)
+                            ? { ...node, smooth: false }
+                            : node
                 );
             }
 
@@ -11606,39 +11566,10 @@ export class PatchSyncEngine {
             );
         }
 
-        // Paths have no persisted IDs, so numeric child paths cannot safely
-        // replay a contour insertion, deletion, or structural replacement.
-        // Keep coordinate-only node edits granular.
-        if (
-            lastSegment === 'shapes' &&
-            Array.isArray(previousValue) &&
-            Array.isArray(nextValue) &&
-            this._haveShapeStructuresChanged(previousValue, nextValue)
-        ) {
-            return [
-                this._createGranularDrawingOperation(
-                    'set',
-                    path,
-                    previousValue,
-                    nextValue,
-                    metadata
-                )
-            ];
-        }
-
-        if (
-            previousValue &&
-            nextValue &&
-            typeof previousValue === 'object' &&
-            typeof nextValue === 'object' &&
-            !Array.isArray(previousValue) &&
-            !Array.isArray(nextValue)
-        ) {
-            const previousRecord = previousValue as Record<string, unknown>;
-            const nextRecord = nextValue as Record<string, unknown>;
+        if (isPlainRecord(previousValue) && isPlainRecord(nextValue)) {
             const keys = new Set([
-                ...Object.keys(previousRecord),
-                ...Object.keys(nextRecord)
+                ...Object.keys(previousValue),
+                ...Object.keys(nextValue)
             ]);
             const operations: TransactionBufferedOperation[] = [];
             for (const key of keys) {
@@ -11647,15 +11578,15 @@ export class PatchSyncEngine {
                 }
                 if (
                     metadata.preserveOmittedFields &&
-                    !Object.prototype.hasOwnProperty.call(nextRecord, key)
+                    !Object.prototype.hasOwnProperty.call(nextValue, key)
                 ) {
                     continue;
                 }
                 operations.push(
                     ...this._buildGranularValueSyncOperations(
                         [...path, key],
-                        previousRecord[key],
-                        nextRecord[key],
+                        previousValue[key],
+                        nextValue[key],
                         metadata
                     )
                 );
@@ -11663,24 +11594,22 @@ export class PatchSyncEngine {
             return operations;
         }
 
-        if (Array.isArray(previousValue) && Array.isArray(nextValue)) {
-            // Unkeyed arrays have no stable member identity. A cardinality
-            // change shifts numeric paths, so replay it as one array value.
-            if (previousValue.length !== nextValue.length) {
-                return [
-                    this._createGranularDrawingOperation(
-                        'set',
-                        path,
-                        previousValue,
-                        nextValue,
-                        metadata
-                    )
-                ];
-            }
-
+        // Paths have no persisted IDs, so numeric child paths cannot safely
+        // replay a contour insertion, deletion, or structural replacement.
+        // Keep coordinate-only node edits granular. Unkeyed arrays also have
+        // no stable member identity, so a cardinality change replays as one
+        // array value.
+        if (
+            Array.isArray(previousValue) &&
+            Array.isArray(nextValue) &&
+            previousValue.length === nextValue.length &&
+            !(
+                lastSegment === 'shapes' &&
+                this._haveShapeStructuresChanged(previousValue, nextValue)
+            )
+        ) {
             const operations: TransactionBufferedOperation[] = [];
-            const maxLength = Math.max(previousValue.length, nextValue.length);
-            for (let index = 0; index < maxLength; index++) {
+            for (let index = 0; index < previousValue.length; index++) {
                 operations.push(
                     ...this._buildGranularValueSyncOperations(
                         [...path, index],
@@ -11735,11 +11664,11 @@ export class PatchSyncEngine {
         }
 
         const shapeSignature = (shape: unknown): string => {
-            if (!shape || typeof shape !== 'object' || Array.isArray(shape)) {
+            if (!isPlainRecord(shape)) {
                 return typeof shape;
             }
 
-            const record = shape as Record<string, unknown>;
+            const record = shape;
             if (Array.isArray(record.nodes)) {
                 const booleanFlag = pathHasSubtractionFlag(
                     record.format_specific as
@@ -11856,14 +11785,14 @@ export class PatchSyncEngine {
     ): Map<string, Record<string, unknown>> | null {
         const map = new Map<string, Record<string, unknown>>();
         for (const item of items) {
-            if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            if (!isPlainRecord(item)) {
                 return null;
             }
-            const id = (item as Record<string, unknown>).id;
+            const id = item.id;
             if (typeof id !== 'string' || !id) {
                 return null;
             }
-            map.set(id, item as Record<string, unknown>);
+            map.set(id, item);
         }
         return map;
     }
@@ -11904,21 +11833,14 @@ export class PatchSyncEngine {
         for (let index = 0; index < nextShapes.length; index += 1) {
             const previousShape = previousShapes[index];
             const nextShape = nextShapes[index];
-            if (
-                !previousShape ||
-                typeof previousShape !== 'object' ||
-                Array.isArray(previousShape) ||
-                !nextShape ||
-                typeof nextShape !== 'object' ||
-                Array.isArray(nextShape)
-            ) {
+            if (!isPlainRecord(previousShape) || !isPlainRecord(nextShape)) {
                 continue;
             }
-            const previousId = (previousShape as Record<string, unknown>).id;
+            const previousId = previousShape.id;
             if (typeof previousId === 'string' && previousId) {
-                (nextShape as Record<string, unknown>).id = previousId;
+                nextShape.id = previousId;
             } else {
-                delete (nextShape as Record<string, unknown>).id;
+                delete nextShape.id;
             }
         }
     }
@@ -11984,14 +11906,7 @@ export class PatchSyncEngine {
         nextSnapshot: unknown
     ): void {
         const asRecords = (value: unknown): Array<Record<string, unknown>> =>
-            Array.isArray(value)
-                ? value.filter(
-                      (item): item is Record<string, unknown> =>
-                          !!item &&
-                          typeof item === 'object' &&
-                          !Array.isArray(item)
-                  )
-                : [];
+            Array.isArray(value) ? value.filter(isPlainRecord) : [];
         const previousStations = asRecords(
             (previousSnapshot as Record<string, unknown>)?.masters
         );
@@ -12015,9 +11930,7 @@ export class PatchSyncEngine {
                         previousStation,
                         'kerning_rtl'
                     ) &&
-                    nextStation.kerning_rtl &&
-                    typeof nextStation.kerning_rtl === 'object' &&
-                    !Array.isArray(nextStation.kerning_rtl) &&
+                    isPlainRecord(nextStation.kerning_rtl) &&
                     Object.keys(nextStation.kerning_rtl).length === 0
                 ) {
                     delete nextStation.kerning_rtl;
@@ -12118,24 +12031,13 @@ export class PatchSyncEngine {
         previousSnapshot: unknown,
         nextSnapshot: unknown
     ): void {
-        const incoming =
-            incomingSnapshot &&
-            typeof incomingSnapshot === 'object' &&
-            !Array.isArray(incomingSnapshot)
-                ? (incomingSnapshot as Record<string, unknown>)
-                : null;
-        const previous =
-            previousSnapshot &&
-            typeof previousSnapshot === 'object' &&
-            !Array.isArray(previousSnapshot)
-                ? (previousSnapshot as Record<string, unknown>)
-                : null;
-        const next =
-            nextSnapshot &&
-            typeof nextSnapshot === 'object' &&
-            !Array.isArray(nextSnapshot)
-                ? (nextSnapshot as Record<string, unknown>)
-                : null;
+        const incoming = isPlainRecord(incomingSnapshot)
+            ? incomingSnapshot
+            : null;
+        const previous = isPlainRecord(previousSnapshot)
+            ? previousSnapshot
+            : null;
+        const next = isPlainRecord(nextSnapshot) ? nextSnapshot : null;
         if (!previous || !next) {
             return;
         }
@@ -12180,23 +12082,13 @@ export class PatchSyncEngine {
                     continue;
                 }
                 const nextValue = nextRecord[key];
-                if (
-                    nextValue &&
-                    typeof nextValue === 'object' &&
-                    !Array.isArray(nextValue)
-                ) {
+                if (isPlainRecord(nextValue)) {
+                    const prevChild = previousRecord?.[key];
+                    const liveChild = liveRecord[key];
                     omitFromRecord(
-                        nextValue as Record<string, unknown>,
-                        previousRecord?.[key] &&
-                            typeof previousRecord[key] === 'object' &&
-                            !Array.isArray(previousRecord[key])
-                            ? (previousRecord[key] as Record<string, unknown>)
-                            : null,
-                        liveRecord[key] &&
-                            typeof liveRecord[key] === 'object' &&
-                            !Array.isArray(liveRecord[key])
-                            ? (liveRecord[key] as Record<string, unknown>)
-                            : null
+                        nextValue,
+                        isPlainRecord(prevChild) ? prevChild : null,
+                        isPlainRecord(liveChild) ? liveChild : null
                     );
                 }
             }
@@ -12270,23 +12162,14 @@ export class PatchSyncEngine {
         }
         nextValue.forEach((nextItem, index) => {
             const previousItem = previousValue[index];
-            if (
-                !nextItem ||
-                typeof nextItem !== 'object' ||
-                Array.isArray(nextItem) ||
-                !previousItem ||
-                typeof previousItem !== 'object' ||
-                Array.isArray(previousItem)
-            ) {
+            if (!isPlainRecord(nextItem) || !isPlainRecord(previousItem)) {
                 return;
             }
-            const nextRecord = nextItem as Record<string, unknown>;
-            const previousRecord = previousItem as Record<string, unknown>;
             if (
-                (replaceExistingIds || !nextRecord.id) &&
-                typeof previousRecord.id === 'string'
+                (replaceExistingIds || !nextItem.id) &&
+                typeof previousItem.id === 'string'
             ) {
-                nextRecord.id = previousRecord.id;
+                nextItem.id = previousItem.id;
             }
         });
     }
@@ -14774,19 +14657,24 @@ export class PatchSyncEngine {
         return index >= 0 ? glyphs[index] : undefined;
     }
 
-    private _findFontJsonGlyphIndexByName(
+    private _findFontJsonGlyphIndex(
         glyphs: Unsafe[],
-        glyphName: string
+        key: string,
+        by: 'name' | 'id'
     ): number {
         this._ensureFontJsonGlyphIndex(glyphs);
-        const cached = this._fontJsonGlyphIndexByName!.get(glyphName);
-        if (cached !== undefined && glyphs[cached]?.name === glyphName) {
+        const indexMap =
+            by === 'name'
+                ? this._fontJsonGlyphIndexByName!
+                : this._fontJsonGlyphIndexById!;
+        const cached = indexMap.get(key);
+        if (cached !== undefined && glyphs[cached]?.[by] === key) {
             return cached;
         }
         // A glyph name can be mutated in place on `_fontJson.glyphs` without
         // changing the array reference or length, so confirm misses against
         // the live array and rebuild the index only when it turns out stale.
-        const liveIndex = glyphs.findIndex((g) => g?.name === glyphName);
+        const liveIndex = glyphs.findIndex((g) => g?.[by] === key);
         if (cached !== undefined || liveIndex >= 0) {
             this._invalidateFontJsonGlyphIndex();
             this._ensureFontJsonGlyphIndex(glyphs);
@@ -14794,21 +14682,18 @@ export class PatchSyncEngine {
         return liveIndex;
     }
 
+    private _findFontJsonGlyphIndexByName(
+        glyphs: Unsafe[],
+        glyphName: string
+    ): number {
+        return this._findFontJsonGlyphIndex(glyphs, glyphName, 'name');
+    }
+
     private _findFontJsonGlyphIndexById(
         glyphs: Unsafe[],
         glyphId: string
     ): number {
-        this._ensureFontJsonGlyphIndex(glyphs);
-        const cached = this._fontJsonGlyphIndexById!.get(glyphId);
-        if (cached !== undefined && glyphs[cached]?.id === glyphId) {
-            return cached;
-        }
-        const liveIndex = glyphs.findIndex((g) => g?.id === glyphId);
-        if (cached !== undefined || liveIndex >= 0) {
-            this._invalidateFontJsonGlyphIndex();
-            this._ensureFontJsonGlyphIndex(glyphs);
-        }
-        return liveIndex;
+        return this._findFontJsonGlyphIndex(glyphs, glyphId, 'id');
     }
 
     private _patchGlyphFromYDoc(glyphName: string): boolean {
@@ -20494,11 +20379,7 @@ export class PatchSyncEngine {
     }
 
     private _applyFontSnapshot(fontSnapshot: unknown): void {
-        if (
-            !fontSnapshot ||
-            typeof fontSnapshot !== 'object' ||
-            Array.isArray(fontSnapshot)
-        ) {
+        if (!isPlainRecord(fontSnapshot)) {
             return;
         }
 
@@ -20541,9 +20422,7 @@ export class PatchSyncEngine {
             }
             if (
                 (key === 'first_kern_groups' || key === 'second_kern_groups') &&
-                value &&
-                typeof value === 'object' &&
-                !Array.isArray(value)
+                isPlainRecord(value)
             ) {
                 // Keep kerning groups stored as nested CRDT membership Y.Maps.
                 setYPath(this.fontMap, [key], value);
@@ -20574,23 +20453,16 @@ export class PatchSyncEngine {
         fontSnapshot: unknown,
         existingFontSnapshot?: unknown
     ): unknown {
-        if (
-            !fontSnapshot ||
-            typeof fontSnapshot !== 'object' ||
-            Array.isArray(fontSnapshot)
-        ) {
+        if (!isPlainRecord(fontSnapshot)) {
             return fontSnapshot;
         }
 
-        const existingFontRecord =
-            existingFontSnapshot &&
-            typeof existingFontSnapshot === 'object' &&
-            !Array.isArray(existingFontSnapshot)
-                ? (cloneHistoryValue(existingFontSnapshot) as Record<
-                      string,
-                      unknown
-                  >)
-                : {};
+        const existingFontRecord = isPlainRecord(existingFontSnapshot)
+            ? (cloneHistoryValue(existingFontSnapshot) as Record<
+                  string,
+                  unknown
+              >)
+            : {};
         const normalizedFontRecord = cloneHistoryValue(fontSnapshot) as Record<
             string,
             unknown
@@ -20639,20 +20511,11 @@ export class PatchSyncEngine {
         glyphsSnapshot: unknown
     ): Array<Record<string, unknown>> {
         if (Array.isArray(glyphsSnapshot)) {
-            return glyphsSnapshot.filter(
-                (glyph): glyph is Record<string, unknown> =>
-                    !!glyph &&
-                    typeof glyph === 'object' &&
-                    !Array.isArray(glyph)
-            );
+            return glyphsSnapshot.filter(isPlainRecord);
         }
 
-        if (
-            glyphsSnapshot &&
-            typeof glyphsSnapshot === 'object' &&
-            !Array.isArray(glyphsSnapshot)
-        ) {
-            return Object.entries(glyphsSnapshot as Record<string, unknown>)
+        if (isPlainRecord(glyphsSnapshot)) {
+            return Object.entries(glyphsSnapshot)
                 .filter(([, glyph]) => !!glyph && typeof glyph === 'object')
                 .map(([glyphName, glyph]) => {
                     const glyphRecord = cloneHistoryValue(glyph) as Record<
@@ -20682,22 +20545,15 @@ export class PatchSyncEngine {
             cloneExisting?: boolean;
         }
     ): unknown {
-        if (
-            !glyphSnapshot ||
-            typeof glyphSnapshot !== 'object' ||
-            Array.isArray(glyphSnapshot)
-        ) {
+        if (!isPlainRecord(glyphSnapshot)) {
             return glyphSnapshot;
         }
 
         const ignoreExisting = options?.ignoreExisting === true;
         const existingGlyphRecord =
-            !ignoreExisting &&
-            existingGlyphSnapshot &&
-            typeof existingGlyphSnapshot === 'object' &&
-            !Array.isArray(existingGlyphSnapshot)
+            !ignoreExisting && isPlainRecord(existingGlyphSnapshot)
                 ? options?.cloneExisting === false
-                    ? (existingGlyphSnapshot as Record<string, unknown>)
+                    ? existingGlyphSnapshot
                     : (cloneHistoryValue(existingGlyphSnapshot) as Record<
                           string,
                           unknown
@@ -20770,20 +20626,11 @@ export class PatchSyncEngine {
         drawingsSnapshot: unknown
     ): Array<Record<string, unknown>> {
         if (Array.isArray(drawingsSnapshot)) {
-            return drawingsSnapshot.filter(
-                (drawing): drawing is Record<string, unknown> =>
-                    !!drawing &&
-                    typeof drawing === 'object' &&
-                    !Array.isArray(drawing)
-            );
+            return drawingsSnapshot.filter(isPlainRecord);
         }
 
-        if (
-            drawingsSnapshot &&
-            typeof drawingsSnapshot === 'object' &&
-            !Array.isArray(drawingsSnapshot)
-        ) {
-            return Object.entries(drawingsSnapshot as Record<string, unknown>)
+        if (isPlainRecord(drawingsSnapshot)) {
+            return Object.entries(drawingsSnapshot)
                 .filter(
                     ([, drawing]) => !!drawing && typeof drawing === 'object'
                 )
@@ -20812,11 +20659,7 @@ export class PatchSyncEngine {
 
     private _canonicalizeFullStateRawFontJson(): void {
         const fontJson = this._fontJson as Unsafe;
-        if (
-            !fontJson ||
-            typeof fontJson !== 'object' ||
-            Array.isArray(fontJson)
-        ) {
+        if (!isPlainRecord(fontJson)) {
             return;
         }
 
@@ -20826,11 +20669,7 @@ export class PatchSyncEngine {
             : [];
 
         for (const station of stations) {
-            if (
-                !station ||
-                typeof station !== 'object' ||
-                Array.isArray(station)
-            ) {
+            if (!isPlainRecord(station)) {
                 continue;
             }
 
@@ -20859,7 +20698,7 @@ export class PatchSyncEngine {
             ? (fontJson.glyphs as Unsafe[])
             : [];
         for (const glyph of glyphs) {
-            if (!glyph || typeof glyph !== 'object' || Array.isArray(glyph)) {
+            if (!isPlainRecord(glyph)) {
                 continue;
             }
 
@@ -20867,11 +20706,7 @@ export class PatchSyncEngine {
                 ? (glyph.layers as Unsafe[])
                 : [];
             for (const drawing of drawings) {
-                if (
-                    !drawing ||
-                    typeof drawing !== 'object' ||
-                    Array.isArray(drawing)
-                ) {
+                if (!isPlainRecord(drawing)) {
                     continue;
                 }
 
@@ -20890,9 +20725,7 @@ export class PatchSyncEngine {
 
                 const station = drawing.master;
                 if (
-                    !station ||
-                    typeof station !== 'object' ||
-                    Array.isArray(station) ||
+                    !isPlainRecord(station) ||
                     station.type !== 'DefaultForMaster' ||
                     typeof station.master !== 'string' ||
                     !station.master.length
@@ -21091,11 +20924,7 @@ export class PatchSyncEngine {
         fromStore = false,
         isIncomingFresh = false
     ): unknown {
-        if (
-            !drawingSnapshot ||
-            typeof drawingSnapshot !== 'object' ||
-            Array.isArray(drawingSnapshot)
-        ) {
+        if (!isPlainRecord(drawingSnapshot)) {
             return drawingSnapshot;
         }
         if (fromStore) {
@@ -21103,17 +20932,14 @@ export class PatchSyncEngine {
             existingDrawingSnapshot = undefined;
         }
 
-        const existingDrawingRecord =
-            existingDrawingSnapshot &&
-            typeof existingDrawingSnapshot === 'object' &&
-            !Array.isArray(existingDrawingSnapshot)
-                ? isExistingFresh
-                    ? (existingDrawingSnapshot as Record<string, unknown>)
-                    : (cloneHistoryValue(existingDrawingSnapshot) as Record<
-                          string,
-                          unknown
-                      >)
-                : {};
+        const existingDrawingRecord = isPlainRecord(existingDrawingSnapshot)
+            ? isExistingFresh
+                ? existingDrawingSnapshot
+                : (cloneHistoryValue(existingDrawingSnapshot) as Record<
+                      string,
+                      unknown
+                  >)
+            : {};
         const incomingDrawingRecord = isIncomingFresh
             ? (drawingSnapshot as Record<string, unknown>)
             : (cloneHistoryValue(drawingSnapshot) as Record<string, unknown>);
@@ -21139,12 +20965,9 @@ export class PatchSyncEngine {
             'projection'
         );
 
-        const drawingStation = mergedDrawingRecord.master as
-            Record<string, unknown> | undefined;
+        const drawingStation = mergedDrawingRecord.master;
         if (
-            drawingStation &&
-            typeof drawingStation === 'object' &&
-            !Array.isArray(drawingStation) &&
+            isPlainRecord(drawingStation) &&
             drawingStation.type === 'DefaultForMaster' &&
             typeof drawingStation.master === 'string' &&
             typeof mergedDrawingRecord.name === 'string'
@@ -21199,9 +21022,7 @@ export class PatchSyncEngine {
         // as no key; see fromYDrawingMap). It is not a missing value.
         const formatSpecific = mergedDrawingRecord[DRAWING_FORMAT_SPECIFIC_KEY];
         if (
-            formatSpecific &&
-            typeof formatSpecific === 'object' &&
-            !Array.isArray(formatSpecific) &&
+            isPlainRecord(formatSpecific) &&
             Object.keys(formatSpecific).length === 0
         ) {
             delete mergedDrawingRecord[DRAWING_FORMAT_SPECIFIC_KEY];
@@ -21240,7 +21061,7 @@ export class PatchSyncEngine {
             );
         }
 
-        if (!delta || typeof delta !== 'object' || Array.isArray(delta)) {
+        if (!isPlainRecord(delta)) {
             throw new DrawingInvariantError(
                 drawingId,
                 'got a delta that is not an object',
@@ -21248,7 +21069,7 @@ export class PatchSyncEngine {
             );
         }
 
-        const deltaRecord = delta as Record<string, unknown>;
+        const deltaRecord = delta;
 
         // Empty delta → nothing to apply.
         const deltaKeys = Object.keys(deltaRecord);

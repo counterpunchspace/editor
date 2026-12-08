@@ -721,6 +721,26 @@ export class CloudLiveSession {
         return this._sessionLifecycle.kind === 'access-revoked';
     }
 
+    private _isSessionHalted(): boolean {
+        return (
+            this._isDisconnected() ||
+            this._isSignedOut() ||
+            this._isAccessRevoked()
+        );
+    }
+
+    private _assertSessionActive(): void {
+        if (this._isDisconnected()) {
+            throw new Error('cloud session disconnected');
+        }
+        if (this._isAccessRevoked()) {
+            throw new Error('cloud access revoked');
+        }
+        if (this._isSignedOut()) {
+            throw new Error('cloud session signed out');
+        }
+    }
+
     private _isWriteAccessLost(): boolean {
         return (
             this._sessionLifecycle.kind === 'active' &&
@@ -1348,9 +1368,7 @@ export class CloudLiveSession {
      */
     private _canUseSessionCredentials(): boolean {
         return (
-            !this._isDisconnected() &&
-            !this._isSignedOut() &&
-            !this._isAccessRevoked() &&
+            !this._isSessionHalted() &&
             Boolean(this._token) &&
             Boolean(this._roomUrl)
         );
@@ -1377,11 +1395,7 @@ export class CloudLiveSession {
     async refreshReusableCredentials(
         staleToken?: string
     ): Promise<{ token: string; roomUrl: string } | null> {
-        if (
-            this._isDisconnected() ||
-            this._isSignedOut() ||
-            this._isAccessRevoked()
-        ) {
+        if (this._isSessionHalted()) {
             return null;
         }
         const refreshed = await this._refreshCredentialsOnce({
@@ -1573,12 +1587,7 @@ export class CloudLiveSession {
      * stall behind a stale 60s retry delay.
      */
     private _wakeRetryWaitingHttpOutboxes(): void {
-        if (
-            this._isDisconnected() ||
-            this._isSignedOut() ||
-            this._isAccessRevoked() ||
-            this._isReadOnly()
-        ) {
+        if (this._isSessionHalted() || this._isReadOnly()) {
             return;
         }
         if (
@@ -2263,12 +2272,7 @@ export class CloudLiveSession {
      * retry still counts as pending.
      */
     async flushPendingHttpPublishes(): Promise<void> {
-        while (
-            !this._isDisconnected() &&
-            !this._isSignedOut() &&
-            !this._isAccessRevoked() &&
-            !this._isReadOnly()
-        ) {
+        while (!this._isSessionHalted() && !this._isReadOnly()) {
             const inFlight = [
                 ...this._httpEnqueueInFlight,
                 ...this._httpPublishInFlight
@@ -3102,9 +3106,7 @@ export class CloudLiveSession {
                 options.staleToken &&
                 result &&
                 this._token === options.staleToken &&
-                !this._isDisconnected() &&
-                !this._isSignedOut() &&
-                !this._isAccessRevoked()
+                !this._isSessionHalted()
             ) {
                 return await this._startCredentialRefresh(options.staleToken);
             }
@@ -3526,12 +3528,7 @@ export class CloudLiveSession {
      * Different glyphs publish side by side.
      */
     private _pumpHttpPublishQueue(): void {
-        if (
-            this._isDisconnected() ||
-            this._isReadOnly() ||
-            this._isSignedOut() ||
-            this._isAccessRevoked()
-        ) {
+        if (this._isSessionHalted() || this._isReadOnly()) {
             return;
         }
         this._retireWalAcknowledgedHttpOutboxes({ pump: false });
@@ -3920,9 +3917,7 @@ export class CloudLiveSession {
     private _scheduleConnectRetry(documentId: string): void {
         const current = this._transportStates.get(documentId);
         if (
-            this._isDisconnected() ||
-            this._isSignedOut() ||
-            this._isAccessRevoked() ||
+            this._isSessionHalted() ||
             !retriesConnect(documentId) ||
             !this._desiredDocumentIds.has(documentId) ||
             current?.kind === 'socket' ||
@@ -4493,12 +4488,7 @@ export class CloudLiveSession {
             for (;;) {
                 runningState.rerunRequested = false;
                 await this._completeSessionReadyBarrier(runningState);
-                if (
-                    !runningState.rerunRequested ||
-                    this._isDisconnected() ||
-                    this._isSignedOut() ||
-                    this._isAccessRevoked()
-                ) {
+                if (!runningState.rerunRequested || this._isSessionHalted()) {
                     break;
                 }
                 runningState.generation = ++this._barrierGeneration;
@@ -4542,11 +4532,7 @@ export class CloudLiveSession {
             }
             this._wakeRetryWaitingHttpOutboxes();
             await this.flushPendingHttpPublishes();
-            if (
-                this._isDisconnected() ||
-                this._isSignedOut() ||
-                this._isAccessRevoked()
-            ) {
+            if (this._isSessionHalted()) {
                 return;
             }
             if (runningState?.rerunRequested) {
@@ -4574,33 +4560,27 @@ export class CloudLiveSession {
                 delete runningState.priorRetry;
             }
             this._options.onCoreTransportStatus?.('connected');
+            if (
+                !stayConnected ||
+                recovered ||
+                wasDegraded ||
+                wasRetryingReconnectBarrier
+            ) {
+                this._options.onConnectionStatus?.('connected');
+            }
             if (needsRebaseline) {
-                if (
-                    !stayConnected ||
-                    recovered ||
-                    wasDegraded ||
-                    wasRetryingReconnectBarrier
-                ) {
-                    this._options.onConnectionStatus?.('connected');
-                }
                 try {
                     await runCloudVisibleReconnectRebaseline();
                     if (
                         runningState?.rerunRequested ||
-                        this._isDisconnected() ||
-                        this._isSignedOut() ||
-                        this._isAccessRevoked()
+                        this._isSessionHalted()
                     ) {
                         return;
                     }
                     this.coreAdapter?.clearVisibleRebaselineNeeded?.();
                     this._clearNonCoreRebaselineFlags();
                 } catch (error) {
-                    if (
-                        this._isDisconnected() ||
-                        this._isSignedOut() ||
-                        this._isAccessRevoked()
-                    ) {
+                    if (this._isSessionHalted()) {
                         return;
                     }
                     if (runningState?.rerunRequested) {
@@ -4619,22 +4599,9 @@ export class CloudLiveSession {
                         priorReconnectRetries
                     );
                 }
-            } else {
-                if (
-                    !stayConnected ||
-                    recovered ||
-                    wasDegraded ||
-                    wasRetryingReconnectBarrier
-                ) {
-                    this._options.onConnectionStatus?.('connected');
-                }
             }
         } catch (error) {
-            if (
-                this._isDisconnected() ||
-                this._isSignedOut() ||
-                this._isAccessRevoked()
-            ) {
+            if (this._isSessionHalted()) {
                 return;
             }
             if (runningState?.rerunRequested) {
@@ -4698,11 +4665,7 @@ export class CloudLiveSession {
         mode: 'degraded' | 'reconnect',
         previousRetries: number
     ): void {
-        if (
-            this._isDisconnected() ||
-            this._isSignedOut() ||
-            this._isAccessRevoked()
-        ) {
+        if (this._isSessionHalted()) {
             return;
         }
         this._clearReadyBarrierRetryTimer();
@@ -5219,9 +5182,7 @@ export class CloudLiveSession {
                         error.message
                     ));
             if (
-                !this._isDisconnected() &&
-                !this._isSignedOut() &&
-                !this._isAccessRevoked() &&
+                !this._isSessionHalted() &&
                 isAuthError &&
                 (await this._refreshCredentialsOnce({
                     force: true,
@@ -5421,24 +5382,12 @@ export class CloudLiveSession {
     private async _waitForLiveTransportSynced(
         timeoutMs = 30_000
     ): Promise<void> {
-        if (this._isDisconnected()) {
-            throw new Error('cloud session disconnected');
-        }
-        if (this._isAccessRevoked()) {
-            throw new Error('cloud access revoked');
-        }
-        if (this._isSignedOut()) {
-            throw new Error('cloud session signed out');
-        }
+        this._assertSessionActive();
         if (!this._pendingLiveTransportDocumentIds().length) {
             return;
         }
         const deadline = Date.now() + timeoutMs;
-        while (
-            !this._isDisconnected() &&
-            !this._isSignedOut() &&
-            !this._isAccessRevoked()
-        ) {
+        while (!this._isSessionHalted()) {
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
                 break;
@@ -5466,23 +5415,13 @@ export class CloudLiveSession {
                 }
             });
             if (
-                !this._isDisconnected() &&
-                !this._isSignedOut() &&
-                !this._isAccessRevoked() &&
+                !this._isSessionHalted() &&
                 !this._pendingLiveTransportDocumentIds().length
             ) {
                 return;
             }
         }
-        if (this._isDisconnected()) {
-            throw new Error('cloud session disconnected');
-        }
-        if (this._isAccessRevoked()) {
-            throw new Error('cloud access revoked');
-        }
-        if (this._isSignedOut()) {
-            throw new Error('cloud session signed out');
-        }
+        this._assertSessionActive();
         console.warn(
             'CloudLiveSession: live shard sync timed out; continuing with HTTP catch-up'
         );
