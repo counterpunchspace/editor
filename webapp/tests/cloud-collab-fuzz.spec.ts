@@ -7660,6 +7660,387 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
+            // ── Phase 2e-undo-takeback (FG-1 / Cycle 95): multi-doc failed undo rollback & take-back ─
+            // M commits one multi-document transaction touching two unkeyed
+            // scratch glyphs (`fuzz.tb1`, `fuzz.tb2`), then injects a one-shot
+            // failure on the second glyph bucket inside `_requireDocForId`
+            // during `bridge.undo()`. Bucket #1 must roll back cleanly without
+            // marking any Y.Doc broken, M must announce a failed
+            // `HistoryReplayProblem` and broadcast `history-entry-taken-back`,
+            // L1 must take back the relayed undo entry, both M and L1 must
+            // keep `canUndo === true` / `canRedo === false`, and L1's real
+            // undo must revert both glyphs across all 5 windows.
+            {
+                const l1Page = windows[1].page;
+                const tbGlyph1 = `${FUZZ_NEW_GLYPH_PREFIX}tb1`;
+                const tbGlyph2 = `${FUZZ_NEW_GLYPH_PREFIX}tb2`;
+                let addedTb1 = false;
+                let addedTb2 = false;
+                try {
+                    record(
+                        `multi-doc failed undo (FG-1): M adds ${tbGlyph1} and ${tbGlyph2}`
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'glyph-add',
+                        master: 'M1',
+                        name: tbGlyph1
+                    });
+                    addedTb1 = true;
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'glyph-add',
+                        master: 'M1',
+                        name: tbGlyph2
+                    });
+                    addedTb2 = true;
+                    snapshot = await converge(
+                        'after adding fuzz.tb1/tb2',
+                        90000
+                    );
+                    const baseline1 = (snapshot.glyphs[tbGlyph1] as any)?.M1
+                        ?.width;
+                    const baseline2 = (snapshot.glyphs[tbGlyph2] as any)?.M1
+                        ?.width;
+                    expect(
+                        typeof baseline1 === 'number' &&
+                            typeof baseline2 === 'number',
+                        'FG-1 (Cycle 95): baseline M1 widths resolved for fuzz.tb1 and fuzz.tb2'
+                    ).toBe(true);
+
+                    const { tb1DocId, tb2DocId } = await mainPage.evaluate(
+                        ({ g1, g2 }) => {
+                            const bridge = (window as any).patchSyncEngine;
+                            return {
+                                tb1DocId:
+                                    bridge?.glyphDocumentIdForName?.(g1) ??
+                                    null,
+                                tb2DocId:
+                                    bridge?.glyphDocumentIdForName?.(g2) ?? null
+                            };
+                        },
+                        { g1: tbGlyph1, g2: tbGlyph2 }
+                    );
+                    expect(
+                        typeof tb1DocId === 'string' &&
+                            tb1DocId.startsWith('glyph:') &&
+                            typeof tb2DocId === 'string' &&
+                            tb2DocId.startsWith('glyph:') &&
+                            tb1DocId !== tb2DocId,
+                        'FG-1 (Cycle 95): fuzz.tb1 and fuzz.tb2 map to distinct glyph:* documents'
+                    ).toBe(true);
+
+                    record(
+                        `multi-doc failed undo (FG-1): M commits single multi-doc width tx on ${tbGlyph1} (+11) and ${tbGlyph2} (+13)`
+                    );
+                    await mainPage.evaluate(
+                        ({ g1, g2 }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const d1 = font
+                                ?.findGlyph?.(g1)
+                                ?.findDrawingById?.('M1');
+                            const d2 = font
+                                ?.findGlyph?.(g2)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !d1 || !d2) {
+                                throw new Error(
+                                    `FG-1 multi-doc setup missing drawing(s): g1=${!!d1}, g2=${!!d2}`
+                                );
+                            }
+                            bridge.beginTransaction(
+                                'Multi-doc tb1/tb2 width edit',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                d1.width = (d1.width ?? 0) + 11;
+                                d2.width = (d2.width ?? 0) + 13;
+                            } finally {
+                                bridge.endTransaction();
+                                bridge._cloudHold?.flushAll?.();
+                            }
+                        },
+                        { g1: tbGlyph1, g2: tbGlyph2 }
+                    );
+                    snapshot = await converge(
+                        'after multi-doc tb1/tb2 edit',
+                        90000
+                    );
+                    expect(
+                        (snapshot.glyphs[tbGlyph1] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb1 post-edit width converged'
+                    ).toBe(baseline1 + 11);
+                    expect(
+                        (snapshot.glyphs[tbGlyph2] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb2 post-edit width converged'
+                    ).toBe(baseline2 + 13);
+
+                    record(
+                        `multi-doc failed undo (FG-1): M triggers one-shot _requireDocForId failure on bucket #2 during bridge.undo()`
+                    );
+                    const undoFaultResult = await mainPage.evaluate(
+                        ({ doc1, doc2 }) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            w.__fuzzReplayProblems = [];
+                            w.__fuzzReplayUnsub = bridge.onHistoryReplayProblem(
+                                (problem: unknown) => {
+                                    w.__fuzzReplayProblems.push(problem);
+                                }
+                            );
+                            const origRequireDocForId =
+                                bridge._requireDocForId.bind(bridge);
+                            w.__fuzzOrigRequireDocForId = origRequireDocForId;
+                            const seenTargetDocs = new Set<string>();
+                            let faultFired = false;
+                            bridge._requireDocForId = (docId: string) => {
+                                if (
+                                    !faultFired &&
+                                    (docId === doc1 || docId === doc2)
+                                ) {
+                                    seenTargetDocs.add(docId);
+                                    if (seenTargetDocs.size === 2) {
+                                        faultFired = true;
+                                        bridge._requireDocForId =
+                                            origRequireDocForId;
+                                        throw new Error(
+                                            'fuzz-injected-replay-failure'
+                                        );
+                                    }
+                                }
+                                return origRequireDocForId(docId);
+                            };
+                            let caughtMessage: string | null = null;
+                            try {
+                                bridge.undo();
+                            } catch (error) {
+                                caughtMessage =
+                                    error instanceof Error
+                                        ? error.message
+                                        : String(error);
+                            } finally {
+                                bridge._requireDocForId = origRequireDocForId;
+                            }
+                            return {
+                                caughtMessage,
+                                faultFired,
+                                seenTargetDocs: [...seenTargetDocs],
+                                problems: [...w.__fuzzReplayProblems]
+                            };
+                        },
+                        { doc1: tb1DocId as string, doc2: tb2DocId as string }
+                    );
+                    expect(
+                        undoFaultResult.faultFired,
+                        'FG-1 (Cycle 95): one-shot fault fired on bucket #2'
+                    ).toBe(true);
+                    expect(
+                        undoFaultResult.seenTargetDocs.length,
+                        'FG-1 (Cycle 95): both glyph buckets visited before fault'
+                    ).toBe(2);
+                    expect(
+                        undoFaultResult.caughtMessage,
+                        'FG-1 (Cycle 95): bridge.undo() rethrew fuzz-injected-replay-failure'
+                    ).toContain('fuzz-injected-replay-failure');
+
+                    const failedProblem = (
+                        undoFaultResult.problems as Array<Record<string, any>>
+                    ).find(
+                        (problem) =>
+                            problem?.kind === 'failed' &&
+                            problem?.historyAction === 'undo'
+                    );
+                    expect(
+                        failedProblem,
+                        'FG-1 (Cycle 95): M observed failed undo HistoryReplayProblem'
+                    ).toBeDefined();
+                    expect(
+                        failedProblem?.documentIdsNotRolledBack,
+                        'FG-1 (Cycle 95): every committed bucket rolled back cleanly'
+                    ).toEqual([]);
+                    const targetHistoryItemId =
+                        typeof failedProblem?.historyItemId === 'string'
+                            ? failedProblem.historyItemId
+                            : '';
+                    const takenBackHistoryItemId =
+                        typeof failedProblem?.takenBackHistoryItemId ===
+                        'string'
+                            ? failedProblem.takenBackHistoryItemId
+                            : '';
+                    expect(
+                        targetHistoryItemId.length,
+                        'FG-1 (Cycle 95): non-empty historyItemId'
+                    ).toBeGreaterThan(0);
+                    expect(
+                        takenBackHistoryItemId.length,
+                        'FG-1 (Cycle 95): non-empty takenBackHistoryItemId'
+                    ).toBeGreaterThan(0);
+
+                    const mainTrace = await readCollabTrace(mainPage);
+                    const takeBackSent = mainTrace.find(
+                        (entry) =>
+                            entry.kind === 'history-take-back-sent' &&
+                            entry.detail?.targetHistoryItemId ===
+                                targetHistoryItemId
+                    );
+                    expect(
+                        takeBackSent?.detail?.sent,
+                        'FG-1 (Cycle 95): M trace logged history-take-back-sent with sent === true'
+                    ).toBe(true);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const l1Trace = await readCollabTrace(l1Page);
+                                return l1Trace.some(
+                                    (entry) =>
+                                        entry.kind ===
+                                            'history-entry-taken-back' &&
+                                        entry.detail?.targetHistoryItemId ===
+                                            targetHistoryItemId
+                                );
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [50, 100, 200],
+                                message:
+                                    'FG-1 (Cycle 95): L1 trace logged history-entry-taken-back'
+                            }
+                        )
+                        .toBe(true);
+
+                    const l1TraceAfterTakeBack = await readCollabTrace(l1Page);
+                    const badL1TakeBack = l1TraceAfterTakeBack.filter(
+                        (entry) =>
+                            (entry.kind === 'history-take-back-unmatched' ||
+                                entry.kind ===
+                                    'history-take-back-unsupported') &&
+                            entry.detail?.targetHistoryItemId ===
+                                targetHistoryItemId
+                    );
+                    expect(
+                        badL1TakeBack,
+                        'FG-1 (Cycle 95): L1 had no unmatched or unsupported take-back trace for target item'
+                    ).toEqual([]);
+
+                    const l1PendingTakeBacks = await l1Page.evaluate(
+                        () =>
+                            (window as any).windowSync?._pendingHistoryTakeBacks
+                                ?.length ?? -1
+                    );
+                    expect(
+                        l1PendingTakeBacks,
+                        'FG-1 (Cycle 95): L1 _pendingHistoryTakeBacks drained to 0'
+                    ).toBe(0);
+
+                    snapshot = await checkAll(
+                        'after multi-doc failed undo rollback & take-back'
+                    );
+                    expect(
+                        (snapshot.glyphs[tbGlyph1] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb1 remained at post-edit width after rollback'
+                    ).toBe(baseline1 + 11);
+                    expect(
+                        (snapshot.glyphs[tbGlyph2] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb2 remained at post-edit width after rollback'
+                    ).toBe(baseline2 + 13);
+
+                    const [mainHistoryFlags, l1HistoryFlags] =
+                        await Promise.all([
+                            mainPage.evaluate(() => {
+                                const bridge = (window as any).patchSyncEngine;
+                                return {
+                                    canUndo: Boolean(bridge?.canUndo?.()),
+                                    canRedo: Boolean(bridge?.canRedo?.())
+                                };
+                            }),
+                            l1Page.evaluate(() => {
+                                const bridge = (window as any).patchSyncEngine;
+                                return {
+                                    canUndo: Boolean(bridge?.canUndo?.()),
+                                    canRedo: Boolean(bridge?.canRedo?.())
+                                };
+                            })
+                        ]);
+                    expect(
+                        mainHistoryFlags,
+                        'FG-1 (Cycle 95): M still reports canUndo === true and canRedo === false'
+                    ).toEqual({ canUndo: true, canRedo: false });
+                    expect(
+                        l1HistoryFlags,
+                        'FG-1 (Cycle 95): L1 still reports canUndo === true and canRedo === false'
+                    ).toEqual({ canUndo: true, canRedo: false });
+
+                    record(
+                        `multi-doc failed undo (FG-1): L1 executes real undo of taken-back multi-doc edit`
+                    );
+                    const l1Undid = await l1Page.evaluate(() =>
+                        Boolean((window as any).patchSyncEngine.undo())
+                    );
+                    expect(
+                        l1Undid,
+                        'FG-1 (Cycle 95): L1 real undo succeeded on intact shared history'
+                    ).toBe(true);
+                    await mainPage.evaluate(async () => {
+                        await (
+                            window as any
+                        ).patchSyncEngine.waitForPendingCloudCommits?.();
+                    });
+                    snapshot = await checkAll(
+                        'after L1 real undo of taken-back multi-doc edit'
+                    );
+                    expect(
+                        (snapshot.glyphs[tbGlyph1] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb1 reverted to baseline width after L1 real undo'
+                    ).toBe(baseline1);
+                    expect(
+                        (snapshot.glyphs[tbGlyph2] as any)?.M1?.width,
+                        'FG-1 (Cycle 95): fuzz.tb2 reverted to baseline width after L1 real undo'
+                    ).toBe(baseline2);
+                } finally {
+                    await mainPage
+                        .evaluate(() => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            if (
+                                bridge &&
+                                typeof w.__fuzzOrigRequireDocForId ===
+                                    'function'
+                            ) {
+                                bridge._requireDocForId =
+                                    w.__fuzzOrigRequireDocForId;
+                            }
+                            if (typeof w.__fuzzReplayUnsub === 'function') {
+                                w.__fuzzReplayUnsub();
+                            }
+                            delete w.__fuzzReplayProblems;
+                            delete w.__fuzzReplayUnsub;
+                            delete w.__fuzzOrigRequireDocForId;
+                        })
+                        .catch(() => {});
+                    if (addedTb1) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'glyph-delete',
+                            master: 'M1',
+                            name: tbGlyph1
+                        });
+                    }
+                    if (addedTb2) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'glyph-delete',
+                            master: 'M1',
+                            name: tbGlyph2
+                        });
+                    }
+                    await waitForCloudLiveIdle(mainPage, 60000);
+                    snapshot = await checkAll('after FG-1 tb1/tb2 cleanup');
+                }
+                step++;
+            }
+
             // ── Phase 2e-gc-gap (FG-1 / CT-277): 3-writer GC-gap __sync.revision capture ─
             // Sort the 3 independent direct-cloud windows (M, O2, I) by their
             // live Y.Doc clientID on `p` ascending -> [wLow, wMid, wHigh].
