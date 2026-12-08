@@ -711,25 +711,36 @@ test.describe('cloud collaboration fuzz', () => {
 
             record('setup: M editor');
             await openEditor(mainPage);
-            record('setup: open L1');
-            const { linked: linkedPage, errors: linkedErrors } =
-                await openLinked(mainPage);
-            await waitForCloudLiveIdle(mainPage);
-
-            record('setup: invite');
-            const inviteResult = await mainPage.evaluate(
-                (email) =>
-                    (window as any).cloudPlugin.inviteUser(email, 'editor'),
-                emails.invitee
-            );
-            expect(inviteResult?.inviteUrl).toContain('/invite?token=');
-            const inviteeWebsite = await inviteeContext.newPage();
-            const editorHref = await acceptCloudInviteAndGetEditorHref(
-                inviteeWebsite,
-                inviteResult.inviteUrl
-            );
-            expect(decodeURIComponent(editorHref)).toContain(assetId);
-            await inviteeWebsite.close();
+            record('setup: open L1 + invite');
+            const [{ linked: linkedPage, errors: linkedErrors }, editorHref] =
+                await Promise.all([
+                    (async () => {
+                        const res = await openLinked(mainPage);
+                        await waitForCloudLiveIdle(mainPage);
+                        return res;
+                    })(),
+                    (async () => {
+                        const inviteResult = await mainPage.evaluate(
+                            (email) =>
+                                (window as any).cloudPlugin.inviteUser(
+                                    email,
+                                    'editor'
+                                ),
+                            emails.invitee
+                        );
+                        expect(inviteResult?.inviteUrl).toContain(
+                            '/invite?token='
+                        );
+                        const inviteeWebsite = await inviteeContext.newPage();
+                        const href = await acceptCloudInviteAndGetEditorHref(
+                            inviteeWebsite,
+                            inviteResult.inviteUrl
+                        );
+                        expect(decodeURIComponent(href)).toContain(assetId);
+                        await inviteeWebsite.close();
+                        return href;
+                    })()
+                ]);
 
             record('setup: open I and O2');
             const [
@@ -5586,7 +5597,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(() => presence(names), {
                             timeout: 90000,
-                            message: `glyph lifecycle: ${label}`
+                            message: `glyph lifecycle: ${label}`,
+                            intervals: [25, 50, 100, 200]
                         })
                         .toBe(JSON.stringify(windows.map(() => expected)));
                 };
@@ -5853,7 +5865,8 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 90000,
                             message:
-                                'glyph lifecycle: the width reaches every window'
+                                'glyph lifecycle: the width reaches every window',
+                            intervals: [25, 50, 100, 200]
                         }
                     )
                     .toBe(JSON.stringify(windows.map(() => width)));
@@ -6467,21 +6480,298 @@ test.describe('cloud collaboration fuzz', () => {
                     };
 
                     record(
-                        `glyph lifecycle (FG-1): O2 runs cyclic renameGlyphs(${swapA} <-> ${swapB})`
+                        `glyph lifecycle (FG-1): O2 runs cyclic renameGlyphs(${swapA} <-> ${swapB}) with deterministic out-of-order shard delivery on I`
                     );
-                    await ownerSecondPage.evaluate(
-                        async ({ a, b }) => {
-                            const w = window as any;
-                            w.currentFontModel.renameGlyphs(
-                                new Map([
-                                    [a, b],
-                                    [b, a]
-                                ])
-                            );
-                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                    const swapDocIds = await inviteePage.evaluate(
+                        ({ a, b }) => {
+                            const engine = (window as any).patchSyncEngine;
+                            return {
+                                docIdA:
+                                    (engine?.glyphDocumentIdForName?.(a) as
+                                        string | null) ?? null,
+                                docIdB:
+                                    (engine?.glyphDocumentIdForName?.(b) as
+                                        string | null) ?? null
+                            };
                         },
                         { a: swapA, b: swapB }
                     );
+                    expect(
+                        swapDocIds.docIdA,
+                        `glyph lifecycle (FG-1): I resolves glyph docId for ${swapA}`
+                    ).toMatch(/^glyph:/);
+                    expect(
+                        swapDocIds.docIdB,
+                        `glyph lifecycle (FG-1): I resolves glyph docId for ${swapB}`
+                    ).toMatch(/^glyph:/);
+                    const docIdA = swapDocIds.docIdA as string;
+                    const docIdB = swapDocIds.docIdB as string;
+                    const idA = docIdA.slice('glyph:'.length);
+                    const idB = docIdB.slice('glyph:'.length);
+
+                    let holdingB = true;
+                    let heldB = false;
+                    let releaseB!: () => void;
+                    const releaseBPromise = new Promise<void>((resolve) => {
+                        releaseB = resolve;
+                    });
+                    const isBenignSwapRouteError = (err: unknown) => {
+                        const msg =
+                            err instanceof Error ? err.message : String(err);
+                        return /Route is already handled|Target page, context or browser has been closed|Request is already handled/i.test(
+                            msg
+                        );
+                    };
+                    const holdBRouteHandler = async (route: any) => {
+                        try {
+                            const req = route.request();
+                            const url = req.url();
+                            const isGlyphBGet =
+                                req.method() === 'GET' &&
+                                (url.includes(idB) ||
+                                    url.includes(encodeURIComponent(docIdB)));
+                            if (isGlyphBGet && holdingB) {
+                                heldB = true;
+                                await releaseBPromise;
+                            }
+                            await route.fallback();
+                        } catch (err) {
+                            if (!isBenignSwapRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+                    const flushInviteeCatalogHold = async () => {
+                        await inviteePage.evaluate(() => {
+                            const w = window as any;
+                            const hold = w.__fg1CatalogHold;
+                            if (!hold) return;
+                            hold.flushAndRestore();
+                            delete w.__fg1CatalogHold;
+                        });
+                    };
+
+                    try {
+                        await inviteePage.route('**/live*', holdBRouteHandler);
+                        await inviteePage.evaluate(() => {
+                            const w = window as any;
+                            const engine = w.patchSyncEngine;
+                            const origApplyRemoteUpdate =
+                                engine.applyRemoteUpdate;
+                            const origApplyDocumentCatchUp =
+                                engine.applyDocumentCatchUp;
+                            const origApplyDocumentCheckpoint =
+                                engine.applyDocumentCheckpoint;
+                            const buffered: Array<{
+                                fn: (...args: any[]) => any;
+                                args: any[];
+                            }> = [];
+                            let restored = false;
+
+                            engine.applyRemoteUpdate = function (
+                                ...args: any[]
+                            ) {
+                                const documentId = args[3];
+                                if (
+                                    typeof documentId === 'string' &&
+                                    documentId.startsWith('catalog:')
+                                ) {
+                                    buffered.push({
+                                        fn: origApplyRemoteUpdate,
+                                        args
+                                    });
+                                    return true;
+                                }
+                                return origApplyRemoteUpdate.apply(this, args);
+                            };
+                            engine.applyDocumentCatchUp = function (
+                                ...args: any[]
+                            ) {
+                                const documentId = args[0];
+                                if (
+                                    typeof documentId === 'string' &&
+                                    documentId.startsWith('catalog:')
+                                ) {
+                                    buffered.push({
+                                        fn: origApplyDocumentCatchUp,
+                                        args
+                                    });
+                                    return true;
+                                }
+                                return origApplyDocumentCatchUp.apply(
+                                    this,
+                                    args
+                                );
+                            };
+                            engine.applyDocumentCheckpoint = function (
+                                ...args: any[]
+                            ) {
+                                const documentId = args[0];
+                                if (
+                                    typeof documentId === 'string' &&
+                                    documentId.startsWith('catalog:')
+                                ) {
+                                    buffered.push({
+                                        fn: origApplyDocumentCheckpoint,
+                                        args
+                                    });
+                                    return;
+                                }
+                                return origApplyDocumentCheckpoint.apply(
+                                    this,
+                                    args
+                                );
+                            };
+
+                            w.__fg1CatalogHold = {
+                                flushAndRestore() {
+                                    if (!restored) {
+                                        restored = true;
+                                        engine.applyRemoteUpdate =
+                                            origApplyRemoteUpdate;
+                                        engine.applyDocumentCatchUp =
+                                            origApplyDocumentCatchUp;
+                                        engine.applyDocumentCheckpoint =
+                                            origApplyDocumentCheckpoint;
+                                    }
+                                    const pending = buffered.splice(0);
+                                    for (const item of pending) {
+                                        item.fn.apply(engine, item.args);
+                                    }
+                                }
+                            };
+                        });
+
+                        await ownerSecondPage.evaluate(
+                            async ({ a, b }) => {
+                                const w = window as any;
+                                w.currentFontModel.renameGlyphs(
+                                    new Map([
+                                        [a, b],
+                                        [b, a]
+                                    ])
+                                );
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            },
+                            { a: swapA, b: swapB }
+                        );
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const state = await inviteePage.evaluate(
+                                        ({ targetIdA, b }) => {
+                                            const engine = (window as any)
+                                                .patchSyncEngine;
+                                            const docA =
+                                                engine?._liveGlyphDoc?.(
+                                                    targetIdA
+                                                );
+                                            const docAName =
+                                                docA
+                                                    ?.getMap?.('glyph')
+                                                    ?.get?.('name') ?? null;
+                                            const swapBOwner =
+                                                engine?._glyphIdByName?.get?.(
+                                                    b
+                                                ) ?? null;
+                                            const catalog =
+                                                engine?._readCatalogJson?.() ??
+                                                null;
+                                            const catalogIdAName =
+                                                (catalog?.[targetIdA] as any)
+                                                    ?.name ?? null;
+                                            return {
+                                                docAName,
+                                                swapBOwner,
+                                                catalogIdAName
+                                            };
+                                        },
+                                        { targetIdA: idA, b: swapB }
+                                    );
+                                    return { ...state, heldB };
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `glyph lifecycle (FG-1): I received glyph:${idA} rename to ${swapB} while glyph:${idB} GET /live and catalog:* are held (blocked = true)`
+                                }
+                            )
+                            .toEqual({
+                                docAName: swapB,
+                                swapBOwner: idB,
+                                catalogIdAName: swapA,
+                                heldB: true
+                            });
+
+                        holdingB = false;
+                        releaseB();
+
+                        await expect
+                            .poll(
+                                async () =>
+                                    inviteePage.evaluate(
+                                        ({ a, b, targetIdA }) => {
+                                            const w = window as any;
+                                            const engine = w.patchSyncEngine;
+                                            const font = w.currentFontModel;
+                                            const catalog =
+                                                engine?._readCatalogJson?.() ??
+                                                null;
+                                            return {
+                                                docIdForSwapB:
+                                                    engine?.glyphDocumentIdForName?.(
+                                                        b
+                                                    ) ?? null,
+                                                docIdForSwapA:
+                                                    engine?.glyphDocumentIdForName?.(
+                                                        a
+                                                    ) ?? null,
+                                                widthSwapB:
+                                                    font
+                                                        ?.findGlyph?.(b)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null,
+                                                widthSwapA:
+                                                    font
+                                                        ?.findGlyph?.(a)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null,
+                                                catalogIdAName:
+                                                    (
+                                                        catalog?.[
+                                                            targetIdA
+                                                        ] as any
+                                                    )?.name ?? null
+                                            };
+                                        },
+                                        { a: swapA, b: swapB, targetIdA: idA }
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `glyph lifecycle (FG-1): I unblocked cyclic swap (${swapA} <-> ${swapB}) on glyph:${idB} arrival while catalog:* is still buffered`
+                                }
+                            )
+                            .toEqual({
+                                docIdForSwapB: `glyph:${idA}`,
+                                docIdForSwapA: `glyph:${idB}`,
+                                widthSwapB: 410,
+                                widthSwapA: 620,
+                                catalogIdAName: swapA
+                            });
+
+                        await flushInviteeCatalogHold();
+                    } finally {
+                        holdingB = false;
+                        releaseB();
+                        await inviteePage
+                            .unroute('**/live*', holdBRouteHandler)
+                            .catch(() => {});
+                        await flushInviteeCatalogHold().catch(() => {});
+                    }
                     snapshot = await checkAll(
                         'glyph lifecycle (FG-1): cyclic rename swap'
                     );
@@ -11585,7 +11875,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 60000,
-                                intervals: [200, 300, 500, 1000],
+                                intervals: [25, 50, 100, 200],
                                 message: `multi-page WS sync (FG-2): font-core checkpoint reached ${preCoreLogId}`
                             }
                         )
@@ -12214,7 +12504,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 ),
                             {
                                 timeout: 30000,
-                                message: 'tab close: the edits wait to be sent'
+                                message: 'tab close: the edits wait to be sent',
+                                intervals: [25, 50, 100, 200]
                             }
                         )
                         .toBeGreaterThan(0);
@@ -14398,7 +14689,8 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 timeout: 30000,
                                 message:
-                                    'FG-1 (Cycle 94): beh-ar transport on M is idle (not a live socket) before HTTP backlog setup'
+                                    'FG-1 (Cycle 94): beh-ar transport on M is idle (not a live socket) before HTTP backlog setup',
+                                intervals: [25, 50, 100, 200]
                             }
                         )
                         .toBe('idle');
@@ -14497,7 +14789,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 30000,
                                     message:
-                                        'FG-1 (Cycle 94): beh-ar socket synced on M with pendingOutbox length 1 and routesOutboundOverHttp === true'
+                                        'FG-1 (Cycle 94): beh-ar socket synced on M with pendingOutbox length 1 and routesOutboundOverHttp === true',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toEqual({
@@ -14532,7 +14825,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 15000,
                                     message:
-                                        'FG-1 (Cycle 94): local +3 edit queued behind +2 in pendingOutbox (length 2)'
+                                        'FG-1 (Cycle 94): local +3 edit queued behind +2 in pendingOutbox (length 2)',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toBe(2);
@@ -14565,7 +14859,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 30000,
                                     message:
-                                        'FG-1 (Cycle 94): local +3 and linked L1 +4 queued in pendingOutbox (length 3) with 0 WS _pendingOutboundPackets'
+                                        'FG-1 (Cycle 94): local +3 and linked L1 +4 queued in pendingOutbox (length 3) with 0 WS _pendingOutboundPackets',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toEqual({
@@ -21018,7 +21313,8 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 timeout: 10000,
                                 message:
-                                    'FG-2 (Cycle 70): both mid-seed live edits fired on I full-state-end'
+                                    'FG-2 (Cycle 70): both mid-seed live edits fired on I full-state-end',
+                                intervals: [25, 50, 100, 200]
                             }
                         )
                         .toBe(2);
@@ -21078,7 +21374,8 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             timeout: 15000,
                             message:
-                                'MainLivenessState: main-heartbeat recovers L2 to linked-alive + editable'
+                                'MainLivenessState: main-heartbeat recovers L2 to linked-alive + editable',
+                            intervals: [25, 50, 100, 200]
                         }
                     )
                     .toEqual({ kind: 'linked-alive', readOnly: false });
@@ -21105,7 +21402,8 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                     {
                         timeout: 30000,
-                        message: 'reloaded L2 becomes editable'
+                        message: 'reloaded L2 becomes editable',
+                        intervals: [25, 50, 100, 200]
                     }
                 )
                 .toBe(true)
@@ -21164,7 +21462,8 @@ test.describe('cloud collaboration fuzz', () => {
                 .poll(() => inviteeLinkedPage.isClosed(), {
                     timeout: 15000,
                     message:
-                        'L2 auto-closes cleanly when its main window I unloads'
+                        'L2 auto-closes cleanly when its main window I unloads',
+                    intervals: [25, 50, 100, 200]
                 })
                 .toBe(true);
             await waitForCanvasReady(inviteePage);
@@ -21200,7 +21499,8 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                     {
                         timeout: 30000,
-                        message: 'reopened L2 becomes editable after I reload'
+                        message: 'reopened L2 becomes editable after I reload',
+                        intervals: [25, 50, 100, 200]
                     }
                 )
                 .toBe(true);
@@ -22972,7 +23272,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 90000,
                                     message:
-                                        'compile-failure latch (FG-1): all 5 windows latched on invalid ss01 FEA with workerDocCacheState ready'
+                                        'compile-failure latch (FG-1): all 5 windows latched on invalid ss01 FEA with workerDocCacheState ready',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toEqual(expectedLatched);
@@ -23050,7 +23351,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 90000,
                                     message:
-                                        'compile-failure latch (FG-1): all 5 windows re-latched on newer compileRequestVersion without poisoning FONT_CACHE'
+                                        'compile-failure latch (FG-1): all 5 windows re-latched on newer compileRequestVersion without poisoning FONT_CACHE',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toEqual(expectedRelatched);
@@ -23087,7 +23389,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 90000,
                                     message:
-                                        'compile-failure latch (FG-1): all 5 windows cleared failure latch after M feature undo'
+                                        'compile-failure latch (FG-1): all 5 windows cleared failure latch after M feature undo',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toEqual(expectedUnlatched);
@@ -23358,7 +23661,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 45000,
-                                intervals: [150, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'worker recovery Part A (FG-1): O2 converges version minor and self-heals to synced/ready'
                             }
@@ -23681,7 +23984,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 15000,
                                     message:
-                                        'live preview isolation: L1 entered active live preview for a/M1'
+                                        'live preview isolation: L1 entered active live preview for a/M1',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toBe(true);
@@ -23716,7 +24020,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 30000,
                                     message:
-                                        'live preview isolation: L1 received O2 p/M1 commit during M a/M1 preview'
+                                        'live preview isolation: L1 received O2 p/M1 commit during M a/M1 preview',
+                                    intervals: [25, 50, 100, 200]
                                 }
                             )
                             .toBe(true);
@@ -23740,7 +24045,8 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 timeout: 15000,
                                 message:
-                                    'live preview isolation: L1 reverted cancelled a/M1 preview after unrelated p/M1 commit'
+                                    'live preview isolation: L1 reverted cancelled a/M1 preview after unrelated p/M1 commit',
+                                intervals: [25, 50, 100, 200]
                             }
                         )
                         .toBe(aN0YBefore);
@@ -24079,7 +24385,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [100, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'multi-target live preview (FG-1): L1 editingFont matches fresh authoritative compile after partial settle + endLivePreview'
                             }
@@ -24145,7 +24451,8 @@ test.describe('cloud collaboration fuzz', () => {
                             {
                                 timeout: 30000,
                                 message:
-                                    'reopened L2 becomes editable after linked live preview window-closing revert'
+                                    'reopened L2 becomes editable after linked live preview window-closing revert',
+                                intervals: [25, 50, 100, 200]
                             }
                         )
                         .toBe(true);
@@ -24295,7 +24602,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 30000,
-                                intervals: [100, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'linked live preview window-closing (FG-1): I editingFont matches fresh authoritative compile after endFromWindow cleared PREVIEW_OVERLAY'
                             }
@@ -24663,7 +24970,7 @@ test.describe('cloud collaboration fuzz', () => {
                             }),
                         {
                             timeout: 15000,
-                            intervals: [100, 250, 500],
+                            intervals: [25, 50, 100, 200],
                             message:
                                 'remote cascade preview (FG-2): wait for any recent adieresis collaborator source TTL to expire on O2 before editing a/M1'
                         }
@@ -25842,7 +26149,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 90000,
-                                intervals: [100, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message: `room layout rebase (FG-1): O2 adopted kerningBase=3, kerningBuckets=6 and all 5 windows converged to ${pairA}=${vLate} (forwarded) & ${pairB}=${vNewer} (newer-edit protected)`
                             }
                         )
@@ -26365,7 +26672,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 90000,
-                                intervals: [100, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message: `catalog room layout rebase (FG-1): O2 adopted catalogBase=3, catalogBuckets=6 and all 5 windows converged (${catLateGlyph}=[U+E191], ${catUpdGlyph}=[U+E194], ${catDelGlyph} absent)`
                             }
                         )
@@ -26798,7 +27105,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 60000,
-                                intervals: [100, 200, 400, 800],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'server-side compaction (FG-1/FG-2): font-core, beh-ar, and reh-ar checkpoints advanced past pre-compact log IDs'
                             }
@@ -27144,7 +27451,8 @@ test.describe('cloud collaboration fuzz', () => {
             await expect
                 .poll(async () => flatten(await readFuzzSnapshot(freshPage)), {
                     timeout: 90000,
-                    message: 'a new owner window loads what the windows show'
+                    message: 'a new owner window loads what the windows show',
+                    intervals: [25, 50, 100, 200]
                 })
                 .toEqual(flatten(snapshot));
             const freshCompiled = await readCompiledOutlines(freshPage);
