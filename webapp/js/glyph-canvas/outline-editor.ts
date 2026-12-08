@@ -3508,7 +3508,7 @@ export class OutlineEditor {
             }
         }
         // Only fully selected paths — ignore stray points, anchors, components.
-        const selectedPaths = Array.from(touchedPathIndexes)
+        const selectedPathIndexes = Array.from(touchedPathIndexes)
             .sort((a, b) => a - b)
             .filter((shapeIndex) => {
                 const nodeCount = this.getNodeCountForShape(shapes[shapeIndex]);
@@ -3521,10 +3521,9 @@ export class OutlineEditor {
                     }
                 }
                 return true;
-            })
-            .map((shapeIndex) => shapes[shapeIndex].asPath());
+            });
 
-        if (selectedPaths.length === 0) {
+        if (selectedPathIndexes.length === 0) {
             window.alert?.(
                 'Select one or more complete paths to replace in place.'
             );
@@ -3540,8 +3539,21 @@ export class OutlineEditor {
             )
             .map((index) => activeDrawing.anchors![index].name as string);
 
+        const backingOf = (obj: any) => obj?.data ?? obj;
+        const glyphBackingOf = (targetGlyph: any) =>
+            targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
         const fontAtStart =
             fontManager.currentFont?.fontModel ?? window.currentFontModel;
+        const windowFontAtStart = window.currentFontModel;
+        const expectedGlyphBacking = glyphBackingOf(glyph);
+        const expectedGlyphName = glyph.name;
+        const expectedGlyphId = glyph.id;
+        const expectedDrawingBacking = backingOf(activeDrawing);
+        const expectedDrawingId = activeDrawing.id;
+        const expectedShapeBackings = selectedPathIndexes.map((idx) =>
+            backingOf(shapes[idx])
+        );
+
         let payloads;
         try {
             payloads = await readClipboardPayloadsAsync();
@@ -3552,7 +3564,34 @@ export class OutlineEditor {
         }
         const currentFont =
             fontManager.currentFont?.fontModel ?? window.currentFontModel;
-        if (fontAtStart && currentFont !== fontAtStart) {
+        if (
+            currentFont !== fontAtStart ||
+            window.currentFontModel !== windowFontAtStart ||
+            !this.active ||
+            this.getCurrentDrawingDataFromStack()?.isInterpolated
+        ) {
+            return false;
+        }
+        const liveCtx = this.getActiveDrawingContext();
+        if (
+            !liveCtx ||
+            glyphBackingOf(liveCtx.glyph) !== expectedGlyphBacking ||
+            liveCtx.glyph?.name !== expectedGlyphName ||
+            liveCtx.glyph?.id !== expectedGlyphId ||
+            backingOf(liveCtx.drawing) !== expectedDrawingBacking ||
+            liveCtx.drawing?.id !== expectedDrawingId
+        ) {
+            return false;
+        }
+        const liveShapes = liveCtx.drawing.shapes || [];
+        const shapesMatch = selectedPathIndexes.every((shapeIndex, offset) => {
+            const expectedShapeBacking = expectedShapeBackings[offset];
+            return (
+                expectedShapeBacking !== undefined &&
+                backingOf(liveShapes[shapeIndex]) === expectedShapeBacking
+            );
+        });
+        if (!shapesMatch) {
             return false;
         }
 
@@ -3574,25 +3613,31 @@ export class OutlineEditor {
             return false;
         }
 
+        const liveDrawing = liveCtx.drawing;
+        const liveGlyph = liveCtx.glyph;
+        const liveSelectedPaths = selectedPathIndexes.map((shapeIndex) =>
+            liveShapes[shapeIndex].asPath()
+        );
+
         let result: ReturnType<typeof applyReplaceSelectedPaths> | undefined;
         if (
             !this.runProtectedBridgeTransaction(
                 'Replace paths in place',
                 () => {
                     result = applyReplaceSelectedPaths({
-                        activeDrawing,
-                        selectedPaths,
+                        activeDrawing: liveDrawing,
+                        selectedPaths: liveSelectedPaths,
                         selectedAnchorNames,
                         fragment: parsed.fragment
                     });
-                    if (!result.error && activeDrawing.id) {
+                    if (!result.error && liveDrawing.id) {
                         this.prepareCommittedStructuralOutlineChange(
                             'keyboard',
                             {
                                 layerTargets: [
                                     {
-                                        glyphName: glyph.name,
-                                        layerId: activeDrawing.id
+                                        glyphName: liveGlyph.name,
+                                        layerId: liveDrawing.id
                                     }
                                 ]
                             }

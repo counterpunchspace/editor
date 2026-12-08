@@ -1646,6 +1646,7 @@ class GlyphCanvas {
     private async cutSelectedOverviewGlyphs(
         event?: ClipboardEvent | null
     ): Promise<boolean> {
+        const fontBefore = window.currentFontModel;
         const prepared = this.prepareOverviewGlyphsClipboardWrite();
         if (
             !prepared ||
@@ -1670,16 +1671,20 @@ class GlyphCanvas {
                 return false;
             }
         }
-        console.log(summarizeClipboardDocument(prepared.document));
-        this.rememberClipboardPasteKind('glyphs');
-        const font = window.currentFontModel;
-        if (!font?.deleteGlyphs) {
+        if (window.currentFontModel !== fontBefore) {
             return false;
         }
+        console.log(summarizeClipboardDocument(prepared.document));
+        this.rememberClipboardPasteKind('glyphs');
+        if (!fontBefore?.deleteGlyphs) {
+            return false;
+        }
+        const copiedGlyphNames = prepared.document.glyphs.map((g) => g.name);
         try {
-            font.deleteGlyphs(prepared.selectedNames);
+            fontBefore.deleteGlyphs(copiedGlyphNames);
         } catch (error) {
             console.error('Failed to delete cut glyphs', error);
+            reportRefusedEdit(error);
             return false;
         }
         return true;
