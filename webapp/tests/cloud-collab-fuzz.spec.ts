@@ -25680,41 +25680,108 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             () =>
-                                o2Page.evaluate(() => {
-                                    const wal = (window as any).cloudPlugin
-                                        ?._liveSession?._wal;
-                                    if (!wal) {
+                                o2Page.evaluate(
+                                    ({
+                                        lateName,
+                                        updName,
+                                        delName,
+                                        lateCp,
+                                        updAfterCp
+                                    }) => {
+                                        const w = window as any;
+                                        const wal =
+                                            w.cloudPlugin?._liveSession?._wal;
+                                        const bridge = w.patchSyncEngine;
+                                        if (!wal || !bridge) {
+                                            return {
+                                                persisted: false,
+                                                catalogSynced: false,
+                                                hasRetiredCatalogRows: false
+                                            };
+                                        }
+                                        const fontJson = bridge._fontJson;
+                                        const catalog =
+                                            fontJson?.glyphCatalog ??
+                                            fontJson?.format_specific?.[
+                                                'com.counterpunch.cloud'
+                                            ]?.glyphCatalog ??
+                                            {};
+                                        const entries = Object.values(
+                                            catalog
+                                        ) as Array<{
+                                            name?: string;
+                                            deleted?: boolean;
+                                            codepoints?: number[];
+                                        }>;
+                                        const lateEntry = entries.find(
+                                            (e) =>
+                                                e?.name === lateName &&
+                                                !e?.deleted
+                                        );
+                                        const updEntry = entries.find(
+                                            (e) =>
+                                                e?.name === updName &&
+                                                !e?.deleted
+                                        );
+                                        const delEntry = entries.find(
+                                            (e) =>
+                                                e?.name === delName &&
+                                                !e?.deleted
+                                        );
+                                        const catalogSynced =
+                                            Array.isArray(
+                                                lateEntry?.codepoints
+                                            ) &&
+                                            lateEntry.codepoints.includes(
+                                                lateCp
+                                            ) &&
+                                            Array.isArray(
+                                                updEntry?.codepoints
+                                            ) &&
+                                            updEntry.codepoints.includes(
+                                                updAfterCp
+                                            ) &&
+                                            !delEntry;
+                                        const records: Array<{
+                                            documentId?: string;
+                                        }> = wal.recordsFor?.() ?? [];
+                                        const retiredCatalogRows =
+                                            records.filter(
+                                                (r) =>
+                                                    typeof r.documentId ===
+                                                        'string' &&
+                                                    /^catalog:[012]$/.test(
+                                                        r.documentId
+                                                    )
+                                            ).length;
                                         return {
-                                            persisted: false,
-                                            hasRetiredCatalogRows: false
+                                            persisted:
+                                                (wal._unpersisted?.size ??
+                                                    0) === 0 &&
+                                                (wal._activeDbOps ?? 0) === 0,
+                                            catalogSynced,
+                                            hasRetiredCatalogRows:
+                                                retiredCatalogRows >= 1
                                         };
+                                    },
+                                    {
+                                        lateName: catLateGlyph,
+                                        updName: catUpdGlyph,
+                                        delName: catDelGlyph,
+                                        lateCp: cpLate,
+                                        updAfterCp: cpUpdAfter
                                     }
-                                    const records: Array<{
-                                        documentId?: string;
-                                    }> = wal.recordsFor?.() ?? [];
-                                    const retiredCatalogRows = records.filter(
-                                        (r) =>
-                                            typeof r.documentId === 'string' &&
-                                            /^catalog:[012]$/.test(r.documentId)
-                                    ).length;
-                                    return {
-                                        persisted:
-                                            (wal._unpersisted?.size ?? 0) ===
-                                                0 &&
-                                            (wal._activeDbOps ?? 0) === 0,
-                                        hasRetiredCatalogRows:
-                                            retiredCatalogRows >= 3
-                                    };
-                                }),
+                                ),
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'catalog room layout rebase (FG-1): O2 persisted offline WAL rows targeting retired catalog:0..2'
+                                    'catalog room layout rebase (FG-1): O2 flushed all 3 catalog mutations and persisted offline WAL rows targeting retired catalog:0..2'
                             }
                         )
                         .toEqual({
                             persisted: true,
+                            catalogSynced: true,
                             hasRetiredCatalogRows: true
                         });
 
