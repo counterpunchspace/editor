@@ -3170,6 +3170,41 @@ export class OutlineEditor {
                 prepared.fontraOptions
             );
         } else {
+            const backingOf = (obj: any) => obj?.data ?? obj;
+            const glyphBackingOf = (targetGlyph: any) =>
+                targetGlyph?.data ??
+                targetGlyph?.sourceGlyph?.data ??
+                targetGlyph;
+            const selectionSnapshot = () =>
+                JSON.stringify({
+                    points: (this.selectedPoints || [])
+                        .map(
+                            (point) =>
+                                `${point.contourIndex}:${point.nodeIndex}`
+                        )
+                        .sort(),
+                    components: [...(this.selectedComponents || [])].sort(
+                        (a, b) => a - b
+                    ),
+                    anchors: [...(this.selectedAnchors || [])].sort(
+                        (a, b) => a - b
+                    ),
+                    guide: this.selectedGuideHandle
+                        ? `${this.selectedGuideHandle.scope}:${this.selectedGuideHandle.index}`
+                        : null
+                });
+            const fontAtStart =
+                fontManager.currentFont?.fontModel ?? window.currentFontModel;
+            const windowFontAtStart = window.currentFontModel;
+            const glyphAtStart = this.getCurrentGlyphModel();
+            const drawingAtStart = this.getCurrentDrawingModel();
+            const expectedGlyphBacking = glyphBackingOf(glyphAtStart);
+            const expectedGlyphName = glyphAtStart?.name;
+            const expectedGlyphId = glyphAtStart?.id;
+            const expectedDrawingBacking = backingOf(drawingAtStart);
+            const expectedDrawingId = drawingAtStart?.id;
+            const selectionAtStart = selectionSnapshot();
+
             const wrote = await writeClipboardDocumentAsync(
                 prepared.document,
                 prepared.document.paths,
@@ -3177,6 +3212,27 @@ export class OutlineEditor {
             );
             if (!wrote) {
                 window.alert?.('Unable to write the clipboard.');
+                return false;
+            }
+
+            const currentFont =
+                fontManager.currentFont?.fontModel ?? window.currentFontModel;
+            const liveGlyph = this.getCurrentGlyphModel();
+            const liveDrawing = this.getCurrentDrawingModel();
+            if (
+                currentFont !== fontAtStart ||
+                window.currentFontModel !== windowFontAtStart ||
+                !this.active ||
+                this.getCurrentDrawingDataFromStack()?.isInterpolated ||
+                !liveGlyph ||
+                !liveDrawing ||
+                glyphBackingOf(liveGlyph) !== expectedGlyphBacking ||
+                liveGlyph.name !== expectedGlyphName ||
+                liveGlyph.id !== expectedGlyphId ||
+                backingOf(liveDrawing) !== expectedDrawingBacking ||
+                liveDrawing.id !== expectedDrawingId ||
+                selectionSnapshot() !== selectionAtStart
+            ) {
                 return false;
             }
         }
@@ -9821,6 +9877,16 @@ export class OutlineEditor {
         if (!glyphName || !currentFont || !glyph) {
             return null;
         }
+        if (!this.checkOutlineWriteAllowed('Create drawing')) {
+            return null;
+        }
+
+        const glyphBackingOf = (targetGlyph: any) =>
+            targetGlyph?.data ?? targetGlyph?.sourceGlyph?.data ?? targetGlyph;
+        const bridgeAtStart = window.patchSyncEngine;
+        const expectedGlyphBacking = glyphBackingOf(glyph);
+        const expectedGlyphName = glyph.name;
+        const expectedGlyphId = (glyph as any).id;
 
         const featureVariationDrawingIds =
             this.getFeatureVariationDrawingIdsForGlyphName(glyphName);
@@ -9836,31 +9902,52 @@ export class OutlineEditor {
                   options.userspaceLocation,
                   options.extrapolate === true
               );
+
+        const liveGlyph = this.getGlyphViewByName(glyphName);
+        if (
+            fontManager.currentFont !== currentFont ||
+            window.patchSyncEngine !== bridgeAtStart ||
+            !liveGlyph ||
+            glyphBackingOf(liveGlyph) !== expectedGlyphBacking ||
+            liveGlyph.name !== expectedGlyphName ||
+            (liveGlyph as any).id !== expectedGlyphId ||
+            !this.checkOutlineWriteAllowed('Create drawing')
+        ) {
+            return null;
+        }
+
         const normalizedDrawing = DrawingDataNormalizer.normalize(
             interpolatedDrawing,
             true
         );
         const drawingPayload =
             this.copyDrawingDataForStoredDrawing(normalizedDrawing);
-        const newDrawing = this.materializeStoredInterpolatedDrawing(
-            glyph,
-            {
-                stationId: options.stationId,
-                designLocation: options.designLocation,
-                isStationBound: options.isStationBound
-            },
-            drawingPayload
-        );
 
-        // Sync the complete drawing data to the Y.Doc so undo can restore
-        // all fields. The model setters ran inside withSuppressedModelRecording.
-        await this.commitStructuralDrawingSyncAndRefresh(
-            sourceGlyphName,
-            newDrawing.id,
-            'Create interpolated drawing sync',
-            options.changeSource || 'drawing-create',
-            window.patchSyncEngine
-        );
+        let newDrawing: any;
+        try {
+            newDrawing = this.materializeStoredInterpolatedDrawing(
+                liveGlyph,
+                {
+                    stationId: options.stationId,
+                    designLocation: options.designLocation,
+                    isStationBound: options.isStationBound
+                },
+                drawingPayload
+            );
+
+            // Sync the complete drawing data to the Y.Doc so undo can restore
+            // all fields. The model setters ran inside withSuppressedModelRecording.
+            await this.commitStructuralDrawingSyncAndRefresh(
+                sourceGlyphName,
+                newDrawing.id,
+                'Create interpolated drawing sync',
+                options.changeSource || 'drawing-create',
+                bridgeAtStart
+            );
+        } catch (error) {
+            reportRefusedEdit(error);
+            return null;
+        }
 
         if (options.selectNewDrawing !== false) {
             await this.selectDrawing(newDrawing);
