@@ -369,6 +369,24 @@ export type RelayedCloudState =
           offlineLevel: OfflineLevel;
       };
 
+type CloudAssetSizePolicy = {
+    maxCloudAssetBytes: number;
+    warningCloudAssetBytes: number;
+};
+
+function preferSizeWarningState<T extends { tone: 'warning' | 'error' }>(
+    piece: T | null,
+    total: T | null
+): T | null {
+    if (piece?.tone === 'error') {
+        return piece;
+    }
+    if (total?.tone === 'error') {
+        return total;
+    }
+    return piece ?? total;
+}
+
 export class CloudPlugin extends FilesystemPlugin {
     private _cloudAdapter: CloudAdapter | null = null;
     private _liveSession: CloudLiveSession | null = null;
@@ -863,13 +881,7 @@ export class CloudPlugin extends FilesystemPlugin {
                       'status'
                   )
                 : null;
-        if (piece?.tone === 'error') {
-            return piece;
-        }
-        if (total?.tone === 'error') {
-            return total;
-        }
-        return piece ?? total;
+        return preferSizeWarningState(piece, total);
     }
 
     private _getAssetPieceSizeWarningState(
@@ -997,37 +1009,22 @@ export class CloudPlugin extends FilesystemPlugin {
                   'save'
               )
             : null;
-        if (piece?.tone === 'error') {
-            return piece;
-        }
-        if (total?.tone === 'error') {
-            return total;
-        }
-        return piece ?? total;
+        return preferSizeWarningState(piece, total);
     }
 
     private _getAssetSizeWarningStateForByteLength(
         byteLength: number,
-        policy: {
-            maxCloudAssetBytes: number;
-            warningCloudAssetBytes: number;
-        },
+        policy: CloudAssetSizePolicy,
         kind: 'status'
     ): CloudAssetSizeWarningState | null;
     private _getAssetSizeWarningStateForByteLength(
         byteLength: number,
-        policy: {
-            maxCloudAssetBytes: number;
-            warningCloudAssetBytes: number;
-        },
+        policy: CloudAssetSizePolicy,
         kind: 'save'
     ): CloudSaveSizeWarningState | null;
     private _getAssetSizeWarningStateForByteLength(
         byteLength: number,
-        policy: {
-            maxCloudAssetBytes: number;
-            warningCloudAssetBytes: number;
-        },
+        policy: CloudAssetSizePolicy,
         kind: 'status' | 'save' = 'status'
     ): CloudAssetSizeWarningState | CloudSaveSizeWarningState | null {
         const current = formatCloudByteCount(byteLength);
@@ -1782,10 +1779,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._emitConnectionStatus(assetId);
     }
 
-    private _getCloudAssetSizePolicy(): {
-        maxCloudAssetBytes: number;
-        warningCloudAssetBytes: number;
-    } | null {
+    private _getCloudAssetSizePolicy(): CloudAssetSizePolicy | null {
         const maxCloudAssetBytes = Number(
             this._eligibility?.maxCloudAssetBytes ?? 0
         );
@@ -2026,10 +2020,7 @@ export class CloudPlugin extends FilesystemPlugin {
         this._catchUpMissingCatalogGlyphs();
     }
 
-    private async _ensureCloudSizePolicy(): Promise<{
-        maxCloudAssetBytes: number;
-        warningCloudAssetBytes: number;
-    } | null> {
+    private async _ensureCloudSizePolicy(): Promise<CloudAssetSizePolicy | null> {
         if (!this._getCloudAssetSizePolicy()) {
             await this.checkEligibility();
         }
@@ -2635,9 +2626,12 @@ export class CloudPlugin extends FilesystemPlugin {
         return stripOwnedFontData(fontJson);
     }
 
-    async handleSaveAs(name: string): Promise<boolean> {
+    private async _runCancellableCloudIo(
+        op: 'save' | 'open',
+        work: () => Promise<unknown>
+    ): Promise<boolean> {
         try {
-            await this._runExclusiveCloudIo('save', () => this.saveAs(name));
+            await this._runExclusiveCloudIo(op, work);
             return true;
         } catch (error) {
             if (isTransferCancelled(error)) {
@@ -2645,6 +2639,10 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             throw error;
         }
+    }
+
+    async handleSaveAs(name: string): Promise<boolean> {
+        return this._runCancellableCloudIo('save', () => this.saveAs(name));
     }
 
     async handleOpenPath(path: string): Promise<boolean> {
@@ -2657,17 +2655,9 @@ export class CloudPlugin extends FilesystemPlugin {
             throw new Error('Missing cloud asset id');
         }
 
-        try {
-            await this._runExclusiveCloudIo('open', () =>
-                this.openAsset(assetId)
-            );
-            return true;
-        } catch (error) {
-            if (isTransferCancelled(error)) {
-                return false;
-            }
-            throw error;
-        }
+        return this._runCancellableCloudIo('open', () =>
+            this.openAsset(assetId)
+        );
     }
 
     setPendingSparseHydration(sparse: boolean): void {
@@ -3010,10 +3000,6 @@ export class CloudPlugin extends FilesystemPlugin {
         try {
             return await hydrate;
         } finally {
-            if (this._overviewHydrationState === hydratingState) {
-                hydratingState.queued.length = 0;
-                this._overviewHydrationState = { kind: 'idle' };
-            }
             if (generation === this._hydrationGeneration) {
                 window.dispatchEvent(new CustomEvent('fontModelSync'));
             }
@@ -3354,40 +3340,27 @@ export class CloudPlugin extends FilesystemPlugin {
                                 skipDeleted(glyphId, documentId);
                                 continue;
                             }
-                            if (skipLinkedRelay) {
-                                if (
-                                    bridge.hasResidentGlyphDocument?.(
-                                        documentId
-                                    ) === false ||
-                                    bridge.isEmptyGlyphDocument?.(
-                                        documentId
-                                    ) === true
-                                ) {
-                                    if (isDeletedAfterRefresh(documentId)) {
-                                        skipDeleted(glyphId, documentId);
-                                        continue;
-                                    }
-                                    throw new Error(
-                                        `Hydrated shard is empty: ${documentId}`
-                                    );
+                            const bytes = skipLinkedRelay
+                                ? null
+                                : bridge.encodeDocumentState?.(documentId);
+                            const isMissingOrEmpty =
+                                (skipLinkedRelay
+                                    ? bridge.hasResidentGlyphDocument?.(
+                                          documentId
+                                      ) === false
+                                    : !bytes?.byteLength) ||
+                                bridge.isEmptyGlyphDocument?.(documentId) ===
+                                    true;
+                            if (isMissingOrEmpty) {
+                                if (isDeletedAfterRefresh(documentId)) {
+                                    skipDeleted(glyphId, documentId);
+                                    continue;
                                 }
-                            } else {
-                                const bytes =
-                                    bridge.encodeDocumentState?.(documentId);
-                                if (
-                                    !bytes?.byteLength ||
-                                    bridge.isEmptyGlyphDocument?.(
-                                        documentId
-                                    ) === true
-                                ) {
-                                    if (isDeletedAfterRefresh(documentId)) {
-                                        skipDeleted(glyphId, documentId);
-                                        continue;
-                                    }
-                                    throw new Error(
-                                        `Hydrated shard is empty: ${documentId}`
-                                    );
-                                }
+                                throw new Error(
+                                    `Hydrated shard is empty: ${documentId}`
+                                );
+                            }
+                            if (bytes) {
                                 relayBatch.push({ documentId, update: bytes });
                             }
                             const name = idToName.get(glyphId);
@@ -3396,19 +3369,20 @@ export class CloudPlugin extends FilesystemPlugin {
                             }
                         }
                         if (relayBatch.length) {
+                            const sync = window.windowSync;
                             if (
-                                typeof window.windowSync
-                                    ?.broadcastDocumentCatchUpBatch ===
+                                typeof sync?.broadcastDocumentCatchUpBatch ===
                                 'function'
                             ) {
-                                window.windowSync.broadcastDocumentCatchUpBatch(
-                                    relayBatch
-                                );
+                                sync.broadcastDocumentCatchUpBatch(relayBatch);
                             } else {
-                                for (const item of relayBatch) {
-                                    window.windowSync?.broadcastDocumentCatchUp?.(
-                                        item.documentId,
-                                        item.update
+                                for (const {
+                                    documentId,
+                                    update
+                                } of relayBatch) {
+                                    sync?.broadcastDocumentCatchUp?.(
+                                        documentId,
+                                        update
                                     );
                                 }
                             }
@@ -4478,20 +4452,16 @@ export class CloudPlugin extends FilesystemPlugin {
             const syncEpoch = this._catalogSyncState.epoch;
             const syncSignal = this._getCatalogSyncAbortSignal();
             this._catalogSyncState.queuedTarget = null;
-            let stillActive =
+            const isStillActive = (): boolean =>
                 this._catalogSyncState.epoch === syncEpoch &&
                 this._isAssetStillActiveForCatalogSync(assetId) &&
                 this.getCachedAssetRole(assetId) !== 'viewer' &&
                 this._liveSession?.readOnly !== true;
+            let aborted = false;
             let offline = false;
-            for (let wait = 0; stillActive && wait < 120; wait += 1) {
+            for (let wait = 0; isStillActive() && wait < 120; wait += 1) {
                 const durability = await this.waitForCloudGlyphDurability();
-                stillActive =
-                    this._catalogSyncState.epoch === syncEpoch &&
-                    this._isAssetStillActiveForCatalogSync(assetId) &&
-                    this.getCachedAssetRole(assetId) !== 'viewer' &&
-                    this._liveSession?.readOnly !== true;
-                if (!stillActive || durability.durable) {
+                if (!isStillActive() || durability.durable) {
                     break;
                 }
                 if (durability.reason === 'offline') {
@@ -4501,16 +4471,11 @@ export class CloudPlugin extends FilesystemPlugin {
                 try {
                     await waitForRetry(250, syncSignal);
                 } catch {
-                    stillActive = false;
+                    aborted = true;
                     break;
                 }
-                stillActive =
-                    this._catalogSyncState.epoch === syncEpoch &&
-                    this._isAssetStillActiveForCatalogSync(assetId) &&
-                    this.getCachedAssetRole(assetId) !== 'viewer' &&
-                    this._liveSession?.readOnly !== true;
             }
-            if (!stillActive || offline) {
+            if (aborted || !isStillActive() || offline) {
                 continue;
             }
             await this._syncGlyphOrphans(assetId);
@@ -4773,10 +4738,6 @@ export class CloudPlugin extends FilesystemPlugin {
         // Rows made while a reconnect left no session go into this one
         // first, in order, before any later row.
         this._writeKeptRows(session, options.assetId);
-        const glyphDocumentIds = liveGlyphDocumentIdsFromSubset(
-            options.bridge,
-            activeEditorGlyphNames()
-        );
         const clearAttachedSession = (): void => {
             if (this._liveSession === session) {
                 this._liveSession = null;
@@ -4790,7 +4751,7 @@ export class CloudPlugin extends FilesystemPlugin {
             }
         };
         try {
-            await session.syncLiveDocumentIds(glyphDocumentIds);
+            await this._syncLiveEditorDocuments(options.bridge, session);
         } catch (error) {
             session.disconnect();
             clearAttachedSession();
@@ -4846,11 +4807,9 @@ export class CloudPlugin extends FilesystemPlugin {
                 };
                 // Joining the new layout rooms bootstraps each room's /state
                 // once before opening its socket (`loadRoomState: true`).
-                const joined = session.syncLiveDocumentIds(
-                    liveGlyphDocumentIdsFromSubset(
-                        options.bridge,
-                        activeEditorGlyphNames()
-                    )
+                const joined = this._syncLiveEditorDocuments(
+                    options.bridge,
+                    session
                 );
                 // A rebase: once the new rooms hold the copy here, carry
                 // over edits that reached the old rooms after it (this
@@ -4860,15 +4819,11 @@ export class CloudPlugin extends FilesystemPlugin {
                     if (this._liveSession !== session) {
                         return;
                     }
-                    if (!options.bridge.retiredLayoutDocumentIds?.().length) {
-                        return;
-                    }
-                    await session.catchUpRetiredLayoutRooms();
-                    if (this._liveSession !== session) {
-                        return;
-                    }
-                    options.bridge.forwardRetiredLayoutEdits?.();
-                    this._scheduleRetiredRoomsRelease(options.bridge, session);
+                    await this._forwardRetiredLayoutAndScheduleRelease(
+                        options.bridge,
+                        session,
+                        { catchUp: true }
+                    );
                 })().catch(warn);
             }) ?? null;
         // Do not HTTP-catch-up the core revision map on attach. After save or
@@ -4908,23 +4863,18 @@ export class CloudPlugin extends FilesystemPlugin {
                 // Rooms an earlier rebase moved away from: carry over edits
                 // that reached them after the windows that made them closed.
                 bridge.retireMovedLayoutRooms?.();
-                await session.syncLiveDocumentIds(
-                    liveGlyphDocumentIdsFromSubset(
-                        bridge,
-                        activeEditorGlyphNames()
-                    )
-                );
+                await this._syncLiveEditorDocuments(bridge, session);
                 await session.waitForLiveRoomsSynced(60_000);
                 if (isStale()) {
                     return;
                 }
-                if (bridge.retiredLayoutDocumentIds?.().length) {
-                    await session.catchUpRetiredLayoutRooms();
-                    if (isStale()) {
-                        return;
-                    }
-                    bridge.forwardRetiredLayoutEdits?.();
-                    this._scheduleRetiredRoomsRelease(bridge, session);
+                await this._forwardRetiredLayoutAndScheduleRelease(
+                    bridge,
+                    session,
+                    { catchUp: true }
+                );
+                if (isStale()) {
+                    return;
                 }
             } catch {
                 return;
@@ -4956,9 +4906,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 return;
             }
         }
-        await session.syncLiveDocumentIds(
-            liveGlyphDocumentIdsFromSubset(bridge, activeEditorGlyphNames())
-        );
+        await this._syncLiveEditorDocuments(bridge, session);
         await session.waitForLiveRoomsSynced(60_000);
         await session.waitForLayoutRoomsStored(60_000);
         if (isStale()) {
@@ -4968,11 +4916,36 @@ export class CloudPlugin extends FilesystemPlugin {
             void this._reportLayoutRooms(assetId, bridge);
             // Edits that reached the old rooms while the copy was stored,
             // and any that still arrive, go to the new rooms.
-            if (bridge.retiredLayoutDocumentIds?.().length) {
-                bridge.forwardRetiredLayoutEdits?.();
-                this._scheduleRetiredRoomsRelease(bridge, session);
+            void this._forwardRetiredLayoutAndScheduleRelease(bridge, session);
+        }
+    }
+
+    private _syncLiveEditorDocuments(
+        bridge: PatchSyncEngine,
+        session: CloudLiveSession
+    ): Promise<void> {
+        return session.syncLiveDocumentIds(
+            liveGlyphDocumentIdsFromSubset(bridge, activeEditorGlyphNames())
+        );
+    }
+
+    private async _forwardRetiredLayoutAndScheduleRelease(
+        bridge: PatchSyncEngine,
+        session: CloudLiveSession,
+        options?: { catchUp?: boolean }
+    ): Promise<void> {
+        if (!bridge.retiredLayoutDocumentIds?.().length) {
+            return;
+        }
+        const expectedSession = this._liveSession;
+        if (options?.catchUp) {
+            await session.catchUpRetiredLayoutRooms();
+            if (this._liveSession !== expectedSession) {
+                return;
             }
         }
+        bridge.forwardRetiredLayoutEdits?.();
+        this._scheduleRetiredRoomsRelease(bridge, session);
     }
 
     /**
@@ -4994,14 +4967,7 @@ export class CloudPlugin extends FilesystemPlugin {
             }
             bridge.forwardRetiredLayoutEdits?.();
             bridge.dropRetiredLayoutDocs?.();
-            void session
-                .syncLiveDocumentIds(
-                    liveGlyphDocumentIdsFromSubset(
-                        bridge,
-                        activeEditorGlyphNames()
-                    )
-                )
-                .catch(() => {});
+            void this._syncLiveEditorDocuments(bridge, session).catch(() => {});
         }, this._retiredRoomsGraceMs);
     }
 

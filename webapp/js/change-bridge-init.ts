@@ -304,10 +304,6 @@ export function getCommittedChangeRefreshPromise(): Promise<void> {
     return committedChangeRefreshQueue;
 }
 
-function cloneBridgeValue<T>(value: T): T {
-    return cloneJsonValue(value);
-}
-
 function isAnchorPath(path: (string | number)[]): boolean {
     return (
         path.length >= 5 &&
@@ -335,6 +331,16 @@ function drawingSnapshotTouchesCascade(snapshot: unknown): boolean {
     return 'width' in drawingSnapshot || 'anchors' in drawingSnapshot;
 }
 
+function drawingMapFromGlyphSnapshot(snapshot: unknown): Map<string, Unsafe> {
+    const layers = (snapshot as Unsafe)?.layers;
+    const drawings = Array.isArray(layers) ? (layers as Unsafe[]) : [];
+    return new Map(
+        drawings
+            .filter((drawing) => typeof drawing?.id === 'string')
+            .map((drawing) => [String(drawing.id), drawing] as const)
+    );
+}
+
 function collectGlyphSnapshotCascadeTargets(
     operation: TransactionBufferedOperation
 ): WorkerReplayTarget[] {
@@ -343,25 +349,11 @@ function collectGlyphSnapshotCascadeTargets(
         return [];
     }
 
-    const beforeDrawings = Array.isArray(
-        (operation.applyOldValue as Unsafe)?.layers
-    )
-        ? ((operation.applyOldValue as Unsafe)?.layers as Unsafe[]) || []
-        : [];
-    const afterDrawings = Array.isArray(
-        (operation.applyNewValue as Unsafe)?.layers
-    )
-        ? ((operation.applyNewValue as Unsafe)?.layers as Unsafe[]) || []
-        : [];
-    const beforeDrawingMap = new Map(
-        beforeDrawings
-            .filter((drawing) => typeof drawing?.id === 'string')
-            .map((drawing) => [String(drawing.id), drawing] as const)
+    const beforeDrawingMap = drawingMapFromGlyphSnapshot(
+        operation.applyOldValue
     );
-    const afterDrawingMap = new Map(
-        afterDrawings
-            .filter((drawing) => typeof drawing?.id === 'string')
-            .map((drawing) => [String(drawing.id), drawing] as const)
+    const afterDrawingMap = drawingMapFromGlyphSnapshot(
+        operation.applyNewValue
     );
     const drawingIds = new Set<string>([
         ...beforeDrawingMap.keys(),
@@ -500,11 +492,7 @@ export function shouldInvalidateLayoutClosureForCommittedEntries(
             return true;
         }
 
-        if (
-            path.startsWith('glyphs.') &&
-            !path.includes('.layers.') &&
-            !path.includes(':layers.')
-        ) {
+        if (path.startsWith('glyphs.')) {
             // Glyph-level metrics-key metadata only changes width inheritance
             // formulas. It does not add/remove glyphs from the closed set, so
             // clearing SUBSET_JSON_CACHE would race later editing compiles.
@@ -573,7 +561,7 @@ function applyDirectDrawingOperationToSnapshot(
                 delete nextSnapshot[key];
                 continue;
             }
-            nextSnapshot[key] = cloneBridgeValue(value);
+            nextSnapshot[key] = cloneJsonValue(value);
         }
         return nextSnapshot;
     }
@@ -593,7 +581,7 @@ function applyDirectDrawingOperationToSnapshot(
             (drawing) => drawing?.id === drawingId
         );
         return nextDrawingSnapshot && typeof nextDrawingSnapshot === 'object'
-            ? cloneBridgeValue(nextDrawingSnapshot)
+            ? cloneJsonValue(nextDrawingSnapshot)
             : snapshot;
     }
 
@@ -606,7 +594,7 @@ function applyDirectDrawingOperationToSnapshot(
     }
 
     const propertyPath = applyPath.slice(4);
-    const nextSnapshot = cloneBridgeValue(snapshot);
+    const nextSnapshot = cloneJsonValue(snapshot);
 
     const applyPathOperation = (
         rootValue: unknown,
@@ -674,7 +662,7 @@ function applyDirectDrawingOperationToSnapshot(
                 cursor.splice(arrayIndex, 1);
                 return;
             }
-            cursor[arrayIndex] = cloneBridgeValue(value);
+            cursor[arrayIndex] = cloneJsonValue(value);
             return;
         }
 
@@ -683,8 +671,7 @@ function applyDirectDrawingOperationToSnapshot(
             delete (cursor as Record<string, unknown>)[objectKey];
             return;
         }
-        (cursor as Record<string, unknown>)[objectKey] =
-            cloneBridgeValue(value);
+        (cursor as Record<string, unknown>)[objectKey] = cloneJsonValue(value);
     };
 
     const value =
@@ -763,7 +750,7 @@ function buildPostDirectDrawingSnapshot(
                 glyphName,
                 drawingId
             ),
-        cloneBridgeValue(yDrawingJson)
+        cloneJsonValue(yDrawingJson)
     );
 }
 
@@ -856,7 +843,7 @@ function buildCascadeDrawingOperations(
             drawingJson as Record<string, unknown>,
             baseDrawingSnapshot,
             drawingId,
-            cloneBridgeValue
+            cloneJsonValue
         );
         if (!diff) {
             continue;
@@ -869,7 +856,7 @@ function buildCascadeDrawingOperations(
             newValue: diff.delta,
             applyPath: ['glyphs', glyphName, 'layers', drawingId],
             applyOldValue: diff.oldValues,
-            applyNewValue: cloneBridgeValue(diff.delta),
+            applyNewValue: cloneJsonValue(diff.delta),
             applyMode: 'drawing-snapshot',
             workerReplayTargets: [{ glyphName, layerId: drawingId }],
             originatingGlyphName,
@@ -1310,24 +1297,6 @@ function collectReplayTargetsFromEntries(
     return normalizeWorkerReplayTargets(targets);
 }
 
-function getDrawingWidth(
-    glyphName?: string | null,
-    drawingId?: string | null
-): number | null {
-    if (!glyphName || !drawingId) {
-        return null;
-    }
-
-    const drawing = window.fontManager?.currentFont?.fontModel
-        ?.findGlyph(glyphName)
-        ?.findDrawingById(drawingId);
-    if (!drawing) {
-        return null;
-    }
-
-    return Number.isFinite(drawing.width) ? drawing.width : null;
-}
-
 function getEntryWidth(
     value: unknown,
     allowScalarWidth: boolean = false
@@ -1365,10 +1334,7 @@ function collectLiveAdvanceDeltas(
         ?.findDrawingById(visibleDrawingId);
     const deltas: Record<string, number> = {};
     for (const outerEntry of entries) {
-        const semanticEntries = outerEntry.semanticChangeLogEntries?.length
-            ? outerEntry.semanticChangeLogEntries
-            : [outerEntry];
-        for (const entry of semanticEntries) {
+        for (const entry of flattenCommittedSemanticEntries([outerEntry])) {
             const path = entry.path;
             if (!path) {
                 continue;
@@ -2399,12 +2365,9 @@ function isDirectSidebearingUndoRedo(
 ): boolean {
     return (
         isDirectSidebearingTransactionLabel(historyItem?.transactionLabel) ||
-        historyItem?.entries.some((entry) =>
-            (entry.semanticChangeLogEntries?.length
-                ? entry.semanticChangeLogEntries
-                : [entry]
-            ).some(isIdleSidebearingLockEntry)
-        ) === true
+        flattenCommittedSemanticEntries(historyItem?.entries ?? []).some(
+            isIdleSidebearingLockEntry
+        )
     );
 }
 
@@ -2525,7 +2488,6 @@ type LocalUndoRedoVisualContext = {
     requestedGlyphName?: string;
     editedGlyphName?: string | null;
     layerId?: string | null;
-    previousWidth?: number | null;
 };
 
 type PendingCommittedUiRefresh = {
@@ -3237,46 +3199,33 @@ export async function handleCommittedChangeRefresh(
         const selectedDrawingId =
             window.glyphCanvas?.outlineEditor?.selectedDrawingId;
         const selectedGlyphName = getActiveEditedGlyphName();
-        let editType: CommittedCompileEditType;
-        let changeSource: string;
-
-        if (origin === 'remote') {
-            ({ editType, changeSource } = readStampForOrigin(
-                entries,
-                'remote'
-            ));
-            const liveAdvanceDeltas = shouldApplyCommittedLiveAdvanceRefresh(
-                editType
-            )
+        const isRemote = origin === 'remote';
+        const isSidebearingCommit =
+            !isRemote && hasSidebearingVisualAnchor(entries);
+        const { editType, changeSource } = isRemote
+            ? readStampForOrigin(entries, 'remote')
+            : (localCompileContext ??
+              resolveLocalCommittedCompileContext(entries));
+        const liveAdvanceDeltas =
+            shouldApplyCommittedLiveAdvanceRefresh(editType) &&
+            !isSidebearingCommit
                 ? collectLiveAdvanceDeltas(
                       entries,
                       selectedDrawingId,
                       selectedGlyphName
                   )
                 : {};
-            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+        let refreshOptions: Parameters<
+            typeof refreshCanvasFromCommittedModelSync
+        >[2];
+        if (isRemote) {
+            refreshOptions = {
                 skipDeferredCanvasRepaint: appliedIdleViewLock,
                 ...(Object.keys(liveAdvanceDeltas).length > 0
                     ? { liveAdvanceDeltas }
-                    : {}),
-                ...(replayTargets.length > 0
-                    ? { workerReplayTargets: replayTargets }
                     : {})
-            });
+            };
         } else {
-            const isSidebearingCommit = hasSidebearingVisualAnchor(entries);
-            ({ editType, changeSource } =
-                localCompileContext ??
-                resolveLocalCommittedCompileContext(entries));
-            const liveAdvanceDeltas =
-                shouldApplyCommittedLiveAdvanceRefresh(editType) &&
-                !isSidebearingCommit
-                    ? collectLiveAdvanceDeltas(
-                          entries,
-                          selectedDrawingId,
-                          selectedGlyphName
-                      )
-                    : {};
             const selectedDrawing =
                 selectedGlyphName && selectedDrawingId
                     ? window.fontManager?.currentFont?.fontModel
@@ -3294,7 +3243,18 @@ export async function handleCommittedChangeRefresh(
                 selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
             const hasLiveAdvancePreview =
                 !isUndoRedoPacket && hasLocalLiveAdvancePreview(entries);
-            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+            // A sidebearing packet's raw drawing-width entries are not shaped
+            // advances. Its committed font result reshapes authoritatively;
+            // applying these deltas first can transiently move text to an
+            // impossible layout. The same rule applies to full (editType null)
+            // outline/structural commits: wait for the kerning-preserving reshape.
+            const includeLiveAdvanceDeltas =
+                !hasLiveAdvancePreview &&
+                (!isUndoRedoPacket ||
+                    localUndoRedoVisualSync!
+                        .deferAdvanceRefreshUntilCommittedCanvas) &&
+                Object.keys(liveAdvanceDeltas).length > 0;
+            refreshOptions = {
                 skipDeferredCanvasRepaint:
                     (appliedIdleViewLock ||
                         isUndoRedoPacket ||
@@ -3304,23 +3264,15 @@ export async function handleCommittedChangeRefresh(
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch: localUndoRedoVisualSync!.skipLayerDataFetch,
                 preferExactDrawingDataRefresh: canPreferExactLocalVisualRefresh,
-                // A sidebearing packet's raw drawing-width entries are not shaped
-                // advances. Its committed font result reshapes authoritatively;
-                // applying these deltas first can transiently move text to an
-                // impossible layout. The same rule applies to full (editType null)
-                // outline/structural commits: wait for the kerning-preserving reshape.
-                ...(!hasLiveAdvancePreview &&
-                (!isUndoRedoPacket ||
-                    localUndoRedoVisualSync!
-                        .deferAdvanceRefreshUntilCommittedCanvas) &&
-                Object.keys(liveAdvanceDeltas).length > 0
-                    ? { liveAdvanceDeltas }
-                    : {}),
-                ...(replayTargets.length > 0
-                    ? { workerReplayTargets: replayTargets }
-                    : {})
-            });
+                ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
+            };
         }
+        await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+            ...refreshOptions,
+            ...(replayTargets.length > 0
+                ? { workerReplayTargets: replayTargets }
+                : {})
+        });
 
         reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
 
@@ -3429,16 +3381,11 @@ export function runBridgeUndoRedo(
             // This is the last glyph in glyph stack, passed as glyphName.
             const targetGlyph = glyphName;
             const editedGlyphName = getActiveEditedGlyphName() ?? targetGlyph;
-            const previousWidth = getDrawingWidth(
-                editedGlyphName,
-                drawingId ?? null
-            );
             const localUndoRedoContext: LocalUndoRedoVisualContext = {
                 rootGlyphName: refreshRootGlyphName,
                 requestedGlyphName: glyphName,
                 editedGlyphName,
-                layerId: drawingId ?? null,
-                previousWidth
+                layerId: drawingId ?? null
             };
             const committedGenerationBefore = committedChangeRefreshGeneration;
             runState.context = localUndoRedoContext;
@@ -3523,6 +3470,18 @@ let linkedPeerOpenDetail: {
 
 let activeCascadePreviewHostDispose: (() => void) | null = null;
 
+type BridgeBootstrapWindow = Window & {
+    remoteCascadePreview?: RemoteCascadePreview;
+    __pendingCloudBridgeBootstrapDocuments?: Array<{
+        documentId: string;
+        bytes: Uint8Array;
+    }>;
+    __pendingCloudBridgeBootstrapState?: Uint8Array;
+    __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
+    __pendingSparseSession?: boolean;
+    __pendingSparseWorkingGlyphIds?: string[];
+};
+
 /**
  * Tear down any existing PatchSyncEngine / WindowSync before loading a new font.
  */
@@ -3532,18 +3491,10 @@ function destroyExisting(): void {
     resetBridgeLifecycleStates();
     activeCascadePreviewHostDispose?.();
     activeCascadePreviewHostDispose = null;
-    const activeCascadePreview = (
-        window as Window & {
-            remoteCascadePreview?: RemoteCascadePreview;
-        }
-    ).remoteCascadePreview;
-    if (activeCascadePreview) {
-        activeCascadePreview.destroy();
-        delete (
-            window as Window & {
-                remoteCascadePreview?: RemoteCascadePreview;
-            }
-        ).remoteCascadePreview;
+    const bridgeWin = window as BridgeBootstrapWindow;
+    if (bridgeWin.remoteCascadePreview) {
+        bridgeWin.remoteCascadePreview.destroy();
+        delete bridgeWin.remoteCascadePreview;
     }
     if (window.windowSync) {
         window.windowSync.destroy();
@@ -3587,59 +3538,20 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     });
     window.patchSyncEngine = bridge;
     window.changeBridge = bridge;
-    const bootstrapDocuments = (
-        window as Window & {
-            __pendingCloudBridgeBootstrapDocuments?: Array<{
-                documentId: string;
-                bytes: Uint8Array;
-            }>;
-            __pendingCloudBridgeBootstrapState?: Uint8Array;
-            __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-        }
-    ).__pendingCloudBridgeBootstrapDocuments;
-    const bootstrapState = (
-        window as Window & {
-            __pendingCloudBridgeBootstrapState?: Uint8Array;
-            __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-        }
-    ).__pendingCloudBridgeBootstrapState;
-    const bootstrapChangeLog = (
-        window as Window & {
-            __pendingCloudBridgeBootstrapState?: Uint8Array;
-            __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-        }
-    ).__pendingCloudBridgeBootstrapChangeLog;
-    delete (
-        window as Window & {
-            __pendingCloudBridgeBootstrapDocuments?: Array<{
-                documentId: string;
-                bytes: Uint8Array;
-            }>;
-        }
-    ).__pendingCloudBridgeBootstrapDocuments;
-    delete (
-        window as Window & {
-            __pendingCloudBridgeBootstrapState?: Uint8Array;
-            __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-        }
-    ).__pendingCloudBridgeBootstrapState;
-    delete (
-        window as Window & {
-            __pendingCloudBridgeBootstrapState?: Uint8Array;
-            __pendingCloudBridgeBootstrapChangeLog?: ChangeLogEntry[];
-        }
-    ).__pendingCloudBridgeBootstrapChangeLog;
+    const bridgeWin = window as BridgeBootstrapWindow;
+    const bootstrapDocuments = bridgeWin.__pendingCloudBridgeBootstrapDocuments;
+    const bootstrapState = bridgeWin.__pendingCloudBridgeBootstrapState;
+    const bootstrapChangeLog = bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
+    delete bridgeWin.__pendingCloudBridgeBootstrapDocuments;
+    delete bridgeWin.__pendingCloudBridgeBootstrapState;
+    delete bridgeWin.__pendingCloudBridgeBootstrapChangeLog;
     // Taken before anything can fail, like the bootstrap documents: a load
     // that fails must not hand them to the next font's open.
-    const pendingSparse = window as Window & {
-        __pendingSparseSession?: boolean;
-        __pendingSparseWorkingGlyphIds?: string[];
-    };
-    const sparseWorkingGlyphIds = pendingSparse.__pendingSparseSession
-        ? (pendingSparse.__pendingSparseWorkingGlyphIds ?? [])
+    const sparseWorkingGlyphIds = bridgeWin.__pendingSparseSession
+        ? (bridgeWin.__pendingSparseWorkingGlyphIds ?? [])
         : null;
-    delete pendingSparse.__pendingSparseSession;
-    delete pendingSparse.__pendingSparseWorkingGlyphIds;
+    delete bridgeWin.__pendingSparseSession;
+    delete bridgeWin.__pendingSparseWorkingGlyphIds;
 
     // Called after _syncJsonFromYDoc in undo/redo/remote.
     // Rebuilds the Font model from the already-patched babelfontData.
@@ -3794,52 +3706,32 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         (isSyncWindow() && linkedWindowSyncChannel(window.location.search)) ||
         createWindowSyncChannelName();
 
-    if (isSyncWindow()) {
+    const fontData = detail.babelfontData as Record<
+        string,
+        ReturnType<typeof JSON.parse>
+    >;
+    const syncWindow = isSyncWindow();
+    const hasBootstrapDocuments = Boolean(bootstrapDocuments?.length);
+    const hasBootstrapState = Boolean(
+        bootstrapState && bootstrapState.length > 0
+    );
+    if (syncWindow || hasBootstrapDocuments || hasBootstrapState) {
         // Sync (secondary) window: prefer the peer's live Y.Doc, but keep any
         // cloud HTTP hydrate we already downloaded so the UI is not empty
         // while the BroadcastChannel handshake completes.
-        bridge.setFontJson(
-            detail.babelfontData as Record<
-                string,
-                ReturnType<typeof JSON.parse>
-            >
-        );
-        if (bootstrapDocuments?.length) {
-            bridge.applyDocumentSetState(bootstrapDocuments);
-        } else if (bootstrapState && bootstrapState.length > 0) {
-            bridge.applyFullState(bootstrapState);
+        bridge.setFontJson(fontData);
+        if (hasBootstrapDocuments) {
+            bridge.applyDocumentSetState(bootstrapDocuments!);
+        } else if (hasBootstrapState) {
+            bridge.applyFullState(bootstrapState!);
         }
-    } else if (bootstrapDocuments?.length) {
-        bridge.setFontJson(
-            detail.babelfontData as Record<
-                string,
-                ReturnType<typeof JSON.parse>
-            >
-        );
-        bridge.applyDocumentSetState(bootstrapDocuments);
-        if (bootstrapChangeLog?.length) {
-            bridge.importChangeLog(bootstrapChangeLog);
-        }
-    } else if (bootstrapState && bootstrapState.length > 0) {
-        bridge.setFontJson(
-            detail.babelfontData as Record<
-                string,
-                ReturnType<typeof JSON.parse>
-            >
-        );
-        bridge.applyFullState(bootstrapState);
-        if (bootstrapChangeLog?.length) {
+        if (!syncWindow && bootstrapChangeLog?.length) {
             bridge.importChangeLog(bootstrapChangeLog);
         }
     } else {
         // Primary window: populate Y.Doc from loaded font data.
         const initJsonSpanId = timelineSpanStart('font.bridge.initFromJson');
-        bridge.initFromJson(
-            detail.babelfontData as Record<
-                string,
-                ReturnType<typeof JSON.parse>
-            >
-        );
+        bridge.initFromJson(fontData);
         timelineSpanEnd(initJsonSpanId);
     }
 
@@ -3895,15 +3787,14 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             return;
         }
         (window as any).fontManager?.invalidateSparseHydrationCoverage?.();
+        type WorkerDocumentUnloader = {
+            unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
+        };
         void (
-            fontCompilation as typeof fontCompilation & {
-                unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
-            }
+            fontCompilation as WorkerDocumentUnloader
         ).unloadWorkerDocuments?.(documentIds);
         void (
-            fullFontCompilation as typeof fullFontCompilation & {
-                unloadWorkerDocuments?: (ids: string[]) => Promise<void>;
-            }
+            fullFontCompilation as WorkerDocumentUnloader
         ).unloadWorkerDocuments?.(documentIds);
     });
 
@@ -3954,21 +3845,21 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 shouldInvalidateLayoutClosureForCommittedEntries(
                     changeLogEntries
                 );
-            const workerUpdate = update;
+            const workerUpdateOptions = {
+                invalidateLayoutClosure,
+                nonGlyphChangeHints,
+                ...(glyphRenames.length ? { glyphRenames } : undefined),
+                ...(drawingTargets.length
+                    ? { layerTargets: drawingTargets }
+                    : undefined),
+                documentId
+            };
 
             const forwarded =
                 window.fontManager?.forwardWorkerYjsUpdate?.(
-                    workerUpdate,
+                    update,
                     changedGlyphs,
-                    {
-                        invalidateLayoutClosure,
-                        nonGlyphChangeHints,
-                        ...(glyphRenames.length ? { glyphRenames } : undefined),
-                        ...(drawingTargets.length
-                            ? { layerTargets: drawingTargets }
-                            : undefined),
-                        documentId
-                    }
+                    workerUpdateOptions
                 ) ?? Promise.resolve(false);
             latestWorkerForward = trackWorkerForward(
                 forwarded,
@@ -3979,15 +3870,9 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             // missed would leave every later update of that document pending.
             void fullFontCompilation
                 .mirrorYjsUpdate({
-                    update: workerUpdate,
+                    update,
                     changedGlyphs,
-                    nonGlyphChangeHints,
-                    ...(glyphRenames.length ? { glyphRenames } : undefined),
-                    ...(drawingTargets.length
-                        ? { layerTargets: drawingTargets }
-                        : undefined),
-                    invalidateLayoutClosure,
-                    documentId
+                    ...workerUpdateOptions
                 })
                 .catch((error) => {
                     // The worker’s copy is a compile cache; the next compile
@@ -4054,7 +3939,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     const remoteCascadePreview = new RemoteCascadePreview(
         remoteCascadePreviewHost
     );
-    (window as any).remoteCascadePreview = remoteCascadePreview;
+    bridgeWin.remoteCascadePreview = remoteCascadePreview;
     bridge.onCommittedChange((entries, context) => {
         if (context.origin !== 'remote') {
             traceCommittedLocalChange(entries, context);

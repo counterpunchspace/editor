@@ -85,6 +85,21 @@ export type OpenAssetState =
           cancel: () => void;
       };
 
+type CloudBootstrapWindow = Window & {
+    __cloudOpenError?: string;
+    __pendingCloudBridgeBootstrapDocuments?: EncodedShard[];
+    __skipCloudBridgeRebindMerge?: boolean;
+    __pendingSparseSession?: boolean;
+    __pendingSparseWorkingGlyphIds?: string[];
+};
+
+function resetOpenStateToIdle(
+    host: CloudPluginOpenHost,
+    generation = host._openAssetState?.generation ?? 0
+): void {
+    host._openAssetState = { kind: 'idle', generation };
+}
+
 export interface CloudPluginOpenHost {
     _websiteBaseUrl: string;
     _activeAssetId: string | null;
@@ -181,10 +196,7 @@ export const cloudPluginOpenMethods = {
             clearScheduledTimer();
             window.removeEventListener('online', onOnline);
             if (isOwnedRetryState()) {
-                this._openAssetState = {
-                    kind: 'idle',
-                    generation: this._openAssetState?.generation ?? 0
-                };
+                resetOpenStateToIdle(this);
             }
         };
         const schedule = (attempt: number): void => {
@@ -307,10 +319,7 @@ export const cloudPluginOpenMethods = {
         ) {
             state.cancel();
             if (this._openAssetState === state) {
-                this._openAssetState = {
-                    kind: 'idle',
-                    generation: this._openAssetState.generation
-                };
+                resetOpenStateToIdle(this);
             }
         }
     },
@@ -340,7 +349,7 @@ export const cloudPluginOpenMethods = {
         if (this._openAssetState) {
             this._openAssetState.generation = nextGeneration;
         } else {
-            this._openAssetState = { kind: 'idle', generation: nextGeneration };
+            resetOpenStateToIdle(this, nextGeneration);
         }
         const openGenerationRef = { current: nextGeneration };
         const urlSparse = readUrlState().sparse === true;
@@ -384,14 +393,9 @@ export const cloudPluginOpenMethods = {
                 this._openAssetState?.kind === 'opening' &&
                 this._openAssetState.promise === openPromise
             ) {
-                this._openAssetState = {
-                    kind: 'idle',
-                    generation: this._openAssetState.generation
-                };
+                resetOpenStateToIdle(this);
             }
-            (
-                window as Window & { __cloudOpenError?: string }
-            ).__cloudOpenError =
+            (window as CloudBootstrapWindow).__cloudOpenError =
                 error instanceof Error ? error.message : String(error);
             if (this._openAssetState.generation === openGenerationRef.current) {
                 window.windowSync?.notifyCloudBootstrapReady?.();
@@ -417,10 +421,7 @@ export const cloudPluginOpenMethods = {
                 this._openAssetState?.kind === 'opening' &&
                 this._openAssetState.promise === openPromise
             ) {
-                this._openAssetState = {
-                    kind: 'idle',
-                    generation: this._openAssetState.generation
-                };
+                resetOpenStateToIdle(this);
             } else if (
                 this._openAssetState?.kind === 'retrying' &&
                 this._openAssetState.promise === openPromise
@@ -448,6 +449,12 @@ export const cloudPluginOpenMethods = {
             0;
         const isSuperseded = (): boolean =>
             (this._openAssetState?.generation ?? 0) !== expectedGeneration;
+        const syncGenerationRef = (): void => {
+            expectedGeneration = this._openAssetState?.generation ?? 0;
+            if (options?.openGenerationRef) {
+                options.openGenerationRef.current = expectedGeneration;
+            }
+        };
 
         const user = await this._ensureCloudUser({
             allowSignInPrompt: true
@@ -464,10 +471,7 @@ export const cloudPluginOpenMethods = {
         });
 
         this._disconnectCurrent({ preserveOpeningState: true });
-        expectedGeneration = this._openAssetState?.generation ?? 0;
-        if (options?.openGenerationRef) {
-            options.openGenerationRef.current = expectedGeneration;
-        }
+        syncGenerationRef();
         void this._fetchAssetLimits(assetId);
 
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
@@ -520,20 +524,27 @@ export const cloudPluginOpenMethods = {
                         return;
                     }
                     const documentSet = new CloudDocumentSet();
+                    const applyUpdates = (
+                        entries: Iterable<readonly [string, Uint8Array]>
+                    ): void => {
+                        for (const [documentId, bytes] of entries) {
+                            documentSet.applyRemoteUpdate(documentId, bytes);
+                        }
+                    };
                     try {
-                        documentSet.applyRemoteUpdate(
-                            FONT_CORE_DOCUMENT_ID,
-                            coreBytes
-                        );
                         const depsBytes = coreAndDeps.get(
                             FONT_DEPS_DOCUMENT_ID
                         );
+                        const coreEntries: Array<
+                            readonly [string, Uint8Array]
+                        > = [[FONT_CORE_DOCUMENT_ID, coreBytes]];
                         if (depsBytes?.byteLength) {
-                            documentSet.applyRemoteUpdate(
+                            coreEntries.push([
                                 FONT_DEPS_DOCUMENT_ID,
                                 depsBytes
-                            );
+                            ]);
                         }
+                        applyUpdates(coreEntries);
                         // Room layout 2 keeps features, the catalog and kerning
                         // in their own rooms; the font is not whole without them.
                         const layoutDocumentIds =
@@ -597,12 +608,7 @@ export const cloudPluginOpenMethods = {
                                     }
                                 }
                             }
-                            for (const [documentId, bytes] of layoutBytes) {
-                                documentSet.applyRemoteUpdate(
-                                    documentId,
-                                    bytes
-                                );
-                            }
+                            applyUpdates(layoutBytes);
                         }
                         const coreJson = documentSet.assembleFontJson();
                         const catalogIds = glyphIdsFromCoreJson(coreJson);
@@ -647,12 +653,7 @@ export const cloudPluginOpenMethods = {
                                     `Published glyph shards not found: ${missingPublished.join(', ')}`
                                 );
                             }
-                            for (const [documentId, bytes] of glyphBytes) {
-                                documentSet.applyRemoteUpdate(
-                                    documentId,
-                                    bytes
-                                );
-                            }
+                            applyUpdates(glyphBytes);
                         } else {
                             const { seedIds, layoutIds } =
                                 resolveHydrationSeeds({
@@ -698,31 +699,23 @@ export const cloudPluginOpenMethods = {
                                   ...coreJson,
                                   glyphs: documentSet.assembleGlyphRecords()
                               };
-                        hydratedShards = [
-                            {
-                                documentId: FONT_CORE_DOCUMENT_ID,
-                                bytes: coreBytes
-                            },
-                            ...(depsBytes?.byteLength
-                                ? [
-                                      {
-                                          documentId: FONT_DEPS_DOCUMENT_ID,
-                                          bytes: depsBytes
-                                      }
-                                  ]
-                                : []),
-                            ...[...layoutBytes.entries()]
-                                .filter(([, bytes]) => bytes?.byteLength)
+                        const toShards = (
+                            entries: Iterable<readonly [string, Uint8Array]>,
+                            requireNonEmpty = false
+                        ): EncodedShard[] =>
+                            [...entries]
+                                .filter(
+                                    ([, bytes]) =>
+                                        !requireNonEmpty || bytes?.byteLength
+                                )
                                 .map(([documentId, bytes]) => ({
                                     documentId,
                                     bytes
-                                })),
-                            ...[...glyphBytes.entries()].map(
-                                ([documentId, bytes]) => ({
-                                    documentId,
-                                    bytes
-                                })
-                            )
+                                }));
+                        hydratedShards = [
+                            ...toShards(coreEntries),
+                            ...toShards(layoutBytes, true),
+                            ...toShards(glyphBytes)
                         ];
                     } finally {
                         documentSet.destroy();
@@ -762,49 +755,28 @@ export const cloudPluginOpenMethods = {
             validateCloudExportForFontOpen(hydratedFontJson);
 
             const babelfontJson = JSON.stringify(hydratedFontJson);
-            (
-                window as Window & {
-                    __pendingCloudBridgeBootstrapDocuments?: EncodedShard[];
-                    __skipCloudBridgeRebindMerge?: boolean;
-                }
-            ).__pendingCloudBridgeBootstrapDocuments = openedShards;
-            (
-                window as Window & {
-                    __skipCloudBridgeRebindMerge?: boolean;
-                }
-            ).__skipCloudBridgeRebindMerge = true;
+            const bootstrapWin = window as CloudBootstrapWindow;
+            bootstrapWin.__pendingCloudBridgeBootstrapDocuments = openedShards;
+            bootstrapWin.__skipCloudBridgeRebindMerge = true;
 
             this._activeAssetId = assetId;
             if (usedSparseHydration) {
-                (
-                    window as Window & {
-                        __pendingSparseSession?: boolean;
-                        __pendingSparseWorkingGlyphIds?: string[];
-                    }
-                ).__pendingSparseSession = true;
-                (
-                    window as Window & {
-                        __pendingSparseWorkingGlyphIds?: string[];
-                    }
-                ).__pendingSparseWorkingGlyphIds = sparseWorkingGlyphIds;
+                bootstrapWin.__pendingSparseSession = true;
+                bootstrapWin.__pendingSparseWorkingGlyphIds =
+                    sparseWorkingGlyphIds;
             }
             const clearPendingBootstrapGlobals = (): void => {
-                const win = window as Window & {
-                    __pendingCloudBridgeBootstrapDocuments?: EncodedShard[];
-                    __skipCloudBridgeRebindMerge?: boolean;
-                    __pendingSparseSession?: boolean;
-                    __pendingSparseWorkingGlyphIds?: string[];
-                };
                 if (
-                    win.__pendingCloudBridgeBootstrapDocuments &&
-                    win.__pendingCloudBridgeBootstrapDocuments !== openedShards
+                    bootstrapWin.__pendingCloudBridgeBootstrapDocuments &&
+                    bootstrapWin.__pendingCloudBridgeBootstrapDocuments !==
+                        openedShards
                 ) {
                     return;
                 }
-                delete win.__pendingCloudBridgeBootstrapDocuments;
-                delete win.__skipCloudBridgeRebindMerge;
-                delete win.__pendingSparseSession;
-                delete win.__pendingSparseWorkingGlyphIds;
+                delete bootstrapWin.__pendingCloudBridgeBootstrapDocuments;
+                delete bootstrapWin.__skipCloudBridgeRebindMerge;
+                delete bootstrapWin.__pendingSparseSession;
+                delete bootstrapWin.__pendingSparseWorkingGlyphIds;
             };
             const bridgeReadyPromise = new Promise<void>((resolve, reject) => {
                 let modelReadySeen = false;
@@ -814,29 +786,27 @@ export const cloudPluginOpenMethods = {
                         this._cancelPendingBootstrap = null;
                     }
                 };
-                const cancelBootstrap = (): void => {
-                    if (cancelledByDisconnect || modelReadySeen) {
-                        return;
-                    }
-                    cancelledByDisconnect = true;
+                const detachBootstrapListener = (): void => {
                     window.clearTimeout(timeoutId);
                     window.removeEventListener(
                         'fontModelReady',
                         onFontModelReady
                     );
                     clearCancelHook();
+                };
+                const cancelBootstrap = (): void => {
+                    if (cancelledByDisconnect || modelReadySeen) {
+                        return;
+                    }
+                    cancelledByDisconnect = true;
+                    detachBootstrapListener();
                     clearPendingBootstrapGlobals();
                     resolve();
                 };
                 const disconnectOnBootstrapFailure = (): void => {
                     if (options?.awaitLiveBridge !== false) {
                         this._disconnectCurrent({ preserveOpeningState: true });
-                        expectedGeneration =
-                            this._openAssetState?.generation ?? 0;
-                        if (options?.openGenerationRef) {
-                            options.openGenerationRef.current =
-                                expectedGeneration;
-                        }
+                        syncGenerationRef();
                     } else {
                         this._disconnectCurrent();
                     }
@@ -845,11 +815,7 @@ export const cloudPluginOpenMethods = {
                     if (cancelledByDisconnect) {
                         return;
                     }
-                    window.removeEventListener(
-                        'fontModelReady',
-                        onFontModelReady
-                    );
-                    clearCancelHook();
+                    detachBootstrapListener();
                     if (
                         !modelReadySeen &&
                         this._activeAssetId === assetId &&
@@ -866,12 +832,7 @@ export const cloudPluginOpenMethods = {
                         return;
                     }
                     modelReadySeen = true;
-                    window.clearTimeout(timeoutId);
-                    window.removeEventListener(
-                        'fontModelReady',
-                        onFontModelReady
-                    );
-                    clearCancelHook();
+                    detachBootstrapListener();
                     if (this._activeAssetId !== assetId || isSuperseded()) {
                         clearPendingBootstrapGlobals();
                         resolve();

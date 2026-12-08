@@ -424,13 +424,18 @@ export async function parseRoomHttpErrorResponse(
         body = parsed.body;
         rawText = parsed.rawText;
     }
-    const refusal = cloudRefusalFromBody(options.documentId, body, options.seq);
-    if (refusal) {
+    const attachStatus = (
+        refusalError: CloudRefusalError
+    ): CloudRefusalError => {
         if (options.attachStatusToRefusal) {
-            (refusal as CloudRefusalError & { status?: number }).status =
+            (refusalError as CloudRefusalError & { status?: number }).status =
                 response.status;
         }
-        return refusal;
+        return refusalError;
+    };
+    const refusal = cloudRefusalFromBody(options.documentId, body, options.seq);
+    if (refusal) {
+        return attachStatus(refusal);
     }
     const message =
         typeof options.message === 'function'
@@ -453,17 +458,15 @@ export async function parseRoomHttpErrorResponse(
             response.status === 413 ||
             response.status === 422)
     ) {
-        const error = new CloudRefusalError(options.documentId, {
-            code: String(body.code),
-            message:
-                typeof body.message === 'string' ? body.message : undefined,
-            seq: body.seq ?? options.seq,
-            refusedSeq: body.refusedSeq
-        }) as CloudRefusalError & { status?: number };
-        if (options.attachStatusToRefusal) {
-            error.status = response.status;
-        }
-        return error;
+        return attachStatus(
+            new CloudRefusalError(options.documentId, {
+                code: String(body.code),
+                message:
+                    typeof body.message === 'string' ? body.message : undefined,
+                seq: body.seq ?? options.seq,
+                refusedSeq: body.refusedSeq
+            })
+        );
     }
     return answer;
 }
@@ -527,10 +530,29 @@ export function cloudReconnectDelayMs(attempt: number, idle = false): number {
     return Math.round(exponential * jitter);
 }
 
-export function isForbiddenCloudCredentialError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error);
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function lapsedSubscriptionMessage(
+    data:
+        | {
+              error?: unknown;
+              subscriptionLapse?: { message?: string };
+          }
+        | null
+        | undefined
+): string {
     return (
-        /room-token request failed: 40[13]\b/.test(message) ||
+        data?.subscriptionLapse?.message ||
+        (typeof data?.error === 'string' && data.error) ||
+        CLOUD_SUBSCRIPTION_LAPSED_MESSAGE
+    );
+}
+
+export function isForbiddenCloudCredentialError(error: unknown): boolean {
+    return (
+        /room-token request failed: 40[13]\b/.test(errorMessage(error)) ||
         subscriptionLapsedCredentialDetail(error) !== null
     );
 }
@@ -551,20 +573,18 @@ export function subscriptionLapsedCredentialDetail(
     ) {
         return error.message || CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
     }
-    const message = error instanceof Error ? error.message : String(error);
-    const match = /room-token request failed: 402\b\s*([\s\S]*)$/.exec(message);
+    const match = /room-token request failed: 402\b\s*([\s\S]*)$/.exec(
+        errorMessage(error)
+    );
     if (!match) {
         return null;
     }
     try {
-        const body = JSON.parse(match[1]) as {
-            error?: string;
-            subscriptionLapse?: { message?: string };
-        };
-        return (
-            body?.subscriptionLapse?.message ||
-            body?.error ||
-            CLOUD_SUBSCRIPTION_LAPSED_MESSAGE
+        return lapsedSubscriptionMessage(
+            JSON.parse(match[1]) as {
+                error?: string;
+                subscriptionLapse?: { message?: string };
+            }
         );
     } catch {
         return CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
@@ -572,15 +592,14 @@ export function subscriptionLapsedCredentialDetail(
 }
 /** The website session ended; access to the font itself is unchanged. */
 export function isSignedOutCloudCredentialError(error: unknown): boolean {
-    const message = error instanceof Error ? error.message : String(error);
-    return /room-token request failed: 401\b/.test(message);
+    return /room-token request failed: 401\b/.test(errorMessage(error));
 }
 /** The asset was deleted on the website (HTTP 404 from `/room-token`). */
 export function isDeletedCloudCredentialError(error: unknown): boolean {
     if (error instanceof CloudRoomTokenError && error.status === 404) {
         return true;
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     return (
         message === CLOUD_ASSET_DELETED_MESSAGE ||
         message.includes(CLOUD_ASSET_DELETED_MESSAGE) ||
@@ -685,25 +704,12 @@ export async function fetchCloudRoomToken(options: {
         }
     }
     if (!resp.ok) {
-        if (
-            resp.status === 402 &&
-            data.code === CLOUD_SUBSCRIPTION_LAPSED_CODE
-        ) {
-            const message =
-                data.subscriptionLapse?.message ||
-                data.error ||
-                CLOUD_SUBSCRIPTION_LAPSED_MESSAGE;
-            throw new CloudRoomTokenError(message, {
-                status: resp.status,
-                body,
-                code: CLOUD_SUBSCRIPTION_LAPSED_CODE,
-                subscriptionLapse: data.subscriptionLapse,
-                parsedError:
-                    typeof data.error === 'string' ? data.error : undefined
-            });
-        }
+        const isLapsed =
+            resp.status === 402 && data.code === CLOUD_SUBSCRIPTION_LAPSED_CODE;
         throw new CloudRoomTokenError(
-            `room-token request failed: ${resp.status} ${body}`,
+            isLapsed
+                ? lapsedSubscriptionMessage(data)
+                : `room-token request failed: ${resp.status} ${body}`,
             {
                 status: resp.status,
                 body,
@@ -1166,47 +1172,35 @@ export function collectStaleResidentGlyphIds(
         return stale;
     }
     const stale: string[] = [];
-    if (prefetchedTokenMap) {
-        for (const [glyphId, revision] of prefetchedTokenMap) {
-            if (!glyphId || !revision) {
-                continue;
-            }
-            const documentId = glyphDocumentId(glyphId);
-            if (excludeDocumentIds?.has(documentId)) {
-                continue;
-            }
-            if (
-                restrictToResident &&
-                !eligibleSubsetIds?.has(glyphId) &&
-                bridge.hasResidentGlyphDocument?.(documentId) !== true
-            ) {
-                continue;
-            }
-            if (bridge.glyphHasCatchUpRevision(documentId, revision) !== true) {
-                stale.push(glyphId);
-            }
+    const checkEntry = (
+        glyphId: string | undefined,
+        revision: string | undefined
+    ): void => {
+        if (!glyphId || !revision) {
+            return;
         }
-        return stale;
-    }
-    for (const token of tokens ?? []) {
-        if (!token?.glyphId || !token.revision) {
-            continue;
-        }
-        const documentId = glyphDocumentId(token.glyphId);
+        const documentId = glyphDocumentId(glyphId);
         if (excludeDocumentIds?.has(documentId)) {
-            continue;
+            return;
         }
         if (
             restrictToResident &&
-            !eligibleSubsetIds?.has(token.glyphId) &&
+            !eligibleSubsetIds?.has(glyphId) &&
             bridge.hasResidentGlyphDocument?.(documentId) !== true
         ) {
-            continue;
+            return;
         }
-        if (
-            bridge.glyphHasCatchUpRevision(documentId, token.revision) !== true
-        ) {
-            stale.push(token.glyphId);
+        if (bridge.glyphHasCatchUpRevision(documentId, revision) !== true) {
+            stale.push(glyphId);
+        }
+    };
+    if (prefetchedTokenMap) {
+        for (const [glyphId, revision] of prefetchedTokenMap) {
+            checkEntry(glyphId, revision);
+        }
+    } else {
+        for (const token of tokens ?? []) {
+            checkEntry(token?.glyphId, token?.revision);
         }
     }
     return stale;
@@ -1460,6 +1454,14 @@ export function resetGlyphLogCursors(): void {
     glyphLogCursors = new WeakMap();
 }
 
+function formatRoomHttpErrorMessage(
+    label: string,
+    documentId: string
+): (status: number, body: Record<string, unknown> | null) => string {
+    return (status, body) =>
+        `${label} failed (${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${documentId}`;
+}
+
 function throwIfRoomAuthError(
     status: number,
     label: string,
@@ -1543,9 +1545,7 @@ export async function catchUpCloudDocument(options: {
     signal?: AbortSignal;
     fetchTimeoutMs?: number;
 }): Promise<boolean> {
-    if (options.signal?.aborted) {
-        throw options.signal.reason ?? new Error('aborted');
-    }
+    throwIfAborted(options.signal);
     const fetchTimeoutMs =
         options.fetchTimeoutMs ?? CLOUD_GLYPH_CATCH_UP_FETCH_TIMEOUT_MS;
     const liveUrl = new URL(
@@ -1621,6 +1621,19 @@ export async function catchUpCloudDocument(options: {
             options.documentId
         );
     };
+    const advanceLogCursor = (logId: number, noteInstance = true): void => {
+        if (noteInstance) {
+            noteCursorInstance();
+        }
+        rememberGlyphLogCursor(options.bridge, options.documentId, logId);
+        if (Number.isInteger(logId) && logId > afterLogId) {
+            setAfterLogId(logId);
+        }
+    };
+    const formatCatchUpError = formatRoomHttpErrorMessage(
+        'Live glyph catch-up',
+        options.documentId
+    );
     let instanceRestarts = 0;
     const maxAttempts = Math.max(
         1,
@@ -1631,13 +1644,15 @@ export async function catchUpCloudDocument(options: {
         ((attempt: number) => defaultGlyphCatchUpWait(attempt, options.signal));
     let lastError: Error | null = null;
 
-    const revisionSatisfied = (): boolean => {
-        const expectedRevision = resolvedCatchUpRevision(options);
-        if (
-            !expectedRevision ||
-            typeof options.bridge.glyphHasCatchUpRevision !== 'function'
-        ) {
-            return true;
+    const revisionSatisfied = (
+        expectedRevision = resolvedCatchUpRevision(options),
+        requireChecker = false
+    ): boolean => {
+        if (!expectedRevision) {
+            return !requireChecker;
+        }
+        if (typeof options.bridge.glyphHasCatchUpRevision !== 'function') {
+            return !requireChecker;
         }
         return options.bridge.glyphHasCatchUpRevision(
             options.documentId,
@@ -1700,8 +1715,7 @@ export async function catchUpCloudDocument(options: {
                 );
                 const roomError = await parseRoomHttpErrorResponse(response, {
                     documentId: options.documentId,
-                    message: (status, body) =>
-                        `Live glyph catch-up failed (${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`
+                    message: formatCatchUpError
                 });
                 if (
                     roomError instanceof CloudRefusalError ||
@@ -1715,20 +1729,18 @@ export async function catchUpCloudDocument(options: {
         }
         const through = checkpointLogIdFromHeaders(response.headers);
         const bytes = new Uint8Array(await response.arrayBuffer());
-        if (options.signal?.aborted) {
-            throw options.signal.reason ?? new Error('aborted');
-        }
+        throwIfAborted(options.signal);
         const ok = applyCatchUpBytes(bytes, through !== null);
         if (bytes.byteLength && through !== null) {
             // The state is the checkpoint folded with the live tail through
             // this log id; later catch-ups start after it.
-            noteCursorInstance();
-            rememberGlyphLogCursor(options.bridge, options.documentId, through);
-            if (through > afterLogId) {
-                setAfterLogId(through);
-            }
+            advanceLogCursor(through);
         }
-        return ok ? 'applied' : 'stale';
+        if (ok) {
+            refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
+            return 'applied';
+        }
+        return 'stale';
     };
 
     const isDeletedAndUnneeded = (): boolean =>
@@ -1739,31 +1751,19 @@ export async function catchUpCloudDocument(options: {
 
     let stateNotFound = false;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-        if (options.signal?.aborted) {
-            throw options.signal.reason ?? new Error('aborted');
-        }
+        throwIfAborted(options.signal);
         if (isDeletedAndUnneeded()) {
             return false;
         }
         if (attempt > 0) {
             await wait(attempt - 1);
-            if (options.signal?.aborted) {
-                throw options.signal.reason ?? new Error('aborted');
-            }
+            throwIfAborted(options.signal);
             if (isDeletedAndUnneeded()) {
                 return false;
             }
         }
         const expectedRevision = resolvedCatchUpRevision(options);
-        if (
-            !options.forceBody &&
-            expectedRevision &&
-            typeof options.bridge.glyphHasCatchUpRevision === 'function' &&
-            options.bridge.glyphHasCatchUpRevision(
-                options.documentId,
-                expectedRevision
-            )
-        ) {
+        if (!options.forceBody && revisionSatisfied(expectedRevision, true)) {
             return true;
         }
         try {
@@ -1779,7 +1779,6 @@ export async function catchUpCloudDocument(options: {
                     { throwOnNon404: true }
                 );
                 if (checkpointOutcome === 'applied') {
-                    refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;
                 }
                 if (checkpointOutcome === 'not-found') {
@@ -1817,25 +1816,22 @@ export async function catchUpCloudDocument(options: {
                 let body: Record<string, unknown> | null | undefined;
                 if (response.status === 409) {
                     body = (await readRoomErrorBodyWithRaw(response)).body;
-                    if (body?.code === 'rebaseline_required') {
+                    if (
+                        body?.code === 'rebaseline_required' &&
+                        (await applyCertifiedCheckpoint()) === 'applied'
+                    ) {
                         // The cursor is behind the retained checkpoint. Fetch the
                         // shard's folded state; only advance `afterLogId` once
                         // that state actually applies (inside
                         // `applyCertifiedCheckpoint`). Advancing the cursor before
                         // `/state` succeeds would skip missed rows on retry.
-                        if ((await applyCertifiedCheckpoint()) === 'applied') {
-                            refreshEditorAfterGlyphDocumentCatchUp(
-                                options.documentId
-                            );
-                            return true;
-                        }
+                        return true;
                     }
                 }
                 const roomError = await parseRoomHttpErrorResponse(response, {
                     documentId: options.documentId,
                     ...(body !== undefined ? { body } : {}),
-                    message: (status, errorBody) =>
-                        `Live glyph catch-up failed (${status}${typeof errorBody?.code === 'string' ? ` ${errorBody.code}` : ''}) for ${options.documentId}`
+                    message: formatCatchUpError
                 });
                 if (
                     roomError instanceof CloudRefusalError ||
@@ -1848,7 +1844,6 @@ export async function catchUpCloudDocument(options: {
             }
             if (response.headers.get('X-Catch-Up') === 'state') {
                 if ((await applyCertifiedCheckpoint(response)) === 'applied') {
-                    refreshEditorAfterGlyphDocumentCatchUp(options.documentId);
                     return true;
                 }
                 lastError = new Error(
@@ -1911,9 +1906,7 @@ export async function catchUpCloudDocument(options: {
                         ? base64ToU8(payload.update)
                         : new Uint8Array();
             }
-            if (options.signal?.aborted) {
-                throw options.signal.reason ?? new Error('aborted');
-            }
+            throwIfAborted(options.signal);
             if (cursorInstanceReplaced()) {
                 // Rows after the old cursor would land on a document that
                 // does not hold the rows before them. Ask again from the
@@ -1935,12 +1928,7 @@ export async function catchUpCloudDocument(options: {
                 // that stamp would hold back every later catch-up.
                 if (resident && Number.isInteger(tailHighWater)) {
                     if (tailHighWater > afterLogId) {
-                        rememberGlyphLogCursor(
-                            options.bridge,
-                            options.documentId,
-                            tailHighWater
-                        );
-                        setAfterLogId(tailHighWater);
+                        advanceLogCursor(tailHighWater, false);
                     }
                     return true;
                 }
@@ -1969,15 +1957,7 @@ export async function catchUpCloudDocument(options: {
             }
             // Everything through the tail’s high-water log id is now in the
             // document; a retry or the next catch-up starts after it.
-            noteCursorInstance();
-            rememberGlyphLogCursor(
-                options.bridge,
-                options.documentId,
-                tailHighWater
-            );
-            if (Number.isInteger(tailHighWater) && tailHighWater > afterLogId) {
-                setAfterLogId(tailHighWater);
-            }
+            advanceLogCursor(tailHighWater);
             if (updatesToApply.some((part) => part.byteLength)) {
                 // Main keeps these parts even when the revision is not there
                 // yet or it had them already; its linked windows may not.
@@ -1990,13 +1970,8 @@ export async function catchUpCloudDocument(options: {
             // write even when a concurrent writer's stamp won (see above).
             if (
                 applied &&
-                expectedRevision &&
                 !Number.isInteger(tailHighWater) &&
-                typeof options.bridge.glyphHasCatchUpRevision === 'function' &&
-                !options.bridge.glyphHasCatchUpRevision(
-                    options.documentId,
-                    expectedRevision
-                )
+                !revisionSatisfied(expectedRevision)
             ) {
                 applied = false;
             }
@@ -2346,8 +2321,10 @@ async function publishCloudDocumentPart(
             seq: options.seq,
             attachStatusToRefusal: true,
             promoteTerminalRefusal: true,
-            message: (status, body) =>
-                `Live glyph publish failed (${status}${typeof body?.code === 'string' ? ` ${body.code}` : ''}) for ${options.documentId}`
+            message: formatRoomHttpErrorMessage(
+                'Live glyph publish',
+                options.documentId
+            )
         });
     }
     const payload = (await response.json().catch(() => null)) as Record<
