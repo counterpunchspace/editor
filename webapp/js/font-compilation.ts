@@ -1704,8 +1704,16 @@ export class FontCompilation {
                 );
             }
         }
+        const startEpoch = this._workerDocCacheState.epoch;
+        const startReplaceEpoch = this._workerDocCacheState.replaceEpoch;
+        const isSuperseded = (): boolean =>
+            this._workerDocCacheState.epoch !== startEpoch ||
+            this._workerDocCacheState.replaceEpoch !== startReplaceEpoch;
         const replaceWork = (async () => {
             await this.ensureInitialized();
+            if (isSuperseded()) {
+                return;
+            }
 
             const result = await this.sendMessage(
                 this.buildWorkerDocumentPayload(
@@ -1717,7 +1725,9 @@ export class FontCompilation {
                 { skipSyncTracking: true }
             );
             if (result?.error) {
-                this.poisonWorkerDocCache(result.error);
+                if (!isSuperseded()) {
+                    this.poisonWorkerDocCache(result.error);
+                }
                 throw new Error(
                     `Failed to replace worker Yjs documents: ${result.error}`
                 );
