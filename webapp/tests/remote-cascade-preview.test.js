@@ -840,9 +840,25 @@ describe('recomposeCollaboratorCascade', () => {
 
     it('leaves a composite that is not automatically aligned throughout', () => {
         // oslash is a contour and an automatic o: the editor does not
-        // recompose it, so neither does the repair.
+        // recompose it, so neither does the repair. Clear Fustat’s `=o`
+        // metrics keys on oslash so this test exercises composite repair only.
         const { bridge } = setUpSidebearing((seed) => {
-            for (const drawing of seed.findGlyph('oslash').drawings) {
+            const oslash = seed.findGlyph('oslash');
+            if (oslash.format_specific) {
+                const next = { ...oslash.format_specific };
+                delete next.metric_left;
+                delete next.metric_right;
+                delete next.metric_width;
+                oslash.format_specific = next;
+            }
+            for (const drawing of oslash.drawings) {
+                if (drawing.format_specific) {
+                    const next = { ...drawing.format_specific };
+                    delete next.metric_left;
+                    delete next.metric_right;
+                    delete next.metric_width;
+                    drawing.format_specific = next;
+                }
                 for (const shape of drawing.shapes) {
                     if (shape.isComponent?.()) {
                         shape.asComponent().automaticAlignment = true;
@@ -876,6 +892,183 @@ describe('recomposeCollaboratorCascade', () => {
             { glyphName: 'o', layerId: drawingO.id }
         ]);
         expect(recomposeStaleComposites(bridge, ['o', 'oacute'])).toEqual([]);
+    });
+
+    /**
+     * Fustat with p's left sidebearing keyed to `=o`, where o/M1 has LSB -1
+     * and p/M1 was left at stale LSB 20 (as after a concurrent node merge),
+     * while all other stations and dependents are consistent.
+     */
+    function setUpStaleMetricsKey({
+        withBackground = false,
+        withChainedComposite = false
+    } = {}) {
+        const seed = Font.fromData(loadFustat());
+        let drawingId;
+        let bgDrawingId = null;
+        withSuppressedModelRecording(() => {
+            const glyphO = seed.findGlyph('o');
+            const glyphP = seed.findGlyph('p');
+            const drawingO = glyphO.drawings[0];
+            drawingId = drawingO.id;
+            const drawingP = glyphP.findDrawingById(drawingId);
+            glyphP.format_specific = {
+                ...(glyphP.format_specific ?? {}),
+                metric_left: '=o'
+            };
+            drawingO.setDirectSidebearing('left', -1);
+            // Converge the entire font (all stations and any glyphs referencing
+            // o or p) so only p/M1 is left stale below.
+            seed.recomputeMetricsKeys(new Set(['o', 'p']));
+            // Set p/M1 to a stale LSB of 20 instead of matching o's -1.
+            drawingP.setDirectSidebearing('left', 20);
+            if (withBackground) {
+                const bg = glyphP.addBackgroundDrawing(drawingP);
+                bg.data.shapes = JSON.parse(
+                    JSON.stringify(drawingP.toJSON().shapes ?? [])
+                );
+                bgDrawingId = bg.id;
+            }
+            if (withChainedComposite) {
+                // Re-point oacute's base component from o to p so o -> p (=o) -> oacute.
+                const glyphOacute = seed.findGlyph('oacute');
+                for (const drawing of glyphOacute.drawings) {
+                    for (const shape of drawing.shapes) {
+                        if (
+                            shape.isComponent?.() &&
+                            shape.asComponent().reference === 'o'
+                        ) {
+                            shape.asComponent().reference = 'p';
+                        }
+                    }
+                    drawing.invalidateContentCaches?.();
+                    drawing.invalidateLayoutCache?.();
+                    drawing.rebuildAutomaticComposition();
+                }
+            }
+        });
+        const fontData = JSON.parse(seed.toJSONString());
+        const bridge = new PatchSyncEngine();
+        bridge.initFromJson(JSON.parse(JSON.stringify(fontData)));
+        const fontModel = Font.fromData(fontData);
+        window.patchSyncEngine = bridge;
+        window.fontManager = {
+            currentFont: { fontModel, markDirty: () => {} }
+        };
+        return { bridge, fontModel, drawingId, bgDrawingId };
+    }
+
+    it('repairs a stale metrics key when seeded with either the keyed glyph or its reference (and shifts paired background)', () => {
+        for (const seedGlyphs of [['p'], ['o']]) {
+            const { bridge, fontModel, drawingId, bgDrawingId } =
+                setUpStaleMetricsKey({ withBackground: true });
+            const drawingP = fontModel
+                .findGlyph('p')
+                .findDrawingById(drawingId);
+            const bgBefore = JSON.stringify(
+                fontModel.findGlyph('p').findDrawingById(bgDrawingId).toJSON()
+            );
+            expect(drawingP.lsb).toBe(20);
+
+            const stale = recomposeStaleComposites(bridge, seedGlyphs);
+
+            expect(stale).toContainEqual({
+                glyphName: 'p',
+                layerId: drawingId
+            });
+            expect(stale).toContainEqual({
+                glyphName: 'p',
+                layerId: bgDrawingId
+            });
+            expect(drawingP.lsb).toBe(-1);
+            expect(
+                JSON.stringify(
+                    fontModel
+                        .findGlyph('p')
+                        .findDrawingById(bgDrawingId)
+                        .toJSON()
+                )
+            ).not.toBe(bgBefore);
+
+            // Once written to documents, a second check is a zero-op.
+            bridge.writeLivePreviewDrawings(stale);
+            expect(recomposeStaleComposites(bridge, seedGlyphs)).toEqual([]);
+        }
+    });
+
+    it('skips metrics-key repair when a prerequisite glyph is non-resident or still pending', () => {
+        // Non-resident prerequisite o.
+        {
+            const { bridge, fontModel, drawingId } = setUpStaleMetricsKey();
+            const oDocId = bridge.glyphDocumentIdForName('o');
+            const resident = bridge.hasResidentGlyphDocument.bind(bridge);
+            bridge.hasResidentGlyphDocument = (documentId) =>
+                documentId !== oDocId && resident(documentId);
+
+            expect(
+                recomposeStaleComposites(bridge, ['p']).map((t) => t.glyphName)
+            ).not.toContain('p');
+            expect(
+                fontModel.findGlyph('p').findDrawingById(drawingId).lsb
+            ).toBe(20);
+        }
+
+        // Prerequisite o still has a pending preview.
+        {
+            const { bridge, fontModel, drawingId } = setUpStaleMetricsKey();
+            const stillPending = [{ glyphName: 'o', layerId: drawingId }];
+
+            expect(
+                recomposeStaleComposites(bridge, ['p', 'o'], stillPending).map(
+                    (t) => t.glyphName
+                )
+            ).not.toContain('p');
+            expect(
+                fontModel.findGlyph('p').findDrawingById(drawingId).lsb
+            ).toBe(20);
+        }
+    });
+
+    it('is a zero-op when metrics keys already agree', () => {
+        const { bridge, fontModel, drawingId } = setUpStaleMetricsKey();
+        const drawingP = fontModel.findGlyph('p').findDrawingById(drawingId);
+        withSuppressedModelRecording(() => {
+            drawingP.setDirectSidebearing('left', -1);
+        });
+        bridge.writeLivePreviewDrawings([
+            { glyphName: 'p', layerId: drawingId }
+        ]);
+
+        expect(recomposeStaleComposites(bridge, ['p'])).toEqual([]);
+        expect(recomposeStaleComposites(bridge, ['o'])).toEqual([]);
+    });
+
+    it('repairs a chained automatic composite built on a repaired keyed glyph in the same pass', () => {
+        const { bridge, fontModel, drawingId } = setUpStaleMetricsKey({
+            withChainedComposite: true
+        });
+        const oacuteDrawing = fontModel
+            .findGlyph('oacute')
+            .findDrawingById(drawingId);
+        const oacuteBefore = JSON.stringify(oacuteDrawing.toJSON());
+
+        const stale = recomposeStaleComposites(bridge, ['p']);
+
+        expect(stale).toContainEqual({ glyphName: 'p', layerId: drawingId });
+        expect(stale).toContainEqual({
+            glyphName: 'oacute',
+            layerId: drawingId
+        });
+        expect(fontModel.findGlyph('p').findDrawingById(drawingId).lsb).toBe(
+            -1
+        );
+        expect(JSON.stringify(oacuteDrawing.toJSON())).not.toBe(oacuteBefore);
+
+        // Once written, neither p nor oacute needs further repair.
+        bridge.writeLivePreviewDrawings(stale);
+        expect(recomposeStaleComposites(bridge, ['p', 'o', 'oacute'])).toEqual(
+            []
+        );
     });
 
     it('settles a width a metrics key sets', () => {

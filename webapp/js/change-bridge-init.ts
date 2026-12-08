@@ -1905,12 +1905,13 @@ export function recomposeForSettle(
 }
 
 /**
- * Recompose the automatically aligned drawings among these glyphs, and those
- * built on them, from their components as the model holds them now,
- * components first, the way the editor recomposes them. Returns the drawings
- * whose recomposed data differs from their documents; the model shows that
- * data, the others are put back to their documents. Previews in
- * `stillPending`, and drawings built on one, are left alone.
+ * Recompose the automatically aligned drawings and metrics-keyed drawings
+ * among these glyphs, and those built on them, from their components and
+ * referenced glyphs as the model holds them now, components first, the way
+ * the editor recomposes them. Returns the drawings whose recomposed data
+ * differs from their documents; the model shows that data, the others are
+ * put back to their documents. Previews in `stillPending`, and drawings
+ * built on one, are left alone.
  */
 export function recomposeStaleComposites(
     bridge: PatchSyncEngine,
@@ -1920,12 +1921,6 @@ export function recomposeStaleComposites(
     const fontModel = window.fontManager?.currentFont?.fontModel as any;
     if (!fontModel || !glyphNames.length) {
         return [];
-    }
-    const names = new Set(glyphNames);
-    for (const dependent of fontModel.collectComponentDependentGlyphs?.(
-        names
-    ) ?? []) {
-        names.add(dependent);
     }
     // Held here. A document can never wait for updates it did not
     // receive: the integrity gate refuses such an update and marks the
@@ -1977,72 +1972,194 @@ export function recomposeStaleComposites(
         }
         return { depth, allResident, cyclic };
     };
-    const candidateInfos: Array<{ glyphName: string; depth: number }> = [];
-    for (const glyphName of names) {
-        const info = inspectInner(glyphName, new Set<string>());
-        if (info.allResident && info.depth > 0) {
-            candidateInfos.push({ glyphName, depth: info.depth });
-        }
-    }
-    candidateInfos.sort((left, right) => left.depth - right.depth);
     const skippedKeys = new Set(stillPending.map(cascadeTargetKey));
     const rebuilt: CascadeDrawingTarget[] = [];
+    const rebuiltKeys = new Set<string>();
+    const addRebuiltTarget = (target: CascadeDrawingTarget): void => {
+        if (!target.layerId) {
+            return;
+        }
+        const key = cascadeTargetKey(target);
+        if (skippedKeys.has(key) || rebuiltKeys.has(key)) {
+            return;
+        }
+        rebuiltKeys.add(key);
+        rebuilt.push(target);
+    };
     const sourceDataCache = new WeakMap<object, unknown>();
-    for (const { glyphName } of candidateInfos) {
-        for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
-            []) {
-            const target = { glyphName, layerId: String(drawing?.id ?? '') };
-            if (!target.layerId) {
-                continue;
+    const repairAutomaticComposites = (
+        seedGlyphNames: Iterable<string>
+    ): void => {
+        const names = new Set(seedGlyphNames);
+        if (names.size === 0) {
+            return;
+        }
+        for (const dependent of fontModel.collectComponentDependentGlyphs?.(
+            names
+        ) ?? []) {
+            names.add(dependent);
+        }
+        const candidateInfos: Array<{ glyphName: string; depth: number }> = [];
+        for (const glyphName of names) {
+            const info = inspectInner(glyphName, new Set<string>());
+            if (info.allResident && info.depth > 0) {
+                candidateInfos.push({ glyphName, depth: info.depth });
             }
-            const key = cascadeTargetKey(target);
-            if (skippedKeys.has(key)) {
-                continue;
-            }
-            // Each component drawing as composition resolves it: by
-            // location, else the glyph's first drawing.
-            const componentDrawings = references(drawing).map((reference) => ({
-                reference,
-                drawing:
-                    drawing.getMatchingDrawingOnGlyph?.(reference) ??
-                    fontModel.findGlyph?.(reference)?.drawings?.[0]
-            }));
-            // Not from a component the model only previews (directly or
-            // transitively): once that settles, its stored change brings this
-            // composite back here.
-            if (
-                componentDrawings.some(
-                    ({ reference, drawing: componentDrawing }) =>
-                        !componentDrawing ||
-                        skippedKeys.has(
-                            cascadeTargetKey({
-                                glyphName: reference,
-                                layerId: String(componentDrawing.id ?? '')
-                            })
-                        )
-                )
-            ) {
-                skippedKeys.add(key);
-                continue;
-            }
-            if (!drawing.isAutomaticAlignedDrawing?.()) {
-                continue;
-            }
-            let mutated = false;
-            withSuppressedModelRecording(() => {
-                drawing.invalidateContentCaches?.();
-                drawing.invalidateLayoutCache?.();
-                mutated =
-                    drawing.rebuildAutomaticComposition?.(sourceDataCache) ===
-                    true;
-            });
-            if (mutated) {
-                const cacheKey =
-                    drawing.getAutomaticCompositionSourceCacheKey?.();
-                if (cacheKey && typeof cacheKey === 'object') {
-                    sourceDataCache.delete(cacheKey);
+        }
+        candidateInfos.sort((left, right) => left.depth - right.depth);
+        for (const { glyphName } of candidateInfos) {
+            for (const drawing of fontModel.findGlyph?.(glyphName)?.drawings ??
+                []) {
+                const target = {
+                    glyphName,
+                    layerId: String(drawing?.id ?? '')
+                };
+                if (!target.layerId) {
+                    continue;
                 }
-                rebuilt.push(target);
+                const key = cascadeTargetKey(target);
+                if (skippedKeys.has(key)) {
+                    continue;
+                }
+                // Each component drawing as composition resolves it: by
+                // location, else the glyph's first drawing.
+                const componentDrawings = references(drawing).map(
+                    (reference) => ({
+                        reference,
+                        drawing:
+                            drawing.getMatchingDrawingOnGlyph?.(reference) ??
+                            fontModel.findGlyph?.(reference)?.drawings?.[0]
+                    })
+                );
+                // Not from a component the model only previews (directly or
+                // transitively): once that settles, its stored change brings this
+                // composite back here.
+                if (
+                    componentDrawings.some(
+                        ({ reference, drawing: componentDrawing }) =>
+                            !componentDrawing ||
+                            skippedKeys.has(
+                                cascadeTargetKey({
+                                    glyphName: reference,
+                                    layerId: String(componentDrawing.id ?? '')
+                                })
+                            )
+                    )
+                ) {
+                    skippedKeys.add(key);
+                    continue;
+                }
+                if (!drawing.isAutomaticAlignedDrawing?.()) {
+                    continue;
+                }
+                let mutated = false;
+                withSuppressedModelRecording(() => {
+                    drawing.invalidateContentCaches?.();
+                    drawing.invalidateLayoutCache?.();
+                    mutated =
+                        drawing.rebuildAutomaticComposition?.(
+                            sourceDataCache
+                        ) === true;
+                });
+                if (mutated) {
+                    const cacheKey =
+                        drawing.getAutomaticCompositionSourceCacheKey?.();
+                    if (cacheKey && typeof cacheKey === 'object') {
+                        sourceDataCache.delete(cacheKey);
+                    }
+                    addRebuiltTarget(target);
+                }
+            }
+        }
+    };
+    repairAutomaticComposites(glyphNames);
+    if (typeof fontModel.recomputeMetricsKeys === 'function') {
+        const metricsSeeds = new Set<string>([
+            ...glyphNames,
+            ...rebuilt.map((target) => target.glyphName)
+        ]);
+        const metricsCandidates = new Set<string>([
+            ...metricsSeeds,
+            ...(fontModel.collectMetricsKeyDependentGlyphs?.(metricsSeeds) ??
+                [])
+        ]);
+        const pendingGlyphNames = new Set(
+            stillPending.map((target) => target.glyphName)
+        );
+        const eligibleMetricsGlyphs = new Set<string>();
+        for (const glyphName of metricsCandidates) {
+            if (
+                !isGlyphResidentInBridge(bridge, glyphName) ||
+                pendingGlyphNames.has(glyphName)
+            ) {
+                continue;
+            }
+            const prerequisites =
+                fontModel.collectMetricsKeyPrerequisiteGlyphs?.(
+                    new Set([glyphName])
+                ) ?? [];
+            let allPrerequisitesReady = true;
+            for (const prereq of prerequisites) {
+                if (
+                    !isGlyphResidentInBridge(bridge, prereq) ||
+                    pendingGlyphNames.has(prereq)
+                ) {
+                    allPrerequisitesReady = false;
+                    break;
+                }
+            }
+            if (allPrerequisitesReady) {
+                eligibleMetricsGlyphs.add(glyphName);
+            }
+        }
+        if (eligibleMetricsGlyphs.size > 0) {
+            const allowedMetricsGlyphs = new Set<string>(eligibleMetricsGlyphs);
+            for (const seedGlyphName of metricsSeeds) {
+                if (isGlyphResidentInBridge(bridge, seedGlyphName)) {
+                    allowedMetricsGlyphs.add(seedGlyphName);
+                }
+            }
+            const preserveMetricsGlyphs = new Set<string>();
+            for (const glyphName of allowedMetricsGlyphs) {
+                if (!eligibleMetricsGlyphs.has(glyphName)) {
+                    preserveMetricsGlyphs.add(glyphName);
+                }
+            }
+            let recomputedMetricsGlyphs = new Set<string>();
+            withSuppressedModelRecording(() => {
+                recomputedMetricsGlyphs =
+                    fontModel.recomputeMetricsKeys(metricsSeeds, {
+                        allowedGlyphNames: allowedMetricsGlyphs,
+                        preserveGlyphNames: preserveMetricsGlyphs,
+                        skipAutomaticCompositeRebuild: true,
+                        skipInitialAutomaticCompositeRebuild: true
+                    }) ?? new Set<string>();
+            });
+            for (const glyphName of recomputedMetricsGlyphs) {
+                for (const drawing of fontModel.findGlyph?.(glyphName)
+                    ?.drawings ?? []) {
+                    const cacheKey =
+                        drawing?.getAutomaticCompositionSourceCacheKey?.();
+                    if (cacheKey && typeof cacheKey === 'object') {
+                        sourceDataCache.delete(cacheKey);
+                    }
+                    addRebuiltTarget({
+                        glyphName,
+                        layerId: String(drawing?.id ?? '')
+                    });
+                    if (
+                        typeof drawing?.background_drawing_id === 'string' &&
+                        drawing.background_drawing_id
+                    ) {
+                        addRebuiltTarget({
+                            glyphName,
+                            layerId: drawing.background_drawing_id
+                        });
+                    }
+                }
+            }
+            if (recomputedMetricsGlyphs.size > 0) {
+                repairAutomaticComposites(recomputedMetricsGlyphs);
             }
         }
     }
