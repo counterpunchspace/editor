@@ -2334,17 +2334,17 @@ class FontInfoManager {
             '.view-title-right'
         ) as HTMLElement;
         if (!titleBarRight) {
-            titleBarRight = document.createElement('div');
-            titleBarRight.className = 'view-title-right';
+            titleBarRight = createEl('div', 'view-title-right');
             titleBar.appendChild(titleBarRight);
         }
 
         titleBarRight.querySelector('.fontinfo-section-button')?.remove();
 
-        this.sectionButton = document.createElement('button');
+        this.sectionButton = createEl(
+            'button',
+            'view-title-button fontinfo-section-button'
+        );
         this.sectionButton.type = 'button';
-        this.sectionButton.className =
-            'view-title-button fontinfo-section-button';
         this.sectionButton.innerHTML = `
             <span class="fontinfo-section-button-label">Names</span>
             <span class="material-symbols-outlined">expand_more</span>
@@ -2945,9 +2945,11 @@ class FontInfoManager {
             existingIcon.remove();
         }
 
-        const errorIcon = document.createElement('span');
-        errorIcon.className = 'material-symbols-outlined feature-error-icon';
-        errorIcon.textContent = 'warning';
+        const errorIcon = createEl(
+            'span',
+            'material-symbols-outlined feature-error-icon',
+            'warning'
+        );
         errorIcon.title = message || 'Feature compilation error';
         (item.querySelector('.feature-item-icons') ?? item).appendChild(
             errorIcon
@@ -3012,9 +3014,7 @@ class FontInfoManager {
 
         this.clearFeatureErrorLineWidget();
 
-        const node = document.createElement('div');
-        node.className = 'feature-error-line-widget';
-        node.textContent = text;
+        const node = createEl('div', 'feature-error-line-widget', text);
 
         this.featureErrorLineWidget = {
             row,
@@ -3614,11 +3614,10 @@ class FontInfoManager {
         if (!fields) {
             return { tab, fields: null };
         }
-        const fieldsEl = document.createElement('div');
+        const fieldsEl = createEl('div', fields.className);
         if (fields.id) {
             fieldsEl.id = fields.id;
         }
-        fieldsEl.className = fields.className;
         tab.appendChild(fieldsEl);
         return { tab, fields: fieldsEl };
     }
@@ -3651,9 +3650,8 @@ class FontInfoManager {
         while (viewContent.firstChild) {
             this.namesTab.appendChild(viewContent.firstChild);
         }
-        this.namesFieldsContainer = document.createElement('div');
+        this.namesFieldsContainer = createEl('div', 'fontinfo-names-fields');
         this.namesFieldsContainer.id = 'fontinfo-names-fields';
-        this.namesFieldsContainer.className = 'fontinfo-names-fields';
         this.namesTab.appendChild(this.namesFieldsContainer);
 
         ({ tab: this.stationsTab, fields: this.stationsFieldsContainer } =
@@ -4439,25 +4437,20 @@ class FontInfoManager {
     }
 
     private createHelperText(text: string): HTMLElement {
-        const helper = document.createElement('div');
-        helper.className = 'localized-string-helper';
-        helper.textContent = text;
-        return helper;
+        return createEl('div', 'localized-string-helper', text);
     }
 
     private createFieldShell(options: {
         label: string;
         dataField?: string;
     }): HTMLElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'localized-string-editor';
+        const wrapper = createEl('div', 'localized-string-editor');
         if (options.dataField) {
             wrapper.setAttribute('data-font-field', options.dataField);
         }
-        const label = document.createElement('label');
-        label.className = 'localized-string-label';
-        label.textContent = options.label;
-        wrapper.appendChild(label);
+        wrapper.appendChild(
+            createEl('label', 'localized-string-label', options.label)
+        );
         return wrapper;
     }
 
@@ -4555,29 +4548,23 @@ class FontInfoManager {
             dataField: 'date'
         });
 
-        const input = document.createElement('input');
+        const input = createEl('input', 'localized-string-input');
         input.type = 'datetime-local';
-        input.className = 'localized-string-input';
 
         let lastCommittedValue = formatDateTimeLocal(date);
         input.value = lastCommittedValue;
         wrapper.appendChild(input);
 
-        const actions = document.createElement('div');
-        actions.className = 'fontinfo-field-actions';
-
-        const nowButton = document.createElement('button');
-        nowButton.type = 'button';
-        nowButton.className = 'localized-string-locales-button';
-        nowButton.textContent = 'Now';
-        nowButton.addEventListener('click', () => {
-            const nextDate = new Date();
-            const formattedValue = formatDateTimeLocal(nextDate);
-            this.commitRootFontFieldValue('date', nextDate);
-            lastCommittedValue = formattedValue;
-            input.value = formattedValue;
-        });
-        actions.appendChild(nowButton);
+        const actions = createEl('div', 'fontinfo-field-actions');
+        actions.appendChild(
+            createButton('localized-string-locales-button', 'Now', () => {
+                const nextDate = new Date();
+                const formattedValue = formatDateTimeLocal(nextDate);
+                this.commitRootFontFieldValue('date', nextDate);
+                lastCommittedValue = formattedValue;
+                input.value = formattedValue;
+            })
+        );
         wrapper.appendChild(actions);
 
         wrapper.appendChild(
@@ -4612,16 +4599,14 @@ class FontInfoManager {
             dataField: 'version'
         });
 
-        const fields = document.createElement('div');
-        fields.className = 'fontinfo-version-fields';
+        const fields = createEl('div', 'fontinfo-version-fields');
 
         const makePartInput = (placeholder: string) => {
-            const input = document.createElement('input');
+            const input = createEl('input', 'localized-string-input');
             input.type = 'number';
             input.step = '1';
             input.min = '0';
             input.placeholder = placeholder;
-            input.className = 'localized-string-input';
             return input;
         };
         const majorInput = makePartInput('Major');
@@ -4881,9 +4866,11 @@ class FontInfoManager {
         onDrop?: (event: DragEvent) => void;
         onDragEnd?: () => void;
     }): HTMLButtonElement {
-        const button = document.createElement('button');
+        const button = createEl(
+            'button',
+            `editor-drawing-item fontinfo-record-item${options.selected ? ' selected' : ''}`
+        );
         button.type = 'button';
-        button.className = `editor-drawing-item fontinfo-record-item${options.selected ? ' selected' : ''}`;
         button.addEventListener('click', options.onClick);
 
         if (options.draggable) {
@@ -4899,36 +4886,40 @@ class FontInfoManager {
             button.addEventListener('dragend', () => options.onDragEnd?.());
         }
 
-        const content = document.createElement('div');
-        content.className =
-            'editor-drawing-item-content fontinfo-record-item-content';
-
-        const primary = document.createElement('div');
-        primary.className = 'fontinfo-record-item-primary station-item-name';
-        primary.textContent = options.primary;
-
-        const secondary = document.createElement('div');
-        secondary.className =
-            'fontinfo-record-item-secondary station-item-location';
+        const content = createEl(
+            'div',
+            'editor-drawing-item-content fontinfo-record-item-content'
+        );
+        const primary = createEl(
+            'div',
+            'fontinfo-record-item-primary station-item-name',
+            options.primary
+        );
+        const secondary = createEl(
+            'div',
+            'fontinfo-record-item-secondary station-item-location'
+        );
         secondary.replaceChildren(
-            ...asSummaryLines(options.secondary).map((line) => {
-                const lineEl = document.createElement('div');
-                lineEl.className =
-                    'fontinfo-record-item-secondary-line station-item-location-line';
-                lineEl.textContent = line;
-                return lineEl;
-            })
+            ...asSummaryLines(options.secondary).map((line) =>
+                createEl(
+                    'div',
+                    'fontinfo-record-item-secondary-line station-item-location-line',
+                    line
+                )
+            )
         );
 
-        content.appendChild(primary);
-        content.appendChild(secondary);
+        content.append(primary, secondary);
         button.appendChild(content);
 
         if (options.draggable) {
-            const handle = document.createElement('span');
-            handle.className = 'material-symbols-outlined feature-drag-handle';
-            handle.textContent = 'drag_indicator';
-            button.appendChild(handle);
+            button.appendChild(
+                createEl(
+                    'span',
+                    'material-symbols-outlined feature-drag-handle',
+                    'drag_indicator'
+                )
+            );
         }
 
         return button;
@@ -5815,12 +5806,11 @@ class FontInfoManager {
         options.setSelectedIndex(selectedIndex);
         options.setSelectedIndices(selectedIndices);
 
-        const layout = document.createElement('div');
-        layout.className = 'fontinfo-records-layout';
-
-        const sidebar = document.createElement('aside');
-        sidebar.className =
-            'view-sidebar view-sidebar-left fontinfo-records-sidebar';
+        const layout = createEl('div', 'fontinfo-records-layout');
+        const sidebar = createEl(
+            'aside',
+            'view-sidebar view-sidebar-left fontinfo-records-sidebar'
+        );
         sidebar.appendChild(
             this.createRecordsSidebarHeader({
                 title: options.title,
@@ -5832,9 +5822,10 @@ class FontInfoManager {
         );
         options.beforeList?.(sidebar);
 
-        const list = document.createElement('div');
-        list.className =
-            'sidebar-list editor-drawings-list fontinfo-records-list';
+        const list = createEl(
+            'div',
+            'sidebar-list editor-drawings-list fontinfo-records-list'
+        );
 
         records.forEach((record, index) => {
             const summary = options.getSummary(index);
@@ -5890,8 +5881,7 @@ class FontInfoManager {
         });
         sidebar.appendChild(list);
 
-        const detail = document.createElement('div');
-        detail.className = 'fontinfo-records-detail';
+        const detail = createEl('div', 'fontinfo-records-detail');
         const selected = records[selectedIndex];
         if (!selected) {
             detail.appendChild(this.createHelperText(options.emptyMessage));
@@ -5899,8 +5889,7 @@ class FontInfoManager {
             options.renderDetail(detail, selected, selectedIndex);
         }
 
-        layout.appendChild(sidebar);
-        layout.appendChild(detail);
+        layout.append(sidebar, detail);
         options.container.appendChild(layout);
     }
 
@@ -6014,7 +6003,8 @@ class FontInfoManager {
                             Record<string, number> | undefined
                     ),
                     onCommit: (axisTag, nextValue) =>
-                        this.commitStationLocationValue(
+                        this.commitRecordLocationValue(
+                            'station',
                             selectedIndex,
                             axisTag,
                             nextValue
@@ -6068,7 +6058,8 @@ class FontInfoManager {
                     value: selectedInstance.name,
                     dataField: `instances.${selectedIndex}.name`,
                     onCommit: (nextValue) =>
-                        this.commitInstanceNameFieldValue(
+                        this.commitRecordNameFieldValue(
+                            'instance',
                             selectedIndex,
                             nextValue
                         )
@@ -6584,18 +6575,9 @@ class FontInfoManager {
         }
     }
 
-    private applyLocalRecordNameFieldValue(
-        kind: 'station' | 'instance',
-        index: number,
-        nextValue: Babelfont.I18NDictionary
-    ) {
+    private getRecord(kind: 'station' | 'instance', index: number): any {
         const font = window.currentFontModel as any;
-        const list = kind === 'station' ? font?.stations : font?.instances;
-        const record = list?.[index];
-        if (!record) {
-            return;
-        }
-        record.name = normalizeLocalizedStringValue(nextValue);
+        return (kind === 'station' ? font?.stations : font?.instances)?.[index];
     }
 
     private commitRecordNameFieldValue(
@@ -6603,9 +6585,7 @@ class FontInfoManager {
         index: number,
         nextValue: Babelfont.I18NDictionary
     ) {
-        const font = window.currentFontModel as any;
-        const list = kind === 'station' ? font?.stations : font?.instances;
-        const record = list?.[index];
+        const record = this.getRecord(kind, index);
         if (!record) {
             return;
         }
@@ -6626,46 +6606,18 @@ class FontInfoManager {
             path: [tab, index, 'name'],
             oldValue: { ...previousValue },
             newValue: { ...normalizedNextValue },
-            applyLocal: () =>
-                this.applyLocalRecordNameFieldValue(
-                    kind,
-                    index,
-                    normalizedNextValue
-                ),
+            applyLocal: () => {
+                const target = this.getRecord(kind, index);
+                if (target) {
+                    target.name =
+                        normalizeLocalizedStringValue(normalizedNextValue);
+                }
+            },
             markDirtyKey: isStation
                 ? 'font-info-station-name'
                 : 'font-info-instance-name',
             refresh: () => this.refreshRecordSidebarItemSummary(tab, index)
         });
-    }
-
-    private applyLocalRecordLocationValue(
-        kind: 'station' | 'instance',
-        index: number,
-        axisTag: string,
-        nextValue: number | undefined
-    ) {
-        const font = window.currentFontModel as any;
-        const list = kind === 'station' ? font?.stations : font?.instances;
-        const record = list?.[index];
-        if (!record) {
-            return;
-        }
-
-        if (nextValue === undefined) {
-            if (record.location) {
-                delete record.location[axisTag];
-                if (Object.keys(record.location).length === 0) {
-                    delete record.location;
-                }
-            }
-            return;
-        }
-
-        if (!record.location) {
-            record.location = {};
-        }
-        record.location[axisTag] = nextValue;
     }
 
     private commitRecordLocationValue(
@@ -6674,9 +6626,7 @@ class FontInfoManager {
         axisTag: string,
         nextValue: number | undefined
     ) {
-        const font = window.currentFontModel as any;
-        const list = kind === 'station' ? font?.stations : font?.instances;
-        const record = list?.[index];
+        const record = this.getRecord(kind, index);
         if (!record) {
             return;
         }
@@ -6687,65 +6637,39 @@ class FontInfoManager {
         }
 
         const isStation = kind === 'station';
+        const tab = isStation ? 'masters' : 'instances';
         this.commitFontPathChange({
             label: isStation
                 ? 'Edit station location'
                 : 'Edit instance location',
-            path: [
-                isStation ? 'masters' : 'instances',
-                index,
-                'location',
-                axisTag
-            ],
+            path: [tab, index, 'location', axisTag],
             oldValue: previousValue,
             newValue: nextValue,
             remove: nextValue === undefined,
-            applyLocal: () =>
-                this.applyLocalRecordLocationValue(
-                    kind,
-                    index,
-                    axisTag,
-                    nextValue
-                ),
+            applyLocal: () => {
+                const target = this.getRecord(kind, index);
+                if (!target) {
+                    return;
+                }
+                if (nextValue === undefined) {
+                    if (target.location) {
+                        delete target.location[axisTag];
+                        if (Object.keys(target.location).length === 0) {
+                            delete target.location;
+                        }
+                    }
+                    return;
+                }
+                if (!target.location) {
+                    target.location = {};
+                }
+                target.location[axisTag] = nextValue;
+            },
             markDirtyKey: isStation
                 ? 'font-info-station-location'
                 : 'font-info-instance-location',
-            refresh: () =>
-                this.refreshRecordSidebarItemSummary(
-                    isStation ? 'masters' : 'instances',
-                    index
-                )
+            refresh: () => this.refreshRecordSidebarItemSummary(tab, index)
         });
-    }
-
-    private commitStationLocationValue(
-        stationIndex: number,
-        axisTag: string,
-        nextValue: number | undefined
-    ) {
-        this.commitRecordLocationValue(
-            'station',
-            stationIndex,
-            axisTag,
-            nextValue
-        );
-    }
-
-    private applyLocalStationMetricValue(
-        stationIndex: number,
-        metricKey: string,
-        nextValue: number
-    ) {
-        const font = window.currentFontModel as any;
-        const station = font?.stations?.[stationIndex];
-        if (!station) {
-            return;
-        }
-
-        if (!station.metrics) {
-            station.metrics = {};
-        }
-        station.metrics[metricKey] = nextValue;
     }
 
     private commitStationMetricValue(
@@ -6753,8 +6677,7 @@ class FontInfoManager {
         metricKey: string,
         nextValue: number
     ) {
-        const font = window.currentFontModel as any;
-        const station = font?.stations?.[stationIndex];
+        const station = this.getRecord('station', stationIndex);
         if (!station) {
             return;
         }
@@ -6769,40 +6692,18 @@ class FontInfoManager {
             path: ['masters', stationIndex, 'metrics', metricKey],
             oldValue: previousValue,
             newValue: nextValue,
-            applyLocal: () =>
-                this.applyLocalStationMetricValue(
-                    stationIndex,
-                    metricKey,
-                    nextValue
-                ),
+            applyLocal: () => {
+                const target = this.getRecord('station', stationIndex);
+                if (!target) {
+                    return;
+                }
+                if (!target.metrics) {
+                    target.metrics = {};
+                }
+                target.metrics[metricKey] = nextValue;
+            },
             markDirtyKey: 'font-info-station-metric'
         });
-    }
-
-    private commitInstanceNameFieldValue(
-        instanceIndex: number,
-        nextValue: Babelfont.I18NDictionary
-    ) {
-        this.commitRecordNameFieldValue('instance', instanceIndex, nextValue);
-    }
-
-    private applyLocalInstanceFieldValue(
-        instanceIndex: number,
-        key: InstanceFieldKey,
-        nextValue: string | boolean | undefined
-    ) {
-        const font = window.currentFontModel as any;
-        const instance = font?.instances?.[instanceIndex];
-        if (!instance) {
-            return;
-        }
-
-        if (nextValue === undefined && key === 'linked_style') {
-            instance.linked_style = undefined;
-            return;
-        }
-
-        instance[key] = nextValue;
     }
 
     private commitInstanceFieldValue(
@@ -6810,8 +6711,7 @@ class FontInfoManager {
         key: InstanceFieldKey,
         nextValue: string | boolean | undefined
     ) {
-        const font = window.currentFontModel as any;
-        const instance = font?.instances?.[instanceIndex];
+        const instance = this.getRecord('instance', instanceIndex);
         if (!instance) {
             return;
         }
@@ -6827,12 +6727,16 @@ class FontInfoManager {
             oldValue: previousValue,
             newValue: nextValue,
             remove: nextValue === undefined && key === 'linked_style',
-            applyLocal: () =>
-                this.applyLocalInstanceFieldValue(
-                    instanceIndex,
-                    key,
-                    nextValue
-                ),
+            applyLocal: () => {
+                const target = this.getRecord('instance', instanceIndex);
+                if (!target) {
+                    return;
+                }
+                target[key] =
+                    nextValue === undefined && key === 'linked_style'
+                        ? undefined
+                        : nextValue;
+            },
             markDirtyKey: 'font-info-instance-field'
         });
     }
@@ -7749,51 +7653,46 @@ class FontInfoManager {
             }
         ];
 
-        (font.stations ?? []).forEach((station, index) => {
-            const prevLoc = {
-                ...((station.location as Record<string, number> | undefined) ??
-                    {})
-            };
-            changes.push({
-                path: ['masters', index, 'location'],
-                oldValue: Object.keys(prevLoc).length > 0 ? prevLoc : undefined,
-                newValue: { ...prevLoc, [tag]: designspaceValue }
-            });
-        });
-
-        (font.instances ?? []).forEach((instance, index) => {
-            const prevLoc = {
-                ...((instance.location as Record<string, number> | undefined) ??
-                    {})
-            };
-            changes.push({
-                path: ['instances', index, 'location'],
-                oldValue: Object.keys(prevLoc).length > 0 ? prevLoc : undefined,
-                newValue: { ...prevLoc, [tag]: designspaceValue }
-            });
-        });
+        const recordGroups: ReadonlyArray<{
+            pathKey: 'masters' | 'instances';
+            listKey: 'stations' | 'instances';
+        }> = [
+            { pathKey: 'masters', listKey: 'stations' },
+            { pathKey: 'instances', listKey: 'instances' }
+        ];
+        for (const { pathKey, listKey } of recordGroups) {
+            ((font as any)[listKey] ?? []).forEach(
+                (
+                    record: { location?: Record<string, number> },
+                    index: number
+                ) => {
+                    const prevLoc = { ...(record.location ?? {}) };
+                    changes.push({
+                        path: [pathKey, index, 'location'],
+                        oldValue:
+                            Object.keys(prevLoc).length > 0
+                                ? prevLoc
+                                : undefined,
+                        newValue: { ...prevLoc, [tag]: designspaceValue }
+                    });
+                }
+            );
+        }
 
         this.commitMultipleFontPathChanges({
             label: `Add ${typeof newAxis.name === 'string' ? newAxis.name : newAxis.name?.dflt || tag} axis`,
             changes,
             applyLocal: () => {
                 this.applyLocalAxesList(clonedNextAxes);
-                (window.currentFontModel as any)?.stations?.forEach(
-                    (station: any) => {
-                        station.location = {
-                            ...(station.location ?? {}),
+                const liveFont = window.currentFontModel as any;
+                for (const { listKey } of recordGroups) {
+                    liveFont?.[listKey]?.forEach((record: any) => {
+                        record.location = {
+                            ...(record.location ?? {}),
                             [tag]: designspaceValue
                         };
-                    }
-                );
-                (window.currentFontModel as any)?.instances?.forEach(
-                    (instance: any) => {
-                        instance.location = {
-                            ...(instance.location ?? {}),
-                            [tag]: designspaceValue
-                        };
-                    }
-                );
+                    });
+                }
             },
             markDirtyKey: 'font-info-axes-list',
             refresh: () => {
@@ -8851,13 +8750,9 @@ class FontInfoManager {
             return;
         }
         for (const plugin of plugins) {
-            const item = document.createElement('div');
-            item.className = 'feature-list-item sidebar-item';
+            const item = createEl('div', 'feature-list-item sidebar-item');
             item.dataset.pluginId = plugin.pluginId;
-            const name = document.createElement('span');
-            name.className = 'feature-name';
-            name.textContent = plugin.title;
-            item.appendChild(name);
+            item.appendChild(createEl('span', 'feature-name', plugin.title));
             item.addEventListener('click', () =>
                 this.showPluginSettings(plugin.pluginId)
             );
@@ -8991,23 +8886,24 @@ class FontInfoManager {
 
         // Add shaper selector dropdown if multiple shapers
         if (availableShapers.length > 1) {
-            const scriptSelectorContainer = document.createElement('div');
-            scriptSelectorContainer.className = 'feature-script-selector';
-
-            const label = document.createElement('span');
-            label.className = 'feature-script-selector-label';
-            label.textContent = 'Shaper';
-
-            const select = document.createElement('select');
-            select.className = 'feature-script-dropdown';
+            const scriptSelectorContainer = createEl(
+                'div',
+                'feature-script-selector'
+            );
+            const label = createEl(
+                'span',
+                'feature-script-selector-label',
+                'Shaper'
+            );
+            const select = createEl('select', 'feature-script-dropdown');
 
             availableShapers.forEach((shaper) => {
-                const option = document.createElement('option');
+                const option = createEl(
+                    'option',
+                    undefined,
+                    shaper.charAt(0).toUpperCase() + shaper.slice(1)
+                );
                 option.value = shaper;
-                // Capitalize shaper name for display
-                const displayName =
-                    shaper.charAt(0).toUpperCase() + shaper.slice(1);
-                option.textContent = displayName;
                 if (shaper === this.selectedShaper) {
                     option.selected = true;
                 }
@@ -9023,8 +8919,7 @@ class FontInfoManager {
                 this.loadFeaturesList(); // Reload with new shaper order
             });
 
-            scriptSelectorContainer.appendChild(label);
-            scriptSelectorContainer.appendChild(select);
+            scriptSelectorContainer.append(label, select);
             listContainer.appendChild(scriptSelectorContainer);
         }
 
@@ -9045,10 +8940,9 @@ class FontInfoManager {
 
         // Helper to add section header
         const addSectionHeader = (text: string) => {
-            const separator = document.createElement('div');
-            separator.className = 'feature-section-separator';
-            separator.textContent = text;
-            listContainer.appendChild(separator);
+            listContainer.appendChild(
+                createEl('div', 'feature-section-separator', text)
+            );
         };
 
         // Add features by category
@@ -10600,6 +10494,17 @@ class FontInfoManager {
         });
     }
 
+    private featureRecordMap(
+        type: FeaNamedKind,
+        features?: {
+            prefixes?: Record<string, Babelfont.PossiblyAutomaticCode>;
+            classes?: Record<string, Babelfont.PossiblyAutomaticCode>;
+        } | null
+    ): Record<string, Babelfont.PossiblyAutomaticCode> | undefined {
+        const source = features ?? window.currentFontModel?.features;
+        return type === 'prefix' ? source?.prefixes : source?.classes;
+    }
+
     private async deleteFeatureItem(
         type: FeatureItemType,
         key: string | number
@@ -10613,6 +10518,17 @@ class FontInfoManager {
                 ? (fontBefore.features?.features?.[Number(key)] ?? null)
                 : null;
         const displayName = this.featureItemDisplayName(type, key);
+        const matchesLiveNamedItem = (
+            namedType: FeaNamedKind,
+            itemName: string
+        ): boolean => {
+            const map = this.featureRecordMap(namedType, fontBefore.features);
+            return (
+                !!map &&
+                unwrapLiveMutableValue(map[itemName]) ===
+                    unwrapLiveMutableValue(codeData)
+            );
+        };
 
         if (this.isManagedGeneratedCode(codeData)) {
             const choice = await showChoiceDialog(
@@ -10635,15 +10551,7 @@ class FontInfoManager {
                     this.closePluginSettingsForm();
                     this.selectItem(type, currentIndex);
                 } else {
-                    const map =
-                        type === 'prefix'
-                            ? fontBefore.features?.prefixes
-                            : fontBefore.features?.classes;
-                    if (
-                        !map ||
-                        unwrapLiveMutableValue(map[String(key)]) !==
-                            unwrapLiveMutableValue(codeData)
-                    ) {
+                    if (!matchesLiveNamedItem(type, String(key))) {
                         return;
                     }
                     this.closePluginSettingsForm();
@@ -10690,15 +10598,7 @@ class FontInfoManager {
         }
 
         const name = String(key);
-        const map =
-            type === 'prefix'
-                ? fontBefore.features?.prefixes
-                : fontBefore.features?.classes;
-        if (
-            !map ||
-            unwrapLiveMutableValue(map[name]) !==
-                unwrapLiveMutableValue(codeData)
-        ) {
+        if (!matchesLiveNamedItem(type, name)) {
             return;
         }
         const names = this.featureItemNames(type);
@@ -10711,11 +10611,7 @@ class FontInfoManager {
                     ? null
                     : this.keyedHistoryTarget(type, neighbor),
             mutate: (doc) => {
-                if (type === 'prefix') {
-                    delete doc.prefixes[name];
-                } else {
-                    delete doc.classes[name];
-                }
+                delete this.featureRecordMap(type, doc)?.[name];
             },
             select: neighbor === undefined ? null : { type, key: neighbor },
             removed: { type, key: name }
@@ -10736,14 +10632,12 @@ class FontInfoManager {
         if (!item || !nameSpan) return;
 
         const oldName = String(key);
-        const input = document.createElement('input');
+        const input = createEl('input', 'feature-rename-input');
         input.type = 'text';
-        input.className = 'feature-rename-input';
         input.value = oldName;
         input.spellcheck = false;
         input.setAttribute('aria-label', `Name of the ${type}`);
-        const error = document.createElement('div');
-        error.className = 'feature-rename-error';
+        const error = createEl('div', 'feature-rename-error');
         error.hidden = true;
 
         const wasDraggable = item.draggable;
@@ -10846,9 +10740,7 @@ class FontInfoManager {
 
         // Re-check live model after awaiting the dialog so concurrent
         // collaborator deletes/renames never crash or clobber.
-        const liveFeatures = window.currentFontModel?.features;
-        const liveMap =
-            type === 'prefix' ? liveFeatures?.prefixes : liveFeatures?.classes;
+        const liveMap = this.featureRecordMap(type);
         if (
             !liveMap ||
             !Object.prototype.hasOwnProperty.call(liveMap, oldName) ||
@@ -10862,8 +10754,9 @@ class FontInfoManager {
             label: type === 'prefix' ? 'Rename prefix' : 'Rename class',
             historyTarget: this.keyedHistoryTarget(type, newName),
             mutate: (doc) => {
-                const map = type === 'prefix' ? doc.prefixes : doc.classes;
+                const map = this.featureRecordMap(type, doc);
                 if (
+                    !map ||
                     !Object.prototype.hasOwnProperty.call(map, oldName) ||
                     Object.prototype.hasOwnProperty.call(map, newName)
                 ) {

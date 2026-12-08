@@ -47,8 +47,7 @@ const { waitForFontEditorReady } = require('./editor-startup-ready.js');
 import {
     fontCompilation,
     requestOpenFontConversion,
-    requestOpenFontSparse,
-    type OpenFontSparseResult
+    requestOpenFontSparse
 } from './font-compilation';
 import {
     buildLocalSparseBootstrap,
@@ -167,20 +166,35 @@ function describeBinaryPrefix(
     return `contents=uint8 len=${contents.length} bytes=${prefixBytes}`;
 }
 
+type OpenFontWorkerPayload = {
+    filename: string;
+    contents: string | Uint8Array | undefined;
+    packageEntries: Record<string, Uint8Array> | undefined;
+    projectEntries: Record<string, Uint8Array> | undefined;
+};
+
 async function runOpenFontWorkerWithRetry<T>(
     path: string,
     extension: string,
     contents: string | Uint8Array | undefined,
+    packageEntries: Record<string, Uint8Array> | undefined,
+    projectEntries: Record<string, Uint8Array> | undefined,
     sourcePlugin: FilesystemPlugin,
     retryLabel: string,
     failureMessage: string,
-    run: () => Promise<T>
+    run: (payload: OpenFontWorkerPayload) => Promise<T>
 ): Promise<T> {
     const maxAttempts = extension === 'glyphs' ? 2 : 1;
+    const payload: OpenFontWorkerPayload = {
+        filename: path.split('/').pop() || path,
+        contents,
+        packageEntries,
+        projectEntries
+    };
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
-            return await run();
+            return await run(payload);
         } catch (error: unknown) {
             const errorMessage = getErrorMessage(error);
 
@@ -208,56 +222,6 @@ async function runOpenFontWorkerWithRetry<T>(
     }
 
     throw new Error(failureMessage);
-}
-
-async function convertSourceToBabelfontViaWorker(
-    path: string,
-    extension: string,
-    contents: string | Uint8Array | undefined,
-    packageEntries: Record<string, Uint8Array> | undefined,
-    projectEntries: Record<string, Uint8Array> | undefined,
-    sourcePlugin: FilesystemPlugin
-): Promise<string> {
-    return runOpenFontWorkerWithRetry(
-        path,
-        extension,
-        contents,
-        sourcePlugin,
-        'conversion',
-        'Font conversion failed after retries',
-        () =>
-            requestOpenFontConversion({
-                filename: path.split('/').pop() || path,
-                contents,
-                packageEntries,
-                projectEntries
-            })
-    );
-}
-
-async function openSourceSparseViaWorker(
-    path: string,
-    extension: string,
-    contents: string | Uint8Array | undefined,
-    packageEntries: Record<string, Uint8Array> | undefined,
-    projectEntries: Record<string, Uint8Array> | undefined,
-    sourcePlugin: FilesystemPlugin
-): Promise<OpenFontSparseResult> {
-    return runOpenFontWorkerWithRetry(
-        path,
-        extension,
-        contents,
-        sourcePlugin,
-        'sparse open',
-        'Sparse font open failed after retries',
-        () =>
-            requestOpenFontSparse({
-                filename: path.split('/').pop() || path,
-                contents,
-                packageEntries,
-                projectEntries
-            })
-    );
 }
 
 async function fetchLocalSparseInitialGlyphs(
@@ -718,73 +682,68 @@ async function openFont(
 
         // For non-.babelfont local files, parse into fontc-worker's FONT_CACHE
         // and stream only the core metadata + catalog + initial working set.
-        if (
-            extension !== 'babelfont' &&
-            sourcePluginId !== 'cloud' &&
-            typeof Worker !== 'undefined'
-        ) {
+        if (extension !== 'babelfont') {
             const convertSpan = timelineSpanStart(
                 'font.open.convertToBabelfont'
             );
+            const useSparse =
+                sourcePluginId !== 'cloud' && typeof Worker !== 'undefined';
             try {
-                console.log(
-                    `Detected ${extension} format, opening sparse via Rust worker...`
-                );
-
-                const sparseResult = await openSourceSparseViaWorker(
-                    path,
-                    extension,
-                    contents,
-                    packageEntries,
-                    projectEntries,
-                    sourcePlugin
-                );
-                const bootstrap = buildLocalSparseBootstrap(sparseResult);
-                const initialText =
-                    readUrlState().text ||
-                    window.localStorage?.getItem('editor_text_buffer') ||
-                    'Hamburgevons';
-                const initialNames = bootstrap.isSparse
-                    ? computeLocalWorkingSetNames(
-                          bootstrap,
-                          [],
-                          initialText,
-                          false
-                      )
-                    : bootstrap.glyphOrder;
-                const initialGlyphs =
-                    await fetchLocalSparseInitialGlyphs(initialNames);
-                localSparse = { bootstrap, initialGlyphs };
+                if (useSparse) {
+                    console.log(
+                        `Detected ${extension} format, opening sparse via Rust worker...`
+                    );
+                    const sparseResult = await runOpenFontWorkerWithRetry(
+                        path,
+                        extension,
+                        contents,
+                        packageEntries,
+                        projectEntries,
+                        sourcePlugin,
+                        'sparse open',
+                        'Sparse font open failed after retries',
+                        requestOpenFontSparse
+                    );
+                    const bootstrap = buildLocalSparseBootstrap(sparseResult);
+                    const initialText =
+                        readUrlState().text ||
+                        window.localStorage?.getItem('editor_text_buffer') ||
+                        'Hamburgevons';
+                    const initialNames = bootstrap.isSparse
+                        ? computeLocalWorkingSetNames(
+                              bootstrap,
+                              [],
+                              initialText,
+                              false
+                          )
+                        : bootstrap.glyphOrder;
+                    const initialGlyphs =
+                        await fetchLocalSparseInitialGlyphs(initialNames);
+                    localSparse = { bootstrap, initialGlyphs };
+                } else {
+                    console.log(
+                        `Detected ${extension} format, converting via Rust...`
+                    );
+                    babelfontJson = await runOpenFontWorkerWithRetry(
+                        path,
+                        extension,
+                        contents,
+                        packageEntries,
+                        projectEntries,
+                        sourcePlugin,
+                        'conversion',
+                        'Font conversion failed after retries',
+                        requestOpenFontConversion
+                    );
+                }
             } finally {
                 timelineSpanEnd(convertSpan);
             }
 
             console.log(
-                `Successfully opened ${extension} via Rust sparse path (${localSparse.initialGlyphs.length}/${localSparse.bootstrap.glyphOrder.length} glyphs hydrated)`
-            );
-        } else if (extension !== 'babelfont') {
-            const convertSpan = timelineSpanStart(
-                'font.open.convertToBabelfont'
-            );
-            try {
-                console.log(
-                    `Detected ${extension} format, converting via Rust...`
-                );
-
-                babelfontJson = await convertSourceToBabelfontViaWorker(
-                    path,
-                    extension,
-                    contents,
-                    packageEntries,
-                    projectEntries,
-                    sourcePlugin
-                );
-            } finally {
-                timelineSpanEnd(convertSpan);
-            }
-
-            console.log(
-                `Successfully converted ${extension} to babelfont format`
+                localSparse
+                    ? `Successfully opened ${extension} via Rust sparse path (${localSparse.initialGlyphs.length}/${localSparse.bootstrap.glyphOrder.length} glyphs hydrated)`
+                    : `Successfully converted ${extension} to babelfont format`
             );
         } else {
             // For .babelfont files, use contents directly (already a string)
@@ -1294,36 +1253,38 @@ document.addEventListener('DOMContentLoaded', () => {
                     });
                     await ready;
                 };
+                const reportGitHubOpenFailure = (
+                    logMessage: string,
+                    err: unknown
+                ) => {
+                    console.error(logMessage, err);
+                    showFontUnavailable(
+                        'This font couldn’t be opened from GitHub',
+                        getErrorMessage(err)
+                    );
+                };
                 try {
                     await openGitHubFromUrl();
                 } catch (error: unknown) {
-                    if (error instanceof GitHubRateLimitError) {
-                        const signedIn = await showGitHubRateLimitDialog(error);
-                        if (signedIn) {
-                            await githubPlugin.refresh();
-                            try {
-                                await openGitHubFromUrl();
-                                return;
-                            } catch (retryError: unknown) {
-                                console.error(
-                                    'Failed to open GitHub font after sign-in:',
-                                    retryError
-                                );
-                                showFontUnavailable(
-                                    'This font couldn’t be opened from GitHub',
-                                    getErrorMessage(retryError)
-                                );
-                                return;
-                            }
+                    if (
+                        error instanceof GitHubRateLimitError &&
+                        (await showGitHubRateLimitDialog(error))
+                    ) {
+                        await githubPlugin.refresh();
+                        try {
+                            await openGitHubFromUrl();
+                            return;
+                        } catch (retryError: unknown) {
+                            reportGitHubOpenFailure(
+                                'Failed to open GitHub font after sign-in:',
+                                retryError
+                            );
+                            return;
                         }
                     }
-                    console.error(
+                    reportGitHubOpenFailure(
                         'Failed to open GitHub font from URL params:',
                         error
-                    );
-                    showFontUnavailable(
-                        'This font couldn’t be opened from GitHub',
-                        getErrorMessage(error)
                     );
                 }
                 return;

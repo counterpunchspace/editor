@@ -1,14 +1,46 @@
+export type AdditionalMetricFamily =
+    'hhea' | 'hhealinegap' | 'typo' | 'typolinegap' | 'win';
+
+export type CoreMetricFamily =
+    'ascender' | 'capheight' | 'xheight' | 'baseline' | 'descender';
+
+export type MetricLineFamily = CoreMetricFamily | AdditionalMetricFamily;
+
+export interface MetricLineEntry {
+    family: MetricLineFamily;
+    y: number;
+    key: string;
+}
+
+export type AdditionalMetricLineEntry = MetricLineEntry & {
+    family: AdditionalMetricFamily;
+};
+
+const CORE_METRIC_KEY_TO_FAMILY: Record<string, CoreMetricFamily> = {
+    Ascender: 'ascender',
+    ascender: 'ascender',
+    CapHeight: 'capheight',
+    capHeight: 'capheight',
+    XHeight: 'xheight',
+    xHeight: 'xheight',
+    Descender: 'descender',
+    descender: 'descender'
+};
+
+const ADDITIONAL_METRIC_KEY_TO_FAMILY: Record<string, AdditionalMetricFamily> =
+    {
+        HheaAscender: 'hhea',
+        HheaDescender: 'hhea',
+        TypoAscender: 'typo',
+        TypoDescender: 'typo',
+        WinAscent: 'win',
+        WinDescent: 'win'
+    };
+
 /** Always-drawn station metrics (plus baseline `0`). */
-export const CORE_VERTICAL_METRIC_KEYS = new Set([
-    'Ascender',
-    'Descender',
-    'ascender',
-    'descender',
-    'xHeight',
-    'XHeight',
-    'capHeight',
-    'CapHeight'
-]);
+export const CORE_VERTICAL_METRIC_KEYS = new Set(
+    Object.keys(CORE_METRIC_KEY_TO_FAMILY)
+);
 
 /**
  * Optional OS/2 / hhea / typo metric lines. Drawn only when Show All Metrics
@@ -16,14 +48,9 @@ export const CORE_VERTICAL_METRIC_KEYS = new Set([
  * gaps are derived separately (descender − gap) in
  * `getAdditionalDrawableMetricLineEntries`.
  */
-export const ADDITIONAL_DRAWABLE_VERTICAL_METRIC_KEYS = new Set([
-    'HheaAscender',
-    'HheaDescender',
-    'TypoAscender',
-    'TypoDescender',
-    'WinAscent',
-    'WinDescent'
-]);
+export const ADDITIONAL_DRAWABLE_VERTICAL_METRIC_KEYS = new Set(
+    Object.keys(ADDITIONAL_METRIC_KEY_TO_FAMILY)
+);
 
 /**
  * Stations panel "Additional metrics" fields. Canvas Show All Metrics draws
@@ -117,45 +144,6 @@ export function getAdditionalDrawableVerticalMetricValues(
     );
 }
 
-export type AdditionalMetricFamily =
-    'hhea' | 'hhealinegap' | 'typo' | 'typolinegap' | 'win';
-
-export type CoreMetricFamily =
-    'ascender' | 'capheight' | 'xheight' | 'baseline' | 'descender';
-
-export type MetricLineFamily = CoreMetricFamily | AdditionalMetricFamily;
-
-export interface MetricLineEntry {
-    family: MetricLineFamily;
-    y: number;
-    key: string;
-}
-
-export type AdditionalMetricLineEntry = MetricLineEntry & {
-    family: AdditionalMetricFamily;
-};
-
-const CORE_METRIC_KEY_TO_FAMILY: Record<string, CoreMetricFamily> = {
-    Ascender: 'ascender',
-    ascender: 'ascender',
-    CapHeight: 'capheight',
-    capHeight: 'capheight',
-    XHeight: 'xheight',
-    xHeight: 'xheight',
-    Descender: 'descender',
-    descender: 'descender'
-};
-
-const ADDITIONAL_METRIC_KEY_TO_FAMILY: Record<string, AdditionalMetricFamily> =
-    {
-        HheaAscender: 'hhea',
-        HheaDescender: 'hhea',
-        TypoAscender: 'typo',
-        TypoDescender: 'typo',
-        WinAscent: 'win',
-        WinDescent: 'win'
-    };
-
 const LINE_GAP_DRAW_SPECS: ReadonlyArray<{
     gapKey: 'TypoLineGap' | 'HheaLineGap';
     descenderKey: 'TypoDescender' | 'HheaDescender';
@@ -173,6 +161,52 @@ const LINE_GAP_DRAW_SPECS: ReadonlyArray<{
     }
 ];
 
+function collectDrawableMetricLineEntries<F extends MetricLineFamily>(
+    verticalMetrics: Record<string, number> | null | undefined,
+    keyToFamily: Record<string, F>
+): Array<MetricLineEntry & { family: F }> {
+    if (!verticalMetrics) {
+        return [];
+    }
+    const entries: Array<MetricLineEntry & { family: F }> = [];
+    for (const [metricKey, family] of Object.entries(keyToFamily)) {
+        const rawValue = verticalMetrics[metricKey];
+        if (!Number.isFinite(rawValue)) {
+            continue;
+        }
+        entries.push({
+            family,
+            y: resolveDrawableMetricY(metricKey, Number(rawValue)),
+            key: metricKey
+        });
+    }
+    return entries;
+}
+
+function resolveLineGapY(
+    verticalMetrics: Record<string, number>,
+    spec: (typeof LINE_GAP_DRAW_SPECS)[number],
+    options: { skipZeroGap?: boolean; caseInsensitive?: boolean } = {}
+): number | null {
+    const read = (key: string) =>
+        options.caseInsensitive
+            ? lookupMetricValue(verticalMetrics, key)
+            : verticalMetrics[key];
+    const gap = read(spec.gapKey);
+    const descender = read(spec.descenderKey);
+    if (
+        !Number.isFinite(gap) ||
+        (options.skipZeroGap && gap === 0) ||
+        !Number.isFinite(descender)
+    ) {
+        return null;
+    }
+    return (
+        resolveDrawableMetricY(spec.descenderKey, Number(descender)) -
+        Number(gap)
+    );
+}
+
 /**
  * Resolve drawable additional-metric lines with short family names.
  * `WinDescent` is stored positive and drawn negative; other values are absolute.
@@ -182,35 +216,19 @@ const LINE_GAP_DRAW_SPECS: ReadonlyArray<{
 export function getAdditionalDrawableMetricLineEntries(
     verticalMetrics: Record<string, number> | null | undefined
 ): AdditionalMetricLineEntry[] {
-    if (!verticalMetrics) {
-        return [];
-    }
-
-    const entries: AdditionalMetricLineEntry[] = [];
-    for (const [metricKey, family] of Object.entries(
+    const entries = collectDrawableMetricLineEntries(
+        verticalMetrics,
         ADDITIONAL_METRIC_KEY_TO_FAMILY
-    )) {
-        const rawValue = verticalMetrics[metricKey];
-        if (!Number.isFinite(rawValue)) {
-            continue;
-        }
-        const y = resolveDrawableMetricY(metricKey, Number(rawValue));
-        entries.push({ family, y, key: metricKey });
+    );
+    if (!verticalMetrics) {
+        return entries;
     }
-
-    for (const { gapKey, descenderKey, family } of LINE_GAP_DRAW_SPECS) {
-        const gap = Number(verticalMetrics[gapKey]);
-        const descender = Number(verticalMetrics[descenderKey]);
-        if (!Number.isFinite(gap) || gap === 0) {
-            continue;
+    for (const spec of LINE_GAP_DRAW_SPECS) {
+        const y = resolveLineGapY(verticalMetrics, spec, { skipZeroGap: true });
+        if (y !== null) {
+            entries.push({ family: spec.family, y, key: spec.gapKey });
         }
-        if (!Number.isFinite(descender)) {
-            continue;
-        }
-        const y = resolveDrawableMetricY(descenderKey, descender) - gap;
-        entries.push({ family, y, key: gapKey });
     }
-
     return entries;
 }
 
@@ -242,26 +260,13 @@ export function getCoreDrawableMetricLineEntries(
     if (!verticalMetrics) {
         return [];
     }
-
-    const entries: MetricLineEntry[] = [];
-    for (const [metricKey, family] of Object.entries(
+    const entries: MetricLineEntry[] = collectDrawableMetricLineEntries(
+        verticalMetrics,
         CORE_METRIC_KEY_TO_FAMILY
-    )) {
-        const rawValue = verticalMetrics[metricKey];
-        if (!Number.isFinite(rawValue)) {
-            continue;
-        }
-        entries.push({
-            family,
-            y: Number(rawValue),
-            key: metricKey
-        });
-    }
-
+    );
     if (!entries.some((entry) => entry.family === 'baseline')) {
         entries.push({ family: 'baseline', y: 0, key: 'baseline' });
     }
-
     return entries;
 }
 
@@ -319,18 +324,24 @@ export function getSnappableVerticalMetricValues(
     );
 }
 
+function getVisibleVerticalMetricExtreme(
+    verticalMetrics: Record<string, number> | null | undefined,
+    pick: (...values: number[]) => number
+): number | null {
+    const values = getVisibleVerticalMetricValues(verticalMetrics);
+    return values.length ? pick(...values) : null;
+}
+
 export function getLowestVisibleVerticalMetricValue(
     verticalMetrics: Record<string, number> | null | undefined
 ): number | null {
-    const metricValues = getVisibleVerticalMetricValues(verticalMetrics);
-    return metricValues.length ? Math.min(...metricValues) : null;
+    return getVisibleVerticalMetricExtreme(verticalMetrics, Math.min);
 }
 
 export function getHighestVisibleVerticalMetricValue(
     verticalMetrics: Record<string, number> | null | undefined
 ): number | null {
-    const metricValues = getVisibleVerticalMetricValues(verticalMetrics);
-    return metricValues.length ? Math.max(...metricValues) : null;
+    return getVisibleVerticalMetricExtreme(verticalMetrics, Math.max);
 }
 
 /**
@@ -338,7 +349,7 @@ export function getHighestVisibleVerticalMetricValue(
  * `baseline` is always 0; italic angle has no meaningful overshoot zone.
  */
 export function isHiddenStationMetricsPanelKey(metricKey: string): boolean {
-    const normalized = metricKey.trim().toLowerCase();
+    const normalized = normalizeMetricKey(metricKey);
     return normalized === 'baseline' || normalized === 'italicangle overshoot';
 }
 
@@ -353,14 +364,6 @@ export interface MetricOvershootBand {
 
 function normalizeMetricKey(metricKey: string): string {
     return metricKey.trim().toLowerCase();
-}
-
-function isItalicAngleMetricKey(metricKey: string): boolean {
-    return normalizeMetricKey(metricKey) === 'italicangle';
-}
-
-function isBaselineMetricKey(metricKey: string): boolean {
-    return normalizeMetricKey(metricKey) === 'baseline';
 }
 
 function metricKeySetHas(keySet: Set<string>, metricKey: string): boolean {
@@ -410,30 +413,21 @@ function resolveOvershootBaseY(
     verticalMetrics: Record<string, number>,
     baseKey: string
 ): number | null {
-    if (isItalicAngleMetricKey(baseKey)) {
+    const normalized = normalizeMetricKey(baseKey);
+    if (normalized === 'italicangle') {
         return null;
     }
-    if (isBaselineMetricKey(baseKey)) {
+    if (normalized === 'baseline') {
         return 0;
     }
 
-    const normalized = normalizeMetricKey(baseKey);
-    if (normalized === 'typolinegap' || normalized === 'hhealinegap') {
-        const spec = LINE_GAP_DRAW_SPECS.find(
-            (entry) => normalizeMetricKey(entry.gapKey) === normalized
-        );
-        if (!spec) {
-            return null;
-        }
-        const gap = lookupMetricValue(verticalMetrics, spec.gapKey);
-        const descender = lookupMetricValue(verticalMetrics, spec.descenderKey);
-        if (!Number.isFinite(gap) || !Number.isFinite(descender)) {
-            return null;
-        }
-        return (
-            resolveDrawableMetricY(spec.descenderKey, descender as number) -
-            (gap as number)
-        );
+    const lineGapSpec = LINE_GAP_DRAW_SPECS.find(
+        (entry) => normalizeMetricKey(entry.gapKey) === normalized
+    );
+    if (lineGapSpec) {
+        return resolveLineGapY(verticalMetrics, lineGapSpec, {
+            caseInsensitive: true
+        });
     }
 
     const rawValue = lookupMetricValue(verticalMetrics, baseKey);
@@ -468,7 +462,7 @@ export function getMetricOvershootBands(
 
         const trimmedKey = metricKey.trim();
         const baseKey = trimmedKey.slice(0, -OVERSHOOT_KEY_SUFFIX.length);
-        if (isItalicAngleMetricKey(baseKey)) {
+        if (normalizeMetricKey(baseKey) === 'italicangle') {
             continue;
         }
         if (!includeAdditional && isAdditionalOvershootBaseKey(baseKey)) {

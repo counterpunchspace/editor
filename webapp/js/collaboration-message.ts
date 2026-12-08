@@ -655,37 +655,37 @@ export function createSyntheticChangeOperationsFromNamedChangePairs(
     patches: NamedChangePair[],
     fallbackWorkerReplayTargets?: WorkerReplayTarget[]
 ): SyntheticChangeOperation[] {
-    return patches.map((patch) => ({
-        op:
-            patch.forward.op === 'replace'
-                ? 'set'
-                : patch.forward.op === 'add'
-                  ? 'add'
-                  : 'remove',
-        path: pathToArray(patch.forward.path),
-        oldValue:
-            patch.inverse.op === 'remove' ? undefined : patch.inverse.value,
-        newValue:
-            patch.forward.op === 'remove' ? undefined : patch.forward.value,
-        replayOldValue:
-            patch.replayOldValue === undefined
-                ? patch.inverse.op === 'remove'
-                    ? undefined
-                    : patch.inverse.value
-                : patch.replayOldValue,
-        replayNewValue:
-            patch.replayNewValue === undefined
-                ? patch.forward.op === 'remove'
-                    ? undefined
-                    : patch.forward.value
-                : patch.replayNewValue,
-        visualAnchorSide: patch.visualAnchorSide ?? null,
-        workerReplayTargets: normalizeWorkerReplayTargets(
-            patch.workerReplayTargets?.length
-                ? patch.workerReplayTargets
-                : fallbackWorkerReplayTargets
-        )
-    }));
+    return patches.map((patch) => {
+        const oldValue =
+            patch.inverse.op === 'remove' ? undefined : patch.inverse.value;
+        const newValue =
+            patch.forward.op === 'remove' ? undefined : patch.forward.value;
+        return {
+            op:
+                patch.forward.op === 'replace'
+                    ? 'set'
+                    : patch.forward.op === 'add'
+                      ? 'add'
+                      : 'remove',
+            path: pathToArray(patch.forward.path),
+            oldValue,
+            newValue,
+            replayOldValue:
+                patch.replayOldValue === undefined
+                    ? oldValue
+                    : patch.replayOldValue,
+            replayNewValue:
+                patch.replayNewValue === undefined
+                    ? newValue
+                    : patch.replayNewValue,
+            visualAnchorSide: patch.visualAnchorSide ?? null,
+            workerReplayTargets: normalizeWorkerReplayTargets(
+                patch.workerReplayTargets?.length
+                    ? patch.workerReplayTargets
+                    : fallbackWorkerReplayTargets
+            )
+        };
+    });
 }
 
 /**
@@ -805,66 +805,39 @@ export function createNamedChangePairFromJsonPatchPair(
 export function createNamedChangePairFromEntry(
     entry: ChangeLogEntry
 ): NamedChangePair {
-    const forwardValue =
-        entry.replayNewValue === undefined
-            ? entry.newValue
-            : entry.replayNewValue;
-    const inverseValue =
-        entry.replayOldValue === undefined
-            ? entry.oldValue
-            : entry.replayOldValue;
+    let forward: NamedChangeOperation;
+    let inverse: NamedChangeOperation;
 
     if (entry.op === 'add') {
-        return {
-            forward: {
-                op: 'add',
-                path: entry.path,
-                value: entry.newValue
-            },
-            inverse: {
-                op: 'remove',
-                path: entry.path
-            },
-            replayOldValue: entry.replayOldValue,
-            replayNewValue: entry.replayNewValue,
-            visualAnchorSide: entry.visualAnchorSide ?? null,
-            workerReplayTargets: normalizeWorkerReplayTargets(
-                entry.workerReplayTargets
-            )
+        forward = { op: 'add', path: entry.path, value: entry.newValue };
+        inverse = { op: 'remove', path: entry.path };
+    } else if (entry.op === 'remove') {
+        forward = { op: 'remove', path: entry.path };
+        inverse = { op: 'add', path: entry.path, value: entry.oldValue };
+    } else {
+        const forwardValue =
+            entry.replayNewValue === undefined
+                ? entry.newValue
+                : entry.replayNewValue;
+        const inverseValue =
+            entry.replayOldValue === undefined
+                ? entry.oldValue
+                : entry.replayOldValue;
+        forward = {
+            op: getNamedPatchOpForSet(inverseValue),
+            path: entry.path,
+            value: forwardValue
         };
-    }
-
-    if (entry.op === 'remove') {
-        return {
-            forward: {
-                op: 'remove',
-                path: entry.path
-            },
-            inverse: {
-                op: 'add',
-                path: entry.path,
-                value: entry.oldValue
-            },
-            replayOldValue: entry.replayOldValue,
-            replayNewValue: entry.replayNewValue,
-            visualAnchorSide: entry.visualAnchorSide ?? null,
-            workerReplayTargets: normalizeWorkerReplayTargets(
-                entry.workerReplayTargets
-            )
+        inverse = {
+            op: inverseValue === undefined ? 'remove' : 'replace',
+            path: entry.path,
+            value: inverseValue
         };
     }
 
     return {
-        forward: {
-            op: getNamedPatchOpForSet(inverseValue),
-            path: entry.path,
-            value: forwardValue
-        },
-        inverse: {
-            op: inverseValue === undefined ? 'remove' : 'replace',
-            path: entry.path,
-            value: inverseValue
-        },
+        forward,
+        inverse,
         replayOldValue: entry.replayOldValue,
         replayNewValue: entry.replayNewValue,
         visualAnchorSide: entry.visualAnchorSide ?? null,

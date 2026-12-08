@@ -1931,8 +1931,7 @@ class GlyphCanvas {
     init(): void {
         this.container.replaceChildren();
 
-        this.canvasHost = document.createElement('div');
-        this.canvasHost.className = 'glyph-canvas-viewport';
+        this.canvasHost = createCanvasEl('div', 'glyph-canvas-viewport');
         this.container.appendChild(this.canvasHost);
 
         // Create canvas element
@@ -1946,8 +1945,7 @@ class GlyphCanvas {
         this.canvas.dataset.hasContextMenu = 'true';
         this.mountCanvasElement();
 
-        this.propertyPanel = document.createElement('div');
-        this.propertyPanel.className = 'glyph-property-panel';
+        this.propertyPanel = createCanvasEl('div', 'glyph-property-panel');
         this.container.appendChild(this.propertyPanel);
 
         this.outlineEditor.canvas = this.canvas;
@@ -5214,8 +5212,10 @@ class GlyphCanvas {
         };
 
         if (isEditMode) {
-            const headerActions = document.createElement('div');
-            headerActions.className = 'editor-drawings-header-actions';
+            const headerActions = createCanvasEl(
+                'div',
+                'editor-drawings-header-actions'
+            );
 
             addDrawingButton = createHeaderIconButton(
                 'add',
@@ -5281,17 +5281,21 @@ class GlyphCanvas {
         ) {
             const selectedFeatureVariationId =
                 this.outlineEditor.getSelectedRootFeatureVariationId();
-            featureVariationsWidget = document.createElement('div');
-            featureVariationsWidget.className =
-                'editor-drawings-widget editor-feature-variations-widget';
-
-            const featureVariationsHeader = document.createElement('div');
-            featureVariationsHeader.className =
-                'editor-section-title editor-drawings-header';
-            const featureVariationsTitle = document.createElement('span');
-            featureVariationsTitle.className = 'editor-section-title-text';
-            featureVariationsTitle.textContent = 'Variations';
-            featureVariationsHeader.appendChild(featureVariationsTitle);
+            featureVariationsWidget = createCanvasEl(
+                'div',
+                'editor-drawings-widget editor-feature-variations-widget'
+            );
+            const featureVariationsHeader = createCanvasEl(
+                'div',
+                'editor-section-title editor-drawings-header'
+            );
+            featureVariationsHeader.appendChild(
+                createCanvasEl(
+                    'span',
+                    'editor-section-title-text',
+                    'Variations'
+                )
+            );
 
             const featureVariationLabel = (
                 featureVariation: FeatureVariationGlyph,
@@ -5375,10 +5379,10 @@ class GlyphCanvas {
                 }
             };
 
-            const featureVariationsHeaderActions =
-                document.createElement('div');
-            featureVariationsHeaderActions.className =
-                'editor-drawings-header-actions';
+            const featureVariationsHeaderActions = createCanvasEl(
+                'div',
+                'editor-drawings-header-actions'
+            );
             featureVariationsHeaderActions.appendChild(
                 createHeaderIconButton(
                     'add',
@@ -5457,16 +5461,19 @@ class GlyphCanvas {
                 });
             };
 
-            const featureVariationsList = document.createElement('div');
-            featureVariationsList.className = 'editor-drawings-list';
+            const featureVariationsList = createCanvasEl(
+                'div',
+                'editor-drawings-list'
+            );
             const createFeatureVariationItem = (
                 label: string,
                 featureVariationId: string | null,
                 featureVariation?: FeatureVariationGlyph
             ): HTMLDivElement => {
-                const item = document.createElement('div');
-                item.className =
-                    'editor-drawing-item editor-feature-variation-item';
+                const item = createCanvasEl(
+                    'div',
+                    'editor-drawing-item editor-feature-variation-item'
+                );
                 item.setAttribute(
                     'data-feature-variation-id',
                     featureVariationId || ''
@@ -5475,12 +5482,13 @@ class GlyphCanvas {
                     item.classList.add('selected');
                 }
 
-                const itemContent = document.createElement('div');
-                itemContent.className = 'editor-drawing-item-content';
-                const name = document.createElement('div');
-                name.className = 'station-item-name';
-                name.textContent = label;
-                itemContent.appendChild(name);
+                const itemContent = createCanvasEl(
+                    'div',
+                    'editor-drawing-item-content'
+                );
+                itemContent.appendChild(
+                    createCanvasEl('div', 'station-item-name', label)
+                );
                 item.appendChild(itemContent);
 
                 if (featureVariation) {
@@ -5513,8 +5521,7 @@ class GlyphCanvas {
         }
 
         // Create stations/drawings list
-        const stationsList = document.createElement('div');
-        stationsList.className = 'editor-drawings-list';
+        const stationsList = createCanvasEl('div', 'editor-drawings-list');
 
         const getLocationTags = (
             ...locations: Array<Record<string, number> | undefined | null>
@@ -5686,8 +5693,7 @@ class GlyphCanvas {
             italicizeName: boolean = false,
             target?: DrawingListContextTarget
         ): HTMLDivElement => {
-            const item = document.createElement('div');
-            item.className = 'editor-drawing-item';
+            const item = createCanvasEl('div', 'editor-drawing-item');
             item.setAttribute('data-station-id', station.id!);
             if (target?.glyphName) {
                 item.setAttribute('data-glyph-name', target.glyphName);
@@ -5705,27 +5711,30 @@ class GlyphCanvas {
                 item.classList.add('selected');
             }
 
-            const itemContent = document.createElement('div');
-            itemContent.className = 'editor-drawing-item-content';
-
-            const nameSpan = document.createElement('div');
-            nameSpan.className = 'station-item-name';
-            if (italicizeName) {
-                nameSpan.classList.add('station-item-name-free');
-            }
-            nameSpan.textContent = displayName;
-            itemContent.appendChild(nameSpan);
+            const itemContent = createCanvasEl(
+                'div',
+                'editor-drawing-item-content'
+            );
+            itemContent.appendChild(
+                createCanvasEl(
+                    'div',
+                    italicizeName
+                        ? 'station-item-name station-item-name-free'
+                        : 'station-item-name',
+                    displayName
+                )
+            );
 
             if (axisValues.length > 0) {
-                const axisSpan = document.createElement('div');
-                axisSpan.className = 'station-item-location';
+                const axisSpan = createCanvasEl('div', 'station-item-location');
                 axisSpan.replaceChildren(
-                    ...axisValues.map((line) => {
-                        const lineEl = document.createElement('div');
-                        lineEl.className = 'station-item-location-line';
-                        lineEl.textContent = line;
-                        return lineEl;
-                    })
+                    ...axisValues.map((line) =>
+                        createCanvasEl(
+                            'div',
+                            'station-item-location-line',
+                            line
+                        )
+                    )
                 );
                 itemContent.appendChild(axisSpan);
             }
@@ -5917,8 +5926,11 @@ class GlyphCanvas {
 
         // In edit mode, add glyph_stack debug label (development mode only, not in test mode)
         if (isEditMode && window.isDevelopment?.() && !window.isTestMode?.()) {
-            const stackLabel = document.createElement('div');
-            stackLabel.className = 'glyph-stack-debug';
+            const stackLabel = createCanvasEl(
+                'div',
+                'glyph-stack-debug',
+                `Stack: ${this.outlineEditor.glyphStack || '(none)'}`
+            );
             stackLabel.style.cssText = `
                 margin-top: 8px;
                 padding: 8px;
@@ -5930,7 +5942,6 @@ class GlyphCanvas {
                 word-break: break-all;
                 line-height: 1.4;
             `;
-            stackLabel.textContent = `Stack: ${this.outlineEditor.glyphStack || '(none)'}`;
             this.glyphStackLabel = stackLabel;
             targetContainer.appendChild(stackLabel);
         }
@@ -6989,10 +7000,7 @@ class GlyphCanvas {
         }
 
         const guideIndex = (drawing.guides?.length ?? 1) - 1;
-        this.outlineEditor.selectedPoints = [];
-        this.outlineEditor.selectedAnchors = [];
-        this.outlineEditor.selectedComponents = [];
-        this.outlineEditor.selectedSidebearingHandle = null;
+        this.clearOutlineSelection();
         this.outlineEditor.selectedGuideHandle =
             guideIndex >= 0 ? { scope: 'drawing', index: guideIndex } : null;
 
@@ -7002,6 +7010,14 @@ class GlyphCanvas {
 
         await this.finalizeGuidePropertyPanelMutation();
         this.focusCanvasNextTick();
+    }
+
+    private clearOutlineSelection(): void {
+        this.outlineEditor.selectedPoints = [];
+        this.outlineEditor.selectedAnchors = [];
+        this.outlineEditor.selectedComponents = [];
+        this.outlineEditor.selectedGuideHandle = null;
+        this.outlineEditor.selectedSidebearingHandle = null;
     }
 
     private claimEvent(e: Event | null): void {
@@ -7211,11 +7227,8 @@ class GlyphCanvas {
             beforeFinalize: () => {
                 const anchorIndex = (activeDrawing.anchors?.length ?? 1) - 1;
                 if (anchorIndex >= 0) {
+                    this.clearOutlineSelection();
                     this.outlineEditor.selectedAnchors = [anchorIndex];
-                    this.outlineEditor.selectedPoints = [];
-                    this.outlineEditor.selectedComponents = [];
-                    this.outlineEditor.selectedGuideHandle = null;
-                    this.outlineEditor.selectedSidebearingHandle = null;
                 }
             }
         });
@@ -7770,18 +7783,6 @@ class GlyphCanvas {
             hasAnchors === (kind === 'anchor') &&
             hasGuide === (kind === 'guide')
         );
-    }
-
-    private hasComponentOnlySelection(): boolean {
-        return this.hasExclusiveSelection('component');
-    }
-
-    private hasAnchorOnlySelection(): boolean {
-        return this.hasExclusiveSelection('anchor');
-    }
-
-    private hasGuideOnlySelection(): boolean {
-        return this.hasExclusiveSelection('guide');
     }
 
     reapplyActiveEditedGlyphAdvanceAfterShape(): boolean {
@@ -10011,11 +10012,13 @@ class GlyphCanvas {
         fieldsRow: HTMLDivElement;
     } {
         this.propertyPanel!.classList.add('component-properties');
-        const content = document.createElement('div');
-        content.className = 'glyph-component-property-panel-content';
-        const fieldsRow = document.createElement('div');
-        fieldsRow.className = 'glyph-component-property-grid';
-        return { content, fieldsRow };
+        return {
+            content: createCanvasEl(
+                'div',
+                'glyph-component-property-panel-content'
+            ),
+            fieldsRow: createCanvasEl('div', 'glyph-component-property-grid')
+        };
     }
 
     private createPropertyTextControl(options: {
@@ -10026,24 +10029,25 @@ class GlyphCanvas {
         className?: string;
         onCommit: (value: string) => Promise<void> | void;
     }): HTMLDivElement {
-        const control = document.createElement('div');
-        control.className = options.className
-            ? `glyph-component-property-control ${options.className}`
-            : 'glyph-component-property-control';
-
-        const labelEl = document.createElement('span');
-        labelEl.className = 'glyph-property-control-label';
-        labelEl.textContent = options.label;
+        const control = createCanvasEl(
+            'div',
+            options.className
+                ? `glyph-component-property-control ${options.className}`
+                : 'glyph-component-property-control'
+        );
+        const labelEl = createCanvasEl(
+            'span',
+            'glyph-property-control-label',
+            options.label
+        );
         labelEl.title = options.labelTitle;
-        control.appendChild(labelEl);
 
-        const input = document.createElement('input');
+        const input = createCanvasEl('input', 'glyph-property-input');
         input.type = 'text';
-        input.className = 'glyph-property-input';
         input.dataset.propertyField = options.field;
         input.value = options.value;
         this.wirePropertyPanelInput(input, { onCommit: options.onCommit });
-        control.appendChild(input);
+        control.append(labelEl, input);
         return control;
     }
 
@@ -10058,22 +10062,25 @@ class GlyphCanvas {
         onCommit: (value: string) => Promise<void> | void;
         getFallbackValue: () => number;
     }): HTMLDivElement {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'glyph-component-property-control';
+        const wrapper = createCanvasEl(
+            'div',
+            'glyph-component-property-control'
+        );
 
         if (options.label) {
-            const labelEl = document.createElement('span');
-            labelEl.className = 'glyph-property-control-label';
-            labelEl.textContent = options.label;
+            const labelEl = createCanvasEl(
+                'span',
+                'glyph-property-control-label',
+                options.label
+            );
             if (options.labelTitle) {
                 labelEl.title = options.labelTitle;
             }
             wrapper.appendChild(labelEl);
         }
 
-        const input = document.createElement('input');
+        const input = createCanvasEl('input', 'glyph-property-input');
         input.type = 'text';
-        input.className = 'glyph-property-input';
         input.dataset.propertyField = options.field;
         if (options.title) {
             input.title = options.title;
@@ -10110,15 +10117,14 @@ class GlyphCanvas {
         labelText: string,
         controls: HTMLElement[]
     ): HTMLDivElement {
-        const group = document.createElement('div');
-        group.className = 'glyph-component-property-transform-group';
-        const label = document.createElement('span');
-        label.className = 'glyph-property-control-label';
-        label.textContent = labelText;
-        group.appendChild(label);
-        for (const control of controls) {
-            group.appendChild(control);
-        }
+        const group = createCanvasEl(
+            'div',
+            'glyph-component-property-transform-group'
+        );
+        group.append(
+            createCanvasEl('span', 'glyph-property-control-label', labelText),
+            ...controls
+        );
         return group;
     }
 
@@ -10132,18 +10138,22 @@ class GlyphCanvas {
         controlTitle?: string;
         onChange: (checked: boolean) => void;
     }): HTMLLabelElement {
-        const control = document.createElement('label');
-        control.className = options.className
-            ? `glyph-component-property-control glyph-component-property-checkbox ${options.className}`
-            : 'glyph-component-property-control glyph-component-property-checkbox';
+        const control = createCanvasEl(
+            'label',
+            options.className
+                ? `glyph-component-property-control glyph-component-property-checkbox ${options.className}`
+                : 'glyph-component-property-control glyph-component-property-checkbox'
+        );
         if (options.controlTitle) {
             control.dataset.propertyField = options.field;
             control.title = options.controlTitle;
         }
 
-        const input = document.createElement('input');
+        const input = createCanvasEl(
+            'input',
+            'glyph-component-property-checkbox-input'
+        );
         input.type = 'checkbox';
-        input.className = 'glyph-component-property-checkbox-input';
         input.dataset.propertyField = options.field;
         input.checked = options.checked;
         if (options.indeterminate) {
@@ -10151,13 +10161,14 @@ class GlyphCanvas {
         }
         input.addEventListener('change', () => options.onChange(input.checked));
 
-        const labelEl = document.createElement('span');
-        labelEl.className = 'glyph-property-control-label';
-        labelEl.textContent = options.label;
+        const labelEl = createCanvasEl(
+            'span',
+            'glyph-property-control-label',
+            options.label
+        );
         labelEl.title = options.labelTitle;
 
-        control.appendChild(labelEl);
-        control.appendChild(input);
+        control.append(labelEl, input);
         return control;
     }
 
@@ -10185,7 +10196,7 @@ class GlyphCanvas {
 
         this.propertyPanel.classList.remove('hidden');
 
-        if (this.hasAnchorOnlySelection()) {
+        if (this.hasExclusiveSelection('anchor')) {
             const currentDrawing = this.getCurrentEditingDrawingModel();
             if (!currentDrawing) {
                 return;
@@ -10254,7 +10265,7 @@ class GlyphCanvas {
             return;
         }
 
-        if (this.hasGuideOnlySelection()) {
+        if (this.hasExclusiveSelection('guide')) {
             const guide = this.getSelectedGuideModel();
             if (!guide) {
                 return;
@@ -10334,12 +10345,17 @@ class GlyphCanvas {
             return;
         }
 
-        const isComponentOnlySelection = this.hasComponentOnlySelection();
+        const isComponentOnlySelection =
+            this.hasExclusiveSelection('component');
         if (this.hasInspectableSelection() && !isComponentOnlySelection) {
-            const placeholder = document.createElement('div');
-            placeholder.className = 'glyph-property-panel-placeholder';
-            const content = document.createElement('div');
-            content.className = 'glyph-component-property-panel-content';
+            const placeholder = createCanvasEl(
+                'div',
+                'glyph-property-panel-placeholder'
+            );
+            const content = createCanvasEl(
+                'div',
+                'glyph-component-property-panel-content'
+            );
 
             const currentDrawing = this.getCurrentEditingDrawingModel();
             const selectedPathIndexes = currentDrawing
@@ -10640,24 +10656,22 @@ class GlyphCanvas {
             return;
         }
 
-        const content = document.createElement('div');
-        content.className = 'glyph-property-panel-content';
+        const content = createCanvasEl('div', 'glyph-property-panel-content');
         const automaticDrawing = drawing.isAutomaticAlignedDrawing();
 
         const createControl = (side: 'left' | 'right', shortLabel: string) => {
-            const wrapper = document.createElement('div');
-            wrapper.className = 'glyph-property-control';
-
-            const label = document.createElement('span');
-            label.className = 'glyph-property-control-label';
+            const wrapper = createCanvasEl('div', 'glyph-property-control');
+            const label = createCanvasEl(
+                'span',
+                'glyph-property-control-label',
+                shortLabel
+            );
             label.dataset.kerningSide = side === 'left' ? 'second' : 'first';
-            label.textContent = shortLabel;
             label.title =
                 side === 'left' ? 'Left sidebearing' : 'Right sidebearing';
 
-            const input = document.createElement('input');
+            const input = createCanvasEl('input', 'glyph-property-input');
             input.type = 'text';
-            input.className = 'glyph-property-input';
             input.dataset.sidebearingSide = side;
             input.dataset.propertyField = `side-${side}`;
 
@@ -10702,16 +10716,16 @@ class GlyphCanvas {
                       }
             });
 
-            const valueLabel = document.createElement('span');
-            valueLabel.className = 'glyph-property-value';
-            valueLabel.textContent = String(
-                resolution.value ??
-                    (side === 'left' ? drawing.lsb : drawing.rsb)
+            const valueLabel = createCanvasEl(
+                'span',
+                'glyph-property-value',
+                String(
+                    resolution.value ??
+                        (side === 'left' ? drawing.lsb : drawing.rsb)
+                )
             );
 
-            wrapper.appendChild(label);
-            wrapper.appendChild(input);
-            wrapper.appendChild(valueLabel);
+            wrapper.append(label, input, valueLabel);
             return wrapper;
         };
 
@@ -10866,9 +10880,11 @@ class GlyphCanvas {
                       ? String(context.selectedValue)
                       : '';
 
-            const input = document.createElement('input');
+            const input = createCanvasEl(
+                'input',
+                'glyph-property-input glyph-kerning-value-input'
+            );
             input.type = 'text';
-            input.className = 'glyph-property-input glyph-kerning-value-input';
             input.dataset.propertyField = 'text-mode-kerning-value';
             input.value = initialValue;
             input.placeholder = '0';
@@ -11422,10 +11438,13 @@ class GlyphCanvas {
                 await this.displayStationsList(nextContent, false); // Build off-DOM first; select after mount
             } else {
                 // No glyph selected
-                const emptyMessage = document.createElement('div');
-                emptyMessage.className = 'editor-empty-message';
-                emptyMessage.textContent = 'No glyph selected';
-                nextContent.appendChild(emptyMessage);
+                nextContent.appendChild(
+                    createCanvasEl(
+                        'div',
+                        'editor-empty-message',
+                        'No glyph selected'
+                    )
+                );
             }
 
             this.propertiesSection.replaceChildren(
@@ -12484,14 +12503,18 @@ function initCanvas() {
         mainContainer.style.overflow = 'hidden';
 
         // Create left sidebar for glyph properties
-        const leftSidebar = document.createElement('div');
+        const leftSidebar = createCanvasEl(
+            'div',
+            'view-sidebar view-sidebar-left'
+        );
         leftSidebar.id = 'glyph-properties-sidebar';
-        leftSidebar.className = 'view-sidebar view-sidebar-left';
 
         // Create right sidebar for axes
-        const rightSidebar = document.createElement('div');
+        const rightSidebar = createCanvasEl(
+            'div',
+            'view-sidebar view-sidebar-right'
+        );
         rightSidebar.id = 'glyph-editor-sidebar';
-        rightSidebar.className = 'view-sidebar view-sidebar-right';
 
         const rightSidebarScrollContent = document.createElement('div');
         rightSidebarScrollContent.id = 'glyph-editor-scroll-content';
@@ -12505,9 +12528,7 @@ function initCanvas() {
         canvasContainer.style.position = 'relative';
 
         // Assemble layout (left sidebar, canvas, right sidebar)
-        mainContainer.appendChild(leftSidebar);
-        mainContainer.appendChild(canvasContainer);
-        mainContainer.appendChild(rightSidebar);
+        mainContainer.append(leftSidebar, canvasContainer, rightSidebar);
         editorContent.appendChild(mainContainer);
 
         const responsiveEditorView = document.getElementById('view-editor');
@@ -12725,6 +12746,20 @@ function setupFontLoadingListener() {
                     deferredIdleViewLock =
                         !isLivePreview && gc.hasPendingIdleViewLock();
 
+                    const swapCompiledFontBytes = (
+                        bytes: Uint8Array,
+                        swapOptions?: { skipRebuildNameToGid?: boolean }
+                    ) => {
+                        gc.fontBytes = bytes;
+                        gc.axesManager!.fontBytes = bytes;
+                        gc.textRunEditor!.swapFontBlob(bytes, swapOptions);
+                    };
+                    const recordAppliedRevision = (revision: number) => {
+                        if (Number.isFinite(revision)) {
+                            latestAppliedEditingRevision = revision;
+                        }
+                    };
+
                     // Live outline previews skip reshaping: the preview font
                     // omits features/kerning for speed, so a reshape would
                     // jump the canvas wherever kerning precedes the active
@@ -12734,9 +12769,7 @@ function setupFontLoadingListener() {
                     // Remote/inferred outline-only packets may still reshape
                     // here; that path must not become the local commit contract.
                     if (compilationMode === 'outline-only') {
-                        gc.fontBytes = fontBytesArray;
-                        gc.axesManager!.fontBytes = fontBytesArray;
-                        gc.textRunEditor!.swapFontBlob(fontBytesArray, {
+                        swapCompiledFontBytes(fontBytesArray, {
                             skipRebuildNameToGid: true
                         });
                         const didReshapeOutlineOnly =
@@ -12756,9 +12789,7 @@ function setupFontLoadingListener() {
                                 : 'canvas.editingFontCompiled.outlineOnlySwapped'
                         );
 
-                        if (Number.isFinite(incomingRevision)) {
-                            latestAppliedEditingRevision = incomingRevision;
-                        }
+                        recordAppliedRevision(incomingRevision);
 
                         if (isSidebearingSession) {
                             // Keep live-patched advances; do not reshape or
@@ -12796,9 +12827,7 @@ function setupFontLoadingListener() {
 
                     // Anchor-only compilation — swap blob + reshape for GPOS mark positions
                     if (compilationMode === 'anchor-only') {
-                        gc.fontBytes = fontBytesArray;
-                        gc.axesManager!.fontBytes = fontBytesArray;
-                        gc.textRunEditor!.swapFontBlob(fontBytesArray, {
+                        swapCompiledFontBytes(fontBytesArray, {
                             skipRebuildNameToGid: true
                         });
                         gc.textRunEditor!.shapeText(true);
@@ -12806,9 +12835,7 @@ function setupFontLoadingListener() {
                             'canvas.editingFontCompiled.anchorOnlySwapped'
                         );
 
-                        if (Number.isFinite(incomingRevision)) {
-                            latestAppliedEditingRevision = incomingRevision;
-                        }
+                        recordAppliedRevision(incomingRevision);
 
                         if (deferredIdleViewLock) {
                             gc.consumeIdleViewLockAfterReshape();
@@ -12838,9 +12865,7 @@ function setupFontLoadingListener() {
                             'canvas.editingFontCompiled.kerningOnlyShaped'
                         );
 
-                        if (Number.isFinite(incomingRevision)) {
-                            latestAppliedEditingRevision = incomingRevision;
-                        }
+                        recordAppliedRevision(incomingRevision);
 
                         gc.markLiveKerningPreviewPresented();
                         gc.requestRepaintAfterCompile({
@@ -12879,9 +12904,7 @@ function setupFontLoadingListener() {
                             gc.pendingTextModeKerningCursorAnchor = false;
                         }
                         timelineSpanEnd(spanId);
-                        if (Number.isFinite(incomingRevision)) {
-                            latestAppliedEditingRevision = incomingRevision;
-                        }
+                        recordAppliedRevision(incomingRevision);
                     };
 
                     if (
@@ -12892,9 +12915,7 @@ function setupFontLoadingListener() {
                         const setFontSpanId = timelineSpanStart(
                             'canvas.editingFontCompiled.setFont'
                         );
-                        gc.fontBytes = fontBytesArray;
-                        gc.axesManager!.fontBytes = fontBytesArray;
-                        gc.textRunEditor!.swapFontBlob(fontBytesArray);
+                        swapCompiledFontBytes(fontBytesArray);
                         gc.outlineEditor.clearPendingLiveOutlineAdvanceSync();
                         timelineSpanEnd(setFontSpanId);
 
