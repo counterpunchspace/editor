@@ -1910,37 +1910,28 @@ export class TextRunEditor {
         }
     }
 
-    destroyHarfbuzz() {
-        // Clean up old HarfBuzz font
-        if (this.hbFont) {
-            this.hbFont.destroy();
-            this.hbFont = null;
+    private destroyHarfbuzzHandle(slot: 'primary' | 'shaping'): void {
+        const keys =
+            slot === 'primary'
+                ? (['hbFont', 'hbFace', 'hbBlob'] as const)
+                : ([
+                      'shapingHbFont',
+                      'shapingHbFace',
+                      'shapingHbBlob'
+                  ] as const);
+        for (const key of keys) {
+            this[key]?.destroy();
+            this[key] = null;
         }
-        if (this.hbFace) {
-            this.hbFace.destroy();
-            this.hbFace = null;
-        }
-        if (this.hbBlob) {
-            this.hbBlob.destroy();
-            this.hbBlob = null;
-        }
+    }
 
+    destroyHarfbuzz() {
+        this.destroyHarfbuzzHandle('primary');
         this.destroyShapingHarfbuzz();
     }
 
     destroyShapingHarfbuzz() {
-        if (this.shapingHbFont) {
-            this.shapingHbFont.destroy();
-            this.shapingHbFont = null;
-        }
-        if (this.shapingHbFace) {
-            this.shapingHbFace.destroy();
-            this.shapingHbFace = null;
-        }
-        if (this.shapingHbBlob) {
-            this.shapingHbBlob.destroy();
-            this.shapingHbBlob = null;
-        }
+        this.destroyHarfbuzzHandle('shaping');
         this.shapingFontBlob = null;
     }
 
@@ -1950,13 +1941,22 @@ export class TextRunEditor {
         this.explicitGlyphOutlineGeneration += 1;
     }
 
-    private createHarfbuzzFont(
+    private installHarfbuzzFont(
+        slot: 'primary' | 'shaping',
         fontData: Uint8Array,
         applyVariations: boolean
-    ): { blob: any; face: any; font: any } | null {
-        if (!this.hb) {
-            return null;
-        }
+    ): boolean {
+        const [blobField, hbBlobKey, hbFaceKey, hbFontKey] =
+            slot === 'primary'
+                ? (['fontBlob', 'hbBlob', 'hbFace', 'hbFont'] as const)
+                : ([
+                      'shapingFontBlob',
+                      'shapingHbBlob',
+                      'shapingHbFace',
+                      'shapingHbFont'
+                  ] as const);
+        this[blobField] = fontData;
+        if (!this.hb) return false;
         const blob = this.hb.createBlob(fontData);
         const face = this.hb.createFace(blob, 0);
         const font = this.hb.createFont(face);
@@ -1967,7 +1967,10 @@ export class TextRunEditor {
         ) {
             font.setVariations(this.axesManager.variationSettings);
         }
-        return { blob, face, font };
+        this[hbBlobKey] = blob;
+        this[hbFaceKey] = face;
+        this[hbFontKey] = font;
+        return true;
     }
 
     async setFont(fontData: Uint8Array, isInitialLoad: boolean = false) {
@@ -1989,15 +1992,9 @@ export class TextRunEditor {
             this.intrinsicGlyphAdvances.clear();
         }
 
-        // Store font blob
-        this.fontBlob = fontData;
-        const created = this.createHarfbuzzFont(fontData, false);
-        if (!created) {
+        if (!this.installHarfbuzzFont('primary', fontData, false)) {
             return;
         }
-        this.hbBlob = created.blob;
-        this.hbFace = created.face;
-        this.hbFont = created.font;
 
         console.log('Font loaded into HarfBuzz');
 
@@ -2017,14 +2014,7 @@ export class TextRunEditor {
 
     setShapingFontBlob(fontData: Uint8Array): void {
         this.destroyShapingHarfbuzz();
-        this.shapingFontBlob = fontData;
-        const created = this.createHarfbuzzFont(fontData, true);
-        if (!created) {
-            return;
-        }
-        this.shapingHbBlob = created.blob;
-        this.shapingHbFace = created.face;
-        this.shapingHbFont = created.font;
+        this.installHarfbuzzFont('shaping', fontData, true);
     }
 
     /**
@@ -2040,15 +2030,10 @@ export class TextRunEditor {
     ): void {
         this.destroyHarfbuzz();
         this.invalidateExplicitGlyphOutlineCache();
-        this.fontBlob = fontData;
         // Before HarfBuzz loads, keep the bytes; loadHarfBuzz reshapes them.
-        const created = this.createHarfbuzzFont(fontData, true);
-        if (!created) {
+        if (!this.installHarfbuzzFont('primary', fontData, true)) {
             return;
         }
-        this.hbBlob = created.blob;
-        this.hbFace = created.face;
-        this.hbFont = created.font;
 
         if (!(
             options?.skipRebuildNameToGid && this.editingFontNameToGid.size > 0

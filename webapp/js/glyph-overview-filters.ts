@@ -911,162 +911,132 @@ export class GlyphOverviewFilterManager {
         }
     }
 
-    /**
-     * Snapshot every glyph's current `isCompatible` boolean without emitting
-     * events. Called on full filter rebuilds so subsequent edits can toggle.
-     */
-    seedGlyphCompatibilityState(): void {
-        this.glyphCompatibilityByName.clear();
+    private seedGlyphBooleanState(
+        stateByName: Map<string, boolean>,
+        readValue: (glyph: any) => boolean
+    ): void {
+        stateByName.clear();
         const glyphs = window.currentFontModel?.glyphs;
-        if (!Array.isArray(glyphs)) {
-            return;
-        }
+        if (!Array.isArray(glyphs)) return;
         for (const glyph of glyphs) {
-            const glyphName =
-                typeof glyph?.name === 'string' ? glyph.name : undefined;
-            if (!glyphName) {
-                continue;
+            if (typeof glyph?.name === 'string' && glyph.name) {
+                stateByName.set(glyph.name, readValue(glyph));
             }
-            this.glyphCompatibilityByName.set(
-                glyphName,
-                Boolean(glyph.isCompatible)
-            );
         }
+    }
+
+    /** Snapshot every glyph's `isCompatible` without emitting events. */
+    seedGlyphCompatibilityState(): void {
+        this.seedGlyphBooleanState(this.glyphCompatibilityByName, (g) =>
+            Boolean(g.isCompatible)
+        );
     }
 
     private getFontGlyphNames(): string[] {
         const glyphs = window.currentFontModel?.glyphs;
-        if (!Array.isArray(glyphs)) {
-            return [];
-        }
+        if (!Array.isArray(glyphs)) return [];
         return glyphs
-            .map((glyph: { name?: string }) => glyph?.name)
+            .map((g: { name?: string }) => g?.name)
             .filter(
                 (name: unknown): name is string =>
                     typeof name === 'string' && name.length > 0
             );
     }
 
-    /**
-     * Recheck outline compatibility for the given glyphs (or every glyph when
-     * stations change) and emit `glyph.compatibility.changed` only when the
-     * boolean toggles relative to the last observed value.
-     */
-    private collectCompatibilityToggleChanges(
-        glyphNames: Iterable<string>,
-        recheckAllGlyphs: boolean
+    private collectGlyphBooleanToggles(
+        glyphNames: Iterable<string> | 'all',
+        stateByName: Map<string, boolean>,
+        readValue: (glyph: any) => boolean,
+        buildChange: (
+            glyphName: string,
+            value: boolean,
+            glyph: any
+        ) => GlyphFilterChange
     ): GlyphFilterChange[] {
         const changes: GlyphFilterChange[] = [];
         const font = window.currentFontModel;
-        if (!font) {
-            return changes;
-        }
-
-        const names = recheckAllGlyphs
-            ? this.getFontGlyphNames()
-            : [...new Set(glyphNames)];
-
+        if (!font) return changes;
+        const names =
+            glyphNames === 'all'
+                ? this.getFontGlyphNames()
+                : [...new Set(glyphNames)];
         for (const glyphName of names) {
             const glyph =
                 typeof font.findGlyph === 'function'
                     ? font.findGlyph(glyphName)
                     : Array.isArray(font.glyphs)
                       ? font.glyphs.find(
-                            (candidate: { name?: string }) =>
-                                candidate?.name === glyphName
+                            (c: { name?: string }) => c?.name === glyphName
                         )
                       : undefined;
-
             if (!glyph) {
-                this.glyphCompatibilityByName.delete(glyphName);
+                stateByName.delete(glyphName);
                 continue;
             }
+            const nextValue = readValue(glyph);
+            const previous = stateByName.get(glyphName);
+            stateByName.set(glyphName, nextValue);
+            // First observation seeds state only — a toggle requires a prior known value.
+            if (previous === undefined || previous === nextValue) continue;
+            changes.push(buildChange(glyphName, nextValue, glyph));
+        }
+        return changes;
+    }
 
-            const compatible = Boolean(glyph.isCompatible);
-            const previous = this.glyphCompatibilityByName.get(glyphName);
-            this.glyphCompatibilityByName.set(glyphName, compatible);
-
-            // First observation seeds state only — a toggle requires a prior
-            // known value (normally established by seedGlyphCompatibilityState).
-            if (previous === undefined || previous === compatible) {
-                continue;
-            }
-
-            const drawingIds = Array.isArray(glyph.drawings)
-                ? glyph.drawings
-                      .map((drawing: { id?: string }) => drawing?.id)
-                      .filter(
-                          (id: unknown): id is string =>
-                              typeof id === 'string' && id.length > 0
-                      )
-                : [];
-
-            changes.push({
+    /** Recheck outline compatibility and emit `glyph.compatibility.changed` on toggles. */
+    private collectCompatibilityToggleChanges(
+        glyphNames: Iterable<string>,
+        recheckAllGlyphs: boolean
+    ): GlyphFilterChange[] {
+        return this.collectGlyphBooleanToggles(
+            recheckAllGlyphs ? 'all' : glyphNames,
+            this.glyphCompatibilityByName,
+            (g) => Boolean(g.isCompatible),
+            (glyphName, compatible, glyph) => ({
                 type: 'glyph.compatibility.changed',
                 metadata: {
                     glyphName,
                     compatible,
-                    drawingIds
+                    drawingIds: Array.isArray(glyph.drawings)
+                        ? glyph.drawings
+                              .map((d: { id?: string }) => d?.id)
+                              .filter(
+                                  (id: unknown): id is string =>
+                                      typeof id === 'string' && id.length > 0
+                              )
+                        : []
                 }
-            });
-        }
-
-        return changes;
+            })
+        );
     }
 
     private hasQaSubscriber(): boolean {
-        return this.getAllLoadedPlugins().some((plugin) =>
-            plugin.eventTypes.includes('glyph.qa.changed')
+        return this.getAllLoadedPlugins().some((p) =>
+            p.eventTypes.includes('glyph.qa.changed')
         );
     }
 
     /** Snapshot every glyph's `hasQaIssues` without emitting events. */
     seedGlyphQaState(): void {
-        this.glyphQaIssuesByName.clear();
-        for (const glyph of window.currentFontModel?.glyphs || []) {
-            if (typeof glyph?.name === 'string' && glyph.name) {
-                this.glyphQaIssuesByName.set(
-                    glyph.name,
-                    Boolean(glyph.hasQaIssues)
-                );
-            }
-        }
+        this.seedGlyphBooleanState(this.glyphQaIssuesByName, (g) =>
+            Boolean(g.hasQaIssues)
+        );
     }
 
-    /**
-     * Recheck `hasQaIssues` for the given glyphs, or for every glyph, and
-     * emit `glyph.qa.changed` only when it toggles.
-     */
+    /** Recheck `hasQaIssues` and emit `glyph.qa.changed` on toggles. */
     collectQaToggleChanges(
         glyphNames: Iterable<string> | 'all'
     ): GlyphFilterChange[] {
-        const changes: GlyphFilterChange[] = [];
-        const font = window.currentFontModel;
-        if (!font || !this.hasQaSubscriber()) {
-            return changes;
-        }
-        const names =
-            glyphNames === 'all'
-                ? this.getFontGlyphNames()
-                : [...new Set(glyphNames)];
-        for (const glyphName of names) {
-            const glyph = font.findGlyph(glyphName);
-            if (!glyph) {
-                this.glyphQaIssuesByName.delete(glyphName);
-                continue;
-            }
-            const hasQaIssues = Boolean(glyph.hasQaIssues);
-            const previous = this.glyphQaIssuesByName.get(glyphName);
-            this.glyphQaIssuesByName.set(glyphName, hasQaIssues);
-            if (previous === undefined || previous === hasQaIssues) {
-                continue;
-            }
-            changes.push({
+        if (!this.hasQaSubscriber()) return [];
+        return this.collectGlyphBooleanToggles(
+            glyphNames,
+            this.glyphQaIssuesByName,
+            (g) => Boolean(g.hasQaIssues),
+            (glyphName, hasQaIssues) => ({
                 type: 'glyph.qa.changed',
                 metadata: { glyphName, hasQaIssues }
-            });
-        }
-        return changes;
+            })
+        );
     }
 
     /**

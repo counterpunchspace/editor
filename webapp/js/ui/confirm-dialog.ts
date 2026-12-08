@@ -115,9 +115,49 @@ function renderConfirmDialogHtml(
     `;
 }
 
-/**
- * Two-choice confirm. Escape, close, and the backdrop cancel.
- */
+export type DialogChoice = {
+    id: string;
+    label: string;
+    style?: 'primary' | 'danger';
+};
+
+function showActionDialog<T>(
+    title: string,
+    bodyHtml: string,
+    choices: DialogChoice[],
+    opts: {
+        attr?: 'action' | 'choice';
+        focusSelector?: string;
+        onDismiss: () => T;
+        onSelect: (value: string | null) => T;
+    }
+): Promise<T> {
+    const attr = opts.attr ?? 'action';
+    const actionsHtml = choices
+        .map(
+            (c) =>
+                `<button type="button" class="dialog-button${c.style ? ` dialog-button-${c.style}` : ''}" data-${attr}="${escapeHtml(c.id)}">${escapeHtml(c.label)}</button>`
+        )
+        .join('');
+    return new Promise((resolve) => {
+        const { overlay, close } = mountModalOverlay({
+            zIndex: '10002',
+            innerHTML: renderConfirmDialogHtml(title, bodyHtml, actionsHtml),
+            focusSelector: opts.focusSelector,
+            onDismiss: () => resolve(opts.onDismiss())
+        });
+        overlay.querySelectorAll(`[data-${attr}]`).forEach((btn) => {
+            btn.addEventListener('click', () => {
+                close();
+                resolve(
+                    opts.onSelect((btn as HTMLElement).dataset[attr] ?? null)
+                );
+            });
+        });
+    });
+}
+
+/** Two-choice confirm. Escape, close, and the backdrop cancel. */
 export function showProceedDialog(
     title: string,
     message: string,
@@ -127,71 +167,31 @@ export function showProceedDialog(
         danger?: boolean;
     } = {}
 ): Promise<boolean> {
-    const proceedClass = options.danger
-        ? 'dialog-button dialog-button-danger'
-        : 'dialog-button dialog-button-primary';
-    return new Promise((resolve) => {
-        const { overlay, close } = mountModalOverlay({
-            zIndex: '10002',
-            innerHTML: renderConfirmDialogHtml(
-                title,
-                `<p>${escapeHtml(message)}</p>`,
-                `<button type="button" class="dialog-button" data-action="cancel">${escapeHtml(options.cancelLabel ?? 'Cancel')}</button>
-                 <button type="button" class="${proceedClass}" data-action="proceed">${escapeHtml(options.proceedLabel ?? 'Proceed')}</button>`
-            ),
-            onDismiss: () => resolve(false)
-        });
-
-        overlay.querySelectorAll('[data-action]').forEach((button) => {
-            button.addEventListener('click', () => {
-                close();
-                resolve((button as HTMLElement).dataset.action === 'proceed');
-            });
-        });
-    });
+    return showActionDialog(
+        title,
+        `<p>${escapeHtml(message)}</p>`,
+        [
+            { id: 'cancel', label: options.cancelLabel ?? 'Cancel' },
+            {
+                id: 'proceed',
+                label: options.proceedLabel ?? 'Proceed',
+                style: options.danger ? 'danger' : 'primary'
+            }
+        ],
+        { onDismiss: () => false, onSelect: (v) => v === 'proceed' }
+    );
 }
 
-export type DialogChoice = {
-    id: string;
-    label: string;
-    style?: 'primary' | 'danger';
-};
-
-/**
- * Confirm with several named choices, shown left to right. Escape, close, and
- * the backdrop resolve with null.
- */
+/** Confirm with several named choices, shown left to right. Escape, close, and the backdrop resolve with null. */
 export function showChoiceDialog(
     title: string,
     message: string,
     choices: DialogChoice[]
 ): Promise<string | null> {
-    return new Promise((resolve) => {
-        const buttons = choices
-            .map((choice) => {
-                const style = choice.style
-                    ? ` dialog-button-${choice.style}`
-                    : '';
-                return `<button type="button" class="dialog-button${style}" data-choice="${escapeHtml(choice.id)}">${escapeHtml(choice.label)}</button>`;
-            })
-            .join('');
-
-        const { overlay, close } = mountModalOverlay({
-            zIndex: '10002',
-            innerHTML: renderConfirmDialogHtml(
-                title,
-                `<p>${escapeHtml(message)}</p>`,
-                buttons
-            ),
-            onDismiss: () => resolve(null)
-        });
-
-        overlay.querySelectorAll('[data-choice]').forEach((button) => {
-            button.addEventListener('click', () => {
-                close();
-                resolve((button as HTMLElement).dataset.choice ?? null);
-            });
-        });
+    return showActionDialog(title, `<p>${escapeHtml(message)}</p>`, choices, {
+        attr: 'choice',
+        onDismiss: () => null,
+        onSelect: (v) => v
     });
 }
 
@@ -199,32 +199,20 @@ export function showNamedUnsavedChangesDialog({
     subjectType,
     subjectName
 }: UnsavedChangesDialogOptions): Promise<ConfirmChoice> {
-    return new Promise((resolve) => {
-        const escapedType = escapeHtml(subjectType);
-        const escapedName = escapeHtml(subjectName);
-
-        const { overlay, close } = mountModalOverlay({
-            zIndex: '10002',
-            innerHTML: renderConfirmDialogHtml(
-                'Unsaved Changes',
-                `<p>${escapedType} <strong>${escapedName}</strong> has unsaved changes. What do you want to do?</p>`,
-                `<button type="button" class="dialog-button dialog-button-danger" data-action="discard">Don't Save</button>
-                 <button type="button" class="dialog-button" data-action="cancel">Cancel</button>
-                 <button type="button" class="dialog-button dialog-button-primary" data-action="save">Save</button>`
-            ),
+    return showActionDialog(
+        'Unsaved Changes',
+        `<p>${escapeHtml(subjectType)} <strong>${escapeHtml(subjectName)}</strong> has unsaved changes. What do you want to do?</p>`,
+        [
+            { id: 'discard', label: "Don't Save", style: 'danger' },
+            { id: 'cancel', label: 'Cancel' },
+            { id: 'save', label: 'Save', style: 'primary' }
+        ],
+        {
             focusSelector: '[data-action="save"]',
-            onDismiss: () => resolve('cancel')
-        });
-
-        overlay.querySelectorAll('[data-action]').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const action = (btn as HTMLElement).dataset
-                    .action as ConfirmChoice;
-                close();
-                resolve(action);
-            });
-        });
-    });
+            onDismiss: () => 'cancel',
+            onSelect: (v) => v as ConfirmChoice
+        }
+    );
 }
 
 /**
