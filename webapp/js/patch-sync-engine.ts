@@ -8092,9 +8092,16 @@ export class PatchSyncEngine {
             return;
         }
         const resolved = remaps.flatMap((remap) => {
+            // If the target name is already held by a live shard whose stored
+            // `name` equals `remap.newName`, the shard-level rename already
+            // landed ahead of `font-core` (CT-310): keep that authoritative
+            // owner instead of applying the cyclic permutation a second time.
+            const existingNewId = this._glyphIdByName.get(remap.newName);
             let glyphId =
-                this._glyphIdByName.get(remap.oldName) ||
-                this._glyphIdByName.get(remap.newName);
+                existingNewId &&
+                this._readGlyphStoredName(existingNewId) === remap.newName
+                    ? existingNewId
+                    : this._glyphIdByName.get(remap.oldName) || existingNewId;
             if (!glyphId) {
                 for (const [id, glyphName] of this._glyphNameById) {
                     if (glyphName === remap.oldName) {
@@ -8109,7 +8116,7 @@ export class PatchSyncEngine {
             return [{ ...remap, glyphId }];
         });
         for (const remap of resolved) {
-            this._glyphIdByName.delete(remap.oldName);
+            this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
         }
         for (const remap of resolved) {
             this._glyphIdByName.set(remap.newName, remap.glyphId);

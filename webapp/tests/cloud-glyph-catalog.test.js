@@ -4337,4 +4337,102 @@ describe('sparse hydration integrity regressions', () => {
 
         bridge.destroy();
     });
+
+    it('does not double-swap _glyphIdByName when font-core glyphRenames arrives after cyclic rename shards (CT-310)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'fuzz.swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'fuzz.swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-310');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'fuzz.swapA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'fuzz.swapB').id;
+
+        // 1. Both glyph shards arrive BEFORE font-core (out-of-order HTTP /live).
+        const peerDocA = new Y.Doc();
+        Y.applyUpdate(peerDocA, bridge.encodeDocumentState(`glyph:${idA}`));
+        const beforeA = Y.encodeStateVector(peerDocA);
+        peerDocA.transact(() => {
+            peerDocA.getMap('glyph').set('name', 'fuzz.swapB');
+        });
+        const deltaA = Y.encodeStateAsUpdate(peerDocA, beforeA);
+
+        const peerDocB = new Y.Doc();
+        Y.applyUpdate(peerDocB, bridge.encodeDocumentState(`glyph:${idB}`));
+        const beforeB = Y.encodeStateVector(peerDocB);
+        peerDocB.transact(() => {
+            peerDocB.getMap('glyph').set('name', 'fuzz.swapA');
+        });
+        const deltaB = Y.encodeStateAsUpdate(peerDocB, beforeB);
+
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        bridge.applyDocumentCheckpoint(`glyph:${idB}`, deltaB);
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+
+        // 2. Late font-core update arrives carrying the cyclic glyphRenames.
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [
+                        { oldName: 'fuzz.swapA', newName: 'fuzz.swapB' },
+                        { oldName: 'fuzz.swapB', newName: 'fuzz.swapA' }
+                    ]
+                }
+            ],
+            'redo'
+        );
+
+        // Must stay mapped to the authoritative post-swap shards (no double-swap).
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+
+        peerDocA.destroy();
+        peerDocB.destroy();
+        bridge.destroy();
+    });
 });
