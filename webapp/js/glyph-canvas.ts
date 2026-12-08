@@ -9025,16 +9025,7 @@ class GlyphCanvas {
                     context.isRTL
                 );
             this.textModeKerningDraftValue = trimmedValue;
-            if (focusCanvas) {
-                const active = document.activeElement as HTMLElement | null;
-                if (active && this.propertyPanel?.contains(active)) {
-                    active.blur();
-                }
-            }
-            this.updatePropertyPanel();
-            if (focusCanvas) {
-                this.focusCanvasForTextModeKerning();
-            }
+            this.refreshPropertyPanelForTextModeKerning(focusCanvas);
             return;
         }
 
@@ -9064,6 +9055,10 @@ class GlyphCanvas {
             );
         }
 
+        this.refreshPropertyPanelForTextModeKerning(focusCanvas);
+    }
+
+    private refreshPropertyPanelForTextModeKerning(focusCanvas: boolean): void {
         if (focusCanvas) {
             // Blur before rebuilding the panel so restoreActivePropertyInput
             // does not steal focus back from the canvas.
@@ -9315,16 +9310,7 @@ class GlyphCanvas {
         const now = performance.now();
         if (now - session.lastPropertyPanelUpdateAt >= 100) {
             session.lastPropertyPanelUpdateAt = now;
-            if (session.focusCanvas) {
-                const active = document.activeElement as HTMLElement | null;
-                if (active && this.propertyPanel?.contains(active)) {
-                    active.blur();
-                }
-            }
-            this.updatePropertyPanel();
-            if (session.focusCanvas) {
-                this.focusCanvasForTextModeKerning();
-            }
+            this.refreshPropertyPanelForTextModeKerning(session.focusCanvas);
         }
     }
 
@@ -9462,16 +9448,7 @@ class GlyphCanvas {
             revertOverlayToAuthoritative();
             reportRefusedEdit(error);
         } finally {
-            if (session.focusCanvas) {
-                const active = document.activeElement as HTMLElement | null;
-                if (active && this.propertyPanel?.contains(active)) {
-                    active.blur();
-                }
-            }
-            this.updatePropertyPanel();
-            if (session.focusCanvas) {
-                this.focusCanvasForTextModeKerning();
-            }
+            this.refreshPropertyPanelForTextModeKerning(session.focusCanvas);
         }
     }
 
@@ -9518,18 +9495,7 @@ class GlyphCanvas {
             this.render();
             return;
         }
-        if (write.focusCanvas) {
-            // Blur before rebuilding the panel so restoreActivePropertyInput
-            // does not steal focus back from the canvas.
-            const active = document.activeElement as HTMLElement | null;
-            if (active && this.propertyPanel?.contains(active)) {
-                active.blur();
-            }
-        }
-        this.updatePropertyPanel();
-        if (write.focusCanvas) {
-            this.focusCanvasForTextModeKerning();
-        }
+        this.refreshPropertyPanelForTextModeKerning(write.focusCanvas);
         this.render();
     }
 

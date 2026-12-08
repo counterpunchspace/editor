@@ -422,6 +422,26 @@ export class AssistantChatSession {
                 this.messages.push({ role: 'assistant', content: finalText });
             }
         };
+        const commitPartialAssistantText = (partialText: string): void => {
+            if (isStale()) return;
+            if (partialText) {
+                conversationMessages.push({
+                    role: 'assistant',
+                    content: partialText
+                });
+            }
+            commit();
+        };
+        const updateCurrentRoundTextItem = (
+            turn: ChatAssistantEntry,
+            mutate: (item: Extract<ChatTurnItem, { kind: 'text' }>) => void
+        ): void => {
+            const last = turn.items[turn.items.length - 1];
+            if (last?.kind === 'text' && last.round === round) {
+                mutate(last);
+                this.emit('item-updated', { entry: turn, item: last });
+            }
+        };
 
         let reason: AssistantTurnEndReason = 'done';
         let round = -1;
@@ -469,18 +489,9 @@ export class AssistantChatSession {
                 );
 
                 if (isStopped()) {
-                    if (!isStale()) {
-                        const partialText = (
-                            roundTexts[currentRound] || ''
-                        ).trim();
-                        if (partialText) {
-                            conversationMessages.push({
-                                role: 'assistant',
-                                content: partialText
-                            });
-                        }
-                        commit();
-                    }
+                    commitPartialAssistantText(
+                        (roundTexts[currentRound] || '').trim()
+                    );
                     reason = 'stopped';
                     break;
                 }
@@ -488,12 +499,9 @@ export class AssistantChatSession {
                 if (!result.connectionDropped) this.reconnectAttempts = 0;
                 this.recordRoundUsage(result, previousGenerationIds);
                 if (entry && result.usage) {
-                    const turn: ChatAssistantEntry = entry;
-                    const last = turn.items[turn.items.length - 1];
-                    if (last?.kind === 'text' && last.round === currentRound) {
-                        last.usage = result.usage;
-                        this.emit('item-updated', { entry: turn, item: last });
-                    }
+                    updateCurrentRoundTextItem(entry, (item) => {
+                        item.usage = result.usage;
+                    });
                 }
 
                 if (result.connectionDropped) {
@@ -506,18 +514,12 @@ export class AssistantChatSession {
                         // context last, so the partial reply is dropped.
                         if (roundTexts[currentRound]) {
                             roundTexts[currentRound] = '';
-                            const turn = ensureEntry();
-                            const last = turn.items[turn.items.length - 1];
-                            if (
-                                last?.kind === 'text' &&
-                                last.round === currentRound
-                            ) {
-                                last.text = '';
-                                this.emit('item-updated', {
-                                    entry: turn,
-                                    item: last
-                                });
-                            }
+                            updateCurrentRoundTextItem(
+                                ensureEntry(),
+                                (item) => {
+                                    item.text = '';
+                                }
+                            );
                         }
                         this.setStatus(
                             `Reconnecting... (attempt ${this.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`
@@ -536,17 +538,11 @@ export class AssistantChatSession {
                         continue;
                     }
                     // Keep this step's partial reply so "continue" can pick it up.
-                    const partialText =
+                    commitPartialAssistantText(
                         (roundTexts[currentRound] || '').trim() ||
-                        result.text ||
-                        '';
-                    if (partialText) {
-                        conversationMessages.push({
-                            role: 'assistant',
-                            content: partialText
-                        });
-                    }
-                    commit();
+                            result.text ||
+                            ''
+                    );
                     const cause = result.dropError
                         ? ` (${result.dropError})`
                         : '';
@@ -649,14 +645,9 @@ export class AssistantChatSession {
                 // them, so the model knows about the edits its tools already made.
                 if (isAbortError(error) || controller.signal.aborted) {
                     // Keep what this step streamed so "continue" can pick it up.
-                    const partialText = (roundTexts[round] || '').trim();
-                    if (partialText) {
-                        conversationMessages.push({
-                            role: 'assistant',
-                            content: partialText
-                        });
-                    }
-                    commit();
+                    commitPartialAssistantText(
+                        (roundTexts[round] || '').trim()
+                    );
                     reason = 'stopped';
                 } else {
                     commit();

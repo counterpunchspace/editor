@@ -6790,8 +6790,7 @@ class FontInfoManager {
     }
 
     private getDefaultNewStationLocation(): Record<string, number> | undefined {
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const font = window.currentFontModel;
         const axisDefaults = this.getDefaultAxisLocation() ?? {};
         const stations = font?.stations ?? [];
         const lastStation = stations[stations.length - 1];
@@ -6823,8 +6822,7 @@ class FontInfoManager {
         string,
         number
     > | null> {
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const font = window.currentFontModel;
         const axes = plainRecords<Babelfont.Axis>(font?.axes).filter(
             (axis) => typeof axis?.tag === 'string'
         );
@@ -7067,8 +7065,7 @@ class FontInfoManager {
     private async reinterpolateDrawingsForStation(
         stationId: string
     ): Promise<void> {
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const font = window.currentFontModel;
         const modelStation = font?.findStation(stationId);
         if (!modelStation) {
             return;
@@ -7148,8 +7145,7 @@ class FontInfoManager {
         if (this.addStationModalOpen) {
             return;
         }
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const font = window.currentFontModel;
         if (!font || typeof font.addStation !== 'function') {
             return;
         }
@@ -7160,10 +7156,7 @@ class FontInfoManager {
             if (requestedLocation === null) {
                 return;
             }
-            if (
-                (window.currentFontModel as unknown as BabelfontModelFont | null) !==
-                font
-            ) {
+            if (window.currentFontModel !== font) {
                 return;
             }
             const gate = this.getStationTopologyGate();
@@ -7187,10 +7180,7 @@ class FontInfoManager {
                             : undefined,
                     metricTemplateStationId
                 });
-                if (
-                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
-                    font
-                ) {
+                if (window.currentFontModel !== font) {
                     return;
                 }
                 const stationsAfter = font.stations ?? [];
@@ -7288,8 +7278,7 @@ class FontInfoManager {
     }
 
     private removeSelectedStationRecord() {
-        const font =
-            window.currentFontModel as unknown as BabelfontModelFont | null;
+        const font = window.currentFontModel;
         const stations = font?.stations ?? [];
         this.confirmRemoveSelectedRecords({
             records: stations,
@@ -7299,10 +7288,7 @@ class FontInfoManager {
             fallbackPrefix: 'Station',
             suffix: 'This will also remove its drawings from all glyphs.',
             onConfirm: async (indicesToRemove, nextSelection) => {
-                if (
-                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
-                    font
-                ) {
+                if (window.currentFontModel !== font) {
                     return;
                 }
                 const stationIds = [...indicesToRemove]
@@ -7314,10 +7300,7 @@ class FontInfoManager {
                 try {
                     await font.removeStationsByIds(stationIds);
                 } catch (error) {
-                    if (
-                        (window.currentFontModel as unknown as BabelfontModelFont | null) !==
-                        font
-                    ) {
+                    if (window.currentFontModel !== font) {
                         return;
                     }
                     // A refused removal changed nothing, so the selection stays
@@ -7326,10 +7309,7 @@ class FontInfoManager {
                     this.forceRefreshVisibleStationsContent();
                     return;
                 }
-                if (
-                    (window.currentFontModel as unknown as BabelfontModelFont | null) !==
-                    font
-                ) {
+                if (window.currentFontModel !== font) {
                     return;
                 }
                 this.selectedStationIndex = nextSelection.primary;
@@ -7866,13 +7846,20 @@ class FontInfoManager {
         }
     }
 
-    private async removeSelectedAxisRecord() {
+    private hydrateLocalSparseFontIfNeeded(): Promise<boolean> | null {
+        if (!window.fontManager?.isLocalSparseFont?.()) {
+            return null;
+        }
         const fontBefore = window.currentFontModel;
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-            if (window.currentFontModel !== fontBefore) {
-                return;
-            }
+        return Promise.resolve(
+            window.fontManager.hydrateAllLocalGlyphs?.()
+        ).then(() => window.currentFontModel === fontBefore);
+    }
+
+    private async removeSelectedAxisRecord() {
+        const hydration = this.hydrateLocalSparseFontIfNeeded();
+        if (hydration && !(await hydration)) {
+            return;
         }
         const font = window.currentFontModel ?? undefined;
         const axes = font?.axes ?? [];
@@ -7985,12 +7972,9 @@ class FontInfoManager {
     }
 
     private async reorderAxesList(fromIndex: number, insertionIndex: number) {
-        const fontBefore = window.currentFontModel;
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-            if (window.currentFontModel !== fontBefore) {
-                return;
-            }
+        const hydration = this.hydrateLocalSparseFontIfNeeded();
+        if (hydration && !(await hydration)) {
+            return;
         }
         if (!this.assertAxisTopologyAllowed()) {
             return;
@@ -8070,12 +8054,9 @@ class FontInfoManager {
         axisIndex: number,
         nextValue: string
     ) {
-        const fontBefore = window.currentFontModel;
-        if (window.fontManager?.isLocalSparseFont?.()) {
-            await window.fontManager.hydrateAllLocalGlyphs?.();
-            if (window.currentFontModel !== fontBefore) {
-                return;
-            }
+        const hydration = this.hydrateLocalSparseFontIfNeeded();
+        if (hydration && !(await hydration)) {
+            return;
         }
         const font = window.currentFontModel ?? undefined;
         const axis = font?.axes?.[axisIndex];

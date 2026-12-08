@@ -520,7 +520,7 @@ async function fadeInTextBufferSpotlight(): Promise<void> {
     }
     host.previewingSampleText = true;
     paintSampleTextPreview();
-    startSampleTextTracking();
+    startFrameTracking((h) => h.previewingSampleText, paintSampleTextPreview);
     await wait(0);
     setCutoutsVisible(true);
     await wait(FADE_MS);
@@ -569,7 +569,10 @@ async function waitUntilDrawingSwitchSettled(): Promise<true> {
     return true;
 }
 
-function startAdvancingCutoutTracking(): void {
+function startFrameTracking(
+    shouldContinue: (host: SpotlightHost, slide: TourSlide) => boolean,
+    paint: (slide: TourSlide) => void
+): void {
     const host = getHost();
     stopSampleTextTracking();
     const tick = () => {
@@ -577,32 +580,12 @@ function startAdvancingCutoutTracking(): void {
         if (
             !current.visible ||
             !current.slide ||
-            !current.advancing ||
-            !current.slide.trackCutoutsWhileAdvancing
+            !shouldContinue(current, current.slide)
         ) {
             current.sampleTextTrackFrame = 0;
             return;
         }
-        paintSpotlight(current.slide);
-        current.sampleTextTrackFrame = window.requestAnimationFrame(tick);
-    };
-    host.sampleTextTrackFrame = window.requestAnimationFrame(tick);
-}
-
-function startSampleTextTracking(): void {
-    const host = getHost();
-    stopSampleTextTracking();
-    const tick = () => {
-        const current = getHost();
-        if (
-            !current.previewingSampleText ||
-            !current.visible ||
-            !current.slide
-        ) {
-            current.sampleTextTrackFrame = 0;
-            return;
-        }
-        paintSampleTextPreview();
+        paint(current.slide);
         current.sampleTextTrackFrame = window.requestAnimationFrame(tick);
     };
     host.sampleTextTrackFrame = window.requestAnimationFrame(tick);
@@ -634,7 +617,11 @@ async function finishWithReaction(
     host.advancing = true;
     unbindSlideInteraction();
     if (host.slide?.trackCutoutsWhileAdvancing) {
-        startAdvancingCutoutTracking();
+        startFrameTracking(
+            (h, slide) =>
+                Boolean(h.advancing && slide.trackCutoutsWhileAdvancing),
+            paintSpotlight
+        );
     }
     try {
         if (options?.previewTextBeforeApply) {

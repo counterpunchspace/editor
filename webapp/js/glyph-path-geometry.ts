@@ -112,6 +112,8 @@ export type BoundsRect = {
     maxY: number;
 };
 
+type GlyphBounds = BoundsRect & { width: number; height: number };
+
 /**
  * Full inverse, including translation. Null when the linear part is singular.
  */
@@ -190,14 +192,7 @@ export function boundsFromMinMax(
     minY: number,
     maxX: number,
     maxY: number
-): {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    width: number;
-    height: number;
-} | null {
+): GlyphBounds | null {
     if (
         !Number.isFinite(minX) ||
         !Number.isFinite(minY) ||
@@ -616,14 +611,7 @@ export function buildGlyphPathFromNodes(
 export function calculateGlyphPathBounds(pathData: {
     nodes?: Unsafe[];
     closed?: boolean;
-}): {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    width: number;
-    height: number;
-} | null {
+}): GlyphBounds | null {
     if (!pathData?.nodes) {
         return null;
     }
@@ -930,14 +918,7 @@ export function flattenShapesToPaths(
 export function calculateGlyphShapeBounds(
     shapes: Unsafe[] | undefined,
     parentTransform: number[] = IDENTITY_AFFINE as unknown as number[]
-): {
-    minX: number;
-    minY: number;
-    maxX: number;
-    maxY: number;
-    width: number;
-    height: number;
-} | null {
+): GlyphBounds | null {
     const paths = flattenShapesToPaths(shapes, parentTransform, {
         useStandIns: true
     });
