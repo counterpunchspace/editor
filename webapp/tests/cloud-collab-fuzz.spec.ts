@@ -7904,7 +7904,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         entry.detail?.targetHistoryItemId ===
                                             targetHistoryItemId &&
                                         entry.detail?.entryHistoryItemId ===
-                                            problem.takenBackHistoryItemId
+                                            takenBackHistoryItemId
                                 );
                             },
                             {
