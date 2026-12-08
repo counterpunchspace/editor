@@ -1175,22 +1175,25 @@ class GlyphCanvas {
         this.lastStableViewportSnapshot = { ...snapshot };
     }
 
-    restoreViewportAfterCollapse(): void {
+    private restoreViewportSnapshot(
+        snapshot: ViewportSnapshot,
+        options: {
+            requireFontAnchor?: boolean;
+            ensureVisible?: boolean;
+            preserveFallbackSnapshot?: boolean;
+        } = {}
+    ): void {
         if (!this.viewportManager) {
             return;
         }
-
-        const snapshot =
-            this.collapsedViewportSnapshot || this.lastStableViewportSnapshot;
-        if (!snapshot) {
-            return;
-        }
-
+        const ensureVisible = options.ensureVisible ?? true;
         this.viewportManager.scale = snapshot.scale;
 
         const hasRelativeAnchor =
+            ensureVisible &&
             typeof snapshot.contentAnchorScreenFractionX === 'number' &&
-            typeof snapshot.contentAnchorFontX === 'number';
+            (!options.requireFontAnchor ||
+                typeof snapshot.contentAnchorFontX === 'number');
 
         if (hasRelativeAnchor) {
             // Place the caret/bbox at the same relative canvas position it
@@ -1203,18 +1206,40 @@ class GlyphCanvas {
         } else {
             this.viewportManager.panX = snapshot.panX;
             this.viewportManager.panY = snapshot.panY;
-            this.ensureKeyboardResizeContentAnchorVisible();
+            if (ensureVisible) {
+                this.ensureKeyboardResizeContentAnchorVisible();
+            }
         }
 
-        this.lastStableViewportSnapshot = {
-            scale: this.viewportManager.scale,
-            panX: this.viewportManager.panX,
-            panY: this.viewportManager.panY,
-            ...(this.snapshotCurrentViewport() || {})
-        };
+        const current = this.snapshotCurrentViewport();
+        this.lastStableViewportSnapshot = options.preserveFallbackSnapshot
+            ? {
+                  scale: this.viewportManager.scale,
+                  panX: this.viewportManager.panX,
+                  panY: this.viewportManager.panY,
+                  ...(current || {})
+              }
+            : current;
+        this.render();
+    }
+
+    restoreViewportAfterCollapse(): void {
+        if (!this.viewportManager) {
+            return;
+        }
+
+        const snapshot =
+            this.collapsedViewportSnapshot || this.lastStableViewportSnapshot;
+        if (!snapshot) {
+            return;
+        }
+
         this.collapsedViewportSnapshot = null;
         this.suppressNextViewportResizeAdjustment = true;
-        this.render();
+        this.restoreViewportSnapshot(snapshot, {
+            requireFontAnchor: true,
+            preserveFallbackSnapshot: true
+        });
     }
 
     propertiesSection: HTMLElement | null = null;
@@ -1878,24 +1903,7 @@ class GlyphCanvas {
     private handleFontModelSync = (): void => {
         this.invalidateTextModeKerningOverlayCache();
         this.scheduleSparseTextCompileIfNeeded();
-
-        if (
-            this.textModeKerningDraftPairKey === null &&
-            this.textModeKerningDraftScopeKey === null &&
-            this.textModeKerningDraftValue === null
-        ) {
-            if (this.outlineEditor.active || !this.propertyPanel) {
-                return;
-            }
-
-            this.updatePropertyPanel();
-            this.render();
-            return;
-        }
-
-        this.textModeKerningDraftPairKey = null;
-        this.textModeKerningDraftScopeKey = null;
-        this.textModeKerningDraftValue = null;
+        this.clearTextModeKerningDraft();
 
         if (this.outlineEditor.active || !this.propertyPanel) {
             return;
@@ -4366,26 +4374,9 @@ class GlyphCanvas {
 
         if (wasCollapsedWidth && this.collapsedViewportSnapshot) {
             const snapshot = this.collapsedViewportSnapshot;
-            this.viewportManager.scale = snapshot.scale;
             this.collapsedViewportSnapshot = null;
             this.suppressNextViewportResizeAdjustment = true;
-
-            const hasRelativeAnchor =
-                typeof snapshot.contentAnchorScreenFractionX === 'number';
-            if (hasRelativeAnchor) {
-                this.ensureKeyboardResizeContentAnchorVisible({
-                    screenFractionX: snapshot.contentAnchorScreenFractionX,
-                    screenFractionY:
-                        snapshot.contentAnchorScreenFractionY ?? 0.5
-                });
-            } else {
-                this.viewportManager.panX = snapshot.panX;
-                this.viewportManager.panY = snapshot.panY;
-                this.ensureKeyboardResizeContentAnchorVisible();
-            }
-
-            this.lastStableViewportSnapshot = this.snapshotCurrentViewport();
-            this.render();
+            this.restoreViewportSnapshot(snapshot);
             return;
         }
 
@@ -4394,28 +4385,9 @@ class GlyphCanvas {
             this.lastStableViewportSnapshot
         ) {
             this.suppressNextViewportResizeAdjustment = false;
-            const snapshot = this.lastStableViewportSnapshot;
-            this.viewportManager.scale = snapshot.scale;
-
-            if (
-                this.isKeyboardViewportResizePreservationActive() &&
-                typeof snapshot.contentAnchorScreenFractionX === 'number'
-            ) {
-                this.ensureKeyboardResizeContentAnchorVisible({
-                    screenFractionX: snapshot.contentAnchorScreenFractionX,
-                    screenFractionY:
-                        snapshot.contentAnchorScreenFractionY ?? 0.5
-                });
-            } else {
-                this.viewportManager.panX = snapshot.panX;
-                this.viewportManager.panY = snapshot.panY;
-                if (this.isKeyboardViewportResizePreservationActive()) {
-                    this.ensureKeyboardResizeContentAnchorVisible();
-                }
-            }
-
-            this.lastStableViewportSnapshot = this.snapshotCurrentViewport();
-            this.render();
+            this.restoreViewportSnapshot(this.lastStableViewportSnapshot, {
+                ensureVisible: this.isKeyboardViewportResizePreservationActive()
+            });
             return;
         }
 
@@ -6429,9 +6401,7 @@ class GlyphCanvas {
         return `GID ${glyphId}`;
     }
 
-    doUIUpdate(): void {
-        this.updateComponentBreadcrumb();
-        this.updatePropertiesUI();
+    private refreshPropertyPanelAndActiveDrawing(): void {
         this.updatePropertyPanel();
 
         // Only render if we're on a drawing (not interpolating)
@@ -6440,6 +6410,12 @@ class GlyphCanvas {
             this.render();
             this.outlineEditor.performHitDetection(null);
         }
+    }
+
+    doUIUpdate(): void {
+        this.updateComponentBreadcrumb();
+        this.updatePropertiesUI();
+        this.refreshPropertyPanelAndActiveDrawing();
     }
 
     private dispatchModeActivationEvent(
@@ -6508,12 +6484,7 @@ class GlyphCanvas {
 
             await this.updatePropertiesUI();
             this.updateComponentBreadcrumb();
-            this.updatePropertyPanel();
-
-            if (this.outlineEditor.selectedDrawingId !== null) {
-                this.render();
-                this.outlineEditor.performHitDetection(null);
-            }
+            this.refreshPropertyPanelAndActiveDrawing();
 
             this.outlineEditor.onGlyphSelected();
         } finally {
@@ -6525,14 +6496,7 @@ class GlyphCanvas {
         // Async version that waits for drawing data to be loaded
         this.updateComponentBreadcrumb();
         await this.updatePropertiesUI();
-        this.updatePropertyPanel();
-
-        // Only render if we're on a drawing (not interpolating)
-        // If interpolating, render will be called after interpolation completes
-        if (this.outlineEditor.selectedDrawingId !== null) {
-            this.render();
-            this.outlineEditor.performHitDetection(null);
-        }
+        this.refreshPropertyPanelAndActiveDrawing();
     }
 
     updateComponentBreadcrumb(): void {
@@ -7253,6 +7217,14 @@ class GlyphCanvas {
         return values.every((value) => value === first) ? first : 'mixed';
     }
 
+    private refreshAfterPropertyPanelEdit(render: boolean = true): void {
+        this.updatePropertyPanel();
+        this.outlineEditor.performHitDetection(null);
+        if (render) {
+            this.render();
+        }
+    }
+
     private async finalizeDrawingPropertyPanelMutation(
         kind: 'component' | 'anchor',
         affectedGlyphNames: string[],
@@ -7280,9 +7252,7 @@ class GlyphCanvas {
             );
         }
 
-        this.updatePropertyPanel();
-        this.outlineEditor.performHitDetection(null);
-        this.render();
+        this.refreshAfterPropertyPanelEdit();
     }
 
     private async finalizeGuidePropertyPanelMutation(): Promise<void> {
@@ -7300,9 +7270,7 @@ class GlyphCanvas {
             );
         }
 
-        this.updatePropertyPanel();
-        this.outlineEditor.performHitDetection(null);
-        this.render();
+        this.refreshAfterPropertyPanelEdit();
 
         const handle = this.outlineEditor.selectedGuideHandle;
         const guide = this.getSelectedGuideModel();
@@ -7852,9 +7820,7 @@ class GlyphCanvas {
             trimmedValue &&
             !/^==?[+-]/.test(trimmedValue)
         ) {
-            this.updatePropertyPanel();
-            this.outlineEditor.performHitDetection(null);
-            this.render();
+            this.refreshAfterPropertyPanelEdit();
             return;
         }
 
@@ -7871,11 +7837,7 @@ class GlyphCanvas {
                 return;
             }
             if (appliedNumeric) {
-                this.updatePropertyPanel();
-                this.outlineEditor.performHitDetection(null);
-                if (!window.patchSyncEngine) {
-                    this.render();
-                }
+                this.refreshAfterPropertyPanelEdit(!window.patchSyncEngine);
                 return;
             }
         }
@@ -7988,9 +7950,7 @@ class GlyphCanvas {
         }
 
         if (shouldFetchDrawingData) {
-            this.updatePropertyPanel();
-            this.outlineEditor.performHitDetection(null);
-            this.render();
+            this.refreshAfterPropertyPanelEdit();
         }
     }
 
@@ -8873,8 +8833,7 @@ class GlyphCanvas {
             [side === 'first' ? 'firstKey' : 'secondKey']: key
         };
         this.textModeKerningSelectionPinned = true;
-        this.textModeKerningDraftPairKey = null;
-        this.textModeKerningDraftValue = null;
+        this.clearTextModeKerningDraft();
         this.updatePropertyPanel();
         this.render();
         this.focusCanvasForTextModeKerning();
@@ -9040,9 +8999,7 @@ class GlyphCanvas {
                     context
                 );
             } catch (error) {
-                this.textModeKerningDraftPairKey = null;
-                this.textModeKerningDraftScopeKey = null;
-                this.textModeKerningDraftValue = null;
+                this.clearTextModeKerningDraft();
                 reportRefusedEdit(error);
                 this.updatePropertyPanel();
                 this.render();
@@ -9487,9 +9444,7 @@ class GlyphCanvas {
         } catch (error) {
             this.disarmTextModeKerningCompileListener();
             this.textModeKerningWrites.cancel();
-            this.textModeKerningDraftPairKey = null;
-            this.textModeKerningDraftScopeKey = null;
-            this.textModeKerningDraftValue = null;
+            this.clearTextModeKerningDraft();
             reportRefusedEdit(error);
             this.updatePropertyPanel();
             this.render();

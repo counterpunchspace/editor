@@ -2860,18 +2860,20 @@ class FontInfoManager {
         let byteCursor = 0;
         let codeUnitCursor = 0;
 
-        const classes = font.features.classes || {};
-        Object.entries(classes).forEach(([className, codeData]) => {
-            const code = codeData?.code || '';
-            const prefix = `@${className} = [`;
-            const suffix = `];\n`;
+        const pushBlock = (
+            type: FeatureSourceBlock['type'],
+            key: string | number,
+            prefix: string,
+            code: string,
+            suffix: string
+        ) => {
             const blockText = `${prefix}${code}${suffix}`;
             const blockByteLen = this.utf8ByteLength(blockText);
             const blockCodeUnitLen = blockText.length;
 
             blocks.push({
-                type: 'class',
-                key: className,
+                type,
+                key,
                 code,
                 globalByteStart: byteCursor,
                 globalByteEnd: byteCursor + blockByteLen,
@@ -2883,58 +2885,47 @@ class FontInfoManager {
 
             byteCursor += blockByteLen;
             codeUnitCursor += blockCodeUnitLen;
-        });
+        };
 
-        const prefixes = font.features.prefixes || {};
-        Object.entries(prefixes).forEach(([prefixName, codeData]) => {
-            const code = codeData?.code || '';
-            const header =
-                prefixName !== 'anonymous' ? `# Prefix: ${prefixName}\n` : '';
-            const suffix = `\n`;
-            const blockText = `${header}${code}${suffix}`;
-            const blockByteLen = this.utf8ByteLength(blockText);
-            const blockCodeUnitLen = blockText.length;
+        Object.entries(font.features.classes || {}).forEach(
+            ([className, codeData]) => {
+                pushBlock(
+                    'class',
+                    className,
+                    `@${className} = [`,
+                    codeData?.code || '',
+                    '];\n'
+                );
+            }
+        );
 
-            blocks.push({
-                type: 'prefix',
-                key: prefixName,
-                code,
-                globalByteStart: byteCursor,
-                globalByteEnd: byteCursor + blockByteLen,
-                codeByteStart: this.utf8ByteLength(header),
-                globalCodeUnitStart: codeUnitCursor,
-                globalCodeUnitEnd: codeUnitCursor + blockCodeUnitLen,
-                codeUnitStart: header.length
-            });
+        Object.entries(font.features.prefixes || {}).forEach(
+            ([prefixName, codeData]) => {
+                const header =
+                    prefixName !== 'anonymous'
+                        ? `# Prefix: ${prefixName}\n`
+                        : '';
+                pushBlock(
+                    'prefix',
+                    prefixName,
+                    header,
+                    codeData?.code || '',
+                    '\n'
+                );
+            }
+        );
 
-            byteCursor += blockByteLen;
-            codeUnitCursor += blockCodeUnitLen;
-        });
-
-        const features = font.features.features || [];
-        features.forEach(([featureTag, codeData], featureIndex) => {
-            const code = codeData?.code || '';
-            const head = `feature ${featureTag} {\n`;
-            const tail = `\n} ${featureTag};\n`;
-            const blockText = `${head}${code}${tail}`;
-            const blockByteLen = this.utf8ByteLength(blockText);
-            const blockCodeUnitLen = blockText.length;
-
-            blocks.push({
-                type: 'feature',
-                key: featureIndex,
-                code,
-                globalByteStart: byteCursor,
-                globalByteEnd: byteCursor + blockByteLen,
-                codeByteStart: this.utf8ByteLength(head),
-                globalCodeUnitStart: codeUnitCursor,
-                globalCodeUnitEnd: codeUnitCursor + blockCodeUnitLen,
-                codeUnitStart: head.length
-            });
-
-            byteCursor += blockByteLen;
-            codeUnitCursor += blockCodeUnitLen;
-        });
+        (font.features.features || []).forEach(
+            ([featureTag, codeData], featureIndex) => {
+                pushBlock(
+                    'feature',
+                    featureIndex,
+                    `feature ${featureTag} {\n`,
+                    codeData?.code || '',
+                    `\n} ${featureTag};\n`
+                );
+            }
+        );
 
         return blocks;
     }
@@ -3183,10 +3174,7 @@ class FontInfoManager {
         this.featureErrorIssue = issue;
         this.refreshFeatureErrorIconInSidebar();
 
-        if (!this.featuresEditorInitialized) {
-            this.initializeFeaturesEditor();
-            this.featuresEditorInitialized = true;
-        }
+        this.ensureFeaturesEditorInitialized();
 
         if (window.currentFontModel && this.isTabStale('features')) {
             this.loadAllLists();
@@ -3893,10 +3881,7 @@ class FontInfoManager {
 
         if (tab === 'features') {
             // Initialize editor lazily on first show
-            if (!this.featuresEditorInitialized) {
-                this.initializeFeaturesEditor();
-                this.featuresEditorInitialized = true;
-            }
+            this.ensureFeaturesEditorInitialized();
             // Load font data if available and not already loaded
             if (window.currentFontModel && this.isTabStale('features')) {
                 console.log('[FontInfo] Loading features lists (switchTab)');
@@ -3956,10 +3941,7 @@ class FontInfoManager {
         if (this.currentTab === 'features') {
             console.log('[FontInfo] Loading features lists (onFontLoaded)');
             // Ensure editor is initialized before loading data
-            if (!this.featuresEditorInitialized) {
-                this.initializeFeaturesEditor();
-                this.featuresEditorInitialized = true;
-            }
+            this.ensureFeaturesEditorInitialized();
             // Defer to ensure font model is fully available and DOM is ready
             const rafId = requestAnimationFrame(() => {
                 this.tabRefreshSchedule = { kind: 'idle' };
@@ -5754,6 +5736,48 @@ class FontInfoManager {
         return identity;
     }
 
+    private ensureFeaturesEditorInitialized() {
+        if (!this.featuresEditorInitialized) {
+            this.initializeFeaturesEditor();
+            this.featuresEditorInitialized = true;
+        }
+    }
+
+    private appendRecordIdentityAndLocationSections(
+        detail: HTMLElement,
+        kind: 'station' | 'instance',
+        selectedIndex: number,
+        record: {
+            name?: Babelfont.I18NDictionary;
+            location?: Record<string, number>;
+        },
+        identityDescription?: string
+    ) {
+        const fieldPrefix = kind === 'station' ? 'masters' : 'instances';
+        const identity = this.createIdentityNameSection({
+            description: identityDescription,
+            value: record.name,
+            dataField: `${fieldPrefix}.${selectedIndex}.name`,
+            onCommit: (nextValue) =>
+                this.commitRecordNameFieldValue(kind, selectedIndex, nextValue)
+        });
+        detail.appendChild(identity.section);
+
+        this.appendLocationSection({
+            container: detail,
+            title: 'Location',
+            dataFieldPrefix: `${fieldPrefix}.${selectedIndex}.location`,
+            location: cloneNumericRecord(record.location),
+            onCommit: (axisTag, nextValue) =>
+                this.commitRecordLocationValue(
+                    kind,
+                    selectedIndex,
+                    axisTag,
+                    nextValue
+                )
+        });
+    }
+
     private renderRecordsTab<T>(options: {
         container: HTMLElement | null;
         title: string;
@@ -5982,34 +6006,15 @@ class FontInfoManager {
                 });
             },
             renderDetail: (detail, selectedStation, selectedIndex) => {
-                const identity = this.createIdentityNameSection({
-                    value: selectedStation.name,
-                    dataField: `masters.${selectedIndex}.name`,
-                    onCommit: (nextValue) =>
-                        this.commitRecordNameFieldValue(
-                            'station',
-                            selectedIndex,
-                            nextValue
-                        )
-                });
-                detail.appendChild(identity.section);
-
-                this.appendLocationSection({
-                    container: detail,
-                    title: 'Location',
-                    dataFieldPrefix: `masters.${selectedIndex}.location`,
-                    location: cloneNumericRecord(
-                        selectedStation.location as
-                            Record<string, number> | undefined
-                    ),
-                    onCommit: (axisTag, nextValue) =>
-                        this.commitRecordLocationValue(
-                            'station',
-                            selectedIndex,
-                            axisTag,
-                            nextValue
-                        )
-                });
+                this.appendRecordIdentityAndLocationSections(
+                    detail,
+                    'station',
+                    selectedIndex,
+                    selectedStation as {
+                        name?: Babelfont.I18NDictionary;
+                        location?: Record<string, number>;
+                    }
+                );
 
                 this.appendStationMetricsSections(
                     detail,
@@ -6052,36 +6057,16 @@ class FontInfoManager {
             onRemove: () => this.removeSelectedInstanceRecord(),
             onRerender: () => this.renderInstancesContent(),
             renderDetail: (detail, selectedInstance, selectedIndex) => {
-                const identity = this.createIdentityNameSection({
-                    description:
-                        'The variable font lists each instance as a named instance under this name, in one language.',
-                    value: selectedInstance.name,
-                    dataField: `instances.${selectedIndex}.name`,
-                    onCommit: (nextValue) =>
-                        this.commitRecordNameFieldValue(
-                            'instance',
-                            selectedIndex,
-                            nextValue
-                        )
-                });
-                detail.appendChild(identity.section);
-
-                this.appendLocationSection({
-                    container: detail,
-                    title: 'Location',
-                    dataFieldPrefix: `instances.${selectedIndex}.location`,
-                    location: cloneNumericRecord(
-                        selectedInstance.location as
-                            Record<string, number> | undefined
-                    ),
-                    onCommit: (axisTag, nextValue) =>
-                        this.commitRecordLocationValue(
-                            'instance',
-                            selectedIndex,
-                            axisTag,
-                            nextValue
-                        )
-                });
+                this.appendRecordIdentityAndLocationSections(
+                    detail,
+                    'instance',
+                    selectedIndex,
+                    selectedInstance as {
+                        name?: Babelfont.I18NDictionary;
+                        location?: Record<string, number>;
+                    },
+                    'The variable font lists each instance as a named instance under this name, in one language.'
+                );
 
                 const linking = this.createFontInfoSection(
                     'Style linking',
@@ -7498,11 +7483,25 @@ class FontInfoManager {
                 }
             },
             markDirtyKey: 'font-info-axes-list',
-            refresh: () => {
-                this.forceRefreshVisibleAxesContent();
-                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-            }
+            refresh: () => this.refreshAxesTabAndCanvas()
         });
+    }
+
+    private refreshAxesTabAndCanvas(options?: {
+        axisIndex?: number;
+        refreshAxes?: boolean;
+        refreshStations?: boolean;
+    }) {
+        if (options?.axisIndex !== undefined) {
+            this.refreshAxisSidebarItemSummary(options.axisIndex);
+        }
+        if (options?.refreshAxes !== false) {
+            this.forceRefreshVisibleAxesContent();
+        }
+        if (options?.refreshStations) {
+            this.forceRefreshVisibleStationsContent();
+        }
+        void window.glyphCanvas?.axesManager?.updateAxesUI?.();
     }
 
     private async addAxisRecord() {
@@ -7572,9 +7571,7 @@ class FontInfoManager {
             }
             this.selectedAxisIndex = axisCount;
             this.selectedAxisIndices = new Set([axisCount]);
-            this.forceRefreshVisibleAxesContent();
-            this.forceRefreshVisibleStationsContent();
-            void window.glyphCanvas?.axesManager?.updateAxesUI?.();
+            this.refreshAxesTabAndCanvas({ refreshStations: true });
         } finally {
             this.addAxisModalOpen = false;
         }
@@ -7706,10 +7703,7 @@ class FontInfoManager {
                 }
             },
             markDirtyKey: 'font-info-axes-list',
-            refresh: () => {
-                this.forceRefreshVisibleAxesContent();
-                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-            }
+            refresh: () => this.refreshAxesTabAndCanvas()
         });
     }
 
@@ -7962,10 +7956,7 @@ class FontInfoManager {
                         }
                     },
                     markDirtyKey: 'font-info-axes-list',
-                    refresh: () => {
-                        this.forceRefreshVisibleAxesContent();
-                        void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-                    }
+                    refresh: () => this.refreshAxesTabAndCanvas()
                 });
             }
         });
@@ -8118,11 +8109,12 @@ class FontInfoManager {
                 }
             },
             markDirtyKey: 'font-info-axis-tag',
-            refresh: () => {
-                this.refreshAxisSidebarItemSummary(axisIndex);
-                this.forceRefreshVisibleStationsContent();
-                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-            }
+            refresh: () =>
+                this.refreshAxesTabAndCanvas({
+                    axisIndex,
+                    refreshAxes: false,
+                    refreshStations: true
+                })
         });
     }
 
@@ -8202,11 +8194,7 @@ class FontInfoManager {
                 }
             },
             markDirtyKey: `font-info-axis-${field}`,
-            refresh: () => {
-                this.refreshAxisSidebarItemSummary(axisIndex);
-                this.forceRefreshVisibleAxesContent();
-                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-            }
+            refresh: () => this.refreshAxesTabAndCanvas({ axisIndex })
         });
     }
 
@@ -8368,11 +8356,7 @@ class FontInfoManager {
                 }
             },
             markDirtyKey: 'font-info-axis-map',
-            refresh: () => {
-                this.refreshAxisSidebarItemSummary(axisIndex);
-                this.forceRefreshVisibleAxesContent();
-                void window.glyphCanvas?.axesManager?.updateAxesUI?.();
-            }
+            refresh: () => this.refreshAxesTabAndCanvas({ axisIndex })
         });
     }
 
@@ -8524,10 +8508,7 @@ class FontInfoManager {
             return;
         }
 
-        if (!this.featuresEditorInitialized) {
-            this.initializeFeaturesEditor();
-            this.featuresEditorInitialized = true;
-        }
+        this.ensureFeaturesEditorInitialized();
 
         const previousSelection =
             this._featureCodeEdit.kind === 'unselected'
@@ -9803,17 +9784,8 @@ class FontInfoManager {
         }
         this.markFeatureCodeClean();
 
-        const autoCheckbox = document.getElementById(
-            'feature-automatic-checkbox'
-        ) as HTMLInputElement | null;
-        if (autoCheckbox && previousAutomatic) {
-            autoCheckbox.checked = nextAutomatic;
-        }
         if (previousAutomatic) {
-            this.updateAutomaticControl({
-                ...codeData,
-                automatic: nextAutomatic
-            });
+            this.syncAutomaticFeatureControls(codeData, nextAutomatic);
         }
 
         if (fontManager && currentFont) {
@@ -9894,14 +9866,8 @@ class FontInfoManager {
                     codeData.automatic = previousAutomatic;
                 }
             }
-            if (autoCheckbox && previousAutomatic) {
-                autoCheckbox.checked = previousAutomatic;
-            }
             if (previousAutomatic) {
-                this.updateAutomaticControl({
-                    ...codeData,
-                    automatic: previousAutomatic
-                });
+                this.syncAutomaticFeatureControls(codeData, previousAutomatic);
             }
             reportRefusedEdit(error);
             this.refreshVisibleFeatureContent();
@@ -10030,34 +9996,38 @@ class FontInfoManager {
                 }
             );
         } catch (error) {
-            const revertedCodeData = {
-                ...codeData,
-                automatic: previousAutomatic
-            };
-            this.updateFeatureSourceHeader(revertedCodeData);
-            this.updateAutomaticControl(revertedCodeData);
-            this.setFeatureEditorEditable(!previousAutomatic);
-            const autoCheckbox = document.getElementById(
-                'feature-automatic-checkbox'
-            ) as HTMLInputElement | null;
-            if (autoCheckbox) {
-                autoCheckbox.checked = previousAutomatic;
-            }
+            this.syncAutomaticFeatureControls(codeData, previousAutomatic, {
+                updateHeaderAndEditable: true
+            });
             reportRefusedEdit(error);
             return;
         }
 
         // Update the indicator in the list
         this.loadAllLists();
-        const nextCodeData = { ...codeData, automatic: nextAutomatic };
-        this.updateFeatureSourceHeader(nextCodeData);
-        this.updateAutomaticControl(nextCodeData);
-        this.setFeatureEditorEditable(!nextAutomatic);
+        this.syncAutomaticFeatureControls(codeData, nextAutomatic, {
+            updateHeaderAndEditable: true
+        });
+    }
+
+    private syncAutomaticFeatureControls(
+        codeData: Babelfont.PossiblyAutomaticCode,
+        automatic: boolean,
+        options?: { updateHeaderAndEditable?: boolean }
+    ) {
+        const syncedCodeData = { ...codeData, automatic };
+        if (options?.updateHeaderAndEditable) {
+            this.updateFeatureSourceHeader(syncedCodeData);
+        }
+        this.updateAutomaticControl(syncedCodeData);
+        if (options?.updateHeaderAndEditable) {
+            this.setFeatureEditorEditable(!automatic);
+        }
         const autoCheckbox = document.getElementById(
             'feature-automatic-checkbox'
         ) as HTMLInputElement | null;
         if (autoCheckbox) {
-            autoCheckbox.checked = nextAutomatic;
+            autoCheckbox.checked = automatic;
         }
     }
 
