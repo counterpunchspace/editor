@@ -23466,9 +23466,9 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe('quarantined');
 
                     record(
-                        `worker recovery Part B (FG-1): M commits beh-ar/M1.width ${beforeBehWidth} -> ${beforeBehWidth + 7}`
+                        `worker recovery Part B (FG-1): O2 commits beh-ar/M1.width ${beforeBehWidth} -> ${beforeBehWidth + 7}`
                     );
-                    await mainPage.evaluate(async (targetWidth) => {
+                    await o2Page.evaluate(async (targetWidth) => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
@@ -23477,7 +23477,7 @@ test.describe('cloud collaboration fuzz', () => {
                             ?.findDrawingById?.('M1');
                         if (!drawing) {
                             throw new Error(
-                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on M'
+                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on O2'
                             );
                         }
                         bridge.beginTransaction(
@@ -23509,7 +23509,7 @@ test.describe('cloud collaboration fuzz', () => {
                             },
                             {
                                 timeout: 45000,
-                                intervals: [150, 250, 500],
+                                intervals: [25, 50, 100, 200],
                                 message:
                                     'worker recovery Part B (FG-1): O2 converges beh-ar/M1.width +7 and clears quarantine to synced/ready'
                             }
@@ -23535,9 +23535,9 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBeGreaterThanOrEqual(partBStart.cacheReplaceEpoch + 1);
 
                     record(
-                        `worker recovery Part B (FG-1): M commits follow-up beh-ar/M1.width ${beforeBehWidth + 7} -> ${beforeBehWidth + 10}`
+                        `worker recovery Part B (FG-1): O2 commits follow-up beh-ar/M1.width ${beforeBehWidth + 7} -> ${beforeBehWidth + 10}`
                     );
-                    await mainPage.evaluate(async (targetWidth) => {
+                    await o2Page.evaluate(async (targetWidth) => {
                         const w = window as any;
                         const font = w.currentFontModel;
                         const bridge = w.patchSyncEngine;
@@ -23546,7 +23546,7 @@ test.describe('cloud collaboration fuzz', () => {
                             ?.findDrawingById?.('M1');
                         if (!drawing) {
                             throw new Error(
-                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on M for follow-up edit'
+                                'worker recovery Part B (FG-1): beh-ar/M1 drawing not found on O2 for follow-up edit'
                             );
                         }
                         bridge.beginTransaction(
