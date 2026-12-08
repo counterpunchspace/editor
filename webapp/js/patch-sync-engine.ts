@@ -61,6 +61,7 @@ import {
     type GlyphRename,
     buildHistoryStackItems,
     getActiveHistoryItemsAfter,
+    getEarlierHistoryItemsWithChangedStateSince,
     createLogEntry,
     deriveGlyphName,
     deriveDrawingId,
@@ -19912,19 +19913,32 @@ export class PatchSyncEngine {
             this._interpolatingConflictGlyphSets(item, eligibleEntries);
         // On undo, any active edit applied/redone after `item` sits above
         // it. On redo, any active edit created after `item` (whether brand
-        // new or redone out of order) sits above it — an earlier item just
-        // redone in LIFO order does not.
+        // new or redone out of order) sits above it — AND any earlier edit
+        // whose active state flipped since `item` was created (e.g. an earlier
+        // `#feature` edit that was undone after a canvas-surface `Edit features`
+        // snapshot was undone) invalidates `item`’s captured `replayNewValue`.
         const laterActiveItems = getActiveHistoryItemsAfter(
             this._changeLog,
             direction === 'undo' ? item.transitionSeq : item.createdSeq,
             direction === 'undo' ? 'transitionSeq' : 'createdSeq',
             item.id
         );
-        if (!laterActiveItems.length) {
+        const changedEarlierItems =
+            direction === 'redo'
+                ? getEarlierHistoryItemsWithChangedStateSince(
+                      this._changeLog,
+                      item.createdSeq,
+                      item.id
+                  )
+                : [];
+        const conflictingCandidates = changedEarlierItems.length
+            ? [...laterActiveItems, ...changedEarlierItems]
+            : laterActiveItems;
+        if (!conflictingCandidates.length) {
             return false;
         }
         const matchesPath = this._createHistoryPathOverlapMatcher(paths);
-        for (const other of laterActiveItems) {
+        for (const other of conflictingCandidates) {
             if (
                 other.entries
                     .flatMap(conflictTouchPathsForEntry)

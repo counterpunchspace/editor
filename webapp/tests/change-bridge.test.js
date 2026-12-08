@@ -14539,6 +14539,116 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         }
     });
 
+    test('canvas-surface redo of Edit features is refused after an earlier overlapping feature-code edit is undone (Seed 107001 step 213)', () => {
+        const fontJson = {
+            upm: 1000,
+            axes: [],
+            masters: [{ id: 'M1', name: 'Regular', location: {} }],
+            features: {
+                classes: {},
+                prefixes: {
+                    languagesystems: {
+                        code: 'languagesystem DFLT dflt;'
+                    }
+                },
+                features: [['ss01', { code: 'sub a by b;' }]]
+            },
+            glyphs: []
+        };
+        const bridge = new ChangeBridge('win-multisurface-redo');
+        bridge.initFromJson(fontJson);
+        try {
+            // Step 1 (like 107001 step 195): feature-surface edit to ss01 code
+            bridge.beginTransaction(
+                'Edit feature code',
+                { type: 'feature', key: 'feature:ss01:1', label: 'ss01' },
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                }
+            );
+            fontJson.features.features[0][1].code = 'sub a by c;';
+            bridge.applySyntheticChangeSet(
+                'Edit feature code',
+                [
+                    {
+                        op: 'set',
+                        path: ['features', 'features', 0, 1, 'code'],
+                        oldValue: 'sub a by b;',
+                        newValue: 'sub a by c;'
+                    }
+                ],
+                {
+                    compileChangeSource: 'feature-code',
+                    compileEditType: 'feature'
+                }
+            );
+            bridge.endTransaction();
+
+            // Step 2 (like 107001 step 196): canvas-surface whole-features edit
+            // capturing ss01 = 'sub a by c;' alongside the new languagesystems.
+            const prevFeatures = JSON.parse(JSON.stringify(fontJson.features));
+            const nextFeatures = {
+                ...prevFeatures,
+                prefixes: {
+                    languagesystems: {
+                        code: 'languagesystem DFLT dflt;\nlanguagesystem latn dflt;'
+                    }
+                }
+            };
+            fontJson.features = nextFeatures;
+            bridge.beginTransaction('Edit features', null, {
+                compileChangeSource: 'feature-code',
+                compileEditType: 'feature'
+            });
+            bridge.recordChange([], 'features', prevFeatures, nextFeatures);
+            bridge.endTransaction();
+            const editFeaturesEntry = bridge
+                .getChangeLog()
+                .find((e) => e.transactionLabel === 'Edit features');
+            editFeaturesEntry.undoSurfaceAffinity = 'canvas';
+            const { invalidateHistoryStateCache } = require('../js/change-log');
+            invalidateHistoryStateCache(bridge.getChangeLog());
+
+            // Step 3 (like 107001 step 198): undo Edit features on canvas
+            expect(bridge.undo('a', 'M1', null)).not.toBeNull();
+            expect(fontJson.features.prefixes.languagesystems.code).toBe(
+                'languagesystem DFLT dflt;'
+            );
+            expect(fontJson.features.features[0][1].code).toBe('sub a by c;');
+
+            // Step 4 (like 107001 step 212): undo ss01 feature-code edit
+            expect(bridge.undo('a', 'M1', 'feature:ss01:1')).not.toBeNull();
+            expect(fontJson.features.features[0][1].code).toBe('sub a by b;');
+
+            // Step 5 (like 107001 step 213): canvas redo of Edit features MUST
+            // be refused so it does not resurrect the undone ss01 edit.
+            expect(bridge.canRedo('a', 'M1', null)).toBe(false);
+            const warn = jest
+                .spyOn(console, 'warn')
+                .mockImplementation(() => {});
+            const redone = bridge.redo('a', 'M1', null);
+            warn.mockRestore();
+            expect(redone).toBeNull();
+            expect(fontJson.features.features[0][1].code).toBe('sub a by b;');
+            expect(fontJson.features.prefixes.languagesystems.code).toBe(
+                'languagesystem DFLT dflt;'
+            );
+
+            // Once the earlier ss01 edit is redone, Edit features matches its
+            // base state again and LIFO redo succeeds cleanly.
+            expect(bridge.redo('a', 'M1', 'feature:ss01:1')).not.toBeNull();
+            expect(fontJson.features.features[0][1].code).toBe('sub a by c;');
+            expect(bridge.canRedo('a', 'M1', null)).toBe(true);
+            expect(bridge.redo('a', 'M1', null)).not.toBeNull();
+            expect(fontJson.features.prefixes.languagesystems.code).toBe(
+                'languagesystem DFLT dflt;\nlanguagesystem latn dflt;'
+            );
+        } finally {
+            bridge.destroy();
+        }
+    });
+
     test('undo of removing a drawing is refused after a collaborator edits another drawing of the same glyph (Seed 3002 step 119)', () => {
         const makeFont = () => ({
             axes: [

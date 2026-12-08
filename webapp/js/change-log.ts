@@ -1673,6 +1673,67 @@ export function getActiveHistoryItemsAfter(
     return out;
 }
 
+/**
+ * Return earlier history items (`createdSeq < targetCreatedSeq`) whose active
+ * state differs now from what it was when the target item was created
+ * (`transitionSeq > targetCreatedSeq` and `isActive !== wasActiveAtTarget`).
+ * Redoing the target item on top of such an overlapping item would clobber or
+ * resurrect its changed state because the target’s `replayNewValue` was
+ * captured against the earlier state.
+ */
+export function getEarlierHistoryItemsWithChangedStateSince(
+    entries: ChangeLogEntry[],
+    targetCreatedSeq: number,
+    excludeId: string
+): HistoryStackItem[] {
+    const state = computeHistoryState(entries);
+    const candidates: MutableHistoryStackItem[] = [];
+    for (const itemId of state.orderedItemIds) {
+        if (itemId === excludeId) {
+            continue;
+        }
+        const item = state.itemsById.get(itemId);
+        if (
+            !item ||
+            item.createdSeq >= targetCreatedSeq ||
+            item.transitionSeq <= targetCreatedSeq
+        ) {
+            continue;
+        }
+        candidates.push(item);
+    }
+    if (!candidates.length) {
+        return [];
+    }
+    const candidateIds = new Set(candidates.map((item) => item.id));
+    const activeAtTarget = new Map<string, boolean>();
+    const limit = Math.min(targetCreatedSeq, entries.length);
+    for (let seq = 0; seq < limit; seq++) {
+        const entry = entries[seq];
+        if (entry.historyAction === 'change') {
+            if (entry.historyItemId && candidateIds.has(entry.historyItemId)) {
+                activeAtTarget.set(entry.historyItemId, true);
+            }
+        } else if (
+            entry.historyAction === 'undo' ||
+            entry.historyAction === 'redo'
+        ) {
+            const targetId = entry.targetHistoryItemId;
+            if (targetId && candidateIds.has(targetId)) {
+                activeAtTarget.set(targetId, entry.historyAction === 'redo');
+            }
+        }
+    }
+    const out: HistoryStackItem[] = [];
+    for (const item of candidates) {
+        const wasActive = activeAtTarget.get(item.id) ?? false;
+        if (item.isActive !== wasActive) {
+            out.push(stripMutableHistoryItem(item));
+        }
+    }
+    return out;
+}
+
 export function normalizeWindowRoleLabel(
     windowRoleLabel: string | null | undefined,
     windowId: string
