@@ -13846,9 +13846,29 @@ export class Station extends ArrayElementBase {
 
     async reinterpolateDrawings(): Promise<void> {
         assertModelMutationAllowed();
+        const windowFontAtStart = getCurrentWindowFontModel();
+        const bridgeAtStart = getWorkerUpdateBridge();
+        bridgeAtStart?.assertLocalWriteAllowed?.(
+            'edit “Reinterpolate station drawings”'
+        );
+
+        const isStaleContext = (
+            expectedBridge: WorkerGeneratedUpdateBridge | null
+        ): boolean =>
+            getCurrentWindowFontModel() !== windowFontAtStart ||
+            getWorkerUpdateBridge() !== expectedBridge;
+
         if (typeof window !== 'undefined') {
             await (window as Unsafe).fontManager?.hydrateAllLocalGlyphs?.();
         }
+        if (isStaleContext(bridgeAtStart)) {
+            return;
+        }
+        assertModelMutationAllowed();
+        bridgeAtStart?.assertLocalWriteAllowed?.(
+            'edit “Reinterpolate station drawings”'
+        );
+
         const parentFont = this.parent();
         assertStationTopologyChangeAllowed(
             parentFont instanceof Font ? parentFont : null
@@ -13870,6 +13890,9 @@ export class Station extends ArrayElementBase {
         if (!bridge?.applyLocalGeneratedYjsUpdate) {
             return;
         }
+        bridge.assertLocalWriteAllowed?.(
+            'edit “Reinterpolate station drawings”'
+        );
 
         beginLoadingCursor();
         beginStartupInteractionLock();
@@ -13879,6 +13902,13 @@ export class Station extends ArrayElementBase {
                 window.fontManager.buildWorkerReinterpolateStationDrawingsBatch(
                     this.id
                 )
+            );
+            if (isStaleContext(bridge)) {
+                return;
+            }
+            assertModelMutationAllowed();
+            bridge.assertLocalWriteAllowed?.(
+                'edit “Reinterpolate station drawings”'
             );
             if (!workerBatchHasEdits(batchResult)) {
                 return;

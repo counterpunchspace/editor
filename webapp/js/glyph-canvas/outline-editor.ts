@@ -2231,12 +2231,7 @@ export class OutlineEditor {
             : '@undefined';
         segments[0] = `${rootGlyphName}${drawingToken}`;
         this.glyphStack = segments.join('>');
-        window.dispatchEvent(
-            new CustomEvent('glyphStackChanged', {
-                detail: { glyphStack: this.glyphStack }
-            })
-        );
-        this.updateEditorTitleBar();
+        this.notifyGlyphStackChanged();
     }
 
     setRootFeatureVariationSelection(
@@ -10248,6 +10243,18 @@ export class OutlineEditor {
             return restored;
         };
 
+        const abortIfStale = (): boolean => {
+            if (
+                fontManager.currentFont !== fontAtStart ||
+                window.patchSyncEngine !== bridge
+            ) {
+                bridge?.abortTransaction?.();
+                restoreOriginalDrawing();
+                return true;
+            }
+            return false;
+        };
+
         try {
             withSuppressedModelRecording(() => {
                 glyph.removeDrawingById?.(drawingId);
@@ -10262,12 +10269,7 @@ export class OutlineEditor {
                 }
             );
 
-            if (
-                fontManager.currentFont !== fontAtStart ||
-                window.patchSyncEngine !== bridge
-            ) {
-                bridge?.abortTransaction?.();
-                restoreOriginalDrawing();
+            if (abortIfStale()) {
                 return null;
             }
 
@@ -10286,12 +10288,7 @@ export class OutlineEditor {
                       true
                   );
 
-            if (
-                fontManager.currentFont !== fontAtStart ||
-                window.patchSyncEngine !== bridge
-            ) {
-                bridge?.abortTransaction?.();
-                restoreOriginalDrawing();
+            if (abortIfStale()) {
                 return null;
             }
 
@@ -10372,6 +10369,8 @@ export class OutlineEditor {
      * (Font Info, a Python script) shows or handles it.
      */
     async reinterpolateAllDrawingsForStation(stationId: string): Promise<void> {
+        const fontAtStart = fontManager.currentFont;
+        const fontModelAtStart = window.currentFontModel;
         const bridge = window.patchSyncEngine as PatchSyncEngine | undefined;
         if (!bridge?.applyLocalGeneratedYjsUpdate) {
             // Reinterpolating drawing by drawing could fail halfway and leave
@@ -10382,6 +10381,9 @@ export class OutlineEditor {
                 new Error('the font isn’t open for editing.')
             );
         }
+        bridge.assertLocalWriteAllowed?.(
+            'edit “Reinterpolate station drawings”'
+        );
 
         this.prepareStructuralOutlineCompile('keyboard-outline');
         beginLoadingCursor();
@@ -10403,6 +10405,16 @@ export class OutlineEditor {
                     error
                 );
             }
+            if (
+                window.currentFontModel !== fontModelAtStart ||
+                fontManager.currentFont !== fontAtStart ||
+                window.patchSyncEngine !== bridge
+            ) {
+                return;
+            }
+            bridge.assertLocalWriteAllowed?.(
+                'edit “Reinterpolate station drawings”'
+            );
             if (!workerBatchHasEdits(batchResult)) {
                 return;
             }
@@ -10455,23 +10467,7 @@ export class OutlineEditor {
                 ? glyph.findDrawingById?.(drawingId.slice('background-'.length))
                       ?.backgroundDrawing
                 : null);
-        if (!drawing) return null;
-
-        const locationDrawing = this.getDrawingLocationSource(drawing);
-        const stations: Babelfont.Master[] = (fontModel.stations as any) || [];
-        const stationIdToFind = locationDrawing?.station?.master;
-        const station = stations.find((m) => m.id === stationIdToFind);
-        const hasDrawingLocation =
-            !!locationDrawing?.location &&
-            Object.keys(locationDrawing.location).length > 0;
-        const designLocation = hasDrawingLocation
-            ? locationDrawing.location
-            : station?.location;
-
-        if (!designLocation) return null;
-
-        const fontAxes = fontModel.axes || [];
-        return designspaceToUserspace(designLocation, fontAxes as any);
+        return this.getUserspaceLocationForDrawingRecord(drawing);
     }
 
     private getDrawingLocationSource(drawing: any): any {
@@ -10892,6 +10888,10 @@ export class OutlineEditor {
 
         this.glyphStack = stack;
         console.log('[GlyphStack] Built stack:', this.glyphStack);
+        this.notifyGlyphStackChanged();
+    }
+
+    private notifyGlyphStackChanged(): void {
         window.dispatchEvent(
             new CustomEvent('glyphStackChanged', {
                 detail: { glyphStack: this.glyphStack }
@@ -10939,12 +10939,7 @@ export class OutlineEditor {
             '[GlyphStack] Rebuilt stack with updated drawing ID:',
             this.glyphStack
         );
-        window.dispatchEvent(
-            new CustomEvent('glyphStackChanged', {
-                detail: { glyphStack: this.glyphStack }
-            })
-        );
-        this.updateEditorTitleBar();
+        this.notifyGlyphStackChanged();
     }
 
     async reconcileSelectionAfterModelSync(options?: {

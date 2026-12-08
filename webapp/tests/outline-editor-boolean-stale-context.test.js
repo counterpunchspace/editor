@@ -1,4 +1,5 @@
 const confirmDialog = require('../js/ui/confirm-dialog');
+const fontManager = require('../js/font-manager').default;
 const { Font } = require('../js/babelfont-model');
 const { OutlineEditor } = require('../js/glyph-canvas/outline-editor');
 
@@ -414,5 +415,308 @@ describe('OutlineEditor.applySelectedPathBoolean stale-context and transaction s
         expect(font.findGlyph('B').findDrawingById('BL1').shapes).toHaveLength(
             2
         );
+    });
+});
+
+function makeStationBatchResult() {
+    return {
+        update: new Uint8Array([1, 2, 3]),
+        metadata: {
+            changedGlyphs: ['A'],
+            layerTargets: [{ glyphName: 'A', layerId: 'L1' }],
+            layerOperations: [
+                {
+                    glyphName: 'A',
+                    layerId: 'L1',
+                    oldValue: { id: 'L1', width: 600 },
+                    newValue: { id: 'L1', width: 650 }
+                }
+            ],
+            mastersOperation: null
+        }
+    };
+}
+
+describe('GA-1: station reinterpolate stale-context and write-guard safety', () => {
+    const originalFontModel = window.currentFontModel;
+    const originalPatchSyncEngine = window.patchSyncEngine;
+    const originalFontManager = window.fontManager;
+    const originalGlyphCanvas = window.glyphCanvas;
+    let currentFontSpy;
+    let batchSpy;
+
+    afterEach(() => {
+        currentFontSpy?.mockRestore();
+        currentFontSpy = null;
+        batchSpy?.mockRestore();
+        batchSpy = null;
+        window.currentFontModel = originalFontModel;
+        window.patchSyncEngine = originalPatchSyncEngine;
+        window.fontManager = originalFontManager;
+        window.glyphCanvas = originalGlyphCanvas;
+    });
+
+    function createOutlineEditorStationHarness() {
+        const fontA = makeFont('Font A');
+        const fontB = makeFont('Font B');
+        const openedFontA = { fontModel: fontA };
+        const openedFontB = { fontModel: fontB };
+        let currentOpenedFont = openedFontA;
+
+        currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockImplementation(() => currentOpenedFont);
+
+        const bridge = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridge;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.prepareStructuralOutlineCompile = jest.fn();
+        editor.refreshAfterStructuralDrawingEdit = jest
+            .fn()
+            .mockResolvedValue(undefined);
+
+        return {
+            fontA,
+            fontB,
+            openedFontA,
+            openedFontB,
+            bridge,
+            editor,
+            setCurrentOpenedFont(next) {
+                currentOpenedFont = next;
+            }
+        };
+    }
+
+    test('OutlineEditor.reinterpolateAllDrawingsForStation aborts cleanly when fontManager.currentFont switches across await', async () => {
+        const { openedFontB, bridge, editor, setCurrentOpenedFont } =
+            createOutlineEditorStationHarness();
+
+        batchSpy = jest
+            .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
+            .mockImplementation(async () => {
+                setCurrentOpenedFont(openedFontB);
+                return makeStationBatchResult();
+            });
+
+        await editor.reinterpolateAllDrawingsForStation('M1');
+
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(editor.refreshAfterStructuralDrawingEdit).not.toHaveBeenCalled();
+    });
+
+    test('OutlineEditor.reinterpolateAllDrawingsForStation aborts cleanly when window.currentFontModel switches across await', async () => {
+        const { fontB, bridge, editor } = createOutlineEditorStationHarness();
+
+        batchSpy = jest
+            .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
+            .mockImplementation(async () => {
+                window.currentFontModel = fontB;
+                return makeStationBatchResult();
+            });
+
+        await editor.reinterpolateAllDrawingsForStation('M1');
+
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(editor.refreshAfterStructuralDrawingEdit).not.toHaveBeenCalled();
+    });
+
+    test('OutlineEditor.reinterpolateAllDrawingsForStation aborts cleanly when window.patchSyncEngine swaps across await', async () => {
+        const { bridge, editor } = createOutlineEditorStationHarness();
+        const swappedBridge = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+
+        batchSpy = jest
+            .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
+            .mockImplementation(async () => {
+                window.patchSyncEngine = swappedBridge;
+                return makeStationBatchResult();
+            });
+
+        await editor.reinterpolateAllDrawingsForStation('M1');
+
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(
+            swappedBridge.applyLocalGeneratedYjsUpdate
+        ).not.toHaveBeenCalled();
+        expect(editor.refreshAfterStructuralDrawingEdit).not.toHaveBeenCalled();
+    });
+
+    test('OutlineEditor.reinterpolateAllDrawingsForStation aborts when write lock is revoked across await', async () => {
+        const { bridge, editor } = createOutlineEditorStationHarness();
+        let readOnly = false;
+        bridge.assertLocalWriteAllowed.mockImplementation(() => {
+            if (readOnly) {
+                throw new Error('Font became read-only');
+            }
+        });
+
+        batchSpy = jest
+            .spyOn(fontManager, 'buildWorkerReinterpolateStationDrawingsBatch')
+            .mockImplementation(async () => {
+                readOnly = true;
+                return makeStationBatchResult();
+            });
+
+        await expect(
+            editor.reinterpolateAllDrawingsForStation('M1')
+        ).rejects.toThrow('Font became read-only');
+
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(editor.refreshAfterStructuralDrawingEdit).not.toHaveBeenCalled();
+    });
+
+    test('Station.reinterpolateDrawings aborts cleanly when font or bridge switches during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        const fontB = makeFont('Font B');
+        const reinterpolateAllDrawingsForStation = jest.fn();
+        const bridgeA = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        const bridgeB = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+
+        // Case 1: font switches during hydrateAllLocalGlyphs
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.glyphCanvas = {
+            outlineEditor: { reinterpolateAllDrawingsForStation }
+        };
+        window.fontManager = {
+            currentFont: { fontModel: fontA },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                window.currentFontModel = fontB;
+            }),
+            buildWorkerReinterpolateStationDrawingsBatch: jest.fn()
+        };
+
+        await fontA.findStation('M1').reinterpolateDrawings();
+
+        expect(reinterpolateAllDrawingsForStation).not.toHaveBeenCalled();
+        expect(
+            window.fontManager.buildWorkerReinterpolateStationDrawingsBatch
+        ).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+
+        // Case 2: bridge swaps during hydrateAllLocalGlyphs
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager.hydrateAllLocalGlyphs = jest.fn(async () => {
+            window.patchSyncEngine = bridgeB;
+        });
+
+        await fontA.findStation('M1').reinterpolateDrawings();
+
+        expect(reinterpolateAllDrawingsForStation).not.toHaveBeenCalled();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
+
+    test('Station.reinterpolateDrawings aborts when write lock is revoked during hydrateAllLocalGlyphs', async () => {
+        const fontA = makeFont('Font A');
+        const reinterpolateAllDrawingsForStation = jest.fn();
+        let readOnly = false;
+        const bridge = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn(() => {
+                if (readOnly) {
+                    throw new Error('Read-only session');
+                }
+            })
+        };
+
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridge;
+        window.glyphCanvas = {
+            outlineEditor: { reinterpolateAllDrawingsForStation }
+        };
+        window.fontManager = {
+            currentFont: { fontModel: fontA },
+            hydrateAllLocalGlyphs: jest.fn(async () => {
+                readOnly = true;
+            }),
+            buildWorkerReinterpolateStationDrawingsBatch: jest.fn()
+        };
+
+        await expect(
+            fontA.findStation('M1').reinterpolateDrawings()
+        ).rejects.toThrow('Read-only session');
+
+        expect(reinterpolateAllDrawingsForStation).not.toHaveBeenCalled();
+        expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+    });
+
+    test('Station.reinterpolateDrawings fallback path aborts when font, bridge, or write lock changes during worker batch', async () => {
+        const fontA = makeFont('Font A');
+        const fontB = makeFont('Font B');
+        const bridgeA = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        const bridgeB = {
+            applyLocalGeneratedYjsUpdate: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+
+        window.glyphCanvas = null;
+
+        // Case 1: font switches during worker batch
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager = {
+            currentFont: { fontModel: fontA },
+            hydrateAllLocalGlyphs: jest.fn().mockResolvedValue(undefined),
+            buildWorkerReinterpolateStationDrawingsBatch: jest.fn(async () => {
+                window.currentFontModel = fontB;
+                return makeStationBatchResult();
+            })
+        };
+
+        await fontA.findStation('M1').reinterpolateDrawings();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+
+        // Case 2: bridge swaps during worker batch
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager.buildWorkerReinterpolateStationDrawingsBatch =
+            jest.fn(async () => {
+                window.patchSyncEngine = bridgeB;
+                return makeStationBatchResult();
+            });
+
+        await fontA.findStation('M1').reinterpolateDrawings();
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+        expect(bridgeB.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
+
+        // Case 3: write lock revoked during worker batch
+        let readOnly = false;
+        bridgeA.assertLocalWriteAllowed.mockImplementation(() => {
+            if (readOnly) {
+                throw new Error('Write lock revoked');
+            }
+        });
+        window.currentFontModel = fontA;
+        window.patchSyncEngine = bridgeA;
+        window.fontManager.buildWorkerReinterpolateStationDrawingsBatch =
+            jest.fn(async () => {
+                readOnly = true;
+                return makeStationBatchResult();
+            });
+
+        await expect(
+            fontA.findStation('M1').reinterpolateDrawings()
+        ).rejects.toThrow('Write lock revoked');
+        expect(bridgeA.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
     });
 });
