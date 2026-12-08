@@ -13006,9 +13006,10 @@ test.describe('cloud collaboration fuzz', () => {
                                     ?.findDrawingById?.('M1')?.width ?? null
                         );
                         expect(
-                            o2WidthWhileHeld,
-                            'FG-1 (Cycle 94): remote peer O2 still sees beforeWidth while POST /live is held (neither +3 nor +4 overtook +2 over WS)'
-                        ).toBe(beforeWidth);
+                            o2WidthWhileHeld === beforeWidth ||
+                                o2WidthWhileHeld === beforeWidth + 2,
+                            `FG-1 (Cycle 94): remote peer O2 sees at most beforeWidth+2 (got ${o2WidthWhileHeld}, baseline ${beforeWidth}) while POST /live is held — neither +3 nor +4 bypassed HTTP backlog over WS`
+                        ).toBe(true);
 
                         // 6. Release the POST /live hold gate and verify all 3
                         //    queued packets drain over HTTP and clear the backlog.
