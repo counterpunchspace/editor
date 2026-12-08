@@ -24225,6 +24225,21 @@ test.describe('cloud collaboration fuzz', () => {
                         { forwarding: false, retiredCount: 0 }
                     ]);
 
+                    // Prune LAYOUT_MOVED_FROM / LAYOUT_SEEDS from font-core
+                    // now that retired rooms have been released, so later fresh
+                    // opens (Phase 5) start with retiredLayoutForward = idle.
+                    const pruned = await mainPage.evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
+                        if (b?.pruneLayoutMoves?.(Date.now() + 60_000)) {
+                            return b.publishAdoptedRoomLayout?.() === true;
+                        }
+                        return false;
+                    });
+                    expect(
+                        pruned,
+                        'room layout rebase (FG-1): pruneLayoutMoves + publishAdoptedRoomLayout cleared LAYOUT_MOVED_FROM / LAYOUT_SEEDS'
+                    ).toBe(true);
+
                     await Promise.all([
                         waitForCloudLiveIdle(mainPage, 60000),
                         waitForCloudLiveIdle(o2Page, 60000),
