@@ -6740,48 +6740,90 @@ export class PatchSyncEngine {
                 };
                 if (catalog.length > 0 && fontJson === this._fontJson) {
                     const cachedIndex = catalogNameIndexFromEntries(catalog);
-                    let missingFromCatalog: Array<{
-                        glyphId: string;
-                        name: string;
-                    }> | null = null;
-                    let seenMissing: Set<string> | null = null;
-                    // Include any live resident glyph not yet projected into
-                    // `glyphCatalog` (e.g. a collaborator's newly added target
-                    // glyph caught up before its deferred `catalog:*` write).
+                    let needsLiveOverlay = false;
+                    // Overlay live resident glyphs whenever any glyph is missing
+                    // from `glyphCatalog` or its name->id mapping has drifted
+                    // (e.g. a newly added glyph or a cyclic rename caught up
+                    // before its deferred `catalog:*` write).
                     for (const [name, glyphId] of this._glyphIdByName) {
                         if (
                             name &&
                             glyphId &&
-                            !cachedIndex.idByName.has(name) &&
+                            cachedIndex.idByName.get(name) !== glyphId &&
                             !this.isDeletedGlyphDocument(
                                 glyphDocumentId(glyphId)
                             )
                         ) {
-                            (seenMissing ??= new Set()).add(name);
-                            (missingFromCatalog ??= []).push({ glyphId, name });
+                            needsLiveOverlay = true;
+                            break;
                         }
                     }
-                    for (const name of glyphNames) {
-                        if (
-                            !cachedIndex.idByName.has(name) &&
-                            !seenMissing?.has(name)
-                        ) {
+                    if (!needsLiveOverlay) {
+                        for (const name of glyphNames) {
                             const resolved = resolveGlyphAndId(name);
-                            if (resolved) {
-                                (seenMissing ??= new Set()).add(name);
-                                (missingFromCatalog ??= []).push({
-                                    glyphId: resolved.sourceId,
-                                    name
-                                });
+                            if (
+                                resolved &&
+                                cachedIndex.idByName.get(name) !==
+                                    resolved.sourceId
+                            ) {
+                                needsLiveOverlay = true;
+                                break;
                             }
                         }
                     }
-                    nameIndex = missingFromCatalog
-                        ? catalogNameIndexFromEntries([
-                              ...catalog,
-                              ...missingFromCatalog
-                          ])
-                        : cachedIndex;
+                    if (needsLiveOverlay) {
+                        const overlaid: Array<{
+                            glyphId: string;
+                            name: string;
+                        }> = [];
+                        const seenIds = new Set<string>();
+                        const seenNames = new Set<string>();
+                        for (const [name, glyphId] of this._glyphIdByName) {
+                            if (
+                                name &&
+                                glyphId &&
+                                !this.isDeletedGlyphDocument(
+                                    glyphDocumentId(glyphId)
+                                ) &&
+                                !seenIds.has(glyphId) &&
+                                !seenNames.has(name)
+                            ) {
+                                overlaid.push({ glyphId, name });
+                                seenIds.add(glyphId);
+                                seenNames.add(name);
+                            }
+                        }
+                        for (const name of glyphNames) {
+                            if (seenNames.has(name)) {
+                                continue;
+                            }
+                            const resolved = resolveGlyphAndId(name);
+                            if (resolved && !seenIds.has(resolved.sourceId)) {
+                                overlaid.push({
+                                    glyphId: resolved.sourceId,
+                                    name
+                                });
+                                seenIds.add(resolved.sourceId);
+                                seenNames.add(name);
+                            }
+                        }
+                        for (const entry of catalog) {
+                            if (
+                                !seenIds.has(entry.glyphId) &&
+                                !seenNames.has(entry.name) &&
+                                !this.isDeletedGlyphDocument(
+                                    glyphDocumentId(entry.glyphId)
+                                )
+                            ) {
+                                overlaid.push(entry);
+                                seenIds.add(entry.glyphId);
+                                seenNames.add(entry.name);
+                            }
+                        }
+                        nameIndex = catalogNameIndexFromEntries(overlaid);
+                    } else {
+                        nameIndex = cachedIndex;
+                    }
                 } else {
                     const catalogIds = new Set<string>();
                     const catalogNames = new Set<string>();
@@ -18526,6 +18568,9 @@ export class PatchSyncEngine {
     private _recomputeOriginMetricsKeysAfterReplay(
         item: HistoryStackItem
     ): WorkerReplayTarget[] {
+        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
+            return [];
+        }
         const fontModel = this._getResettleFontModel() as Unsafe;
         if (
             !fontModel ||
@@ -18669,6 +18714,9 @@ export class PatchSyncEngine {
     private _recomputeMetricsKeysAfterReplay(
         item: HistoryStackItem
     ): WorkerReplayTarget[] {
+        if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
+            return [];
+        }
         const fontModel = this._getResettleFontModel() as Unsafe;
         if (
             !fontModel ||

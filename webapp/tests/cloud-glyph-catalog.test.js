@@ -5016,4 +5016,225 @@ describe('sparse hydration integrity regressions', () => {
 
         bridge.destroy();
     });
+
+    it('CT-328a: syncFontDepsFromFontJson overlays live _glyphIdByName over stale swapped glyphCatalog', () => {
+        const makeDrawing = (shapes = []) => ({
+            id: 'layer-1',
+            master: { type: 'DefaultForMaster', master: 'layer-1' },
+            width: 500,
+            shapes,
+            anchors: [],
+            guides: []
+        });
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'swapA',
+                    layers: [makeDrawing()]
+                },
+                {
+                    name: 'swapB',
+                    layers: [makeDrawing()]
+                },
+                {
+                    name: 'swapRef',
+                    leftMetricsKey: '=swapA',
+                    layers: [
+                        makeDrawing([
+                            {
+                                reference: 'swapA',
+                                transform: [1, 0, 0, 1, 0, 0]
+                            }
+                        ])
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-328a-swapped-catalog');
+        bridge.initFromJson(fontJson);
+
+        const idA = fontJson.glyphs.find((g) => g.name === 'swapA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'swapB').id;
+        const swapRefId = fontJson.glyphs.find((g) => g.name === 'swapRef').id;
+
+        // Simulate a cyclic swap undo where live `_glyphIdByName` is already
+        // restored (`swapA -> idA`, `swapB -> idB`), while the deferred
+        // `glyphCatalog` projection still holds the stale swapped names
+        // (`idA -> swapB`, `idB -> swapA`).
+        const owned = catalogFromCoreJson(fontJson);
+        owned.glyphCatalog[idA].name = 'swapB';
+        owned.glyphCatalog[idB].name = 'swapA';
+
+        bridge.syncFontDepsFromFontJson(fontJson, ['swapRef']);
+
+        const edges = readFontDepsIndex(bridge.depsDoc.getMap('deps')).edges;
+        expect(edges[swapRefId]).toEqual({ [idA]: 'both' });
+        expect(edges[swapRefId][idB]).toBeUndefined();
+
+        bridge.destroy();
+    });
+
+    it('CT-328b: replay metrics recompute helpers skip rename history items so stale pre-rename fontModel widths are not written', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'swapRef',
+                    leftMetricsKey: '=swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [
+                                {
+                                    reference: 'swapA',
+                                    transform: [1, 0, 0, 1, 0, 0]
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-328b-rename-replay-metrics');
+        bridge.initFromJson(fontJson);
+
+        const swapRefGlyph = fontJson.glyphs.find((g) => g.name === 'swapRef');
+        const swapRefId = swapRefGlyph.id;
+        const recomputeMetricsKeys = jest.fn(() => {
+            // If called against a stale pre-rename fontModel, this would
+            // overwrite swapRef's width with the stale 620 width.
+            swapRefGlyph.layers[0].width = 620;
+            return new Set(['swapRef']);
+        });
+        const previousFontManager = window.fontManager;
+        window.fontManager = {
+            currentFont: {
+                fontModel: {
+                    findGlyph: (name) =>
+                        name === 'swapRef'
+                            ? {
+                                  name: 'swapRef',
+                                  drawings: [
+                                      {
+                                          id: 'layer-1',
+                                          is_background: false,
+                                          isAutomaticAlignedDrawing: () =>
+                                              false,
+                                          invalidateContentCaches: () => {}
+                                      }
+                                  ],
+                                  findDrawingById: (id) =>
+                                      id === 'layer-1'
+                                          ? {
+                                                id: 'layer-1',
+                                                is_background: false,
+                                                isAutomaticAlignedDrawing: () =>
+                                                    false,
+                                                invalidateContentCaches:
+                                                    () => {}
+                                            }
+                                          : null
+                              }
+                            : null,
+                    recomputeMetricsKeys,
+                    invalidateMetricsKeyDependencyEntries: () => {},
+                    invalidateReverseComponentIndex: () => {}
+                }
+            }
+        };
+
+        try {
+            const renameItem = {
+                id: 'rename-swap-1',
+                label: 'Rename glyphs',
+                timestamp: Date.now(),
+                entries: [
+                    {
+                        op: 'set',
+                        path: 'glyphs.swapA.name',
+                        oldValue: 'swapA',
+                        newValue: 'swapB',
+                        glyphRenames: [
+                            { oldName: 'swapA', newName: 'swapB' },
+                            { oldName: 'swapB', newName: 'swapA' }
+                        ]
+                    },
+                    {
+                        op: 'set',
+                        path: 'glyphs.swapRef.leftMetricsKey',
+                        oldValue: '=swapA',
+                        newValue: '=swapB'
+                    },
+                    {
+                        op: 'set',
+                        path: 'glyphs.swapRef.layers.layer-1.width',
+                        oldValue: 410,
+                        newValue: 620
+                    }
+                ]
+            };
+
+            expect(
+                bridge._recomputeOriginMetricsKeysAfterReplay(renameItem)
+            ).toEqual([]);
+            expect(bridge._recomputeMetricsKeysAfterReplay(renameItem)).toEqual(
+                []
+            );
+            expect(recomputeMetricsKeys).not.toHaveBeenCalled();
+
+            const glyphDoc = bridge._docForId(`glyph:${swapRefId}`);
+            const yLayer = glyphDoc
+                .getMap('glyph')
+                .get('layers')
+                .get('layer-1');
+            expect(yLayer.get('width')).toBe(410);
+        } finally {
+            window.fontManager = previousFontManager;
+            bridge.destroy();
+        }
+    });
 });
