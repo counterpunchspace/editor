@@ -21840,6 +21840,341 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     step++;
                 }
+
+                // Multi-target live compile preview (PREVIEW_OVERLAY) + partial
+                // LinkedLivePreviewReceiver.settle() on collaborator commit (FG-1):
+                // M streams [a/M1 (+77), a/M2 (+55)] with a live compile overlay
+                // to L1; while L1 is previewing both, O2 commits a/M1 (+11),
+                // settling only a/M1 and leaving a/M2 previewing; M then ends the
+                // preview, reverting only a/M2 while preserving O2's a/M1 commit.
+                {
+                    const multiBaseline = await linkedPage.evaluate(() => {
+                        const w = window as any;
+                        const glyph = w.currentFontModel?.findGlyph?.('a');
+                        const m1Y =
+                            glyph?.findDrawingById?.('M1')?.paths?.[0]
+                                ?.nodes?.[0]?.y ?? null;
+                        const m2Y =
+                            glyph?.findDrawingById?.('M2')?.paths?.[0]
+                                ?.nodes?.[0]?.y ?? null;
+                        return {
+                            m1Y:
+                                typeof m1Y === 'number' && Number.isFinite(m1Y)
+                                    ? m1Y
+                                    : null,
+                            m2Y:
+                                typeof m2Y === 'number' && Number.isFinite(m2Y)
+                                    ? m2Y
+                                    : null
+                        };
+                    });
+                    expect(
+                        multiBaseline.m1Y,
+                        'multi-target live preview (FG-1): L1 a/M1 node 0 has valid numeric y'
+                    ).not.toBeNull();
+                    expect(
+                        multiBaseline.m2Y,
+                        'multi-target live preview (FG-1): L1 a/M2 node 0 has valid numeric y'
+                    ).not.toBeNull();
+                    const baselineM1Y = multiBaseline.m1Y as number;
+                    const baselineM2Y = multiBaseline.m2Y as number;
+                    const beforeCompiled = await readCompiledOutlines(
+                        linkedPage,
+                        {
+                            skipFreshCompile: true,
+                            skipSeedHash: true
+                        }
+                    );
+                    expect(
+                        beforeCompiled.error,
+                        'multi-target live preview (FG-1): L1 baseline editing compile succeeded'
+                    ).toBeUndefined();
+                    expect(
+                        beforeCompiled.editing,
+                        'multi-target live preview (FG-1): L1 baseline editing outlines present'
+                    ).not.toBeNull();
+                    const beforeEditing = JSON.stringify(
+                        beforeCompiled.editing
+                    );
+                    record(
+                        'multi-target live preview (FG-1): M previews a/M1 (+77) & a/M2 (+55) with compile overlay, O2 commits a/M1 (+11), M ends preview'
+                    );
+                    try {
+                        const sentMultiPreview = await mainPage.evaluate(() => {
+                            const w = window as any;
+                            const glyph = w.currentFontModel?.findGlyph?.('a');
+                            const d1 = glyph?.findDrawingById?.('M1');
+                            const d2 = glyph?.findDrawingById?.('M2');
+                            if (!d1 || !d2) return false;
+                            const c1 = JSON.parse(JSON.stringify(d1.data));
+                            const c2 = JSON.parse(JSON.stringify(d2.data));
+                            const p1 = (c1?.shapes ?? []).find(
+                                (s: any) =>
+                                    Array.isArray(s?.nodes) &&
+                                    s.nodes.length > 0
+                            );
+                            const p2 = (c2?.shapes ?? []).find(
+                                (s: any) =>
+                                    Array.isArray(s?.nodes) &&
+                                    s.nodes.length > 0
+                            );
+                            if (!p1?.nodes?.[0] || !p2?.nodes?.[0]) {
+                                return false;
+                            }
+                            p1.nodes[0].y = Number(p1.nodes[0].y) + 77;
+                            p2.nodes[0].y = Number(p2.nodes[0].y) + 55;
+                            const rec1 = {
+                                glyphName: 'a',
+                                layerId: 'M1',
+                                layerData: c1
+                            };
+                            const rec2 = {
+                                glyphName: 'a',
+                                layerId: 'M2',
+                                layerData: c2
+                            };
+                            w.windowSync?.queueLivePreview?.({
+                                overlay: [rec1, rec2],
+                                model: [rec1, rec2],
+                                compile: {
+                                    changeSource: 'outline-drag',
+                                    editType: 'outline-only'
+                                }
+                            });
+                            return true;
+                        });
+                        expect(
+                            sentMultiPreview,
+                            'multi-target live preview (FG-1): M queued 2-target live outline preview'
+                        ).toBe(true);
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const state = await linkedPage.evaluate(
+                                        () => {
+                                            const w = window as any;
+                                            const receiver =
+                                                w.windowSync
+                                                    ?._livePreviewReceiver;
+                                            const appliedTargets: Array<{
+                                                glyphName: string;
+                                                layerId: string;
+                                            }> =
+                                                receiver?.lifecycleState
+                                                    ?.applied?.targets ?? [];
+                                            const targetKeys = appliedTargets
+                                                .map(
+                                                    (t) =>
+                                                        `${t.glyphName}/${t.layerId}`
+                                                )
+                                                .sort();
+                                            const glyph =
+                                                w.currentFontModel?.findGlyph?.(
+                                                    'a'
+                                                );
+                                            const m1Y =
+                                                glyph?.findDrawingById?.('M1')
+                                                    ?.paths?.[0]?.nodes?.[0]
+                                                    ?.y ?? null;
+                                            const m2Y =
+                                                glyph?.findDrawingById?.('M2')
+                                                    ?.paths?.[0]?.nodes?.[0]
+                                                    ?.y ?? null;
+                                            return {
+                                                isPreviewing:
+                                                    receiver?.isPreviewing ===
+                                                    true,
+                                                targetKeys,
+                                                m1Y,
+                                                m2Y
+                                            };
+                                        }
+                                    );
+                                    if (
+                                        !state.isPreviewing ||
+                                        state.m1Y !== baselineM1Y + 77 ||
+                                        state.m2Y !== baselineM2Y + 55 ||
+                                        state.targetKeys.length !== 2 ||
+                                        state.targetKeys[0] !== 'a/M1' ||
+                                        state.targetKeys[1] !== 'a/M2'
+                                    ) {
+                                        return {
+                                            ...state,
+                                            editingChanged: false
+                                        };
+                                    }
+                                    const compiled = await readCompiledOutlines(
+                                        linkedPage,
+                                        {
+                                            skipFreshCompile: true,
+                                            skipSeedHash: true
+                                        }
+                                    );
+                                    return {
+                                        ...state,
+                                        editingChanged:
+                                            !compiled.error &&
+                                            compiled.editing !== null &&
+                                            JSON.stringify(compiled.editing) !==
+                                                beforeEditing
+                                    };
+                                },
+                                {
+                                    timeout: 20000,
+                                    intervals: [50, 100, 250],
+                                    message:
+                                        'multi-target live preview (FG-1): L1 previewed both a/M1 (+77) and a/M2 (+55) and recompiled editingFont with PREVIEW_OVERLAY'
+                                }
+                            )
+                            .toEqual({
+                                isPreviewing: true,
+                                targetKeys: ['a/M1', 'a/M2'],
+                                m1Y: baselineM1Y + 77,
+                                m2Y: baselineM2Y + 55,
+                                editingChanged: true
+                            });
+
+                        // While L1 is actively previewing both a/M1 and a/M2,
+                        // O2 commits an outline edit on a/M1 (+11).
+                        await applyFuzzEdit(windows[2].page, {
+                            kind: 'outline',
+                            glyph: 'a',
+                            master: 'M1',
+                            shape: 0,
+                            node: 0,
+                            dx: 0,
+                            dy: 11
+                        });
+
+                        await expect
+                            .poll(
+                                () =>
+                                    linkedPage.evaluate(() => {
+                                        const w = window as any;
+                                        const receiver =
+                                            w.windowSync?._livePreviewReceiver;
+                                        const appliedTargets: Array<{
+                                            glyphName: string;
+                                            layerId: string;
+                                        }> =
+                                            receiver?.lifecycleState?.applied
+                                                ?.targets ?? [];
+                                        const m1Y =
+                                            w.currentFontModel
+                                                ?.findGlyph?.('a')
+                                                ?.findDrawingById?.('M1')
+                                                ?.paths?.[0]?.nodes?.[0]?.y ??
+                                            null;
+                                        return {
+                                            m1Y,
+                                            targets: appliedTargets.map(
+                                                (t) => ({
+                                                    glyphName: t.glyphName,
+                                                    layerId: t.layerId
+                                                })
+                                            )
+                                        };
+                                    }),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 250],
+                                    message:
+                                        'multi-target live preview (FG-1): O2 a/M1 (+11) commit partially settled only a/M1 on L1 and kept a/M2 previewing'
+                                }
+                            )
+                            .toEqual({
+                                m1Y: baselineM1Y + 11,
+                                targets: [{ glyphName: 'a', layerId: 'M2' }]
+                            });
+                    } finally {
+                        await mainPage
+                            .evaluate(() => {
+                                (window as any).windowSync?.endLivePreview?.();
+                            })
+                            .catch(() => {});
+                    }
+
+                    await expect
+                        .poll(
+                            () =>
+                                linkedPage.evaluate(() => {
+                                    const w = window as any;
+                                    const receiver =
+                                        w.windowSync?._livePreviewReceiver;
+                                    const glyph =
+                                        w.currentFontModel?.findGlyph?.('a');
+                                    return {
+                                        lifecycleKind:
+                                            receiver?.lifecycleState?.kind ??
+                                            null,
+                                        m1Y:
+                                            glyph?.findDrawingById?.('M1')
+                                                ?.paths?.[0]?.nodes?.[0]?.y ??
+                                            null,
+                                        m2Y:
+                                            glyph?.findDrawingById?.('M2')
+                                                ?.paths?.[0]?.nodes?.[0]?.y ??
+                                            null
+                                    };
+                                }),
+                            {
+                                timeout: 20000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'multi-target live preview (FG-1): endLivePreview returned L1 to idle, reverted a/M2, and preserved O2 a/M1 (+11) commit'
+                            }
+                        )
+                        .toEqual({
+                            lifecycleKind: 'idle',
+                            m1Y: baselineM1Y + 11,
+                            m2Y: baselineM2Y
+                        });
+
+                    const l1MultiDrift = await readModelVsDocuments(
+                        linkedPage,
+                        [
+                            ['a', 'M1'],
+                            ['a', 'M2']
+                        ]
+                    );
+                    expect(
+                        l1MultiDrift[0],
+                        'multi-target live preview (FG-1): L1 a/M1 has zero model-vs-document drift'
+                    ).not.toContain('DRIFTED');
+                    expect(
+                        l1MultiDrift[1],
+                        'multi-target live preview (FG-1): L1 a/M2 has zero model-vs-document drift'
+                    ).not.toContain('DRIFTED');
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const compiled =
+                                    await readCompiledOutlines(linkedPage);
+                                return (
+                                    !compiled.error &&
+                                    compiled.editing !== null &&
+                                    compiled.fresh !== null &&
+                                    JSON.stringify(compiled.editing) ===
+                                        JSON.stringify(compiled.fresh)
+                                );
+                            },
+                            {
+                                timeout: 30000,
+                                intervals: [100, 250, 500],
+                                message:
+                                    'multi-target live preview (FG-1): L1 editingFont matches fresh authoritative compile after partial settle + endLivePreview'
+                            }
+                        )
+                        .toBe(true);
+
+                    snapshot = await checkAll(
+                        'after linked live preview multi-target partial settle',
+                        { convergeTimeout: 90000 }
+                    );
+                    step++;
+                }
             }
 
             // ── Phase 4d-close (FG-1): linked live outline preview (compile overlay) + abrupt window-closing revert ─
@@ -22216,6 +22551,407 @@ test.describe('cloud collaboration fuzz', () => {
                         })
                         .catch(() => {});
                 }
+            }
+
+            // ── Phase 4d-cascade (FG-2): RemoteCascadePreview live-WS automatic-composite preview + delayed HTTP catch-up handoff ─
+            // Verifies that when M commits a width edit on live-WS base glyph `a/M1`
+            // while HTTP catch-up (`GET /live` / `GET /state`) for non-live automatic
+            // composite `adieresis` is held on O2, O2 immediately previews
+            // `adieresis/M1` in its model and compiled `editingFont` (PREVIEW_OVERLAY)
+            // without mutating its Y.Doc, and then cleanly hands off to the stored
+            // document once catch-up is released — with zero `Settle collaborator
+            // cascade` commits and full 5-window parity.
+            {
+                const o2Page = windows[2].page;
+                let adieresisCheck = await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const drawing = w.currentFontModel
+                        ?.findGlyph?.('adieresis')
+                        ?.findDrawingById?.('M1');
+                    const isAutoAligned =
+                        drawing?.isAutomaticAlignedDrawing?.() === true;
+                    const refsA = (drawing?.shapes ?? []).some(
+                        (shape: any) =>
+                            shape?.asComponent?.()?.reference === 'a'
+                    );
+                    return { isAutoAligned, refsA };
+                });
+                expect(
+                    adieresisCheck.refsA,
+                    'remote cascade preview (FG-2): adieresis/M1 references base glyph a'
+                ).toBe(true);
+                if (!adieresisCheck.isAutoAligned) {
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'align',
+                        glyph: 'adieresis',
+                        master: 'M1',
+                        automatic: true
+                    });
+                    snapshot = await checkAll(
+                        'enable adieresis/M1 automatic alignment for remote cascade preview',
+                        { convergeTimeout: 90000 }
+                    );
+                    adieresisCheck = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('adieresis')
+                            ?.findDrawingById?.('M1');
+                        return {
+                            isAutoAligned:
+                                drawing?.isAutomaticAlignedDrawing?.() === true,
+                            refsA: (drawing?.shapes ?? []).some(
+                                (shape: any) =>
+                                    shape?.asComponent?.()?.reference === 'a'
+                            )
+                        };
+                    });
+                }
+                expect(
+                    adieresisCheck.isAutoAligned,
+                    'remote cascade preview (FG-2): adieresis/M1 is automatically aligned'
+                ).toBe(true);
+
+                await openFuzzGlyph(o2Page, 'a', 'M1');
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+
+                const cascadeDocIds = await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const bridge = w.patchSyncEngine;
+                    return {
+                        aDocId: bridge?.glyphDocumentIdForName?.('a') ?? null,
+                        adieresisDocId:
+                            bridge?.glyphDocumentIdForName?.('adieresis') ??
+                            null
+                    };
+                });
+                expect(
+                    cascadeDocIds.aDocId,
+                    'remote cascade preview (FG-2): resolved glyph document id for a'
+                ).toBeTruthy();
+                expect(
+                    cascadeDocIds.adieresisDocId,
+                    'remote cascade preview (FG-2): resolved glyph document id for adieresis'
+                ).toBeTruthy();
+                const aDocId = cascadeDocIds.aDocId as string;
+                const adieresisDocId = cascadeDocIds.adieresisDocId as string;
+                const adieresisGlyphId = adieresisDocId.replace(/^glyph:/, '');
+
+                await expect
+                    .poll(
+                        () =>
+                            o2Page.evaluate(
+                                ({ aId, adId }) => {
+                                    const w = window as any;
+                                    const liveIds: string[] =
+                                        w.cloudPlugin?._liveSession?.liveDocumentIds?.() ??
+                                        [];
+                                    return {
+                                        aLive: liveIds.includes(aId),
+                                        adieresisLive: liveIds.includes(adId)
+                                    };
+                                },
+                                { aId: aDocId, adId: adieresisDocId }
+                            ),
+                        {
+                            timeout: 30000,
+                            intervals: [50, 100, 250],
+                            message:
+                                'remote cascade preview (FG-2): O2 has live WS for a and NO live WS for adieresis'
+                        }
+                    )
+                    .toEqual({ aLive: true, adieresisLive: false });
+
+                const baselineWidths = await o2Page.evaluate(() => {
+                    const w = window as any;
+                    const modelWidth =
+                        w.currentFontModel
+                            ?.findGlyph?.('adieresis')
+                            ?.findDrawingById?.('M1')?.width ?? null;
+                    const ydocWidth =
+                        w.patchSyncEngine?.readStoredDrawing?.(
+                            'adieresis',
+                            'M1'
+                        )?.width ?? null;
+                    return {
+                        modelWidth:
+                            typeof modelWidth === 'number' &&
+                            Number.isFinite(modelWidth)
+                                ? modelWidth
+                                : null,
+                        ydocWidth:
+                            typeof ydocWidth === 'number' &&
+                            Number.isFinite(ydocWidth)
+                                ? ydocWidth
+                                : null
+                    };
+                });
+                expect(
+                    baselineWidths.modelWidth,
+                    'remote cascade preview (FG-2): O2 adieresis/M1 baseline model width is valid'
+                ).not.toBeNull();
+                expect(
+                    baselineWidths.ydocWidth,
+                    'remote cascade preview (FG-2): O2 adieresis/M1 baseline Y.Doc width matches model width'
+                ).toBe(baselineWidths.modelWidth);
+                const beforeWidth = baselineWidths.modelWidth as number;
+
+                const beforeCascadeCompiled = await readCompiledOutlines(
+                    o2Page,
+                    {
+                        skipFreshCompile: true,
+                        skipSeedHash: true
+                    }
+                );
+                expect(
+                    beforeCascadeCompiled.error,
+                    'remote cascade preview (FG-2): O2 baseline editing compile succeeded'
+                ).toBeUndefined();
+                expect(
+                    beforeCascadeCompiled.editing,
+                    'remote cascade preview (FG-2): O2 baseline editing outlines present'
+                ).not.toBeNull();
+                const beforeCascadeEditing = JSON.stringify(
+                    beforeCascadeCompiled.editing
+                );
+
+                record(
+                    `remote cascade preview (FG-2): M edits a/M1 width (+13) while O2 holds adieresis HTTP catch-up (${beforeWidth} -> ${beforeWidth + 13})`
+                );
+
+                const isAdieresisCatchUp = (url: URL): boolean => {
+                    const decodedPath = decodeURIComponent(url.pathname);
+                    return (
+                        (decodedPath.includes(adieresisDocId) ||
+                            decodedPath.includes(adieresisGlyphId)) &&
+                        (url.pathname.endsWith('/live') ||
+                            url.pathname.endsWith('/state'))
+                    );
+                };
+                const heldRequests: Array<() => void> = [];
+                let heldRequestCount = 0;
+                let holdReleased = false;
+                const releaseHeldRequests = () => {
+                    holdReleased = true;
+                    while (heldRequests.length > 0) {
+                        const release = heldRequests.shift();
+                        release?.();
+                    }
+                };
+                const adieresisCatchUpHandler = async (route: any) => {
+                    try {
+                        if (
+                            route.request().method() === 'GET' &&
+                            !holdReleased
+                        ) {
+                            heldRequestCount += 1;
+                            await new Promise<void>((resolve) => {
+                                heldRequests.push(resolve);
+                            });
+                        }
+                        await route.continue();
+                    } catch {
+                        // Ignore route teardown errors if page/context closed.
+                    }
+                };
+
+                try {
+                    await o2Page.evaluate(() => {
+                        const w = window as any;
+                        w.__fg2SettleCommits = [] as string[];
+                        w.__fg2UnsubSettleWatch?.();
+                        w.__fg2UnsubSettleWatch =
+                            w.patchSyncEngine?.onCommittedChange?.(
+                                (entries: any[], context: any) => {
+                                    if (context?.origin !== 'local') return;
+                                    for (const entry of entries ?? []) {
+                                        if (
+                                            entry?.transactionLabel ===
+                                            'Settle collaborator cascade'
+                                        ) {
+                                            w.__fg2SettleCommits.push(
+                                                String(entry.path ?? '')
+                                            );
+                                        }
+                                    }
+                                }
+                            );
+                    });
+
+                    await o2Page.route(
+                        isAdieresisCatchUp,
+                        adieresisCatchUpHandler
+                    );
+
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'width',
+                        glyph: 'a',
+                        master: 'M1',
+                        dw: 13
+                    });
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const pendingTargets: Array<{
+                                        glyphName: string;
+                                        layerId: string;
+                                    }> =
+                                        w.remoteCascadePreview
+                                            ?.pendingTargets ?? [];
+                                    const hasPending = pendingTargets.some(
+                                        (t) =>
+                                            t.glyphName === 'adieresis' &&
+                                            t.layerId === 'M1'
+                                    );
+                                    const modelWidth =
+                                        w.currentFontModel
+                                            ?.findGlyph?.('adieresis')
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    const ydocWidth =
+                                        w.patchSyncEngine?.readStoredDrawing?.(
+                                            'adieresis',
+                                            'M1'
+                                        )?.width ?? null;
+                                    return {
+                                        hasPending,
+                                        modelWidth,
+                                        ydocWidth
+                                    };
+                                });
+                                if (
+                                    heldRequestCount < 1 ||
+                                    !state.hasPending ||
+                                    state.modelWidth !== beforeWidth + 13 ||
+                                    state.ydocWidth !== beforeWidth
+                                ) {
+                                    return {
+                                        heldAtLeastOne: heldRequestCount >= 1,
+                                        ...state,
+                                        editingChanged: false
+                                    };
+                                }
+                                const compiled = await readCompiledOutlines(
+                                    o2Page,
+                                    {
+                                        skipFreshCompile: true,
+                                        skipSeedHash: true
+                                    }
+                                );
+                                return {
+                                    heldAtLeastOne: heldRequestCount >= 1,
+                                    ...state,
+                                    editingChanged:
+                                        !compiled.error &&
+                                        compiled.editing !== null &&
+                                        JSON.stringify(compiled.editing) !==
+                                            beforeCascadeEditing
+                                };
+                            },
+                            {
+                                timeout: 20000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'remote cascade preview (FG-2): O2 held adieresis HTTP catch-up, staged RemoteCascadePreview for adieresis/M1, updated model & editingFont (+13), and left Y.Doc unchanged'
+                            }
+                        )
+                        .toEqual({
+                            heldAtLeastOne: true,
+                            hasPending: true,
+                            modelWidth: beforeWidth + 13,
+                            ydocWidth: beforeWidth,
+                            editingChanged: true
+                        });
+
+                    // Release the held HTTP catch-up so stored documents replace
+                    // the cascade preview cleanly without settling.
+                    releaseHeldRequests();
+                    await o2Page.unroute(
+                        isAdieresisCatchUp,
+                        adieresisCatchUpHandler
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const pendingCount = (
+                                        w.remoteCascadePreview
+                                            ?.pendingTargets ?? []
+                                    ).length;
+                                    const modelWidth =
+                                        w.currentFontModel
+                                            ?.findGlyph?.('adieresis')
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    const ydocWidth =
+                                        w.patchSyncEngine?.readStoredDrawing?.(
+                                            'adieresis',
+                                            'M1'
+                                        )?.width ?? null;
+                                    return {
+                                        pendingCount,
+                                        modelWidth,
+                                        ydocWidth
+                                    };
+                                }),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'remote cascade preview (FG-2): O2 cleared pendingTargets and converged Y.Doc adieresis/M1 width (+13) after HTTP catch-up release'
+                            }
+                        )
+                        .toEqual({
+                            pendingCount: 0,
+                            modelWidth: beforeWidth + 13,
+                            ydocWidth: beforeWidth + 13
+                        });
+
+                    const settleCommits = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        return Array.isArray(w.__fg2SettleCommits)
+                            ? [...w.__fg2SettleCommits]
+                            : [];
+                    });
+                    expect(
+                        settleCommits,
+                        'remote cascade preview (FG-2): O2 emitted zero Settle collaborator cascade commits during delayed HTTP catch-up handoff'
+                    ).toEqual([]);
+
+                    const o2CascadeDrift = await readModelVsDocuments(o2Page, [
+                        ['adieresis', 'M1']
+                    ]);
+                    expect(
+                        o2CascadeDrift[0],
+                        'remote cascade preview (FG-2): O2 adieresis/M1 has zero model-vs-document drift'
+                    ).not.toContain('DRIFTED');
+                } finally {
+                    releaseHeldRequests();
+                    await o2Page
+                        .unroute(isAdieresisCatchUp, adieresisCatchUpHandler)
+                        .catch(() => {});
+                    await o2Page
+                        .evaluate(() => {
+                            const w = window as any;
+                            w.__fg2UnsubSettleWatch?.();
+                            delete w.__fg2UnsubSettleWatch;
+                            delete w.__fg2SettleCommits;
+                        })
+                        .catch(() => {});
+                }
+
+                snapshot = await checkAll(
+                    'after remote cascade preview delayed HTTP catch-up handoff',
+                    { convergeTimeout: 90000 }
+                );
+                step++;
             }
 
             // ── Phase 4d-burst (FG-1): linked-window runInEditBurst + CloudSendHold merge + in-order flush + single-step undo ─
