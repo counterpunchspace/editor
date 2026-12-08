@@ -16700,6 +16700,207 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after WAL IDB fault recovery', {
                     convergeTimeout: 120000
                 });
+                // FG-1 (Cycle 92): linked-window `cloud-persist-failed` &
+                // relayed `walHealth` fault/recovery across main (`I`) and
+                // linked (`L2`) windows.
+                {
+                    const iPage = windows[3].page;
+                    const l2Page = windows[4].page;
+                    record(
+                        'linked-window WAL fault (FG-1): L2 commits edit while I WAL _putRows throws QuotaExceededError → cloud-persist-failed & walHealth=unavailable relay to L2 → recover() clears both'
+                    );
+                    await openFuzzGlyph(l2Page, 'beh-ar', FUZZ_STATIONS[0].id);
+                    const linkedBaselineWidth = Number(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
+                    );
+                    let linkedWalPatched = false;
+                    let linkedTookOffline = false;
+                    try {
+                        linkedWalPatched = await iPage.evaluate(() => {
+                            const w = window as any;
+                            const wal = w.cloudPlugin?._liveSession?._wal;
+                            if (!wal || typeof wal._putRows !== 'function') {
+                                return false;
+                            }
+                            w.__fuzzOrigLinkedWalPutRows =
+                                wal._putRows.bind(wal);
+                            w.__fuzzLinkedWalQuotaErrors = 0;
+                            wal._putRows = async () => {
+                                w.__fuzzLinkedWalQuotaErrors += 1;
+                                throw new DOMException(
+                                    'Simulated linked WAL quota failure',
+                                    'QuotaExceededError'
+                                );
+                            };
+                            return true;
+                        });
+                        expect(
+                            linkedWalPatched,
+                            'linked-window WAL fault (FG-1): patched I WAL _putRows'
+                        ).toBe(true);
+                        await inviteeContext.setOffline(true);
+                        linkedTookOffline = true;
+                        await applyFuzzEdit(
+                            l2Page,
+                            {
+                                kind: 'width',
+                                glyph: 'beh-ar',
+                                master: 'M1',
+                                dw: 3
+                            },
+                            { skipOpen: true, awaitCloud: false }
+                        );
+                        await expect
+                            .poll(
+                                () =>
+                                    iPage.evaluate(() => {
+                                        const w = window as any;
+                                        const wal =
+                                            w.cloudPlugin?._liveSession?._wal;
+                                        return {
+                                            hasQuotaError:
+                                                (w.__fuzzLinkedWalQuotaErrors ??
+                                                    0) > 0,
+                                            health: wal?.health ?? null,
+                                            hasUnpersisted:
+                                                (wal?._unpersisted?.size ?? 0) >
+                                                0,
+                                            hasCloudPersistFailure:
+                                                w.fontManager
+                                                    ?.hasCloudPersistFailure ===
+                                                true
+                                        };
+                                    }),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'linked-window WAL fault (FG-1): I recorded QuotaExceededError, entered unavailable with unpersisted row, and latched hasCloudPersistFailure'
+                                }
+                            )
+                            .toEqual({
+                                hasQuotaError: true,
+                                health: 'unavailable',
+                                hasUnpersisted: true,
+                                hasCloudPersistFailure: true
+                            });
+                        await expect
+                            .poll(
+                                () =>
+                                    l2Page.evaluate((id) => {
+                                        const w = window as any;
+                                        return {
+                                            hasCloudPersistFailure:
+                                                w.fontManager
+                                                    ?.hasCloudPersistFailure ===
+                                                true,
+                                            walHealth:
+                                                w.cloudPlugin?.getAssetWalHealth?.(
+                                                    id
+                                                ) ?? null
+                                        };
+                                    }, assetId),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'linked-window WAL fault (FG-1): L2 received relayed cloud-persist-failed and walHealth=unavailable'
+                                }
+                            )
+                            .toEqual({
+                                hasCloudPersistFailure: true,
+                                walHealth: 'unavailable'
+                            });
+                        await iPage.evaluate(() => {
+                            const w = window as any;
+                            const wal = w.cloudPlugin?._liveSession?._wal;
+                            const orig = w.__fuzzOrigLinkedWalPutRows;
+                            if (wal && typeof orig === 'function') {
+                                wal._putRows = orig;
+                            }
+                        });
+                        await inviteeContext.setOffline(false);
+                        linkedTookOffline = false;
+                        await waitForCloudLiveIdle(iPage, 60000);
+                        await iPage.evaluate(async () => {
+                            const wal = (window as any).cloudPlugin
+                                ?._liveSession?._wal;
+                            if (wal && typeof wal.recover === 'function') {
+                                const ok = await wal
+                                    .recover()
+                                    .catch(() => false);
+                                if (!ok && wal.health !== 'ready') {
+                                    await wal.recover().catch(() => false);
+                                }
+                            }
+                        });
+                        await expect
+                            .poll(
+                                () =>
+                                    l2Page.evaluate((id) => {
+                                        const w = window as any;
+                                        return {
+                                            hasCloudPersistFailure:
+                                                w.fontManager
+                                                    ?.hasCloudPersistFailure ===
+                                                true,
+                                            walHealth:
+                                                w.cloudPlugin?.getAssetWalHealth?.(
+                                                    id
+                                                ) ?? null
+                                        };
+                                    }, assetId),
+                                {
+                                    timeout: 15000,
+                                    intervals: [25, 50, 100],
+                                    message:
+                                        'linked-window WAL fault (FG-1): L2 cleared hasCloudPersistFailure and restored walHealth=ready after I WAL recovery'
+                                }
+                            )
+                            .toEqual({
+                                hasCloudPersistFailure: false,
+                                walHealth: 'ready'
+                            });
+                    } finally {
+                        if (linkedTookOffline) {
+                            await inviteeContext
+                                .setOffline(false)
+                                .catch(() => {});
+                        }
+                        await iPage
+                            .evaluate(async () => {
+                                const w = window as any;
+                                const wal = w.cloudPlugin?._liveSession?._wal;
+                                const orig = w.__fuzzOrigLinkedWalPutRows;
+                                if (wal && typeof orig === 'function') {
+                                    wal._putRows = orig;
+                                }
+                                delete w.__fuzzOrigLinkedWalPutRows;
+                                delete w.__fuzzLinkedWalQuotaErrors;
+                                if (
+                                    wal &&
+                                    wal.health !== 'ready' &&
+                                    typeof wal.recover === 'function'
+                                ) {
+                                    const ok = await wal
+                                        .recover()
+                                        .catch(() => false);
+                                    if (!ok && wal.health !== 'ready') {
+                                        await wal.recover().catch(() => false);
+                                    }
+                                }
+                            })
+                            .catch(() => {});
+                    }
+                    snapshot = await checkAll(
+                        'after linked-window WAL persist-failure recovery',
+                        { convergeTimeout: 120000 }
+                    );
+                    expect(
+                        (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
+                        'linked-window WAL fault (FG-1): L2 +3 width edit on beh-ar/M1 survived WAL fault and converged'
+                    ).toBe(linkedBaselineWidth + 3);
+                }
                 step++;
             }
 
@@ -17370,6 +17571,126 @@ test.describe('cloud collaboration fuzz', () => {
                     live403Left === 0 && viewerTokenIntercepted,
                     'role demotion (FG-4): both HTTP 403 and /room-token viewer-role intercepts fired'
                 ).toBe(true);
+                // FG-2 (Cycle 92): terminal 403 `/room-token` → `access-revoked`
+                // lifecycle, WS halt, `resumeAfterSignIn()` no-op, & WAL preservation.
+                record(
+                    'access-revoked terminal 403 (FG-2): O2 /room-token 403 → access-revoked lifecycle, stopped WS, resumeAfterSignIn() no-op, WAL preserved'
+                );
+                let revokedTokenHits = 0;
+                const o2RevokedTokenHandler = async (route: any) => {
+                    try {
+                        if (route.request().method() === 'OPTIONS') {
+                            await route.fallback();
+                            return;
+                        }
+                        revokedTokenHits += 1;
+                        await route.fulfill({
+                            status: 403,
+                            contentType: 'application/json',
+                            body: JSON.stringify({ error: 'Access revoked' })
+                        });
+                    } catch (err) {
+                        if (!isBenignDemotionRouteError(err)) {
+                            throw err;
+                        }
+                    }
+                };
+                await o2Page.route(
+                    '**/api/cloud/assets/*/room-token*',
+                    o2RevokedTokenHandler
+                );
+                try {
+                    await o2Page.evaluate(async () => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        if (
+                            !session ||
+                            typeof session._refreshCredentialsOnce !==
+                                'function'
+                        ) {
+                            throw new Error(
+                                'cloudPlugin._liveSession._refreshCredentialsOnce missing'
+                            );
+                        }
+                        await session
+                            ._refreshCredentialsOnce({
+                                force: true,
+                                staleToken: session._token
+                            })
+                            .catch(() => false);
+                    });
+                    expect(
+                        revokedTokenHits,
+                        'access-revoked terminal 403 (FG-2): /room-token 403 intercept fired'
+                    ).toBeGreaterThanOrEqual(1);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const lc = session?.sessionLifecycleState;
+                                    const coreLc =
+                                        session?.coreAdapter
+                                            ?.connectionLifecycleState;
+                                    const wal = session?._wal;
+                                    return {
+                                        lifecycleKind: lc?.kind ?? null,
+                                        coreConnKind: coreLc?.kind ?? null,
+                                        coreConnReason:
+                                            coreLc?.kind === 'stopped'
+                                                ? coreLc.reason
+                                                : null,
+                                        hasPendingWal:
+                                            (wal?.pendingCount ?? 0) > 0
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'access-revoked terminal 403 (FG-2): O2 transitioned to access-revoked, halted core WS, and preserved WAL'
+                            }
+                        )
+                        .toEqual({
+                            lifecycleKind: 'access-revoked',
+                            coreConnKind: 'stopped',
+                            coreConnReason: 'access-revoked',
+                            hasPendingWal: true
+                        });
+                    const hitsBeforeResume = revokedTokenHits;
+                    const lifecycleAfterResume = await o2Page.evaluate(
+                        async () => {
+                            const session = (window as any).cloudPlugin
+                                ?._liveSession;
+                            await session.resumeAfterSignIn();
+                            return session?.sessionLifecycleState?.kind ?? null;
+                        }
+                    );
+                    expect(
+                        lifecycleAfterResume,
+                        'access-revoked terminal 403 (FG-2): resumeAfterSignIn() kept sessionLifecycleState at access-revoked'
+                    ).toBe('access-revoked');
+                    expect(
+                        revokedTokenHits,
+                        'access-revoked terminal 403 (FG-2): resumeAfterSignIn() issued no /room-token refresh (terminal no-op)'
+                    ).toBe(hitsBeforeResume);
+                    await expect(
+                        applyFuzzEdit(
+                            o2Page,
+                            { kind: 'width', glyph: 'a', master: 'M1', dw: 2 },
+                            { skipOpen: true, awaitCloud: false }
+                        ),
+                        'access-revoked terminal 403 (FG-2): O2 still refuses local edits with read-only error'
+                    ).rejects.toThrow(/read-only/i);
+                } finally {
+                    await o2Page
+                        .unroute(
+                            '**/api/cloud/assets/*/room-token*',
+                            o2RevokedTokenHandler
+                        )
+                        .catch(() => {});
+                }
                 // Restore editor credentials by reopening O2 on a clean session
                 // (replaying the preserved WAL row from IndexedDB to the room).
                 await o2Page.close();
