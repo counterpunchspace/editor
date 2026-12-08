@@ -2523,7 +2523,12 @@ export class PatchSyncEngine {
 
     private _wholeDocumentEntry(
         documentId: string,
-        label: string
+        label: string,
+        abandonedReplay?: {
+            historyAction: 'undo' | 'redo';
+            targetHistoryItemId: string;
+            historyItemId?: string;
+        }
     ): ChangeLogEntry {
         const glyphId = glyphIdFromDocumentId(documentId);
         // A deleted glyph is described by the name it had when deleted.
@@ -2547,8 +2552,12 @@ export class PatchSyncEngine {
             timestamp: Date.now(),
             windowId: this.windowId,
             windowRoleLabel: this._getWindowRoleLabel(),
-            historyItemId: this._createHistoryItemId(),
-            historyAction: 'change',
+            historyItemId:
+                abandonedReplay?.historyItemId ?? this._createHistoryItemId(),
+            historyAction: abandonedReplay?.historyAction ?? 'change',
+            ...(abandonedReplay
+                ? { targetHistoryItemId: abandonedReplay.targetHistoryItemId }
+                : {}),
             transactionLabel: label,
             transactionId: null,
             op: 'set',
@@ -8623,7 +8632,14 @@ export class PatchSyncEngine {
      * first, then any other room it reached. A room that changed without an
      * entry of its own (a revision stamp) is described whole, never skipped.
      */
-    private _emitCanonicalLocalUpdatesSince(baselines: Set<string>): void {
+    private _emitCanonicalLocalUpdatesSince(
+        baselines: Set<string>,
+        abandonedReplay?: {
+            historyAction: 'undo' | 'redo';
+            targetHistoryItemId: string;
+            historyItemId?: string;
+        }
+    ): void {
         const allEntries = getEffectiveEmissionEntries(
             this._getNewChangeLogEntriesForLocalUpdate()
         );
@@ -8673,7 +8689,13 @@ export class PatchSyncEngine {
                 ? ownEntries
                 : removedGlyphEntries.length
                   ? removedGlyphEntries
-                  : [this._wholeDocumentEntry(documentId, 'Undo or redo')];
+                  : [
+                        this._wholeDocumentEntry(
+                            documentId,
+                            'Undo or redo',
+                            abandonedReplay
+                        )
+                    ];
             packets.push({
                 update: incrementalUpdate,
                 entries: docEntries,
@@ -18776,7 +18798,17 @@ export class PatchSyncEngine {
         }
         if (!this._isApplyingRemote) {
             try {
-                this._emitCanonicalLocalUpdatesSince(replay.baselines);
+                // Tag any rolled-back document packets with the abandoned
+                // replay's identity so linked windows' `takeBackHistoryEntry`
+                // removes them cleanly instead of leaving a non-replayable
+                // synthetic `'change'` entry shadowing shared undo (CT-286).
+                this._emitCanonicalLocalUpdatesSince(replay.baselines, {
+                    historyAction: replay.historyAction,
+                    targetHistoryItemId: replay.historyItemId,
+                    ...(takenBackHistoryItemId
+                        ? { historyItemId: takenBackHistoryItemId }
+                        : {})
+                });
             } catch (error) {
                 console.error(
                     `Could not send what a failed ${replay.historyAction} wrote:`,
