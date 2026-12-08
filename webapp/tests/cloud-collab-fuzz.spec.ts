@@ -24365,6 +24365,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 new KeyboardEvent('keydown', init)
                             );
                         }
+                        // Pause the 1000ms debounce timer so 2-wide CPU load
+                        // cannot auto-commit before O2's remote edit arrives;
+                        // beforeGlyphModelRebuild must be what flushes it.
+                        const funnel = editor.keyboardPreviewEditFunnel;
+                        if (funnel && funnel.commitTimer !== null) {
+                            window.clearTimeout(funnel.commitTimer);
+                            funnel.commitTimer = null;
+                        }
                         return {
                             commitKind:
                                 editor.keyboardPreviewCommitState?.kind ?? null
