@@ -554,3 +554,218 @@ describe('OutlineEditor.reinterpolateDrawingByIdOrThrow stale-context safety', (
         expect(restored.shapes).toHaveLength(originalShapeCount);
     });
 });
+
+describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing transaction cleanup', () => {
+    const originalPatchSyncEngine = window.patchSyncEngine;
+    let clearLiveDragPreviewSpy;
+
+    beforeEach(() => {
+        clearLiveDragPreviewSpy = jest
+            .spyOn(fontManager, 'clearLiveDragPreview')
+            .mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        window.patchSyncEngine = originalPatchSyncEngine;
+        clearLiveDragPreviewSpy.mockRestore();
+    });
+
+    function createDragHarness({ editingComponent = false } = {}) {
+        let txDepth = 0;
+        const bridge = {
+            beginTransaction: jest.fn(() => {
+                txDepth += 1;
+            }),
+            endTransaction: jest.fn(() => {
+                txDepth = Math.max(0, txDepth - 1);
+            }),
+            abortTransaction: jest.fn(() => {
+                txDepth = 0;
+            }),
+            getTxDepth: () => txDepth
+        };
+        window.patchSyncEngine = bridge;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor._hasOpenDragTransaction = false;
+        editor._interactionState = { kind: 'idle' };
+        editor._dragType = null;
+        editor._hasMoved = false;
+        editor._preDragDesc = null;
+        editor.selectedDrawingId = 'L1';
+        editor.drawingData = { width: 600, shapes: [] };
+        editor.selectedPoints = [];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+        editor.selectedSidebearingHandle = null;
+        editor.selectedGuideHandle = null;
+        editor._dragMetricsFlushTimer = null;
+        editor._pendingDragMetricsUpdate = false;
+        editor._sidebearingDragFrame = null;
+        editor._sidebearingPaintFrame = null;
+        editor._keyboardPreviewCommitState = { sidebearingActive: false };
+        editor._outlinePreviewGate = { reset: jest.fn(), isDirty: false };
+        editor._anchorPreviewGate = { reset: jest.fn(), isDirty: false };
+        editor._sidebearingPreviewGate = { reset: jest.fn(), isDirty: false };
+        Object.defineProperty(editor, 'liveDragEditFunnel', {
+            value: {
+                clearQueued: jest.fn(),
+                drainAndClearQueued: jest.fn(async () => {})
+            },
+            configurable: true
+        });
+        editor.canvasContextMenuTippy = null;
+        editor.resetMarqueeSelection = jest.fn();
+        editor.notifyEditToolsChanged = jest.fn();
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.finalizePendingCommandPathEdit = jest.fn();
+        editor.escapeState = {
+            peek: jest.fn(() => null),
+            clear: jest.fn()
+        };
+        editor.isEditingComponent = jest.fn(() => editingComponent);
+        editor.getComponentDepth = jest.fn(() => (editingComponent ? 1 : 0));
+        editor.saveCurrentDrawingSelectionState = jest.fn();
+        editor.parseGlyphStack = jest.fn(() =>
+            editingComponent
+                ? [
+                      { glyphName: 'A' },
+                      { glyphName: 'CompA', componentIndex: 0 }
+                  ]
+                : [{ glyphName: 'A' }]
+        );
+        editor.getRootDrawingStackToken = jest.fn(() => 'L1');
+        editor.buildGlyphStack = jest.fn();
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.clearAllSelections = jest.fn();
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = {
+            axesManager: { isLoopAnimating: false },
+            lastMouseX: 0,
+            lastMouseY: 0,
+            getCurrentGlyphName: jest.fn(() => 'A'),
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn(),
+            exitGlyphEditMode: jest.fn(() => {
+                editor.active = false;
+                editor.clearState();
+            })
+        };
+
+        return { editor, bridge };
+    }
+
+    function startPointDrag(editor) {
+        editor.isDraggingPoint = true;
+        editor.beginPointerDragTransaction(
+            { clientX: 10, clientY: 20 },
+            {
+                dragType: 'point',
+                label: 'Move point',
+                compileChangeSource: 'mouse-drag-outline',
+                preDragDesc: 'before'
+            }
+        );
+        editor._hasMoved = true;
+    }
+
+    test('requestExitGlyphEditMode (Escape) mid-drag aborts open transaction, resyncs model, and subsequent onMouseUp does not double-end or leak _tx', async () => {
+        const { editor, bridge } = createDragHarness();
+        startPointDrag(editor);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.getTxDepth()).toBe(1);
+
+        await editor.requestExitGlyphEditMode();
+
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(bridge.getTxDepth()).toBe(0);
+        expect(editor.isDraggingPoint).toBe(false);
+        expect(editor._dragType).toBeNull();
+        expect(editor._hasMoved).toBe(false);
+        expect(editor._preDragDesc).toBeNull();
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(
+            editor.syncCurrentExactDrawingDataFromModel
+        ).toHaveBeenCalledTimes(1);
+        expect(editor.glyphCanvas.exitGlyphEditMode).toHaveBeenCalledTimes(1);
+
+        await editor.onMouseUp({});
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(bridge.getTxDepth()).toBe(0);
+    });
+
+    test('clearState() mid-drag aborts open transaction, clears live drag preview, and resets drag state', async () => {
+        const { editor, bridge } = createDragHarness();
+        startPointDrag(editor);
+        expect(bridge.getTxDepth()).toBe(1);
+
+        editor.clearState();
+
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(bridge.getTxDepth()).toBe(0);
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(editor.isDraggingPoint).toBe(false);
+        expect(editor._dragType).toBeNull();
+        expect(editor._hasMoved).toBe(false);
+        expect(editor._preDragDesc).toBeNull();
+
+        await editor.onMouseUp({});
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(bridge.getTxDepth()).toBe(0);
+    });
+
+    test('exitComponentEditing() mid-drag aborts open transaction, clears live drag preview, and resyncs before exiting component stack', async () => {
+        const { editor, bridge } = createDragHarness({
+            editingComponent: true
+        });
+        const callOrder = [];
+        bridge.abortTransaction.mockImplementation(() => {
+            callOrder.push('abortTransaction');
+        });
+        editor.syncCurrentExactDrawingDataFromModel.mockImplementation(() => {
+            callOrder.push('syncModel');
+        });
+        editor.saveCurrentDrawingSelectionState.mockImplementation(() => {
+            callOrder.push('saveSelection');
+        });
+
+        startPointDrag(editor);
+        const exited = editor.exitComponentEditing();
+
+        expect(exited).toBe(true);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        expect(editor.isDraggingPoint).toBe(false);
+        expect(editor._dragType).toBeNull();
+        expect(editor._hasMoved).toBe(false);
+        expect(editor._preDragDesc).toBeNull();
+        expect(callOrder).toEqual([
+            'abortTransaction',
+            'syncModel',
+            'saveSelection'
+        ]);
+
+        await editor.onMouseUp({});
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('beginPointerDragTransaction() aborts any already-open drag transaction before starting a new one', () => {
+        const { editor, bridge } = createDragHarness();
+        startPointDrag(editor);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        startPointDrag(editor);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(2);
+        expect(bridge.getTxDepth()).toBe(1);
+    });
+});

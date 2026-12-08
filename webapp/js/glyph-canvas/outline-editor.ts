@@ -1697,6 +1697,7 @@ export class OutlineEditor {
         | 'guide'
         | 'transient-anchor'
         | null = null;
+    private _hasOpenDragTransaction = false;
     currentGlyphName: string | null = null;
     private authoringRootGlyphName: string | null = null;
     private rootFeatureVariationSelection: {
@@ -11044,6 +11045,13 @@ export class OutlineEditor {
     }
 
     clearState() {
+        if (this._hasOpenDragTransaction) {
+            this.abortActiveDragTransaction();
+            fontManager.clearLiveDragPreview?.();
+            this._dragType = null;
+            this._hasMoved = false;
+            this._preDragDesc = null;
+        }
         this.canvasContextMenuTippy?.hide();
         this.canvasContextMenuTarget = null;
         this.drawingData = null;
@@ -11329,6 +11337,10 @@ export class OutlineEditor {
     async requestExitGlyphEditMode(): Promise<void> {
         if (!this.active) {
             return;
+        }
+
+        if (this._hasOpenDragTransaction) {
+            this.cancelActivePointerDrag();
         }
 
         if (this.glyphCanvas.axesManager?.isLoopAnimating) {
@@ -12088,6 +12100,9 @@ export class OutlineEditor {
             preDragDesc: string | null;
         }
     ): void {
+        if (this._hasOpenDragTransaction) {
+            this.abortActiveDragTransaction();
+        }
         this._hasMoved = false;
         this._dragType = options.dragType;
         this._preDragDesc = options.preDragDesc;
@@ -12095,6 +12110,7 @@ export class OutlineEditor {
             compileChangeSource: options.compileChangeSource,
             compileEditType: options.compileEditType ?? null
         });
+        this._hasOpenDragTransaction = !!window.patchSyncEngine;
         this.glyphCanvas.lastMouseX = e.clientX;
         this.glyphCanvas.lastMouseY = e.clientY;
         this.lastGlyphX = null;
@@ -14491,11 +14507,39 @@ export class OutlineEditor {
     }
 
     private abortActiveDragTransaction(): void {
+        if (this._hasOpenDragTransaction === false) {
+            return;
+        }
+        this._hasOpenDragTransaction = false;
         if (typeof window.patchSyncEngine?.abortTransaction === 'function') {
             window.patchSyncEngine.abortTransaction();
         } else {
             window.patchSyncEngine?.endTransaction();
         }
+    }
+
+    private cancelActivePointerDrag(): void {
+        this.abortActiveDragTransaction();
+        this.resetInteractionState();
+        this.resetDragGestureState();
+        this._dragType = null;
+        this._hasMoved = false;
+        this._preDragDesc = null;
+        this.selectionResizeSnapshot = null;
+        this.isSlidingSmoothPointAlongCurve = false;
+        this.isSnappedToCloseOpenPath = false;
+        this._snappedOpenPathEndpointTarget = null;
+        this._dragConnectionSourcePoint = null;
+        this._dragStartPointPosition = null;
+        this._dragSeparatedFromCoincidentEndpointPair = false;
+        this._pointDragDeltaX = 0;
+        this._componentDragDeltaX = 0;
+        this._metricsKeyInteractionSide = null;
+        this.hoveredResizeHandle = null;
+        this.cancelPendingDragMetricsUpdate();
+        this.resetLiveAnchorRefreshState();
+        fontManager.clearLiveDragPreview?.();
+        this.syncCurrentExactDrawingDataFromModel();
     }
 
     private cancelGuideDrag(): void {
@@ -14936,6 +14980,7 @@ export class OutlineEditor {
             if (dragTransactionEnded) {
                 return;
             }
+            this._hasOpenDragTransaction = false;
             window.patchSyncEngine?.endTransaction();
             dragTransactionEnded = true;
         };
@@ -23068,6 +23113,10 @@ export class OutlineEditor {
 
         if (!this.isEditingComponent()) {
             return false; // Not in component mode
+        }
+
+        if (this._hasOpenDragTransaction) {
+            this.cancelActivePointerDrag();
         }
 
         this.saveCurrentDrawingSelectionState();
