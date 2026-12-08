@@ -10254,7 +10254,24 @@ test.describe('cloud collaboration fuzz', () => {
                             `multipart split (FG-1): O2 reopened with POST /live held for ${partedGlyph}`
                         );
 
-                        await loadCatalogGlyphs(reopenedPartedO2.page);
+                        await reopenedPartedO2.page.evaluate(async (name) => {
+                            const w = window as any;
+                            w.patchSyncEngine?.refreshOwnedCatalogFromYDoc?.();
+                            if (
+                                typeof w.fontManager?.ensureSparseHydration ===
+                                'function'
+                            ) {
+                                await w.fontManager.ensureSparseHydration({
+                                    glyphNames: [name],
+                                    purpose: 'ui'
+                                });
+                            } else {
+                                await w.cloudPlugin?.ensureSparseHydration?.({
+                                    glyphNames: [name],
+                                    purpose: 'ui'
+                                });
+                            }
+                        }, partedGlyph);
 
                         await expect
                             .poll(
@@ -10338,6 +10355,7 @@ test.describe('cloud collaboration fuzz', () => {
                             reopenedPartedO2.page,
                             120000
                         );
+                        await loadCatalogGlyphs(reopenedPartedO2.page);
                         await converge(
                             'after partial-ACKed multipart deletion WAL recovery',
                             120000
