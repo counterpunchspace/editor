@@ -13820,8 +13820,324 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => {});
                     }
 
-                    // 8. Leave M on 'a' cleanly before Phase 3f.
+                    // 8. Leave M on 'a' cleanly before FG-2 / Phase 3f.
                     await openFuzzGlyph(mainPage, 'a', FUZZ_STATIONS[0].id);
+                }
+
+                // FG-2 (Cycle 99): Overlapping HTTP glyph catch-up
+                // (`GlyphCatchUpState` `in-flight` -> `rerunAfter: true` ->
+                // stale `rev1` response -> re-run fetch & revision drain) on
+                // unkeyed resident non-live glyph `beh-ar` on O2 while O2
+                // remains on `'a'`.
+                {
+                    const behGlyph = 'beh-ar';
+                    await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000)
+                    ]);
+
+                    const fg2Meta = await o2Page.evaluate((glyphName) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const docId: string | null =
+                            bridge?.glyphDocumentIdForName?.(glyphName) ?? null;
+                        const width: number | null =
+                            w.currentFontModel
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1')?.width ?? null;
+                        return { docId, width };
+                    }, behGlyph);
+                    expect(
+                        typeof fg2Meta.docId === 'string' &&
+                            fg2Meta.docId.startsWith('glyph:'),
+                        'FG-2 (Cycle 99): resolved beh-ar document id on O2'
+                    ).toBe(true);
+                    expect(
+                        typeof fg2Meta.width === 'number' &&
+                            Number.isFinite(fg2Meta.width),
+                        'FG-2 (Cycle 99): resolved baseline beh-ar/M1 width on O2'
+                    ).toBe(true);
+                    const behDocId = fg2Meta.docId as string;
+                    const behGlyphId = behDocId.slice('glyph:'.length);
+                    const beforeWidth = fg2Meta.width as number;
+
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate((docId) => {
+                                    const w = window as any;
+                                    const bridge = w.patchSyncEngine;
+                                    const session = w.cloudPlugin?._liveSession;
+                                    const liveIds: string[] =
+                                        session?.liveDocumentIds?.() ?? [];
+                                    return {
+                                        resident:
+                                            bridge?.hasResidentGlyphDocument?.(
+                                                docId
+                                            ) === true,
+                                        isLive: liveIds.includes(docId)
+                                    };
+                                }, behDocId),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 250],
+                                message:
+                                    'FG-2 (Cycle 99): beh-ar is resident on O2 and NOT in O2 liveDocumentIds()'
+                            }
+                        )
+                        .toEqual({ resident: true, isLive: false });
+
+                    record(
+                        `overlapping HTTP glyph catch-up (FG-2 / Cycle 99): O2 holds rev1 GET for ${behGlyph} (${beforeWidth} -> +5 -> +8) until rerunAfter=true`
+                    );
+
+                    const isBehCatchUp = (url: URL): boolean => {
+                        const decodedPath = decodeURIComponent(url.pathname);
+                        return (
+                            (decodedPath.includes(behDocId) ||
+                                decodedPath.includes(behGlyphId)) &&
+                            (url.pathname.endsWith('/live') ||
+                                url.pathname.endsWith('/state'))
+                        );
+                    };
+                    let catchUpHits = 0;
+                    let firstHeld = false;
+                    let firstReleased = false;
+                    let releaseFirst!: () => void;
+                    const firstReleasePromise = new Promise<void>((resolve) => {
+                        releaseFirst = () => {
+                            if (!firstReleased) {
+                                firstReleased = true;
+                                resolve();
+                            }
+                        };
+                    });
+                    const behCatchUpHandler = async (route: any) => {
+                        try {
+                            if (route.request().method() === 'GET') {
+                                catchUpHits += 1;
+                                if (catchUpHits === 1) {
+                                    const firstResp = await route.fetch();
+                                    firstHeld = true;
+                                    await firstReleasePromise;
+                                    await route.fulfill({
+                                        response: firstResp
+                                    });
+                                    return;
+                                }
+                            }
+                            await route.continue();
+                        } catch (err) {
+                            if (!isBenignRouteError(err)) {
+                                throw err;
+                            }
+                        }
+                    };
+
+                    const commitBehArTargetWidth = async (
+                        page: Page,
+                        targetWidth: number,
+                        label: string
+                    ) => {
+                        const committed = await page.evaluate(
+                            ({ nextWidth, txLabel }) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const drawing = w.currentFontModel
+                                    ?.findGlyph?.('beh-ar')
+                                    ?.findDrawingById?.('M1');
+                                if (!bridge || !drawing) {
+                                    return false;
+                                }
+                                bridge.beginTransaction(txLabel, null, {
+                                    compileChangeSource: 'keyboard-sidebearing',
+                                    compileEditType: null
+                                });
+                                try {
+                                    drawing.width = nextWidth;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                bridge._cloudHold?.flushAll?.();
+                                return true;
+                            },
+                            { nextWidth: targetWidth, txLabel: label }
+                        );
+                        expect(
+                            committed,
+                            `FG-2 (Cycle 99): committed ${label} (width=${targetWidth})`
+                        ).toBe(true);
+                    };
+
+                    try {
+                        await o2Page.route(isBehCatchUp, behCatchUpHandler);
+
+                        // Edit #1 on M: beh-ar/M1 width -> beforeWidth + 5.
+                        await commitBehArTargetWidth(
+                            mainPage,
+                            beforeWidth + 5,
+                            'FG-2 overlapping catch-up edit #1 (+5)'
+                        );
+                        await waitForCloudLiveIdle(mainPage, 60000);
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const state = await o2Page.evaluate(
+                                        (docId) => {
+                                            const w = window as any;
+                                            const st =
+                                                w.cloudPlugin?._glyphCatchUpStates?.get?.(
+                                                    docId
+                                                );
+                                            return {
+                                                kind: st?.kind ?? null,
+                                                rerunAfter:
+                                                    st?.rerunAfter ?? null,
+                                                guardCount:
+                                                    w.patchSyncEngine
+                                                        ?.glyphCatchUpGuardCount ??
+                                                    0
+                                            };
+                                        },
+                                        behDocId
+                                    );
+                                    return {
+                                        firstHeld,
+                                        kind: state.kind,
+                                        rerunAfter: state.rerunAfter,
+                                        guarded: state.guardCount >= 1
+                                    };
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FG-2 (Cycle 99): O2 holds first rev1 response in-flight with rerunAfter=false and glyphCatchUpGuardCount >= 1'
+                                }
+                            )
+                            .toEqual({
+                                firstHeld: true,
+                                kind: 'in-flight',
+                                rerunAfter: false,
+                                guarded: true
+                            });
+
+                        // Edit #2 on M while firstResp is still held: beforeWidth + 8.
+                        await commitBehArTargetWidth(
+                            mainPage,
+                            beforeWidth + 8,
+                            'FG-2 overlapping catch-up edit #2 (+8)'
+                        );
+                        await waitForCloudLiveIdle(mainPage, 60000);
+
+                        await expect
+                            .poll(
+                                () =>
+                                    o2Page.evaluate((docId) => {
+                                        const w = window as any;
+                                        const st =
+                                            w.cloudPlugin?._glyphCatchUpStates?.get?.(
+                                                docId
+                                            );
+                                        return {
+                                            kind: st?.kind ?? null,
+                                            rerunAfter: st?.rerunAfter ?? null,
+                                            pendingSetHasDoc:
+                                                w.patchSyncEngine?._glyphCatchUpPending?.has?.(
+                                                    docId
+                                                ) === true
+                                        };
+                                    }, behDocId),
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FG-2 (Cycle 99): edit #2 marks in-flight beh-ar catch-up rerunAfter=true and _glyphCatchUpPending.has(behDocId)=true'
+                                }
+                            )
+                            .toEqual({
+                                kind: 'in-flight',
+                                rerunAfter: true,
+                                pendingSetHasDoc: true
+                            });
+                        expect(
+                            catchUpHits,
+                            'FG-2 (Cycle 99): no second HTTP catch-up fired while first response is still held'
+                        ).toBe(1);
+
+                        // Release the stale rev1-only response and verify O2
+                        // re-runs catch-up and drains revision tracking.
+                        releaseFirst();
+
+                        await expect
+                            .poll(
+                                async () => {
+                                    const state = await o2Page.evaluate(
+                                        ({ docId, glyphId, glyphName }) => {
+                                            const w = window as any;
+                                            const st =
+                                                w.cloudPlugin?._glyphCatchUpStates?.get?.(
+                                                    docId
+                                                );
+                                            const awaitingSize =
+                                                w.patchSyncEngine?._glyphRevisionsAwaitingFetch?.get?.(
+                                                    glyphId
+                                                )?.size ?? 0;
+                                            const width =
+                                                w.currentFontModel
+                                                    ?.findGlyph?.(glyphName)
+                                                    ?.findDrawingById?.('M1')
+                                                    ?.width ?? null;
+                                            return {
+                                                hasState: st !== undefined,
+                                                guardCount:
+                                                    w.patchSyncEngine
+                                                        ?.glyphCatchUpGuardCount ??
+                                                    -1,
+                                                awaitingSize,
+                                                width
+                                            };
+                                        },
+                                        {
+                                            docId: behDocId,
+                                            glyphId: behGlyphId,
+                                            glyphName: behGlyph
+                                        }
+                                    );
+                                    return {
+                                        reran: catchUpHits >= 2,
+                                        hasState: state.hasState,
+                                        guardCount: state.guardCount,
+                                        awaitingSize: state.awaitingSize,
+                                        width: state.width
+                                    };
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
+                                    message:
+                                        'FG-2 (Cycle 99): O2 re-ran catch-up after stale rev1 response, cleared guards/revisions, and applied width beforeWidth + 8'
+                                }
+                            )
+                            .toEqual({
+                                reran: true,
+                                hasState: false,
+                                guardCount: 0,
+                                awaitingSize: 0,
+                                width: beforeWidth + 8
+                            });
+                    } finally {
+                        releaseFirst();
+                        await o2Page
+                            .unroute(isBehCatchUp, behCatchUpHandler)
+                            .catch(() => {});
+                    }
+
+                    snapshot = await checkAll(
+                        'after overlapping catch-up rerun'
+                    );
                 }
                 step++;
             }
@@ -23515,6 +23831,454 @@ test.describe('cloud collaboration fuzz', () => {
                     Number((snapshot.glyphs[flushGlyph] as any)?.M1?.width),
                     `edit burst (FG-1): M unrelated ${flushGlyph}/M1 edit stayed intact after L1 burst undo`
                 ).toBe(beforeFlushWidth + 7);
+                step++;
+            }
+
+            // ── Phase 4e (FG-1 / Cycle 99): live room layout 2 kerning rebase + retired-room late-edit forwarding & newer-edit protection ─
+            // Takes O2 offline on old `kerningBase: 0, kerningBuckets: 3` with
+            // unsent WAL edits on M1 Pair A (`l:o` = V_late) and Pair B (`a:l`
+            // = V_stale). Owner M rebases kerning to `kerningBase: 3,
+            // kerningBuckets: 6` via `_upgradeRoomLayoutOnOpen` while keeping
+            // `catalogBuckets: 3`, holding `kerning:0..2` in retired forwarding
+            // mode. Invitee I edits Pair B = V_newer on the new `kerning:3..8`
+            // shards, then O2 reconnects and flushes its retired-room WAL.
+            // Verifies Pair A forwards to V_late while Pair B keeps V_newer
+            // across all 5 windows, then cleanly releases retired rooms.
+            {
+                const o2Page = windows[2].page;
+                const pairA = 'l:o';
+                const pairB = 'a:l';
+                const beforeA = snapshot.kerning.M1?.[pairA] ?? 0;
+                const beforeB = snapshot.kerning.M1?.[pairB] ?? 0;
+                const pickDistinctKern = (
+                    avoid: number[],
+                    start: number
+                ): number => {
+                    let v = start;
+                    while (avoid.includes(v)) {
+                        v -= 7;
+                    }
+                    return v;
+                };
+                const vLate = pickDistinctKern([beforeA, beforeB], -31);
+                const vStale = pickDistinctKern([beforeA, beforeB, vLate], -61);
+                const vNewer = pickDistinctKern(
+                    [beforeA, beforeB, vLate, vStale],
+                    -91
+                );
+                const expectedRebasedLayout = {
+                    version: 2,
+                    catalogBuckets: 3,
+                    kerningBase: 3,
+                    kerningBuckets: 6
+                };
+                const releaseRetiredRoomsOn = async (
+                    page: Page,
+                    options?: { forward?: boolean }
+                ) => {
+                    const shouldForward = options?.forward === true;
+                    await page
+                        .evaluate(async (forward) => {
+                            const w = window as any;
+                            const plugin = w.cloudPlugin;
+                            const bridge = w.patchSyncEngine;
+                            const session = plugin?._liveSession;
+                            if (plugin?._retiredRoomsTimer) {
+                                clearTimeout(plugin._retiredRoomsTimer);
+                                plugin._retiredRoomsTimer = null;
+                            }
+                            if (forward) {
+                                bridge?.forwardRetiredLayoutEdits?.();
+                            }
+                            bridge?.dropRetiredLayoutDocs?.();
+                            if (plugin && bridge && session) {
+                                await plugin._syncLiveEditorDocuments(
+                                    bridge,
+                                    session
+                                );
+                            }
+                        }, shouldForward)
+                        .catch(() => {});
+                };
+
+                record(
+                    `room layout rebase (FG-1 / Cycle 99): O2 offline ${pairA}=${vLate}, ${pairB}=${vStale} on kerning:0..2; M rebases to kerning:3..8; I sets ${pairB}=${vNewer}`
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage, 60000),
+                    waitForCloudLiveIdle(o2Page, 60000),
+                    waitForCloudLiveIdle(inviteePage, 60000)
+                ]);
+
+                try {
+                    // 1. Take O2 offline and write Pair A = V_late, Pair B = V_stale
+                    //    targeting retired kerning:0..2 shards.
+                    await ownerSecondContext.setOffline(true);
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'kern',
+                            master: 'M1',
+                            pair: pairA,
+                            value: vLate
+                        },
+                        { awaitCloud: false }
+                    );
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'kern',
+                            master: 'M1',
+                            pair: pairB,
+                            value: vStale
+                        },
+                        { awaitCloud: false }
+                    );
+                    await o2Page.evaluate(() => {
+                        (
+                            window as any
+                        ).patchSyncEngine?._cloudHold?.flushAll?.();
+                    });
+
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return {
+                                            persisted: false,
+                                            retiredKerningRows: 0
+                                        };
+                                    }
+                                    const records: Array<{
+                                        documentId?: string;
+                                    }> = wal.recordsFor?.() ?? [];
+                                    const retiredKerningRows = records.filter(
+                                        (r) =>
+                                            typeof r.documentId === 'string' &&
+                                            /^kerning:[012]$/.test(r.documentId)
+                                    ).length;
+                                    return {
+                                        persisted:
+                                            (wal._unpersisted?.size ?? 0) ===
+                                                0 &&
+                                            (wal._activeDbOps ?? 0) === 0,
+                                        hasRetiredKerningRows:
+                                            retiredKerningRows >= 2
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'room layout rebase (FG-1): O2 persisted at least 2 offline WAL rows targeting retired kerning:0..2'
+                            }
+                        )
+                        .toEqual({
+                            persisted: true,
+                            hasRetiredKerningRows: true
+                        });
+
+                    // 2. Owner M overrides roomLayoutFill (largestKerningBucket
+                    //    exceeds KERNING_PAIRS_BUCKET_BUDGET=40_000 while catalog
+                    //    stays within budget at 3 buckets) and runs
+                    //    _upgradeRoomLayoutOnOpen to rebase kerning to 3..8.
+                    await mainPage.evaluate(async (id) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const plugin = w.cloudPlugin;
+                        const session = plugin?._liveSession;
+                        if (!bridge || !plugin || !session) {
+                            throw new Error(
+                                'room layout rebase (FG-1): missing bridge/plugin/session on M'
+                            );
+                        }
+                        bridge.roomLayoutFill = () => ({
+                            largestCatalogBucket: 500,
+                            largestKerningBucket: 45_000,
+                            glyphs: 3000,
+                            kerningPairs: 60_000
+                        });
+                        try {
+                            await plugin._upgradeRoomLayoutOnOpen(
+                                bridge,
+                                session,
+                                id
+                            );
+                        } finally {
+                            bridge.roomLayoutFill = () => null;
+                        }
+                    }, assetId);
+
+                    // 3. Poll M, L1, I, L2 until all 4 adopt the rebased layout
+                    //    and M holds retired kerning:0..2 with forwarding active.
+                    const onlinePagesForRebase = [
+                        windows[0].page,
+                        windows[1].page,
+                        windows[3].page,
+                        windows[4].page
+                    ];
+                    await expect
+                        .poll(
+                            async () => {
+                                const layouts = await Promise.all(
+                                    onlinePagesForRebase.map((p) =>
+                                        p.evaluate(() => {
+                                            const l = (window as any)
+                                                .patchSyncEngine?.roomLayout;
+                                            return l
+                                                ? {
+                                                      version: l.version,
+                                                      catalogBuckets:
+                                                          l.catalogBuckets,
+                                                      kerningBase:
+                                                          l.kerningBase ?? 0,
+                                                      kerningBuckets:
+                                                          l.kerningBuckets
+                                                  }
+                                                : null;
+                                        })
+                                    )
+                                );
+                                const mRetired = await mainPage.evaluate(() => {
+                                    const b = (window as any).patchSyncEngine;
+                                    return {
+                                        forwarding:
+                                            b?._retiredLayoutForwarding ===
+                                            true,
+                                        retiredIds: [
+                                            ...(b?.retiredLayoutDocumentIds?.() ??
+                                                [])
+                                        ].sort()
+                                    };
+                                });
+                                return { layouts, mRetired };
+                            },
+                            {
+                                timeout: 60000,
+                                intervals: [50, 100, 250, 500],
+                                message:
+                                    'room layout rebase (FG-1): M, L1, I, L2 adopted kerningBase=3, kerningBuckets=6 and M enabled retired forwarding on kerning:0..2'
+                            }
+                        )
+                        .toEqual({
+                            layouts: [
+                                expectedRebasedLayout,
+                                expectedRebasedLayout,
+                                expectedRebasedLayout,
+                                expectedRebasedLayout
+                            ],
+                            mRetired: {
+                                forwarding: true,
+                                retiredIds: [
+                                    'kerning:0',
+                                    'kerning:1',
+                                    'kerning:2'
+                                ]
+                            }
+                        });
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 4. Invitee I sets Pair B = V_newer on the new kerning:3..8
+                    //    shards; poll M until V_newer lands in kerning:3..8.
+                    await applyFuzzEdit(inviteePage, {
+                        kind: 'kern',
+                        master: 'M1',
+                        pair: pairB,
+                        value: vNewer
+                    });
+                    const pairBKey = `M1|l|${pairB}`;
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((targetKey) => {
+                                    const engine = (window as any)
+                                        .patchSyncEngine;
+                                    for (let i = 3; i < 9; i++) {
+                                        const doc =
+                                            engine?.getDocumentInstance?.(
+                                                `kerning:${i}`
+                                            );
+                                        const map = doc?.getMap?.('kerning');
+                                        if (map?.has?.(targetKey)) {
+                                            return map.get(targetKey);
+                                        }
+                                    }
+                                    return null;
+                                }, pairBKey),
+                            {
+                                timeout: 30000,
+                                intervals: [50, 100, 250],
+                                message: `room layout rebase (FG-1): I's ${pairB}=${vNewer} landed in M's kerning:3..8 shards`
+                            }
+                        )
+                        .toBe(vNewer);
+
+                    // 5. Bring O2 back online; wait for O2 to adopt the rebased
+                    //    layout, replay its retired-room WAL, and let forwarding
+                    //    settle across all 5 windows.
+                    await ownerSecondContext.setOffline(false);
+                    await waitForCloudLiveIdle(o2Page, 120000);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const o2Layout = await o2Page.evaluate(() => {
+                                    const l = (window as any).patchSyncEngine
+                                        ?.roomLayout;
+                                    return l
+                                        ? {
+                                              version: l.version,
+                                              catalogBuckets: l.catalogBuckets,
+                                              kerningBase: l.kerningBase ?? 0,
+                                              kerningBuckets: l.kerningBuckets
+                                          }
+                                        : null;
+                                });
+                                const pairValues = await Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(
+                                            ({ keyA, keyB }) => {
+                                                const engine = (window as any)
+                                                    .patchSyncEngine;
+                                                let valA: unknown = null;
+                                                let valB: unknown = null;
+                                                for (let i = 3; i < 9; i++) {
+                                                    const doc =
+                                                        engine?.getDocumentInstance?.(
+                                                            `kerning:${i}`
+                                                        );
+                                                    const map =
+                                                        doc?.getMap?.(
+                                                            'kerning'
+                                                        );
+                                                    if (!map) continue;
+                                                    if (map.has(keyA)) {
+                                                        valA = map.get(keyA);
+                                                    }
+                                                    if (map.has(keyB)) {
+                                                        valB = map.get(keyB);
+                                                    }
+                                                }
+                                                return { valA, valB };
+                                            },
+                                            {
+                                                keyA: `M1|l|${pairA}`,
+                                                keyB: pairBKey
+                                            }
+                                        )
+                                    )
+                                );
+                                return { o2Layout, pairValues };
+                            },
+                            {
+                                timeout: 90000,
+                                intervals: [100, 250, 500],
+                                message: `room layout rebase (FG-1): O2 adopted kerningBase=3, kerningBuckets=6 and all 5 windows converged to ${pairA}=${vLate} (forwarded) & ${pairB}=${vNewer} (newer-edit protected)`
+                            }
+                        )
+                        .toEqual({
+                            o2Layout: expectedRebasedLayout,
+                            pairValues: windows.map(() => ({
+                                valA: vLate,
+                                valB: vNewer
+                            }))
+                        });
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 6. Release retired rooms on M, O2, I and verify forwarding
+                    //    and retired document lists are cleared.
+                    for (const page of [mainPage, o2Page, inviteePage]) {
+                        await releaseRetiredRoomsOn(page, { forward: true });
+                    }
+                    const retiredAfterRelease = await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            page.evaluate(() => {
+                                const b = (window as any).patchSyncEngine;
+                                return {
+                                    forwarding:
+                                        b?._retiredLayoutForwarding === true,
+                                    retiredCount:
+                                        b?.retiredLayoutDocumentIds?.()
+                                            ?.length ?? -1
+                                };
+                            })
+                        )
+                    );
+                    expect(
+                        retiredAfterRelease,
+                        'room layout rebase (FG-1): retired forwarding disabled and retired docs dropped on M, O2, I'
+                    ).toEqual([
+                        { forwarding: false, retiredCount: 0 },
+                        { forwarding: false, retiredCount: 0 },
+                        { forwarding: false, retiredCount: 0 }
+                    ]);
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 7. Verify layout 2 kerning shards on all 5 windows and
+                    //    full 5-window convergence via checkAll.
+                    for (const win of windows) {
+                        const shardCheck = await inspectLayout2KerningShards(
+                            win.page,
+                            ['M1']
+                        );
+                        expect(
+                            shardCheck.hasLayout2,
+                            `room layout rebase (FG-1): ${win.name} has room layout 2`
+                        ).toBe(true);
+                        expect(
+                            shardCheck.leakedCoreMasters,
+                            `room layout rebase (FG-1): ${win.name} has zero leaked kerning in font-core masters`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation.M1,
+                            `room layout rebase (FG-1): ${win.name} kerning:3..8 shards hold ${pairA} and ${pairB}`
+                        ).toEqual(
+                            expect.arrayContaining([`M1|l|${pairA}`, pairBKey])
+                        );
+                    }
+
+                    snapshot = await checkAll(
+                        'after room layout rebase & retired forwarding'
+                    );
+                    expect(
+                        snapshot.kerning.M1?.[pairA],
+                        `room layout rebase (FG-1): converged snapshot preserves late forwarded ${pairA}=${vLate}`
+                    ).toBe(vLate);
+                    expect(
+                        snapshot.kerning.M1?.[pairB],
+                        `room layout rebase (FG-1): converged snapshot preserves newer ${pairB}=${vNewer} over stale ${vStale}`
+                    ).toBe(vNewer);
+                } finally {
+                    await ownerSecondContext.setOffline(false).catch(() => {});
+                    await mainPage
+                        .evaluate(() => {
+                            const b = (window as any).patchSyncEngine;
+                            if (b) {
+                                b.roomLayoutFill = () => null;
+                            }
+                        })
+                        .catch(() => {});
+                    for (const page of [mainPage, o2Page, inviteePage]) {
+                        await releaseRetiredRoomsOn(page);
+                    }
+                }
                 step++;
             }
 
