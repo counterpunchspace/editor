@@ -17815,6 +17815,8 @@ test.describe('cloud collaboration fuzz', () => {
             {
                 const iPage = windows[3].page;
                 const l2Page = windows[4].page;
+                const sparseSwapA = `${FUZZ_NEW_GLYPH_PREFIX}sparse_swap_a`;
+                const sparseSwapB = `${FUZZ_NEW_GLYPH_PREFIX}sparse_swap_b`;
                 const behArWidthBeforeLinkedSparse = (
                     snapshot.glyphs['beh-ar'] as any
                 )?.M1?.width as number | undefined;
@@ -19066,6 +19068,394 @@ test.describe('cloud collaboration fuzz', () => {
                             })
                             .catch(() => {});
                     }
+
+                    // ── Phase 3f-sparse-swap (FH-204 / CT-320 / CT-322): sparse-evicted cyclic renameGlyphs(A <-> B) with resident + dormant shard asymmetry ─
+                    // While I is already in sparse mode, O2 creates A (width 410)
+                    // and B (width 520). I hydrates A so A is resident while B
+                    // remains dormant/evicted. O2 runs cyclic renameGlyphs(A <-> B).
+                    // Verifies I resolves the swapped names without corrupting the
+                    // resident glyph's index, then opens/hydrates both renamed
+                    // glyphs on I to force real sparse hydration of the dormant
+                    // shard under its new name (A -> 520, B -> 410). Zero
+                    // private-method monkey-patching.
+                    {
+                        const o2Page = windows[2].page;
+                        record(
+                            `sparse cyclic rename (FH-204): O2 creates ${sparseSwapA} (410) and ${sparseSwapB} (520) while I is in sparse mode`
+                        );
+                        await o2Page.evaluate(
+                            async ({ a, b }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                const addWithBox = (
+                                    name: string,
+                                    width: number
+                                ) => {
+                                    font.addGlyph(name, 'Base');
+                                    bridge.beginTransaction(
+                                        `Setup ${name} for sparse cyclic rename`,
+                                        null,
+                                        {
+                                            compileChangeSource: 'outline-drag',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        const g = font.findGlyph(name);
+                                        for (const drawing of g?.drawings ??
+                                            []) {
+                                            drawing.width = width;
+                                            const path = drawing.addPath(true);
+                                            path.appendNode(
+                                                40,
+                                                0,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                Math.max(120, width - 40),
+                                                0,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                Math.max(120, width - 40),
+                                                500,
+                                                'Line',
+                                                false
+                                            );
+                                            path.appendNode(
+                                                40,
+                                                500,
+                                                'Line',
+                                                false
+                                            );
+                                        }
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                };
+                                addWithBox(a, 410);
+                                addWithBox(b, 520);
+                                bridge._cloudHold?.flushAll?.();
+                                await bridge.waitForPendingCloudCommits?.();
+                            },
+                            { a: sparseSwapA, b: sparseSwapB }
+                        );
+                        await waitForCloudLiveIdle(o2Page, 60000);
+
+                        let swapDocIdA: string | null = null;
+                        let swapDocIdB: string | null = null;
+                        await expect
+                            .poll(
+                                async () => {
+                                    const ids = await iPage.evaluate(
+                                        ({ a, b }) => {
+                                            const bridge = (window as any)
+                                                .patchSyncEngine;
+                                            return {
+                                                docIdA:
+                                                    bridge?.glyphDocumentIdForName?.(
+                                                        a
+                                                    ) ?? null,
+                                                docIdB:
+                                                    bridge?.glyphDocumentIdForName?.(
+                                                        b
+                                                    ) ?? null
+                                            };
+                                        },
+                                        { a: sparseSwapA, b: sparseSwapB }
+                                    );
+                                    swapDocIdA = ids.docIdA;
+                                    swapDocIdB = ids.docIdB;
+                                    return (
+                                        typeof ids.docIdA === 'string' &&
+                                        ids.docIdA.startsWith('glyph:') &&
+                                        typeof ids.docIdB === 'string' &&
+                                        ids.docIdB.startsWith('glyph:') &&
+                                        ids.docIdA !== ids.docIdB
+                                    );
+                                },
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `sparse cyclic rename (FH-204): I catalog resolved ${sparseSwapA} and ${sparseSwapB}`
+                                }
+                            )
+                            .toBe(true);
+
+                        const docIdA = swapDocIdA as string;
+                        const docIdB = swapDocIdB as string;
+
+                        // Hydrate A on I (making A resident) and ensure B stays
+                        // dormant/evicted on I.
+                        await iPage.evaluate(
+                            async ({ a, targetDocIdB }) => {
+                                const w = window as any;
+                                if (
+                                    typeof w.fontManager
+                                        ?.ensureSparseHydration === 'function'
+                                ) {
+                                    await w.fontManager.ensureSparseHydration({
+                                        glyphNames: [a],
+                                        purpose: 'ui'
+                                    });
+                                } else {
+                                    await w.cloudPlugin?.ensureSparseHydration?.(
+                                        {
+                                            glyphNames: [a],
+                                            purpose: 'ui'
+                                        }
+                                    );
+                                }
+                                const bridge = w.patchSyncEngine;
+                                if (
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        targetDocIdB
+                                    ) === true
+                                ) {
+                                    const liveIds: string[] =
+                                        bridge?.listLiveGlyphDocumentIds?.() ??
+                                        [];
+                                    const keepIds = liveIds
+                                        .filter((id) => id !== targetDocIdB)
+                                        .map((id) =>
+                                            id.startsWith('glyph:')
+                                                ? id.slice('glyph:'.length)
+                                                : id
+                                        );
+                                    bridge?.beginSparseWorkingSet?.(keepIds);
+                                    bridge?.unloadCleanGlyphDocuments?.(
+                                        keepIds,
+                                        { ignorePeers: true }
+                                    );
+                                    const afterLive: string[] =
+                                        bridge?.listLiveGlyphDocumentIds?.() ??
+                                        [];
+                                    w.windowSync?.broadcastSparseResidency?.({
+                                        sparse:
+                                            bridge?.hasSparseWorkingSet?.() ===
+                                            true,
+                                        workingGlyphIds:
+                                            bridge?.listSparseWorkingGlyphIds?.() ??
+                                            [],
+                                        residentGlyphIds: afterLive.map((id) =>
+                                            id.startsWith('glyph:')
+                                                ? id.slice('glyph:'.length)
+                                                : id
+                                        ),
+                                        previewOnly: false
+                                    });
+                                }
+                            },
+                            { a: sparseSwapA, targetDocIdB: docIdB }
+                        );
+
+                        await expect
+                            .poll(
+                                () =>
+                                    iPage.evaluate(
+                                        ({ a, targetDocIdA, targetDocIdB }) => {
+                                            const w = window as any;
+                                            const bridge = w.patchSyncEngine;
+                                            return {
+                                                sparse:
+                                                    bridge?.hasSparseWorkingSet?.() ===
+                                                    true,
+                                                aResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        targetDocIdA
+                                                    ) === true,
+                                                bResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        targetDocIdB
+                                                    ) === true,
+                                                aWidth:
+                                                    w.currentFontModel
+                                                        ?.findGlyph?.(a)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null
+                                            };
+                                        },
+                                        {
+                                            a: sparseSwapA,
+                                            targetDocIdA: docIdA,
+                                            targetDocIdB: docIdB
+                                        }
+                                    ),
+                                {
+                                    timeout: 20000,
+                                    intervals: [50, 100, 200],
+                                    message: `sparse cyclic rename (FH-204): before swap, I has ${sparseSwapA} resident (410) and ${sparseSwapB} dormant`
+                                }
+                            )
+                            .toEqual({
+                                sparse: true,
+                                aResident: true,
+                                bResident: false,
+                                aWidth: 410
+                            });
+
+                        record(
+                            `sparse cyclic rename (FH-204): O2 runs cyclic renameGlyphs(${sparseSwapA} <-> ${sparseSwapB}) with asymmetric residency on I`
+                        );
+                        await o2Page.evaluate(
+                            async ({ a, b }) => {
+                                const w = window as any;
+                                w.currentFontModel.renameGlyphs(
+                                    new Map([
+                                        [a, b],
+                                        [b, a]
+                                    ])
+                                );
+                                w.patchSyncEngine._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            },
+                            { a: sparseSwapA, b: sparseSwapB }
+                        );
+                        await waitForCloudLiveIdle(o2Page, 60000);
+
+                        // Verify I resolves the swapped names without corrupting
+                        // the resident glyph's index while B's shard (now A)
+                        // remains dormant.
+                        await expect
+                            .poll(
+                                () =>
+                                    iPage.evaluate(
+                                        ({ a, b, origDocIdA, origDocIdB }) => {
+                                            const w = window as any;
+                                            const bridge = w.patchSyncEngine;
+                                            return {
+                                                resolvedA:
+                                                    bridge?.glyphDocumentIdForName?.(
+                                                        a
+                                                    ) ?? null,
+                                                resolvedB:
+                                                    bridge?.glyphDocumentIdForName?.(
+                                                        b
+                                                    ) ?? null,
+                                                origAResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        origDocIdA
+                                                    ) === true,
+                                                origBResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        origDocIdB
+                                                    ) === true,
+                                                bWidth:
+                                                    w.currentFontModel
+                                                        ?.findGlyph?.(b)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null
+                                            };
+                                        },
+                                        {
+                                            a: sparseSwapA,
+                                            b: sparseSwapB,
+                                            origDocIdA: docIdA,
+                                            origDocIdB: docIdB
+                                        }
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `sparse cyclic rename (FH-204): I resolved swapped names (${sparseSwapA} -> docB dormant, ${sparseSwapB} -> docA resident width 410)`
+                                }
+                            )
+                            .toEqual({
+                                resolvedA: docIdB,
+                                resolvedB: docIdA,
+                                origAResident: true,
+                                origBResident: false,
+                                bWidth: 410
+                            });
+
+                        // Force real sparse hydration of the dormant shard under
+                        // its new name on I, then open both renamed glyphs on I
+                        // and assert their widths swapped (A -> 520, B -> 410).
+                        await iPage.evaluate(
+                            async ({ a, b }) => {
+                                const w = window as any;
+                                const hydrate = async (name: string) => {
+                                    if (
+                                        typeof w.fontManager
+                                            ?.ensureSparseHydration ===
+                                        'function'
+                                    ) {
+                                        await w.fontManager.ensureSparseHydration(
+                                            {
+                                                glyphNames: [name],
+                                                purpose: 'ui'
+                                            }
+                                        );
+                                    } else {
+                                        await w.cloudPlugin?.ensureSparseHydration?.(
+                                            {
+                                                glyphNames: [name],
+                                                purpose: 'ui'
+                                            }
+                                        );
+                                    }
+                                };
+                                await hydrate(a);
+                                await hydrate(b);
+                            },
+                            { a: sparseSwapA, b: sparseSwapB }
+                        );
+
+                        await expect
+                            .poll(
+                                () =>
+                                    iPage.evaluate(
+                                        ({ a, b, origDocIdA, origDocIdB }) => {
+                                            const w = window as any;
+                                            const bridge = w.patchSyncEngine;
+                                            return {
+                                                origAResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        origDocIdA
+                                                    ) === true,
+                                                origBResident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        origDocIdB
+                                                    ) === true,
+                                                aWidth:
+                                                    w.currentFontModel
+                                                        ?.findGlyph?.(a)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null,
+                                                bWidth:
+                                                    w.currentFontModel
+                                                        ?.findGlyph?.(b)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width ?? null
+                                            };
+                                        },
+                                        {
+                                            a: sparseSwapA,
+                                            b: sparseSwapB,
+                                            origDocIdA: docIdA,
+                                            origDocIdB: docIdB
+                                        }
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    intervals: [50, 100, 200],
+                                    message: `sparse cyclic rename (FH-204): I hydrated dormant shard under new name (${sparseSwapA}=520, ${sparseSwapB}=410)`
+                                }
+                            )
+                            .toEqual({
+                                origAResident: true,
+                                origBResident: true,
+                                aWidth: 520,
+                                bWidth: 410
+                            });
+                    }
                 } finally {
                     await iPage
                         .unroute('**/room/*/pack*', linkedPack503Handler)
@@ -19106,6 +19496,108 @@ test.describe('cloud collaboration fuzz', () => {
                         .catch(() => {});
                     await openFuzzGlyph(iPage, 'a', FUZZ_STATIONS[0].id);
                     await openFuzzGlyph(l2Page, 'a', FUZZ_STATIONS[0].id);
+                }
+
+                // Finish FH-204 (CT-320 / CT-322): O2 undo + redo of the sparse
+                // cyclic swap with full 5-window convergence, then clean up both
+                // temporary glyphs.
+                {
+                    const o2Page = windows[2].page;
+                    try {
+                        snapshot = await checkAll(
+                            'after sparse cyclic rename swap (FH-204)',
+                            { convergeTimeout: 120000 }
+                        );
+                        expect(
+                            (snapshot.glyphs[sparseSwapA] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapA} width is 520 after swap`
+                        ).toBe(520);
+                        expect(
+                            (snapshot.glyphs[sparseSwapB] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapB} width is 410 after swap`
+                        ).toBe(410);
+
+                        record(
+                            `sparse cyclic rename (FH-204): O2 undoes cyclic renameGlyphs(${sparseSwapA} <-> ${sparseSwapB})`
+                        );
+                        const sparseSwapUndone = await o2Page.evaluate(
+                            async () => {
+                                const w = window as any;
+                                const ok = Boolean(w.patchSyncEngine.undo());
+                                w.patchSyncEngine._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                                return ok;
+                            }
+                        );
+                        expect(
+                            sparseSwapUndone,
+                            'sparse cyclic rename (FH-204): O2 undo succeeded'
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'after sparse cyclic rename undo (FH-204)',
+                            { convergeTimeout: 120000, expectChange: true }
+                        );
+                        expect(
+                            (snapshot.glyphs[sparseSwapA] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapA} width is 410 after undo`
+                        ).toBe(410);
+                        expect(
+                            (snapshot.glyphs[sparseSwapB] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapB} width is 520 after undo`
+                        ).toBe(520);
+
+                        record(
+                            `sparse cyclic rename (FH-204): O2 redoes cyclic renameGlyphs(${sparseSwapA} <-> ${sparseSwapB})`
+                        );
+                        const sparseSwapRedone = await o2Page.evaluate(
+                            async () => {
+                                const w = window as any;
+                                const ok = Boolean(w.patchSyncEngine.redo());
+                                w.patchSyncEngine._cloudHold?.flushAll?.();
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                                return ok;
+                            }
+                        );
+                        expect(
+                            sparseSwapRedone,
+                            'sparse cyclic rename (FH-204): O2 redo succeeded'
+                        ).toBe(true);
+                        snapshot = await checkAll(
+                            'after sparse cyclic rename redo (FH-204)',
+                            { convergeTimeout: 120000, expectChange: true }
+                        );
+                        expect(
+                            (snapshot.glyphs[sparseSwapA] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapA} width is 520 after redo`
+                        ).toBe(520);
+                        expect(
+                            (snapshot.glyphs[sparseSwapB] as any)?.M1?.width,
+                            `sparse cyclic rename (FH-204): all 5 windows agree ${sparseSwapB} width is 410 after redo`
+                        ).toBe(410);
+                    } finally {
+                        await o2Page
+                            .evaluate(
+                                async ({ a, b }) => {
+                                    const w = window as any;
+                                    const existing = [a, b].filter((name) =>
+                                        Boolean(
+                                            w.currentFontModel?.findGlyph?.(
+                                                name
+                                            )
+                                        )
+                                    );
+                                    if (existing.length > 0) {
+                                        w.currentFontModel.deleteGlyphs(
+                                            existing
+                                        );
+                                        w.patchSyncEngine._cloudHold?.flushAll?.();
+                                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                                    }
+                                },
+                                { a: sparseSwapA, b: sparseSwapB }
+                            )
+                            .catch(() => {});
+                    }
                 }
                 await applyFuzzEdit(mainPage, {
                     kind: 'glyph-delete',
@@ -25796,6 +26288,427 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         })
                         .catch(() => {});
+                }
+                step++;
+            }
+
+            // ── Phase 4d-esc (FH-204 / CT-321 / CT-323): OutlineEditor pointer drag aborted via Escape during concurrent remote edit ─
+            // Real canvas pointer drag (`mouse.move` -> `mouse.down` ->
+            // `mouse.move`) on `beh-ar/M1` on M opens a real PatchSyncEngine
+            // drag transaction and streams live drag preview to L1. While M's
+            // drag is open, O2 commits a disjoint width edit (+13) on
+            // `beh-ar/M1` and M receives it mid-drag
+            // (`pendingRemoteRefreshAfterDrag === true`). Real `Escape` on M
+            // aborts the drag transaction, reverts the dragged node to pre-drag
+            // coordinates with zero undo entries pushed, clears L1's live drag
+            // preview, applies O2's concurrent edit, and converges all 5
+            // windows identically. Zero private-method monkey-patching.
+            {
+                const dragGlyph = 'beh-ar';
+                const o2Page = windows[2].page;
+                await focusView(
+                    mainPage,
+                    'ControlOrMeta+Shift+E',
+                    'view-editor'
+                );
+                await focusView(
+                    linkedPage,
+                    'ControlOrMeta+Shift+E',
+                    'view-editor'
+                );
+                await openFuzzGlyph(mainPage, dragGlyph, 'M1');
+                await openFuzzGlyph(linkedPage, dragGlyph, 'M1');
+                await openFuzzGlyph(o2Page, dragGlyph, 'M1');
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(linkedPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+
+                const preDrag = await mainPage.evaluate((name) => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const vm = gc?.viewportManager;
+                    const bridge = w.patchSyncEngine;
+                    const drawing = w.currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    const contour = oe?.drawingData?.shapes?.[0];
+                    const node = contour?.nodes?.[0];
+                    if (!gc?.canvas || !oe || !vm || !drawing || !node) {
+                        return null;
+                    }
+                    // Ensure plain select mode and clear selections so real
+                    // pointer hover hits node 0:0 cleanly.
+                    if (oe.activeEditTool && oe.activeEditTool !== 'select') {
+                        oe.activeEditTool = 'select';
+                    }
+                    oe.selectedPoints = [];
+                    oe.selectedAnchors = [];
+                    oe.selectedComponents = [];
+                    oe.selectedGuideHandle = null;
+                    oe.selectedSidebearingHandle = null;
+
+                    const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                        x: 0,
+                        y: 0
+                    };
+                    const fontX = origin.x + node.x;
+                    const fontY = (origin.y || 0) + node.y;
+                    const frame = gc.getCanvasContentFrame?.() ?? {
+                        left: 0,
+                        top: 0,
+                        width: gc.canvas.clientWidth,
+                        height: gc.canvas.clientHeight
+                    };
+                    const inset = 64;
+                    const minX = frame.left + inset;
+                    const maxX = frame.left + frame.width - inset;
+                    const minY = frame.top + inset;
+                    const maxY = frame.top + frame.height - inset;
+                    let sc = vm.fontToScreenCoordinates(fontX, fontY);
+                    if (sc.x < minX) {
+                        vm.panX += minX - sc.x;
+                    } else if (sc.x > maxX) {
+                        vm.panX -= sc.x - maxX;
+                    }
+                    if (sc.y < minY) {
+                        vm.panY += minY - sc.y;
+                    } else if (sc.y > maxY) {
+                        vm.panY -= sc.y - maxY;
+                    }
+                    gc.render();
+                    sc = vm.fontToScreenCoordinates(fontX, fontY);
+                    const rect = gc.canvas.getBoundingClientRect();
+                    const changeLog = bridge?.getChangeLog?.() ?? [];
+                    const historyItemCount = new Set(
+                        changeLog.map((entry: any) => entry?.historyItemId)
+                    ).size;
+                    return {
+                        clientX: rect.left + sc.x,
+                        clientY: rect.top + sc.y,
+                        width0: Number(drawing.width),
+                        changeLogLen: changeLog.length,
+                        historyItemCount
+                    };
+                }, dragGlyph);
+                expect(
+                    preDrag,
+                    `pointer drag Escape abort (FH-204): resolved pre-drag node & viewport state on ${dragGlyph}/M1`
+                ).not.toBeNull();
+                const startX = preDrag!.clientX;
+                const startY = preDrag!.clientY;
+                const width0 = preDrag!.width0;
+                const changeLogLenBefore = preDrag!.changeLogLen;
+                const historyItemCountBefore = preDrag!.historyItemCount;
+
+                let mouseDown = false;
+                try {
+                    record(
+                        `pointer drag Escape abort (FH-204): M drags node on ${dragGlyph}/M1 while O2 commits width +13, then M presses Escape`
+                    );
+                    await mainPage.mouse.move(startX, startY);
+
+                    let draggedRef: {
+                        contourIndex: number;
+                        nodeIndex: number;
+                        x0: number;
+                        y0: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                draggedRef = await mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const hovered = oe?.hoveredPointIndex;
+                                    if (!hovered) return null;
+                                    const modelNode = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1')?.shapes?.[
+                                        hovered.contourIndex
+                                    ]?.nodes?.[hovered.nodeIndex];
+                                    if (!modelNode) return null;
+                                    return {
+                                        contourIndex: hovered.contourIndex,
+                                        nodeIndex: hovered.nodeIndex,
+                                        x0: Number(modelNode.x),
+                                        y0: Number(modelNode.y)
+                                    };
+                                }, dragGlyph);
+                                return draggedRef !== null;
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [20, 50, 100],
+                                message: `pointer drag Escape abort (FH-204): real mouse hover hit a node on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
+
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(startX + 35, startY + 15, {
+                        steps: 5
+                    });
+
+                    // Confirm M opened a real PatchSyncEngine drag transaction,
+                    // moved the node visually, and streamed live drag preview
+                    // to L1.
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Previewing] =
+                                    await Promise.all([
+                                        mainPage.evaluate(
+                                            ({ ci, ni, origX, origY }) => {
+                                                const w = window as any;
+                                                const oe =
+                                                    w.glyphCanvas
+                                                        ?.outlineEditor;
+                                                const node =
+                                                    oe?.drawingData?.shapes?.[
+                                                        ci
+                                                    ]?.nodes?.[ni];
+                                                return {
+                                                    inTransaction:
+                                                        w.patchSyncEngine
+                                                            ?.inTransaction ===
+                                                        true,
+                                                    isDraggingPoint:
+                                                        oe?.isDraggingPoint ===
+                                                        true,
+                                                    moved:
+                                                        Boolean(node) &&
+                                                        (Number(node.x) !==
+                                                            origX ||
+                                                            Number(node.y) !==
+                                                                origY),
+                                                    senderKind:
+                                                        w.windowSync
+                                                            ?.livePreviewSenderState
+                                                            ?.kind ?? null
+                                                };
+                                            },
+                                            {
+                                                ci: contourIndex,
+                                                ni: nodeIndex,
+                                                origX: x0,
+                                                origY: y0
+                                            }
+                                        ),
+                                        linkedPage.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?._livePreviewReceiver
+                                                    ?.isPreviewing === true
+                                        )
+                                    ]);
+                                return { ...mState, l1Previewing };
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'pointer drag Escape abort (FH-204): M opened real drag transaction and streamed live preview to L1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            isDraggingPoint: true,
+                            moved: true,
+                            senderKind: 'active',
+                            l1Previewing: true
+                        });
+
+                    // While M's drag transaction is open, O2 commits a disjoint
+                    // width edit (+13) on beh-ar/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            dw: 13
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    // Wait for M to receive O2's remote update while still
+                    // mid-drag.
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const width =
+                                        w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        width:
+                                            width === null
+                                                ? null
+                                                : Number(width)
+                                    };
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 50, 100],
+                                message: `pointer drag Escape abort (FH-204): M received O2's +13 width edit mid-drag with pendingRemoteRefreshAfterDrag === true`
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            width: width0 + 13
+                        });
+
+                    // Press real Escape on M to abort the drag, then release
+                    // the mouse button.
+                    await mainPage.keyboard.press('Escape');
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    // Verify M aborted cleanly, reverted node coordinates,
+                    // pushed zero undo entries, applied O2's width edit, and
+                    // L1 cleared live drag preview.
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mPost, l1Post] = await Promise.all([
+                                    mainPage.evaluate(
+                                        ({ name, ci, ni }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const bridge = w.patchSyncEngine;
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1');
+                                            const node =
+                                                drawing?.shapes?.[ci]?.nodes?.[
+                                                    ni
+                                                ];
+                                            const changeLog =
+                                                bridge?.getChangeLog?.() ?? [];
+                                            const historyItemCount = new Set(
+                                                changeLog.map(
+                                                    (entry: any) =>
+                                                        entry?.historyItemId
+                                                )
+                                            ).size;
+                                            return {
+                                                inTransaction:
+                                                    bridge?.inTransaction ===
+                                                    true,
+                                                isDraggingPoint:
+                                                    oe?.isDraggingPoint ===
+                                                    true,
+                                                pendingRemoteRefreshAfterDrag:
+                                                    oe?.pendingRemoteRefreshAfterDrag ===
+                                                    true,
+                                                nodeX: node
+                                                    ? Number(node.x)
+                                                    : null,
+                                                nodeY: node
+                                                    ? Number(node.y)
+                                                    : null,
+                                                width: drawing
+                                                    ? Number(drawing.width)
+                                                    : null,
+                                                changeLogLen: changeLog.length,
+                                                historyItemCount,
+                                                senderKind:
+                                                    w.windowSync
+                                                        ?.livePreviewSenderState
+                                                        ?.kind ?? null
+                                            };
+                                        },
+                                        {
+                                            name: dragGlyph,
+                                            ci: contourIndex,
+                                            ni: nodeIndex
+                                        }
+                                    ),
+                                    linkedPage.evaluate(() => {
+                                        const receiver = (window as any)
+                                            .windowSync?._livePreviewReceiver;
+                                        return {
+                                            isPreviewing:
+                                                receiver?.isPreviewing === true,
+                                            lifecycleKind:
+                                                receiver?.lifecycleState
+                                                    ?.kind ?? null
+                                        };
+                                    })
+                                ]);
+                                return { mPost, l1Post };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [15, 30, 60],
+                                message:
+                                    'pointer drag Escape abort (FH-204): M aborted transaction, reverted node, pushed no undo entry, kept O2 width edit, and L1 cleared live preview'
+                            }
+                        )
+                        .toEqual({
+                            mPost: {
+                                inTransaction: false,
+                                isDraggingPoint: false,
+                                pendingRemoteRefreshAfterDrag: false,
+                                nodeX: x0,
+                                nodeY: y0,
+                                width: width0 + 13,
+                                changeLogLen: changeLogLenBefore,
+                                historyItemCount: historyItemCountBefore,
+                                senderKind: 'idle'
+                            },
+                            l1Post: {
+                                isPreviewing: false,
+                                lifecycleKind: 'idle'
+                            }
+                        });
+
+                    await converge(
+                        'after Escape-aborted pointer drag during remote edit (FH-204)',
+                        90000
+                    );
+                    snapshot = await checkAll(
+                        'after Escape-aborted pointer drag during remote edit (FH-204)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    const convergedNode = (snapshot.glyphs[dragGlyph] as any)
+                        ?.M1?.shapes?.[contourIndex]?.nodes?.[nodeIndex];
+                    expect(
+                        {
+                            x: Number(convergedNode?.[0]),
+                            y: Number(convergedNode?.[1]),
+                            width: Number(
+                                (snapshot.glyphs[dragGlyph] as any)?.M1?.width
+                            )
+                        },
+                        `pointer drag Escape abort (FH-204): all 5 windows converged to pre-drag node (${x0}, ${y0}) and O2 width ${width0 + 13}`
+                    ).toEqual({
+                        x: x0,
+                        y: y0,
+                        width: width0 + 13
+                    });
+                } finally {
+                    if (mouseDown) {
+                        await mainPage.mouse.up().catch(() => {});
+                    }
                 }
                 step++;
             }
