@@ -24198,28 +24198,38 @@ test.describe('cloud collaboration fuzz', () => {
                         burstStart.commitKind,
                         'keyboard preview (FG-2 Part A): M entered keyboardPreviewCommitState pending'
                     ).toBe('pending');
-                    expect(
-                        burstStart.senderKind,
-                        'keyboard preview (FG-2 Part A): M entered livePreviewSenderState active'
-                    ).toBe('active');
 
                     await expect
                         .poll(
-                            () =>
-                                linkedPage.evaluate(
-                                    () =>
-                                        (window as any).windowSync
-                                            ?._livePreviewReceiver
-                                            ?.isPreviewing === true
-                                ),
+                            async () => {
+                                const [mSenderKind, l1Previewing] =
+                                    await Promise.all([
+                                        mainPage.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?.livePreviewSenderState
+                                                    ?.kind ?? null
+                                        ),
+                                        linkedPage.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?._livePreviewReceiver
+                                                    ?.isPreviewing === true
+                                        )
+                                    ]);
+                                return { mSenderKind, l1Previewing };
+                            },
                             {
                                 timeout: 10000,
                                 intervals: [5, 10, 20, 40],
                                 message:
-                                    'keyboard preview (FG-2 Part A): L1 entered active live preview while M burst was pending'
+                                    'keyboard preview (FG-2 Part A): M entered livePreviewSenderState active and L1 entered active live preview while M burst was pending'
                             }
                         )
-                        .toBe(true);
+                        .toEqual({
+                            mSenderKind: 'active',
+                            l1Previewing: true
+                        });
 
                     await mainPage.evaluate(async () => {
                         const w = window as any;
