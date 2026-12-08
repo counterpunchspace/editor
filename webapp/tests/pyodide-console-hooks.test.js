@@ -93,7 +93,8 @@ describe('Python console execution hooks', () => {
     beforeEach(() => {
         nextResult = { value: 2 };
         term.error.mockClear();
-        term.resume.mockClear();
+        term.pause.mockReset();
+        term.resume.mockReset();
         window.beforePythonExecution = jest.fn(async (code) => ({
             beforeFontDataJson: '{}',
             code
@@ -158,5 +159,80 @@ describe('Python console execution hooks', () => {
             succeeded: false
         });
         expect(term.resume).toHaveBeenCalled();
+    });
+
+    test('runs before/after hooks inside lock() and term.pause()/term.resume()', async () => {
+        const events = [];
+        let releaseFirstBefore;
+        const firstBeforeGate = new Promise((resolve) => {
+            releaseFirstBefore = resolve;
+        });
+
+        term.pause.mockImplementation(() => {
+            events.push('pause');
+        });
+        term.resume.mockImplementation(() => {
+            events.push('resume');
+        });
+        window.beforePythonExecution = jest.fn(async (code) => {
+            events.push(`before:${code}`);
+            if (code === 'first') {
+                await firstBeforeGate;
+            }
+            return { beforeFontDataJson: '{}', code };
+        });
+        window.afterPythonExecution = jest.fn(async (_outcome, ctx) => {
+            events.push(`after:${ctx.code}`);
+        });
+
+        const firstRun = interpreter('first');
+        const secondRun = interpreter('second');
+
+        // Give both invocations a tick to enter interpreter; secondRun must
+        // stay queued behind lock() until firstRun finishes afterPythonExecution
+        // and unlocks.
+        await settle(10);
+        expect(events).toEqual(['pause', 'before:first']);
+
+        releaseFirstBefore();
+        await Promise.all([firstRun, secondRun]);
+
+        expect(events).toEqual([
+            'pause',
+            'before:first',
+            'after:first',
+            'resume',
+            'pause',
+            'before:second',
+            'after:second',
+            'resume'
+        ]);
+    });
+
+    test('beforePythonExecution failure skips afterPythonExecution and releases pause/lock', async () => {
+        window.beforePythonExecution = jest
+            .fn()
+            .mockRejectedValueOnce(new Error('before hook failed'))
+            .mockImplementation(async (code) => ({
+                beforeFontDataJson: '{}',
+                code
+            }));
+
+        await expect(interpreter('1+1')).rejects.toThrow('before hook failed');
+
+        expect(term.pause).toHaveBeenCalledTimes(1);
+        expect(term.resume).toHaveBeenCalledTimes(1);
+        expect(window.afterPythonExecution).not.toHaveBeenCalled();
+
+        // Subsequent command must not deadlock on a leaked lock.
+        await interpreter('2+2');
+
+        expect(term.pause).toHaveBeenCalledTimes(2);
+        expect(term.resume).toHaveBeenCalledTimes(2);
+        expect(window.afterPythonExecution).toHaveBeenCalledTimes(1);
+        expect(window.afterPythonExecution).toHaveBeenCalledWith(
+            { succeeded: true },
+            { beforeFontDataJson: '{}', code: '2+2' }
+        );
     });
 });

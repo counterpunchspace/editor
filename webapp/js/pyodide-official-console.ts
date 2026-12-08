@@ -148,30 +148,33 @@ async function initPyodideConsoleInternal() {
         }
 
         async function interpreter(command: string) {
-            // Call before-execution hook and keep this command's context.
-            const startedContext = window.beforePythonExecution
-                ? await window.beforePythonExecution(command)
-                : null;
-            const historyContext =
-                startedContext &&
-                typeof startedContext === 'object' &&
-                'beforeFontDataJson' in startedContext
-                    ? startedContext
-                    : null;
-
-            // Log command to browser console
-            if (command && command.trim()) {
-                console.group('🐍 Python Console Command');
-                console.log('[PyodideConsole]', command);
-                console.groupEnd();
-            }
-
             const unlock = await lock();
             term.pause();
             // False once any line fails to parse or raises, so history marks the
             // run as partial. The finally closes what beforePythonExecution opened.
             let succeeded = true;
+            let historyContext: Window['pythonExecutionHistoryContext'] = null;
+            let beforeHookCompleted = false;
             try {
+                // Call before-execution hook and keep this command's context.
+                const startedContext = window.beforePythonExecution
+                    ? await window.beforePythonExecution(command)
+                    : null;
+                beforeHookCompleted = true;
+                historyContext =
+                    startedContext &&
+                    typeof startedContext === 'object' &&
+                    'beforeFontDataJson' in startedContext
+                        ? startedContext
+                        : null;
+
+                // Log command to browser console
+                if (command && command.trim()) {
+                    console.group('🐍 Python Console Command');
+                    console.log('[PyodideConsole]', command);
+                    console.groupEnd();
+                }
+
                 // multiline should be split (useful when pasting)
                 for (const c of command.split('\n')) {
                     const escaped = c.replaceAll(/\u00a0/g, ' ');
@@ -247,14 +250,17 @@ async function initPyodideConsoleInternal() {
                 succeeded = false;
                 throw e;
             } finally {
-                term.resume();
-                await sleep(10);
-                unlock();
-                if (window.afterPythonExecution) {
-                    await window.afterPythonExecution(
-                        { succeeded },
-                        historyContext
-                    );
+                try {
+                    if (beforeHookCompleted && window.afterPythonExecution) {
+                        await window.afterPythonExecution(
+                            { succeeded },
+                            historyContext
+                        );
+                    }
+                } finally {
+                    term.resume();
+                    await sleep(10);
+                    unlock();
                 }
             }
         }
