@@ -6672,6 +6672,19 @@ class FontInfoManager {
         });
     }
 
+    private commitStationLocationValue(
+        stationIndex: number,
+        axisTag: string,
+        nextValue: number | undefined
+    ) {
+        this.commitRecordLocationValue(
+            'station',
+            stationIndex,
+            axisTag,
+            nextValue
+        );
+    }
+
     private commitStationMetricValue(
         stationIndex: number,
         metricKey: string,
@@ -6706,6 +6719,28 @@ class FontInfoManager {
         });
     }
 
+    private commitInstanceNameFieldValue(
+        instanceIndex: number,
+        nextValue: Babelfont.I18NDictionary
+    ) {
+        this.commitRecordNameFieldValue('instance', instanceIndex, nextValue);
+    }
+
+    private applyLocalInstanceFieldValue(
+        instanceIndex: number,
+        key: InstanceFieldKey,
+        nextValue: string | boolean | undefined
+    ) {
+        const target = this.getRecord('instance', instanceIndex);
+        if (!target) {
+            return;
+        }
+        target[key] =
+            nextValue === undefined && key === 'linked_style'
+                ? undefined
+                : nextValue;
+    }
+
     private commitInstanceFieldValue(
         instanceIndex: number,
         key: InstanceFieldKey,
@@ -6727,16 +6762,12 @@ class FontInfoManager {
             oldValue: previousValue,
             newValue: nextValue,
             remove: nextValue === undefined && key === 'linked_style',
-            applyLocal: () => {
-                const target = this.getRecord('instance', instanceIndex);
-                if (!target) {
-                    return;
-                }
-                target[key] =
-                    nextValue === undefined && key === 'linked_style'
-                        ? undefined
-                        : nextValue;
-            },
+            applyLocal: () =>
+                this.applyLocalInstanceFieldValue(
+                    instanceIndex,
+                    key,
+                    nextValue
+                ),
             markDirtyKey: 'font-info-instance-field'
         });
     }
