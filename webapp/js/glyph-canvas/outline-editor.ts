@@ -9925,15 +9925,17 @@ export class OutlineEditor {
 
         let newDrawing: any;
         try {
-            newDrawing = this.materializeStoredInterpolatedDrawing(
-                liveGlyph,
-                {
-                    stationId: options.stationId,
-                    designLocation: options.designLocation,
-                    isStationBound: options.isStationBound
-                },
-                drawingPayload
-            );
+            withSuppressedModelRecording(() => {
+                newDrawing = this.materializeStoredInterpolatedDrawing(
+                    liveGlyph,
+                    {
+                        stationId: options.stationId,
+                        designLocation: options.designLocation,
+                        isStationBound: options.isStationBound
+                    },
+                    drawingPayload
+                );
+            });
 
             // Sync the complete drawing data to the Y.Doc so undo can restore
             // all fields. The model setters ran inside withSuppressedModelRecording.
@@ -9945,6 +9947,14 @@ export class OutlineEditor {
                 bridgeAtStart
             );
         } catch (error) {
+            withSuppressedModelRecording(() => {
+                if (
+                    newDrawing?.id &&
+                    liveGlyph.findDrawingById?.(newDrawing.id)
+                ) {
+                    liveGlyph.removeDrawingById?.(newDrawing.id);
+                }
+            });
             reportRefusedEdit(error);
             return null;
         }
@@ -10135,6 +10145,7 @@ export class OutlineEditor {
         }
 
         const changeSource = options?.changeSource || 'drawing-reinterpolate';
+        const fontAtStart = fontManager.currentFont;
         const bridge = window.patchSyncEngine;
         bridge?.assertLocalWriteAllowed?.('edit “Reinterpolate drawing”');
 
@@ -10157,6 +10168,13 @@ export class OutlineEditor {
                     error
                 );
             }
+            if (
+                fontManager.currentFont !== fontAtStart ||
+                window.patchSyncEngine !== bridge
+            ) {
+                return null;
+            }
+            bridge.assertLocalWriteAllowed?.('edit “Reinterpolate drawing”');
             if (workerBatchHasEdits(batchResult)) {
                 applyWorkerGeneratedYjsUpdate(
                     bridge,
@@ -10210,6 +10228,26 @@ export class OutlineEditor {
             compileEditType: null
         });
 
+        const restoreOriginalDrawing = () => {
+            let restored: any = null;
+            withSuppressedModelRecording(() => {
+                if (glyph.findDrawingById?.(drawingId)) {
+                    glyph.removeDrawingById?.(drawingId);
+                }
+                restored = this.materializeStoredInterpolatedDrawing(
+                    glyph,
+                    {
+                        stationId,
+                        designLocation,
+                        isStationBound,
+                        layerId: drawingId
+                    },
+                    originalDrawingPayload
+                );
+            });
+            return restored;
+        };
+
         try {
             withSuppressedModelRecording(() => {
                 glyph.removeDrawingById?.(drawingId);
@@ -10223,6 +10261,15 @@ export class OutlineEditor {
                     dispatchGlyphChanged: false
                 }
             );
+
+            if (
+                fontManager.currentFont !== fontAtStart ||
+                window.patchSyncEngine !== bridge
+            ) {
+                bridge?.abortTransaction?.();
+                restoreOriginalDrawing();
+                return null;
+            }
 
             const featureVariationDrawingIds =
                 this.getFeatureVariationDrawingIdsForGlyphName(glyphName);
@@ -10238,6 +10285,16 @@ export class OutlineEditor {
                       userspaceLocation,
                       true
                   );
+
+            if (
+                fontManager.currentFont !== fontAtStart ||
+                window.patchSyncEngine !== bridge
+            ) {
+                bridge?.abortTransaction?.();
+                restoreOriginalDrawing();
+                return null;
+            }
+
             const normalizedDrawing = DrawingDataNormalizer.normalize(
                 interpolatedDrawing,
                 true
@@ -10278,36 +10335,26 @@ export class OutlineEditor {
             return newDrawing;
         } catch (error) {
             bridge?.abortTransaction?.();
-            let restoredDrawing: any = null;
-            withSuppressedModelRecording(() => {
-                if (glyph.findDrawingById?.(drawingId)) {
-                    glyph.removeDrawingById?.(drawingId);
-                }
-                restoredDrawing = this.materializeStoredInterpolatedDrawing(
-                    glyph,
-                    {
-                        stationId,
-                        designLocation,
-                        isStationBound,
-                        layerId: drawingId
-                    },
-                    originalDrawingPayload
+            const restoredDrawing = restoreOriginalDrawing();
+
+            if (
+                fontManager.currentFont === fontAtStart &&
+                window.patchSyncEngine === bridge
+            ) {
+                await this.refreshAfterStructuralDrawingEdit(
+                    sourceGlyphName,
+                    changeSource
                 );
-            });
 
-            await this.refreshAfterStructuralDrawingEdit(
-                sourceGlyphName,
-                changeSource
-            );
-
-            if (shouldSelectNewDrawing && restoredDrawing) {
-                if (this.selectedDrawingId === restoredDrawing.id) {
-                    await this.refreshSelectedDrawingWithoutAnimation(
-                        restoredDrawing,
-                        glyphName
-                    );
-                } else {
-                    await this.selectDrawing(restoredDrawing);
+                if (shouldSelectNewDrawing && restoredDrawing) {
+                    if (this.selectedDrawingId === restoredDrawing.id) {
+                        await this.refreshSelectedDrawingWithoutAnimation(
+                            restoredDrawing,
+                            glyphName
+                        );
+                    } else {
+                        await this.selectDrawing(restoredDrawing);
+                    }
                 }
             }
 
@@ -20540,10 +20587,6 @@ export class OutlineEditor {
             );
         }
 
-        const contourIndicesDescending = [...pointsByPath.keys()].sort(
-            (left, right) => right - left
-        );
-
         const selectedAnchorIndicesDescending = [
             ...new Set(this.selectedAnchors)
         ]
@@ -20595,33 +20638,39 @@ export class OutlineEditor {
             compileEditType: null
         });
         try {
-            const deleteContourFromDrawing = (drawingModel: Drawing): void => {
-                for (const pathIndex of contourIndicesDescending) {
-                    const shape = drawingModel.shapes?.[pathIndex];
-                    if (!shape?.isPath?.()) {
-                        continue;
-                    }
+            const selectedComponentIndexSet = new Set(
+                selectedComponentIndicesDescending
+            );
+            const shapeIndicesDescending = [
+                ...new Set([
+                    ...pointsByPath.keys(),
+                    ...selectedComponentIndicesDescending
+                ])
+            ].sort((left, right) => right - left);
 
-                    if (fullContourIndices.has(pathIndex)) {
-                        drawingModel.removeShape(pathIndex);
-                        continue;
-                    }
-
-                    const nodeIndices = pointsByPath.get(pathIndex) || [];
-                    if (!nodeIndices.length) {
-                        continue;
-                    }
-
-                    shape.asPath()._deleteNodes(nodeIndices);
-                }
-            };
-
-            const deleteComponentsFromDrawing = (
-                drawingModel: Drawing
-            ): void => {
-                for (const shapeIndex of selectedComponentIndicesDescending) {
-                    if (drawingModel.shapes?.[shapeIndex]?.isComponent()) {
+            const deleteShapesFromDrawing = (drawingModel: Drawing): void => {
+                for (const shapeIndex of shapeIndicesDescending) {
+                    const shape = drawingModel.shapes?.[shapeIndex];
+                    if (
+                        selectedComponentIndexSet.has(shapeIndex) &&
+                        shape?.isComponent?.()
+                    ) {
                         drawingModel.removeShape(shapeIndex);
+                    } else if (
+                        pointsByPath.has(shapeIndex) &&
+                        shape?.isPath?.()
+                    ) {
+                        if (fullContourIndices.has(shapeIndex)) {
+                            drawingModel.removeShape(shapeIndex);
+                            continue;
+                        }
+
+                        const nodeIndices = pointsByPath.get(shapeIndex) || [];
+                        if (!nodeIndices.length) {
+                            continue;
+                        }
+
+                        shape.asPath()._deleteNodes(nodeIndices);
                     }
                 }
             };
@@ -20677,16 +20726,14 @@ export class OutlineEditor {
             };
 
             withSuppressedModelRecording(() => {
-                deleteContourFromDrawing(currentDrawingModel);
-                deleteComponentsFromDrawing(currentDrawingModel);
+                deleteShapesFromDrawing(currentDrawingModel);
                 selectedAnchorIndicesDescending.forEach((anchorIndex) =>
                     currentDrawingModel.removeAnchor(anchorIndex)
                 );
                 removeSelectedGuideFromDrawing(currentDrawingModel);
 
                 for (const linkedDrawing of linkedDrawings) {
-                    deleteContourFromDrawing(linkedDrawing);
-                    deleteComponentsFromDrawing(linkedDrawing);
+                    deleteShapesFromDrawing(linkedDrawing);
                     if (!hasAnchorSelection) {
                         removeAnchorsByName(linkedDrawing);
                     }
