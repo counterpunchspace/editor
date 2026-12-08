@@ -215,10 +215,38 @@
 
             return (async () => {
                 const hookStartTime = performance.now();
+
+                // Detect and install required packages before calling the
+                // existing hook, which opens a patchSyncEngine transaction and
+                // recording suppression. If package installation rejects, no
+                // transaction or suppression is leaked.
+                if (code && typeof code === 'string') {
+                    const detectionStart = performance.now();
+                    const required = detectRequiredPackages(code);
+                    const detectionDuration =
+                        performance.now() - detectionStart;
+
+                    console.log(
+                        '[LazyLoader]',
+                        `📦 Package detection: ${detectionDuration.toFixed(1)}ms, found: [${required.join(', ') || 'none'}], installed: [${[...installedPackages].join(', ') || 'none'}]`
+                    );
+
+                    if (required.length > 0) {
+                        const installStart = performance.now();
+                        await installPackages(required);
+                        const installDuration =
+                            performance.now() - installStart;
+                        console.log(
+                            '[LazyLoader]',
+                            `⏱️ Package installation took ${installDuration.toFixed(1)}ms`
+                        );
+                    }
+                }
+
                 let historyContext: Window['pythonExecutionHistoryContext'] =
                     null;
 
-                // Call existing hook first. Its context belongs to this run.
+                // Call existing hook after installs succeed. Its context belongs to this run.
                 if (typeof existingBeforeHook === 'function') {
                     const existingHookStart = performance.now();
                     const returned = await existingBeforeHook(code, options);
@@ -238,31 +266,6 @@
                             `⏱️ Existing hook took ${existingHookDuration.toFixed(1)}ms`
                         );
                     }
-                }
-
-                // Only check if we have code to analyze
-                if (!code || typeof code !== 'string') {
-                    return historyContext;
-                }
-
-                // Detect and install required packages
-                const detectionStart = performance.now();
-                const required = detectRequiredPackages(code);
-                const detectionDuration = performance.now() - detectionStart;
-
-                console.log(
-                    '[LazyLoader]',
-                    `📦 Package detection: ${detectionDuration.toFixed(1)}ms, found: [${required.join(', ') || 'none'}], installed: [${[...installedPackages].join(', ') || 'none'}]`
-                );
-
-                if (required.length > 0) {
-                    const installStart = performance.now();
-                    await installPackages(required);
-                    const installDuration = performance.now() - installStart;
-                    console.log(
-                        '[LazyLoader]',
-                        `⏱️ Package installation took ${installDuration.toFixed(1)}ms`
-                    );
                 }
 
                 const totalDuration = performance.now() - hookStartTime;

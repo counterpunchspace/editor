@@ -128,3 +128,66 @@ def test():
         expect(required).toHaveLength(0);
     });
 });
+
+describe('Python Package Lazy Loader beforePythonExecution hook ordering', () => {
+    afterEach(() => {
+        delete window.pyodide;
+        delete window.beforePythonExecution;
+        delete window.updateLoadingStatus;
+        delete window.glyphOverviewFilterManager;
+        jest.restoreAllMocks();
+    });
+
+    test('runs installPackages before existingBeforeHook and preserves its return value', async () => {
+        jest.resetModules();
+        const callOrder = [];
+        const expectedContext = { beforeFontDataJson: '{"upm":1000}' };
+        const existingBeforeHook = jest.fn(async () => {
+            callOrder.push('existingBeforeHook');
+            return expectedContext;
+        });
+
+        window.pyodide = {
+            _originalRunPythonAsync: jest.fn(async (pyCode) => {
+                callOrder.push('installPackages');
+                expect(pyCode).toContain("micropip.install('numpy')");
+            })
+        };
+        window.beforePythonExecution = existingBeforeHook;
+
+        require('../js/python-package-lazy-loader');
+
+        const result = await window.beforePythonExecution(
+            'import numpy as np\nprint(np.array([1, 2]))'
+        );
+
+        expect(callOrder).toEqual(['installPackages', 'existingBeforeHook']);
+        expect(existingBeforeHook).toHaveBeenCalledTimes(1);
+        expect(result).toBe(expectedContext);
+    });
+
+    test('does not call existingBeforeHook when micropip.install rejects', async () => {
+        jest.resetModules();
+        const existingBeforeHook = jest.fn(async () => ({
+            beforeFontDataJson: '{"upm":1000}'
+        }));
+        const installError = new Error('NetworkError: offline');
+
+        window.pyodide = {
+            _originalRunPythonAsync: jest.fn(async () => {
+                throw installError;
+            })
+        };
+        window.beforePythonExecution = existingBeforeHook;
+
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+
+        require('../js/python-package-lazy-loader');
+
+        await expect(
+            window.beforePythonExecution('import pandas as pd')
+        ).rejects.toThrow('NetworkError: offline');
+
+        expect(existingBeforeHook).not.toHaveBeenCalled();
+    });
+});
