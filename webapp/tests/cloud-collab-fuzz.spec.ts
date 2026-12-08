@@ -11499,6 +11499,436 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3b-paged (FG-2 / Cycle 101): multi-page WS initial sync (`hasMore: true` → follow-up `sync-request` → Page 2 `hasMore: false`) + mid-page buffered live frame + deferred single worker reseed ─
+            // Takes O2 offline (closing its font-core WS), commits 67 distinct
+            // font-core edits concurrently from M (34) and I (33) (> 64-row
+            // MAX_EXPORT_PAGE_ROWS), wraps O2's font-core adapter sync/queue
+            // hooks + seedWorkerDocumentSet, holds the follow-up sync-request
+            // after Page 1 (`hasMore: true`) while M commits a live marker edit
+            // (`V_live`) that O2 buffers during `awaiting-pages`, then releases
+            // the follow-up sync-request to complete Page 2 (`hasMore: false`)
+            // and verifies deferred single worker reseed + 5-window convergence.
+            {
+                const o2Page = windows[2].page;
+                const liveMarkerValue = 'Fuzz Paged Live-V_live';
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage, 60000),
+                    waitForCloudLiveIdle(o2Page, 60000),
+                    waitForCloudLiveIdle(inviteePage, 60000)
+                ]);
+                const originalDesigner = await mainPage.evaluate(() => {
+                    const designer = (window as any).currentFontModel?.names
+                        ?.designer;
+                    return designer
+                        ? JSON.parse(JSON.stringify(designer))
+                        : null;
+                });
+
+                record(
+                    'multi-page WS sync (FG-2 / Cycle 101): O2 offline, M(34)+I(33) font-core commits (>64 rows), mid-page live frame + deferred single worker reseed'
+                );
+
+                try {
+                    // 1. Take O2 offline and close its font-core WS so it must
+                    //    perform a full paged WS initial sync on reconnect.
+                    await ownerSecondContext.setOffline(true);
+                    await o2Page.evaluate(() => {
+                        const session = (window as any).cloudPlugin
+                            ?._liveSession;
+                        const coreSt =
+                            session?.getGlyphTransportState?.('font-core');
+                        const core =
+                            coreSt &&
+                            (coreSt.kind === 'socket' ||
+                                coreSt.kind === 'draining' ||
+                                coreSt.kind === 'connecting')
+                                ? coreSt.adapter
+                                : null;
+                        if (core?._ws?.readyState === WebSocket.OPEN) {
+                            core._ws.close(4000, 'fuzz-paged-sync-offline');
+                        }
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const coreSt =
+                                        session?.getGlyphTransportState?.(
+                                            'font-core'
+                                        );
+                                    const core =
+                                        coreSt &&
+                                        (coreSt.kind === 'socket' ||
+                                            coreSt.kind === 'draining' ||
+                                            coreSt.kind === 'connecting')
+                                            ? coreSt.adapter
+                                            : null;
+                                    return (
+                                        core?._ws?.readyState !== WebSocket.OPEN
+                                    );
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'multi-page WS sync (FG-2): O2 font-core WS closed while offline'
+                            }
+                        )
+                        .toBe(true);
+
+                    // 2. Concurrently commit 34 tiny font-core edits on M and
+                    //    33 on I (67 distinct room_log rows > MAX_EXPORT_PAGE_ROWS = 64).
+                    const commitBurst = async (
+                        page: Page,
+                        tag: string,
+                        count: number
+                    ) => {
+                        await page.evaluate(
+                            async ({ burstTag, burstCount }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                if (!font || !bridge) {
+                                    throw new Error(
+                                        `multi-page WS sync (FG-2): missing font/bridge on ${burstTag}`
+                                    );
+                                }
+                                for (let i = 0; i < burstCount; i += 1) {
+                                    bridge.beginTransaction(
+                                        `Fuzz paged sync ${burstTag} #${i}`,
+                                        null,
+                                        {
+                                            compileChangeSource: 'font-info',
+                                            compileEditType: null
+                                        }
+                                    );
+                                    try {
+                                        const nextNames = JSON.parse(
+                                            JSON.stringify(font.names ?? {})
+                                        );
+                                        nextNames.designer = {
+                                            dflt: `Fuzz Paged ${burstTag}-${i}`
+                                        };
+                                        font.names = nextNames;
+                                    } finally {
+                                        bridge.endTransaction();
+                                    }
+                                    bridge._cloudHold?.flushAll?.();
+                                    await bridge.waitForPendingCloudCommits?.();
+                                }
+                            },
+                            { burstTag: tag, burstCount: count }
+                        );
+                    };
+                    await Promise.all([
+                        commitBurst(mainPage, 'M', 34),
+                        commitBurst(inviteePage, 'I', 33)
+                    ]);
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 90000),
+                        waitForCloudLiveIdle(inviteePage, 90000)
+                    ]);
+
+                    // 3. Wrap O2's font-core adapter sync/queue methods and
+                    //    fontCompilation.seedWorkerDocumentSet to instrument
+                    //    multi-page sync and gate the first follow-up request.
+                    const wrappedOnO2 = await o2Page.evaluate(() => {
+                        const w = window as any;
+                        const session = w.cloudPlugin?._liveSession;
+                        const coreSt =
+                            session?.getGlyphTransportState?.('font-core');
+                        const core =
+                            coreSt &&
+                            (coreSt.kind === 'socket' ||
+                                coreSt.kind === 'draining' ||
+                                coreSt.kind === 'connecting')
+                                ? coreSt.adapter
+                                : null;
+                        const fc = w.fontCompilation;
+                        if (
+                            !core ||
+                            typeof core._completeSyncPageUpdates !==
+                                'function' ||
+                            typeof core._sendFollowupSyncRequest !==
+                                'function' ||
+                            typeof core._queueInboundUpdate !== 'function' ||
+                            typeof fc?.seedWorkerDocumentSet !== 'function'
+                        ) {
+                            return false;
+                        }
+                        const origComplete =
+                            core._completeSyncPageUpdates.bind(core);
+                        const origSendFollowup =
+                            core._sendFollowupSyncRequest.bind(core);
+                        const origQueueInbound =
+                            core._queueInboundUpdate.bind(core);
+                        const origSeedWorker =
+                            fc.seedWorkerDocumentSet.bind(fc);
+
+                        const stats = {
+                            pagesReceived: 0,
+                            sawHasMoreTrue: false,
+                            sawFinalPage: false,
+                            followupSyncRequests: 0,
+                            followupHeld: false,
+                            workerReseedsWhileHasMore: 0,
+                            workerReseedsAfterFinalPage: 0,
+                            bufferedLiveFramesDuringPaging: 0
+                        };
+
+                        let resolveFollowup: (() => void) | null = null;
+                        const followupGate = new Promise<void>((resolve) => {
+                            resolveFollowup = resolve;
+                        });
+                        w.__fuzzPagedSyncStats = stats;
+                        w.__fuzzReleaseFollowupSync = () => {
+                            resolveFollowup?.();
+                            resolveFollowup = null;
+                        };
+                        w.__fuzzRestorePagedSyncHooks = () => {
+                            resolveFollowup?.();
+                            resolveFollowup = null;
+                            core._completeSyncPageUpdates = origComplete;
+                            core._sendFollowupSyncRequest = origSendFollowup;
+                            core._queueInboundUpdate = origQueueInbound;
+                            fc.seedWorkerDocumentSet = origSeedWorker;
+                            delete w.__fuzzReleaseFollowupSync;
+                            delete w.__fuzzRestorePagedSyncHooks;
+                            delete w.__fuzzPagedSyncStats;
+                        };
+
+                        core._completeSyncPageUpdates = function (
+                            updates: unknown,
+                            options: { hasMore?: boolean }
+                        ) {
+                            stats.pagesReceived += 1;
+                            if (options?.hasMore === true) {
+                                stats.sawHasMoreTrue = true;
+                            } else if (options?.hasMore === false) {
+                                stats.sawFinalPage = true;
+                            }
+                            return origComplete(updates, options);
+                        };
+                        core._sendFollowupSyncRequest = function () {
+                            stats.followupSyncRequests += 1;
+                            if (
+                                !stats.followupHeld &&
+                                core.initialSyncState?.kind === 'awaiting-pages'
+                            ) {
+                                stats.followupHeld = true;
+                                void followupGate.then(() => {
+                                    origSendFollowup();
+                                });
+                                return;
+                            }
+                            return origSendFollowup();
+                        };
+                        core._queueInboundUpdate = function (msg: unknown) {
+                            const kind = core.initialSyncState?.kind;
+                            if (
+                                kind === 'awaiting-pages' ||
+                                kind === 'receiving-page'
+                            ) {
+                                stats.bufferedLiveFramesDuringPaging += 1;
+                            }
+                            return origQueueInbound(msg);
+                        };
+                        fc.seedWorkerDocumentSet = function (
+                            ...args: unknown[]
+                        ) {
+                            if (stats.sawHasMoreTrue && !stats.sawFinalPage) {
+                                stats.workerReseedsWhileHasMore += 1;
+                            } else if (stats.sawFinalPage) {
+                                stats.workerReseedsAfterFinalPage += 1;
+                            }
+                            return origSeedWorker(...args);
+                        };
+                        return true;
+                    });
+                    expect(
+                        wrappedOnO2,
+                        'multi-page WS sync (FG-2): wrapped O2 font-core adapter hooks and seedWorkerDocumentSet'
+                    ).toBe(true);
+
+                    // 4. Bring O2 back online and wait for Page 1 (`hasMore: true`)
+                    //    to arrive and hold the follow-up sync-request behind the gate.
+                    await ownerSecondContext.setOffline(false);
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const s = (window as any)
+                                        .__fuzzPagedSyncStats;
+                                    return Boolean(
+                                        s?.sawHasMoreTrue && s?.followupHeld
+                                    );
+                                }),
+                            {
+                                timeout: 60000,
+                                intervals: [25, 50, 100, 250],
+                                message:
+                                    'multi-page WS sync (FG-2): O2 received Page 1 (hasMore: true) and held follow-up sync-request'
+                            }
+                        )
+                        .toBe(true);
+
+                    // 5. While O2 is paused in `awaiting-pages`, commit 1 final
+                    //    live font-core marker edit (`V_live`) on M so FontRoomDO
+                    //    broadcasts a live update frame to O2 mid-paging.
+                    await mainPage.evaluate(async (marker) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        bridge.beginTransaction(
+                            'Fuzz paged sync live marker V_live',
+                            null,
+                            {
+                                compileChangeSource: 'font-info',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            const nextNames = JSON.parse(
+                                JSON.stringify(font.names ?? {})
+                            );
+                            nextNames.designer = { dflt: marker };
+                            font.names = nextNames;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        bridge._cloudHold?.flushAll?.();
+                        await bridge.waitForPendingCloudCommits?.();
+                    }, liveMarkerValue);
+                    await waitForCloudLiveIdle(mainPage, 60000);
+
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    () =>
+                                        (window as any).__fuzzPagedSyncStats
+                                            ?.bufferedLiveFramesDuringPaging ??
+                                        0
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'multi-page WS sync (FG-2): O2 buffered live font-core update frame while in awaiting-pages'
+                            }
+                        )
+                        .toBeGreaterThanOrEqual(1);
+
+                    // 6. Release the follow-up sync-request gate so Page 2
+                    //    (`hasMore: false`) completes and O2 settles.
+                    await o2Page.evaluate(() => {
+                        (window as any).__fuzzReleaseFollowupSync?.();
+                    });
+                    await waitForCloudLiveIdle(o2Page, 120000);
+
+                    const pagedStats = await o2Page.evaluate(() => {
+                        const s = (window as any).__fuzzPagedSyncStats;
+                        return s ? { ...s } : null;
+                    });
+                    expect(
+                        pagedStats,
+                        'multi-page WS sync (FG-2): collected paged sync instrumentation stats on O2'
+                    ).not.toBeNull();
+                    expect(
+                        pagedStats!.pagesReceived,
+                        'multi-page WS sync (FG-2): O2 received >= 2 sync pages'
+                    ).toBeGreaterThanOrEqual(2);
+                    expect(
+                        pagedStats!.sawHasMoreTrue,
+                        'multi-page WS sync (FG-2): O2 observed hasMore: true on Page 1'
+                    ).toBe(true);
+                    expect(
+                        pagedStats!.followupSyncRequests,
+                        'multi-page WS sync (FG-2): O2 sent >= 1 follow-up sync-request'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        pagedStats!.bufferedLiveFramesDuringPaging,
+                        'multi-page WS sync (FG-2): O2 buffered >= 1 live update frame during paging'
+                    ).toBeGreaterThanOrEqual(1);
+                    expect(
+                        pagedStats!.workerReseedsWhileHasMore,
+                        'multi-page WS sync (FG-2): zero worker reseeds while hasMore was true'
+                    ).toBe(0);
+                    expect(
+                        pagedStats!.workerReseedsAfterFinalPage,
+                        'multi-page WS sync (FG-2): exactly one deferred worker reseed after final page'
+                    ).toBe(1);
+
+                    await expect
+                        .poll(
+                            () =>
+                                Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(
+                                            () =>
+                                                (window as any).currentFontModel
+                                                    ?.names?.designer?.dflt ??
+                                                null
+                                        )
+                                    )
+                                ),
+                            {
+                                timeout: 60000,
+                                intervals: [50, 100, 250],
+                                message: `multi-page WS sync (FG-2): all 5 windows observe V_live (${liveMarkerValue})`
+                            }
+                        )
+                        .toEqual(windows.map(() => liveMarkerValue));
+
+                    snapshot = await checkAll(
+                        'after multi-page WS initial sync'
+                    );
+                } finally {
+                    await o2Page
+                        .evaluate(() => {
+                            (window as any).__fuzzReleaseFollowupSync?.();
+                            (window as any).__fuzzRestorePagedSyncHooks?.();
+                        })
+                        .catch(() => {});
+                    await ownerSecondContext.setOffline(false).catch(() => {});
+                    await mainPage
+                        .evaluate(async (orig) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            if (!font || !bridge) return;
+                            bridge.beginTransaction(
+                                'Fuzz paged sync restore designer',
+                                null,
+                                {
+                                    compileChangeSource: 'font-info',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const nextNames = JSON.parse(
+                                    JSON.stringify(font.names ?? {})
+                                );
+                                if (orig === null) {
+                                    delete nextNames.designer;
+                                } else {
+                                    nextNames.designer = orig;
+                                }
+                                font.names = nextNames;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                        }, originalDesigner)
+                        .catch(() => {});
+                }
+                snapshot = await checkAll('after multi-page WS cleanup');
+                step++;
+            }
+
             // ── Phase 3c: a window closes with unsent edits, then reopens ─
             // Offline, so a glyph-shard edit (p/M1 vertical move, FH-42), a
             // kerning edit, and a cross-shard dependsOn glyph-add + component
@@ -24953,6 +25383,531 @@ test.describe('cloud collaboration fuzz', () => {
                         await releaseRetiredRoomsOn(page);
                     }
                 }
+                step++;
+            }
+
+            // ── Phase 4e-catalog (FG-1 / Cycle 101): live room layout 2 catalog rebase (`catalog:0..2` → `catalog:3..8`) + retired catalog nested-Y.Map/Y.Array forwarding ─
+            // Adds scratch glyphs `fuzz.cat_upd` (U+E192) and `fuzz.cat_del`
+            // (U+E193) on M, converges all 5 windows, then takes O2 offline on
+            // `catalog:0..2` where O2 adds `fuzz.cat_late` (U+E191, new nested
+            // Y.Map), updates `fuzz.cat_upd` (U+E194, nested Y.Array mutation),
+            // and deletes `fuzz.cat_del` (tombstone). Owner M rebases catalog
+            // to `catalogBase: 3, catalogBuckets: 6` (keeping kerning at
+            // `kerningBase: 3, kerningBuckets: 6`), O2 reconnects and replays
+            // its retired-room WAL, and all 5 windows converge on `catalog:3..8`.
+            {
+                const o2Page = windows[2].page;
+                const catLateGlyph = `${FUZZ_NEW_GLYPH_PREFIX}cat_late`;
+                const catUpdGlyph = `${FUZZ_NEW_GLYPH_PREFIX}cat_upd`;
+                const catDelGlyph = `${FUZZ_NEW_GLYPH_PREFIX}cat_del`;
+                const cpLate = 0xe191;
+                const cpUpdBefore = 0xe192;
+                const cpDelBefore = 0xe193;
+                const cpUpdAfter = 0xe194;
+                const expectedCatalogRebasedLayout = {
+                    version: 2,
+                    catalogBase: 3,
+                    catalogBuckets: 6,
+                    kerningBase: 3,
+                    kerningBuckets: 6
+                };
+                const releaseRetiredCatalogRoomsOn = async (
+                    page: Page,
+                    options?: { forward?: boolean }
+                ) => {
+                    const shouldForward = options?.forward === true;
+                    await page
+                        .evaluate(async (forward) => {
+                            const w = window as any;
+                            const plugin = w.cloudPlugin;
+                            const bridge = w.patchSyncEngine;
+                            const session = plugin?._liveSession;
+                            if (plugin?._retiredRoomsTimer) {
+                                clearTimeout(plugin._retiredRoomsTimer);
+                                plugin._retiredRoomsTimer = null;
+                            }
+                            if (forward) {
+                                bridge?.forwardRetiredLayoutEdits?.();
+                            }
+                            bridge?.dropRetiredLayoutDocs?.();
+                            if (plugin && bridge && session) {
+                                await plugin._syncLiveEditorDocuments(
+                                    bridge,
+                                    session
+                                );
+                            }
+                        }, shouldForward)
+                        .catch(() => {});
+                };
+
+                record(
+                    `catalog room layout rebase (FG-1 / Cycle 101): M seeds ${catUpdGlyph}/${catDelGlyph}; O2 offline adds ${catLateGlyph}, updates ${catUpdGlyph}, deletes ${catDelGlyph} on catalog:0..2; M rebases to catalog:3..8`
+                );
+
+                try {
+                    // 1. M adds fuzz.cat_upd (U+E192) and fuzz.cat_del (U+E193);
+                    //    converge across all 5 windows.
+                    await mainPage.evaluate(
+                        async ({ updName, delName, updCp, delCp }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            font.addGlyph(updName, 'Base');
+                            font.addGlyph(delName, 'Base');
+                            bridge.beginTransaction(
+                                'Fuzz FG-1 catalog rebase setup',
+                                null,
+                                {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const gUpd = font.findGlyph(updName);
+                                if (gUpd) {
+                                    gUpd.exported = true;
+                                    gUpd.codepoints = [updCp];
+                                }
+                                const gDel = font.findGlyph(delName);
+                                if (gDel) {
+                                    gDel.exported = true;
+                                    gDel.codepoints = [delCp];
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        {
+                            updName: catUpdGlyph,
+                            delName: catDelGlyph,
+                            updCp: cpUpdBefore,
+                            delCp: cpDelBefore
+                        }
+                    );
+                    await converge(
+                        'after adding fuzz.cat_upd and fuzz.cat_del for catalog rebase',
+                        90000
+                    );
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 2. Take O2 offline on catalog:0..2 and perform all 3
+                    //    retired-catalog mutation shapes: new nested Y.Map
+                    //    (add), nested Y.Array update, and tombstone delete.
+                    await ownerSecondContext.setOffline(true);
+                    await o2Page.evaluate(
+                        ({
+                            lateName,
+                            updName,
+                            delName,
+                            lateCp,
+                            updAfterCp
+                        }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+
+                            font.addGlyph(lateName, 'Base');
+                            bridge.beginTransaction(
+                                'Fuzz FG-1 catalog rebase add late glyph',
+                                null,
+                                {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const gLate = font.findGlyph(lateName);
+                                if (gLate) {
+                                    gLate.exported = true;
+                                    gLate.codepoints = [lateCp];
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge._cloudHold?.flushAll?.();
+
+                            bridge.beginTransaction(
+                                'Fuzz FG-1 catalog rebase update codepoints',
+                                null,
+                                {
+                                    compileChangeSource: 'model-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                const gUpd = font.findGlyph(updName);
+                                if (gUpd) {
+                                    gUpd.codepoints = [updAfterCp];
+                                }
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge._cloudHold?.flushAll?.();
+
+                            font.deleteGlyphs([delName]);
+                            bridge._cloudHold?.flushAll?.();
+                        },
+                        {
+                            lateName: catLateGlyph,
+                            updName: catUpdGlyph,
+                            delName: catDelGlyph,
+                            lateCp: cpLate,
+                            updAfterCp: cpUpdAfter
+                        }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return {
+                                            persisted: false,
+                                            hasRetiredCatalogRows: false
+                                        };
+                                    }
+                                    const records: Array<{
+                                        documentId?: string;
+                                    }> = wal.recordsFor?.() ?? [];
+                                    const retiredCatalogRows = records.filter(
+                                        (r) =>
+                                            typeof r.documentId === 'string' &&
+                                            /^catalog:[012]$/.test(r.documentId)
+                                    ).length;
+                                    return {
+                                        persisted:
+                                            (wal._unpersisted?.size ?? 0) ===
+                                                0 &&
+                                            (wal._activeDbOps ?? 0) === 0,
+                                        hasRetiredCatalogRows:
+                                            retiredCatalogRows >= 3
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'catalog room layout rebase (FG-1): O2 persisted offline WAL rows targeting retired catalog:0..2'
+                            }
+                        )
+                        .toEqual({
+                            persisted: true,
+                            hasRetiredCatalogRows: true
+                        });
+
+                    // 3. Owner M overrides roomLayoutFill (largestCatalogBucket
+                    //    > CATALOG_GLYPHS_BUCKET_BUDGET=4_000 while kerning
+                    //    stays at kerningBase=3, kerningBuckets=6 because
+                    //    kerningPairs=100_000 yields chosen.kerningBuckets=5
+                    //    so shrink check 5*2<=6 is false) and invokes
+                    //    _upgradeRoomLayoutOnOpen to rebase catalog to 3..8.
+                    await mainPage.evaluate(async (id) => {
+                        const w = window as any;
+                        const bridge = w.patchSyncEngine;
+                        const plugin = w.cloudPlugin;
+                        const session = plugin?._liveSession;
+                        if (!bridge || !plugin || !session) {
+                            throw new Error(
+                                'catalog room layout rebase (FG-1): missing bridge/plugin/session on M'
+                            );
+                        }
+                        bridge.roomLayoutFill = () => ({
+                            largestCatalogBucket: 4_500,
+                            largestKerningBucket: 500,
+                            glyphs: 6_000,
+                            kerningPairs: 100_000
+                        });
+                        try {
+                            await plugin._upgradeRoomLayoutOnOpen(
+                                bridge,
+                                session,
+                                id
+                            );
+                        } finally {
+                            bridge.roomLayoutFill = () => null;
+                        }
+                    }, assetId);
+
+                    // 4. Poll M, L1, I, L2 until all 4 adopt catalogBase=3,
+                    //    catalogBuckets=6 (with kerningBase=3, kerningBuckets=6),
+                    //    hold catalog:3..8, and M holds retired catalog:0..2.
+                    const onlinePagesForCatalogRebase = [
+                        windows[0].page,
+                        windows[1].page,
+                        windows[3].page,
+                        windows[4].page
+                    ];
+                    await expect
+                        .poll(
+                            async () => {
+                                const states = await Promise.all(
+                                    onlinePagesForCatalogRebase.map((p) =>
+                                        p.evaluate(() => {
+                                            const b = (window as any)
+                                                .patchSyncEngine;
+                                            const l = b?.roomLayout;
+                                            const hasCatalog3To8 = Array.from(
+                                                { length: 6 },
+                                                (_, i) =>
+                                                    Boolean(
+                                                        b?.getDocumentInstance?.(
+                                                            `catalog:${3 + i}`
+                                                        )
+                                                    )
+                                            ).every(Boolean);
+                                            return {
+                                                layout: l
+                                                    ? {
+                                                          version: l.version,
+                                                          catalogBase:
+                                                              l.catalogBase ??
+                                                              0,
+                                                          catalogBuckets:
+                                                              l.catalogBuckets,
+                                                          kerningBase:
+                                                              l.kerningBase ??
+                                                              0,
+                                                          kerningBuckets:
+                                                              l.kerningBuckets
+                                                      }
+                                                    : null,
+                                                hasCatalog3To8
+                                            };
+                                        })
+                                    )
+                                );
+                                const mRetired = await mainPage.evaluate(() => {
+                                    const b = (window as any).patchSyncEngine;
+                                    return {
+                                        forwarding:
+                                            b?._retiredLayoutForwarding ===
+                                            true,
+                                        retiredIds: [
+                                            ...(b?.retiredLayoutDocumentIds?.() ??
+                                                [])
+                                        ].sort()
+                                    };
+                                });
+                                return { states, mRetired };
+                            },
+                            {
+                                timeout: 60000,
+                                intervals: [50, 100, 250, 500],
+                                message:
+                                    'catalog room layout rebase (FG-1): M, L1, I, L2 adopted catalogBase=3, catalogBuckets=6, hold catalog:3..8, and M enabled retired forwarding on catalog:0..2'
+                            }
+                        )
+                        .toEqual({
+                            states: onlinePagesForCatalogRebase.map(() => ({
+                                layout: expectedCatalogRebasedLayout,
+                                hasCatalog3To8: true
+                            })),
+                            mRetired: {
+                                forwarding: true,
+                                retiredIds: [
+                                    'catalog:0',
+                                    'catalog:1',
+                                    'catalog:2'
+                                ]
+                            }
+                        });
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 5. Bring O2 back online; wait for O2 to adopt the rebased
+                    //    catalog layout, replay its retired-catalog WAL, and
+                    //    converge all 5 windows.
+                    await ownerSecondContext.setOffline(false);
+                    await waitForCloudLiveIdle(o2Page, 120000);
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const o2Layout = await o2Page.evaluate(() => {
+                                    const l = (window as any).patchSyncEngine
+                                        ?.roomLayout;
+                                    return l
+                                        ? {
+                                              version: l.version,
+                                              catalogBase: l.catalogBase ?? 0,
+                                              catalogBuckets: l.catalogBuckets,
+                                              kerningBase: l.kerningBase ?? 0,
+                                              kerningBuckets: l.kerningBuckets
+                                          }
+                                        : null;
+                                });
+                                const glyphStates = await Promise.all(
+                                    windows.map((win) =>
+                                        win.page.evaluate(
+                                            ({
+                                                lateName,
+                                                updName,
+                                                delName
+                                            }) => {
+                                                const font = (window as any)
+                                                    .currentFontModel;
+                                                const gLate =
+                                                    font?.findGlyph?.(lateName);
+                                                const gUpd =
+                                                    font?.findGlyph?.(updName);
+                                                const gDel =
+                                                    font?.findGlyph?.(delName);
+                                                return {
+                                                    lateCodepoints: gLate
+                                                        ? [
+                                                              ...(gLate.codepoints ??
+                                                                  [])
+                                                          ]
+                                                        : null,
+                                                    updCodepoints: gUpd
+                                                        ? [
+                                                              ...(gUpd.codepoints ??
+                                                                  [])
+                                                          ]
+                                                        : null,
+                                                    delPresent: Boolean(gDel)
+                                                };
+                                            },
+                                            {
+                                                lateName: catLateGlyph,
+                                                updName: catUpdGlyph,
+                                                delName: catDelGlyph
+                                            }
+                                        )
+                                    )
+                                );
+                                return { o2Layout, glyphStates };
+                            },
+                            {
+                                timeout: 90000,
+                                intervals: [100, 250, 500],
+                                message: `catalog room layout rebase (FG-1): O2 adopted catalogBase=3, catalogBuckets=6 and all 5 windows converged (${catLateGlyph}=[U+E191], ${catUpdGlyph}=[U+E194], ${catDelGlyph} absent)`
+                            }
+                        )
+                        .toEqual({
+                            o2Layout: expectedCatalogRebasedLayout,
+                            glyphStates: windows.map(() => ({
+                                lateCodepoints: [cpLate],
+                                updCodepoints: [cpUpdAfter],
+                                delPresent: false
+                            }))
+                        });
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 6. Release retired rooms on M, O2, I and prune layout
+                    //    moves so Phase 5 freshPage starts with idle forwarding.
+                    for (const page of [mainPage, o2Page, inviteePage]) {
+                        await releaseRetiredCatalogRoomsOn(page, {
+                            forward: true
+                        });
+                    }
+                    const retiredAfterRelease = await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            page.evaluate(() => {
+                                const b = (window as any).patchSyncEngine;
+                                return {
+                                    forwarding:
+                                        b?._retiredLayoutForwarding === true,
+                                    retiredCount:
+                                        b?.retiredLayoutDocumentIds?.()
+                                            ?.length ?? -1
+                                };
+                            })
+                        )
+                    );
+                    expect(
+                        retiredAfterRelease,
+                        'catalog room layout rebase (FG-1): retired forwarding disabled and retired docs dropped on M, O2, I'
+                    ).toEqual([
+                        { forwarding: false, retiredCount: 0 },
+                        { forwarding: false, retiredCount: 0 },
+                        { forwarding: false, retiredCount: 0 }
+                    ]);
+
+                    const pruned = await mainPage.evaluate(() => {
+                        const b = (window as any).patchSyncEngine;
+                        if (b?.pruneLayoutMoves?.(Date.now() + 60_000)) {
+                            return b.publishAdoptedRoomLayout?.() === true;
+                        }
+                        return false;
+                    });
+                    expect(
+                        pruned,
+                        'catalog room layout rebase (FG-1): pruneLayoutMoves + publishAdoptedRoomLayout cleared LAYOUT_MOVED_FROM / LAYOUT_SEEDS'
+                    ).toBe(true);
+
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage, 60000),
+                        waitForCloudLiveIdle(o2Page, 60000),
+                        waitForCloudLiveIdle(inviteePage, 60000)
+                    ]);
+
+                    // 7. Full 5-window convergence check.
+                    snapshot = await checkAll(
+                        'after catalog room layout rebase & retired forwarding'
+                    );
+                    expect(
+                        snapshot.catalog[catLateGlyph],
+                        `catalog room layout rebase (FG-1): converged snapshot has ${catLateGlyph} with [U+E191]`
+                    ).toEqual([cpLate]);
+                    expect(
+                        snapshot.catalog[catUpdGlyph],
+                        `catalog room layout rebase (FG-1): converged snapshot has ${catUpdGlyph} with [U+E194]`
+                    ).toEqual([cpUpdAfter]);
+                    expect(
+                        snapshot.catalog[catDelGlyph],
+                        `catalog room layout rebase (FG-1): converged snapshot has ${catDelGlyph} deleted`
+                    ).toBeUndefined();
+                } finally {
+                    await ownerSecondContext.setOffline(false).catch(() => {});
+                    await mainPage
+                        .evaluate(() => {
+                            const b = (window as any).patchSyncEngine;
+                            if (b) {
+                                b.roomLayoutFill = () => null;
+                            }
+                        })
+                        .catch(() => {});
+                    for (const page of [mainPage, o2Page, inviteePage]) {
+                        await releaseRetiredCatalogRoomsOn(page);
+                    }
+                    await mainPage
+                        .evaluate(
+                            async (names) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                if (!font || !bridge) return;
+                                const toDelete = names.filter((n) =>
+                                    Boolean(font.findGlyph?.(n))
+                                );
+                                if (toDelete.length > 0) {
+                                    font.deleteGlyphs(toDelete);
+                                    bridge._cloudHold?.flushAll?.();
+                                    await bridge.waitForPendingCloudCommits?.();
+                                }
+                            },
+                            [catLateGlyph, catUpdGlyph, catDelGlyph]
+                        )
+                        .catch(() => {});
+                }
+                snapshot = await checkAll('after catalog rebase cleanup');
                 step++;
             }
 
