@@ -7573,6 +7573,13 @@ export class PatchSyncEngine {
             } else {
                 this._deleteGlyphNameIfOwned(name, holder);
                 this._forgetGlyphNameForId(holder);
+                if (
+                    name !== holder &&
+                    !isCatalogTombstone(catalog, holder) &&
+                    !this._pendingDestroyedGlyphIds.has(holder)
+                ) {
+                    this._blockedShardPreviousName.set(holder, name);
+                }
             }
         }
         if (!blocked) {
@@ -8163,26 +8170,37 @@ export class PatchSyncEngine {
         if (!remaps.length) {
             return;
         }
-        if (
-            options?.skipLandedShardRenames &&
-            remaps.every(
-                (remap) =>
-                    this._recentShardRenames.get(remap.oldName) ===
-                    remap.newName
-            )
-        ) {
-            for (const remap of remaps) {
-                this._recentShardRenames.delete(remap.oldName);
+        const batchOldNames = new Set(remaps.map((remap) => remap.oldName));
+        const pendingRemaps: Array<{ oldName: string; newName: string }> = [];
+        for (const remap of remaps) {
+            const alreadyLanded =
+                Boolean(options?.skipLandedShardRenames) &&
+                this._recentShardRenames.get(remap.oldName) === remap.newName;
+            this._recentShardRenames.delete(remap.oldName);
+            if (!alreadyLanded) {
+                pendingRemaps.push(remap);
             }
+        }
+        if (!pendingRemaps.length) {
             return;
         }
-        for (const remap of remaps) {
-            this._recentShardRenames.delete(remap.oldName);
-        }
-        const resolved = remaps.flatMap((remap) => {
-            let glyphId =
-                this._glyphIdByName.get(remap.oldName) ||
-                this._glyphIdByName.get(remap.newName);
+        const resolved = pendingRemaps.flatMap((remap) => {
+            let glyphId: string | undefined;
+            if (options?.skipLandedShardRenames) {
+                for (const [id, prevName] of this._blockedShardPreviousName) {
+                    if (prevName === remap.oldName) {
+                        glyphId = id;
+                        this._blockedShardPreviousName.delete(id);
+                        break;
+                    }
+                }
+            }
+            if (!glyphId) {
+                glyphId = this._glyphIdByName.get(remap.oldName);
+            }
+            if (!glyphId && !batchOldNames.has(remap.newName)) {
+                glyphId = this._glyphIdByName.get(remap.newName);
+            }
             if (!glyphId) {
                 for (const [id, glyphName] of this._glyphNameById) {
                     if (glyphName === remap.oldName) {
@@ -8197,7 +8215,7 @@ export class PatchSyncEngine {
             return [{ ...remap, glyphId }];
         });
         for (const remap of resolved) {
-            this._glyphIdByName.delete(remap.oldName);
+            this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
         }
         for (const remap of resolved) {
             this._glyphIdByName.set(remap.newName, remap.glyphId);

@@ -4529,4 +4529,340 @@ describe('sparse hydration integrity regressions', () => {
         peerDocB.destroy();
         bridge.destroy();
     });
+
+    it('preserves cyclic rename mapping when catalog:* arrives before glyph shards and font-core (Cycle 106 P1 #1)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'fuzz.swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'fuzz.swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('cycle-106-p1-1');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'fuzz.swapA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'fuzz.swapB').id;
+
+        // Build remote shard updates: idA -> fuzz.swapB, idB -> fuzz.swapA.
+        const peerDocA = new Y.Doc();
+        Y.applyUpdate(peerDocA, bridge.encodeDocumentState(`glyph:${idA}`));
+        const beforeA = Y.encodeStateVector(peerDocA);
+        peerDocA.transact(() => {
+            peerDocA.getMap('glyph').set('name', 'fuzz.swapB');
+        });
+        const deltaA = Y.encodeStateAsUpdate(peerDocA, beforeA);
+
+        const peerDocB = new Y.Doc();
+        Y.applyUpdate(peerDocB, bridge.encodeDocumentState(`glyph:${idB}`));
+        const beforeB = Y.encodeStateVector(peerDocB);
+        peerDocB.transact(() => {
+            peerDocB.getMap('glyph').set('name', 'fuzz.swapA');
+        });
+        const deltaB = Y.encodeStateAsUpdate(peerDocB, beforeB);
+
+        // 1. catalog:* arrives FIRST with post-swap names.
+        const postSwapCatalog = catalogFromCoreJson(fontJson);
+        postSwapCatalog.glyphCatalog[idA] = {
+            ...postSwapCatalog.glyphCatalog[idA],
+            name: 'fuzz.swapB'
+        };
+        postSwapCatalog.glyphCatalog[idB] = {
+            ...postSwapCatalog.glyphCatalog[idB],
+            name: 'fuzz.swapA'
+        };
+        bridge.syncCloudOwnedProjection(postSwapCatalog);
+
+        // 2. glyph:idA arrives, evicting idB (recording idB's previous name 'fuzz.swapB').
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        expect(bridge._blockedShardPreviousName.get(idB)).toBe('fuzz.swapB');
+
+        // 3. glyph:idB arrives and records fuzz.swapB -> fuzz.swapA in _recentShardRenames.
+        bridge.applyDocumentCheckpoint(`glyph:${idB}`, deltaB);
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+        expect(bridge._recentShardRenames.get('fuzz.swapA')).toBe('fuzz.swapB');
+        expect(bridge._recentShardRenames.get('fuzz.swapB')).toBe('fuzz.swapA');
+
+        // 4. Late font-core update must NOT double-swap the index back.
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [
+                        { oldName: 'fuzz.swapA', newName: 'fuzz.swapB' },
+                        { oldName: 'fuzz.swapB', newName: 'fuzz.swapA' }
+                    ]
+                }
+            ],
+            'redo',
+            { skipLandedShardRenames: true }
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapB')).toBe(
+            `glyph:${idA}`
+        );
+        expect(bridge.glyphDocumentIdForName('fuzz.swapA')).toBe(
+            `glyph:${idB}`
+        );
+        expect(bridge._glyphNameById.get(idA)).toBe('fuzz.swapB');
+        expect(bridge._glyphNameById.get(idB)).toBe('fuzz.swapA');
+
+        peerDocA.destroy();
+        peerDocB.destroy();
+        bridge.destroy();
+    });
+
+    it('handles partial out-of-order 3-way cyclic rename (glyph:idA -> glyph:idB -> font-core -> glyph:idC) without orphaning or aliasing (Cycle 106 P1 #2)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'cycA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'cycB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 520,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'cycC',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 630,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('cycle-106-p1-2-three-way');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'cycA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'cycB').id;
+        const idC = fontJson.glyphs.find((g) => g.name === 'cycC').id;
+
+        const makeRenameDelta = (glyphId, newName) => {
+            const peerDoc = new Y.Doc();
+            Y.applyUpdate(
+                peerDoc,
+                bridge.encodeDocumentState(`glyph:${glyphId}`)
+            );
+            const before = Y.encodeStateVector(peerDoc);
+            peerDoc.transact(() => {
+                peerDoc.getMap('glyph').set('name', newName);
+            });
+            const delta = Y.encodeStateAsUpdate(peerDoc, before);
+            peerDoc.destroy();
+            return delta;
+        };
+
+        const deltaA = makeRenameDelta(idA, 'cycB');
+        const deltaB = makeRenameDelta(idB, 'cycC');
+        const deltaC = makeRenameDelta(idC, 'cycA');
+
+        // 1. glyph:idA (cycA -> cycB) arrives first (blocked on idB).
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        // 2. glyph:idB (cycB -> cycC) arrives second (unblocks idA -> cycB, blocks idB on idC).
+        bridge.applyDocumentCheckpoint(`glyph:${idB}`, deltaB);
+        expect(bridge.glyphDocumentIdForName('cycB')).toBe(`glyph:${idA}`);
+        expect(bridge._recentShardRenames.get('cycA')).toBe('cycB');
+        expect(bridge._blockedShardPreviousName.get(idB)).toBe('cycB');
+
+        // 3. font-core arrives BEFORE glyph:idC.
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [
+                        { oldName: 'cycA', newName: 'cycB' },
+                        { oldName: 'cycB', newName: 'cycC' },
+                        { oldName: 'cycC', newName: 'cycA' }
+                    ]
+                }
+            ],
+            'redo',
+            { skipLandedShardRenames: true }
+        );
+        expect(bridge.glyphDocumentIdForName('cycB')).toBe(`glyph:${idA}`);
+        expect(bridge.glyphDocumentIdForName('cycC')).toBe(`glyph:${idB}`);
+        expect(bridge.glyphDocumentIdForName('cycA')).toBe(`glyph:${idC}`);
+        expect(bridge._glyphNameById.get(idA)).toBe('cycB');
+        expect(bridge._glyphNameById.get(idB)).toBe('cycC');
+        expect(bridge._glyphNameById.get(idC)).toBe('cycA');
+
+        // 4. glyph:idC (cycC -> cycA) arrives last.
+        bridge.applyDocumentCheckpoint(`glyph:${idC}`, deltaC);
+        expect(bridge.glyphDocumentIdForName('cycB')).toBe(`glyph:${idA}`);
+        expect(bridge.glyphDocumentIdForName('cycC')).toBe(`glyph:${idB}`);
+        expect(bridge.glyphDocumentIdForName('cycA')).toBe(`glyph:${idC}`);
+        expect(bridge._glyphNameById.get(idA)).toBe('cycB');
+        expect(bridge._glyphNameById.get(idB)).toBe('cycC');
+        expect(bridge._glyphNameById.get(idC)).toBe('cycA');
+
+        bridge.destroy();
+    });
+
+    it('handles partial out-of-order 2-way cyclic swap (glyph:idA -> font-core -> glyph:idB) without orphaning or aliasing (Cycle 106 P1 #2)', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 410,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 620,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('cycle-106-p1-2-two-way');
+        bridge.initFromJson(fontJson);
+        bridge.syncCloudOwnedProjection(catalogFromCoreJson(fontJson));
+        const idA = fontJson.glyphs.find((g) => g.name === 'swapA').id;
+        const idB = fontJson.glyphs.find((g) => g.name === 'swapB').id;
+
+        const makeRenameDelta = (glyphId, newName) => {
+            const peerDoc = new Y.Doc();
+            Y.applyUpdate(
+                peerDoc,
+                bridge.encodeDocumentState(`glyph:${glyphId}`)
+            );
+            const before = Y.encodeStateVector(peerDoc);
+            peerDoc.transact(() => {
+                peerDoc.getMap('glyph').set('name', newName);
+            });
+            const delta = Y.encodeStateAsUpdate(peerDoc, before);
+            peerDoc.destroy();
+            return delta;
+        };
+
+        const deltaA = makeRenameDelta(idA, 'swapB');
+        const deltaB = makeRenameDelta(idB, 'swapA');
+
+        // 1. glyph:idA (swapA -> swapB) arrives first (blocked on idB).
+        bridge.applyDocumentCheckpoint(`glyph:${idA}`, deltaA);
+        expect(bridge._blockedShardPreviousName.get(idA)).toBe('swapA');
+
+        // 2. font-core arrives BEFORE glyph:idB.
+        bridge._applyGlyphNameRemapsFromEntries(
+            [
+                {
+                    glyphRenames: [
+                        { oldName: 'swapA', newName: 'swapB' },
+                        { oldName: 'swapB', newName: 'swapA' }
+                    ]
+                }
+            ],
+            'redo',
+            { skipLandedShardRenames: true }
+        );
+        expect(bridge.glyphDocumentIdForName('swapB')).toBe(`glyph:${idA}`);
+        expect(bridge.glyphDocumentIdForName('swapA')).toBe(`glyph:${idB}`);
+        expect(bridge._glyphNameById.get(idA)).toBe('swapB');
+        expect(bridge._glyphNameById.get(idB)).toBe('swapA');
+
+        // 3. glyph:idB (swapB -> swapA) arrives last.
+        bridge.applyDocumentCheckpoint(`glyph:${idB}`, deltaB);
+        expect(bridge.glyphDocumentIdForName('swapB')).toBe(`glyph:${idA}`);
+        expect(bridge.glyphDocumentIdForName('swapA')).toBe(`glyph:${idB}`);
+        expect(bridge._glyphNameById.get(idA)).toBe('swapB');
+        expect(bridge._glyphNameById.get(idB)).toBe('swapA');
+
+        bridge.destroy();
+    });
 });
