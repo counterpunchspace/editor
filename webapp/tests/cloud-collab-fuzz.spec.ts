@@ -11913,7 +11913,8 @@ test.describe('cloud collaboration fuzz', () => {
                                     return Boolean(
                                         s?.sawFinalPage &&
                                         s?.workerReseedsAfterFinalPage >= 1 &&
-                                        core?.initialSyncState?.kind === 'idle'
+                                        core?.initialSyncState?.kind ===
+                                            'synced'
                                     );
                                 }),
                             {
