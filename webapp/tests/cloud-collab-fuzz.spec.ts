@@ -17175,44 +17175,346 @@ test.describe('cloud collaboration fuzz', () => {
                         sparseKernHydrated,
                         'sparse kerning: a_o hydrated on demand before kerning edit'
                     ).toBe(true);
-                    // Undo O2's pre-eviction q/M1 width edit while O2 is STILL
-                    // in sparse mode (without hydrating FUZZ_TEXT), proving
-                    // history-retained glyphs undo cleanly in sparse sessions.
-                    record(
-                        'sparse eviction: O2 undoes pre-eviction q/M1 width edit while still sparse'
-                    );
-                    const sparseUndoState = await o2Page.evaluate(async () => {
-                        const w = window as any;
-                        const bridge = w.patchSyncEngine;
-                        const undone = bridge?.undo?.(
-                            'q',
-                            'M1',
-                            null,
-                            'canvas'
+                    // FH-207 (Cycle 113, exercises CT-343): before O2 undoes
+                    // its pre-eviction q/M1 width edit while still sparse, M
+                    // adds a dormant metrics-key dependent (`fuzz.sparse_undo_dep`).
+                    // Verify O2's sparse undo is blocked while the dependent is
+                    // non-resident, leaves q/M1 and the undo stack intact, then
+                    // hydrates q's closure, retries undo cleanly, cascades to
+                    // the dependent, and converges across all 5 windows.
+                    const sparseUndoDepName = 'fuzz.sparse_undo_dep';
+                    try {
+                        record(
+                            'sparse eviction (FH-207): M adds dormant metrics-key dependent fuzz.sparse_undo_dep while O2 is sparse'
                         );
-                        await bridge?.waitForPendingCloudCommits?.();
-                        return {
-                            undone: !!undone,
-                            stillSparse:
-                                bridge?.hasSparseWorkingSet?.() === true,
-                            qWidth: w.currentFontModel
-                                ?.findGlyph?.('q')
-                                ?.findDrawingById?.('M1')?.width
-                        };
-                    });
-                    expect(
-                        sparseUndoState.undone,
-                        'sparse eviction: O2 undo of q/M1 succeeded while sparse'
-                    ).toBe(true);
-                    expect(
-                        sparseUndoState.stillSparse,
-                        'sparse eviction: O2 remained in sparse mode during undo'
-                    ).toBe(true);
-                    if (typeof qWidthBeforeSparse === 'number') {
+                        const sparseUndoDepDocId = await mainPage.evaluate(
+                            async (depName) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                font.addGlyph(depName, 'Base');
+                                bridge.beginTransaction(
+                                    'Fuzz FH-207 sparse undo dependent setup',
+                                    null,
+                                    {
+                                        compileChangeSource: 'outline-drag',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const depGlyph = font.findGlyph(depName);
+                                    for (const drawing of depGlyph?.drawings ??
+                                        []) {
+                                        if (drawing.isBackground) continue;
+                                        drawing.width = 500;
+                                        const path = drawing.addPath(true);
+                                        path.appendNode(40, 0, 'Line', false);
+                                        path.appendNode(460, 0, 'Line', false);
+                                        path.appendNode(
+                                            460,
+                                            500,
+                                            'Line',
+                                            false
+                                        );
+                                        path.appendNode(40, 500, 'Line', false);
+                                    }
+                                    if (depGlyph) {
+                                        depGlyph.leftMetricsKey = '=q';
+                                        depGlyph.rightMetricsKey = '=q';
+                                    }
+                                    font.recomputeMetricsKeys?.(
+                                        new Set([depName])
+                                    );
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                await bridge?.waitForPendingCloudCommits?.();
+                                return (
+                                    bridge?.glyphDocumentIdForName?.(depName) ??
+                                    null
+                                );
+                            },
+                            sparseUndoDepName
+                        );
                         expect(
-                            sparseUndoState.qWidth,
-                            'sparse eviction: O2 undo restored q/M1 width while sparse'
-                        ).toBe(qWidthBeforeSparse);
+                            typeof sparseUndoDepDocId === 'string' &&
+                                sparseUndoDepDocId.startsWith('glyph:'),
+                            'sparse eviction (FH-207): M resolved fuzz.sparse_undo_dep document ID'
+                        ).toBe(true);
+                        const sparseUndoDepRawId = (
+                            sparseUndoDepDocId as string
+                        ).slice('glyph:'.length);
+                        await expect
+                            .poll(
+                                () =>
+                                    o2Page.evaluate(
+                                        ({ depName, depDocId, depRawId }) => {
+                                            const w = window as any;
+                                            const bridge = w.patchSyncEngine;
+                                            const inCatalog =
+                                                bridge
+                                                    ?.listLiveCatalogGlyphIds?.()
+                                                    ?.includes(depRawId) ===
+                                                true;
+                                            const resident =
+                                                bridge?.hasResidentGlyphDocument?.(
+                                                    depDocId
+                                                ) === true;
+                                            const blockers: string[] =
+                                                bridge?.listSparseWriteBlockers?.(
+                                                    ['q']
+                                                ) ?? [];
+                                            return {
+                                                inCatalog,
+                                                resident,
+                                                blocksQ:
+                                                    blockers.includes(depName)
+                                            };
+                                        },
+                                        {
+                                            depName: sparseUndoDepName,
+                                            depDocId:
+                                                sparseUndoDepDocId as string,
+                                            depRawId: sparseUndoDepRawId
+                                        }
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'sparse eviction (FH-207): O2 catalog + font-deps observed fuzz.sparse_undo_dep as a non-resident write blocker for q'
+                                }
+                            )
+                            .toEqual({
+                                inCatalog: true,
+                                resident: false,
+                                blocksQ: true
+                            });
+
+                        record(
+                            'sparse eviction (FH-207): O2 sparse undo of q/M1 blocked by dormant fuzz.sparse_undo_dep'
+                        );
+                        const blockedUndoState = await o2Page.evaluate(
+                            async (depDocId) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const qWidthBefore = w.currentFontModel
+                                    ?.findGlyph?.('q')
+                                    ?.findDrawingById?.('M1')?.width;
+                                const undone = bridge?.undo?.(
+                                    'q',
+                                    'M1',
+                                    null,
+                                    'canvas'
+                                );
+                                await bridge?.waitForPendingCloudCommits?.();
+                                const qWidthAfter = w.currentFontModel
+                                    ?.findGlyph?.('q')
+                                    ?.findDrawingById?.('M1')?.width;
+                                const canStillUndo =
+                                    bridge?.canUndo?.(
+                                        'q',
+                                        'M1',
+                                        null,
+                                        'canvas'
+                                    ) === true;
+                                const depStillDormant =
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        depDocId
+                                    ) !== true;
+                                return {
+                                    undone: !!undone,
+                                    qWidthBefore,
+                                    qWidthAfter,
+                                    canStillUndo,
+                                    depStillDormant,
+                                    stillSparse:
+                                        bridge?.hasSparseWorkingSet?.() === true
+                                };
+                            },
+                            sparseUndoDepDocId as string
+                        );
+                        expect(
+                            blockedUndoState.undone,
+                            'sparse eviction (FH-207): O2 undo of q/M1 refused while dependent fuzz.sparse_undo_dep is non-resident'
+                        ).toBe(false);
+                        expect(
+                            blockedUndoState.qWidthAfter,
+                            'sparse eviction (FH-207): blocked undo left q/M1 width unchanged'
+                        ).toBe(blockedUndoState.qWidthBefore);
+                        expect(
+                            blockedUndoState.canStillUndo,
+                            'sparse eviction (FH-207): blocked undo left O2 undo item intact'
+                        ).toBe(true);
+                        expect(
+                            blockedUndoState.depStillDormant,
+                            'sparse eviction (FH-207): blocked undo did not wake dormant fuzz.sparse_undo_dep'
+                        ).toBe(true);
+                        expect(
+                            blockedUndoState.stillSparse,
+                            'sparse eviction (FH-207): O2 remained in sparse mode after blocked undo'
+                        ).toBe(true);
+
+                        // Hydrate q's closure (pulling in fuzz.sparse_undo_dep)
+                        // and retry O2's pre-eviction q/M1 width undo while O2
+                        // is STILL in sparse mode.
+                        record(
+                            'sparse eviction (FH-207): O2 hydrates q closure and retries pre-eviction q/M1 width undo while still sparse'
+                        );
+                        const sparseUndoState = await o2Page.evaluate(
+                            async (depName) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                await w.cloudPlugin?.ensureSparseHydration?.({
+                                    glyphNames: ['q'],
+                                    purpose: 'ui'
+                                });
+                                const depDocId =
+                                    bridge?.glyphDocumentIdForName?.(depName) ??
+                                    null;
+                                const depResidentAfterHydrate =
+                                    depDocId !== null &&
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        depDocId
+                                    ) === true;
+                                const blockersAfterHydrate: string[] =
+                                    bridge?.listSparseWriteBlockers?.(['q']) ??
+                                    [];
+                                const depWidthBefore = w.currentFontModel
+                                    ?.findGlyph?.(depName)
+                                    ?.findDrawingById?.('M1')?.width;
+                                const undone = bridge?.undo?.(
+                                    'q',
+                                    'M1',
+                                    null,
+                                    'canvas'
+                                );
+                                await bridge?.waitForPendingCloudCommits?.();
+                                return {
+                                    depResidentAfterHydrate,
+                                    blockersAfterHydrate,
+                                    depWidthBefore,
+                                    depWidthAfter: w.currentFontModel
+                                        ?.findGlyph?.(depName)
+                                        ?.findDrawingById?.('M1')?.width,
+                                    undone: !!undone,
+                                    stillSparse:
+                                        bridge?.hasSparseWorkingSet?.() ===
+                                        true,
+                                    qWidth: w.currentFontModel
+                                        ?.findGlyph?.('q')
+                                        ?.findDrawingById?.('M1')?.width
+                                };
+                            },
+                            sparseUndoDepName
+                        );
+                        expect(
+                            sparseUndoState.depResidentAfterHydrate,
+                            'sparse eviction (FH-207): ensureSparseHydration pulled in fuzz.sparse_undo_dep'
+                        ).toBe(true);
+                        expect(
+                            sparseUndoState.blockersAfterHydrate,
+                            'sparse eviction (FH-207): q write blockers cleared after hydrating closure'
+                        ).toEqual([]);
+                        expect(
+                            sparseUndoState.undone,
+                            'sparse eviction: O2 undo of q/M1 succeeded while sparse'
+                        ).toBe(true);
+                        expect(
+                            sparseUndoState.stillSparse,
+                            'sparse eviction: O2 remained in sparse mode during undo'
+                        ).toBe(true);
+                        if (typeof qWidthBeforeSparse === 'number') {
+                            expect(
+                                sparseUndoState.qWidth,
+                                'sparse eviction: O2 undo restored q/M1 width while sparse'
+                            ).toBe(qWidthBeforeSparse);
+                        }
+                        if (
+                            typeof sparseUndoState.depWidthBefore ===
+                                'number' &&
+                            typeof sparseUndoState.qWidth === 'number' &&
+                            typeof blockedUndoState.qWidthBefore === 'number'
+                        ) {
+                            const expectedDepWidth =
+                                sparseUndoState.depWidthBefore +
+                                (sparseUndoState.qWidth -
+                                    blockedUndoState.qWidthBefore);
+                            expect(
+                                sparseUndoState.depWidthAfter,
+                                'sparse eviction (FH-207): retried q/M1 undo cascaded metrics key update to fuzz.sparse_undo_dep/M1'
+                            ).toBe(expectedDepWidth);
+                        }
+                        await expect
+                            .poll(
+                                () =>
+                                    Promise.all(
+                                        windows.map((win) =>
+                                            win.page.evaluate((depName) => {
+                                                const font = (window as any)
+                                                    .currentFontModel;
+                                                return {
+                                                    qWidth: font
+                                                        ?.findGlyph?.('q')
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width,
+                                                    depWidth: font
+                                                        ?.findGlyph?.(depName)
+                                                        ?.findDrawingById?.(
+                                                            'M1'
+                                                        )?.width
+                                                };
+                                            }, sparseUndoDepName)
+                                        )
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'sparse eviction (FH-207): retried q/M1 undo and fuzz.sparse_undo_dep cascade converged across all 5 windows'
+                                }
+                            )
+                            .toEqual(
+                                windows.map(() => ({
+                                    qWidth: sparseUndoState.qWidth,
+                                    depWidth: sparseUndoState.depWidthAfter
+                                }))
+                            );
+                    } finally {
+                        await mainPage
+                            .evaluate(async (depName) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                if (font?.findGlyph?.(depName)) {
+                                    font.deleteGlyphs?.([depName]);
+                                }
+                                await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                            }, sparseUndoDepName)
+                            .catch(() => {});
+                        await expect
+                            .poll(
+                                () =>
+                                    Promise.all(
+                                        windows.map((win) =>
+                                            win.page.evaluate((depName) => {
+                                                const w = window as any;
+                                                return (
+                                                    !w.currentFontModel?.findGlyph?.(
+                                                        depName
+                                                    ) &&
+                                                    (w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                                        depName
+                                                    ) ?? null) === null
+                                                );
+                                            }, sparseUndoDepName)
+                                        )
+                                    ),
+                                {
+                                    timeout: 30000,
+                                    message:
+                                        'sparse eviction (FH-207): fuzz.sparse_undo_dep deletion converged across all 5 windows'
+                                }
+                            )
+                            .toEqual(windows.map(() => true));
                     }
                     // FG-5 (part 2): run AFTER `sparseUndoState` so the rename
                     // transaction never sits ahead of `q/M1` on O2's undo stack.
@@ -22994,6 +23296,140 @@ test.describe('cloud collaboration fuzz', () => {
                     ),
                     'FG-2: undo restores free drawing slnt location'
                 ).toBe(true);
+
+                // FH-207 (Cycle 113): reuse the slnt axis cleanup to test an
+                // offline axis-dependent glyph edit on O2 racing against
+                // concurrent remote slnt axis deletion on online M.
+                record(
+                    'axis (FH-207): offline O2 mutates p freeDrawing.location + featureVariation.axisRules with slnt while online M removes slnt'
+                );
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(reopenedSecond)
+                ]);
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await reopenedSecond.evaluate(() => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const pGlyph = font?.findGlyph?.('p');
+                        if (!pGlyph) {
+                            throw new Error(
+                                'Phase 4b (FH-207): expected glyph p on O2'
+                            );
+                        }
+                        const freeRaw = (pGlyph.data?.layers ?? []).find(
+                            (l: any) => l?.master?.type === 'FreeFloating'
+                        );
+                        const freeDrawing = freeRaw?.id
+                            ? pGlyph.findDrawingById(freeRaw.id)
+                            : undefined;
+                        if (!freeDrawing) {
+                            throw new Error(
+                                'Phase 4b (FH-207): expected FreeFloating drawing on p on O2'
+                            );
+                        }
+                        bridge.beginTransaction(
+                            'Fuzz FH-207 offline slnt free drawing edit',
+                            null,
+                            {
+                                compileChangeSource: 'font-info',
+                                compileEditType: null
+                            }
+                        );
+                        try {
+                            freeDrawing.location = {
+                                ...(freeDrawing.location ?? { wght: 500 }),
+                                slnt: -9
+                            };
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        const fv = pGlyph.featureVariations?.[0];
+                        if (!fv) {
+                            throw new Error(
+                                'Phase 4b (FH-207): expected slnt featureVariation on p on O2'
+                            );
+                        }
+                        fv.setAxisRules([
+                            { min: 650, max: 850 },
+                            { min: -11, max: -5 }
+                        ]);
+                        bridge?._cloudHold?.flushAll?.();
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                reopenedSecond.evaluate(() => {
+                                    const wal = (window as any).cloudPlugin
+                                        ?._liveSession?._wal;
+                                    if (!wal) {
+                                        return false;
+                                    }
+                                    return (
+                                        (wal._unpersisted?.size ?? 0) === 0 &&
+                                        (wal._activeDbOps ?? 0) === 0 &&
+                                        (wal.pendingCount ?? 0) >= 1
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 40, 80, 150],
+                                message:
+                                    'axis (FH-207): O2 offline slnt freeDrawing + axisRules edits persisted to IndexedDB WAL'
+                            }
+                        )
+                        .toBe(true);
+                    const removedAxisOnM = await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const mgr = w.fontInfoManager;
+                        const axes = w.currentFontModel?.axes ?? [];
+                        const slntIdx = axes.findIndex(
+                            (ax: any) => ax.tag === 'slnt'
+                        );
+                        if (slntIdx < 0) {
+                            return false;
+                        }
+                        const origConfirm = mgr.showDeleteConfirmDialog;
+                        mgr.showDeleteConfirmDialog = (
+                            _msg: string,
+                            cb: (ok: boolean) => void
+                        ) => cb(true);
+                        try {
+                            mgr.selectedAxisIndices = new Set([slntIdx]);
+                            await mgr.removeSelectedAxisRecord();
+                        } finally {
+                            mgr.showDeleteConfirmDialog = origConfirm;
+                        }
+                        await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        return true;
+                    });
+                    expect(
+                        removedAxisOnM,
+                        'axis (FH-207): online M removed slnt axis while O2 was offline'
+                    ).toBe(true);
+                    await waitForCloudLiveIdle(mainPage, 120000);
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                }
+                await reopenedSecond.waitForFunction(
+                    () =>
+                        (window as any).cloudPlugin?.connectionStatus ===
+                        'connected',
+                    null,
+                    { timeout: 90000 }
+                );
+                await waitForCloudLiveIdle(reopenedSecond, 120000);
+                snapshot = await checkAll(
+                    'after O2 offline slnt edit vs remote axis removal (FH-207)'
+                );
+                expect(
+                    ((snapshot.font as any).axes ?? []).map(
+                        (axis: any) => axis[0]
+                    ),
+                    'axis (FH-207): only wght remains after offline slnt edit vs remote slnt removal'
+                ).toEqual(['wght']);
             } finally {
                 // FH-49: always remove the temporary slnt axis before Phase 4c.
                 const removedCleanupAxis = await reopenedSecond.evaluate(
