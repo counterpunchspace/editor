@@ -22992,38 +22992,18 @@ test.describe('cloud collaboration fuzz', () => {
                 const pauseWidthBefore = Number(
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
                 );
-                // FH-212b (PM-391): arm real pending keyboard previews on both
-                // linked L2 (right sidebearing +10) and main I (point 0:0 +10)
-                // right before _offlineEditLimit._pause() locks both windows to
-                // read-only, then verify both flushPendingKeyboardPreviewCommit
-                // (L2) and beforeGlyphModelRebuild on a remote M +2 width edit
-                // (I) catch ReadOnlyFontError cleanly without throwing,
-                // aborting the remote rebuild, or leaking preview state.
-                const [l2ArmedKind, iArmed] = await Promise.all([
+                // FH-212b / FH-213b (PM-391 / PM-392): arm real pending
+                // keyboard previews on both linked L2 (point 0:0 +10) and main
+                // I (right sidebearing +10) right before
+                // _offlineEditLimit._pause() locks both windows to read-only,
+                // then verify both flushPendingKeyboardPreviewCommit (L2
+                // keyboard-outline rollback without any remote rebuild, PM-392)
+                // and beforeGlyphModelRebuild on a remote M +2 width edit (I
+                // keyboard-sidebearing refusal, PM-391) catch
+                // ReadOnlyFontError cleanly without throwing, aborting the
+                // remote rebuild, or leaking preview state.
+                const [l2Armed, iArmedKind] = await Promise.all([
                     l2Page.evaluate(() => {
-                        const w = window as any;
-                        const oe = w.glyphCanvas?.outlineEditor;
-                        const canvas = w.glyphCanvas?.canvas;
-                        oe.selectedPoints = [];
-                        oe.selectedAnchors = [];
-                        oe.selectedComponents = [];
-                        oe.selectedGuideHandle = null;
-                        oe.selectedSidebearingHandle = {
-                            side: 'right',
-                            editable: true
-                        };
-                        canvas.dispatchEvent(
-                            new KeyboardEvent('keydown', {
-                                key: 'ArrowRight',
-                                code: 'ArrowRight',
-                                shiftKey: true,
-                                bubbles: true,
-                                cancelable: true
-                            })
-                        );
-                        return oe?.keyboardPreviewCommitState?.kind ?? null;
-                    }),
-                    iPage.evaluate(() => {
                         const w = window as any;
                         const oe = w.glyphCanvas?.outlineEditor;
                         const canvas = w.glyphCanvas?.canvas;
@@ -23052,19 +23032,42 @@ test.describe('cloud collaboration fuzz', () => {
                             previewKind:
                                 oe?.keyboardPreviewCommitState?.kind ?? null
                         };
+                    }),
+                    iPage.evaluate(() => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        const canvas = w.glyphCanvas?.canvas;
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = {
+                            side: 'right',
+                            editable: true
+                        };
+                        canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return oe?.keyboardPreviewCommitState?.kind ?? null;
                     })
                 ]);
                 expect(
-                    l2ArmedKind,
-                    'offline pause (FH-212b / PM-391): L2 Shift+ArrowRight on right sidebearing armed pending keyboard preview'
-                ).toBe('pending');
-                expect(
-                    iArmed.x0,
-                    'offline pause (FH-212b / PM-391): captured beh-ar/M1 point 0:0 initial x0 on I'
+                    l2Armed.x0,
+                    'offline pause (FH-213b / PM-392): captured beh-ar/M1 point 0:0 initial x0 on L2'
                 ).not.toBeNull();
                 expect(
-                    iArmed.previewKind,
-                    'offline pause (FH-212b / PM-391): I Shift+ArrowRight on point 0:0 armed pending keyboard preview'
+                    l2Armed.previewKind,
+                    'offline pause (FH-213b / PM-392): L2 Shift+ArrowRight on point 0:0 armed pending keyboard preview'
+                ).toBe('pending');
+                expect(
+                    iArmedKind,
+                    'offline pause (FH-213b / PM-391): I Shift+ArrowRight on right sidebearing armed pending keyboard preview'
                 ).toBe('pending');
                 try {
                     await iPage.evaluate(() => {
@@ -23136,29 +23139,33 @@ test.describe('cloud collaboration fuzz', () => {
                         const drawing = w.currentFontModel
                             ?.findGlyph?.('beh-ar')
                             ?.findDrawingById?.('M1');
+                        const modelNode =
+                            drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                        const drawingNode =
+                            oe?.drawingData?.shapes?.[0]?.nodes?.[0];
                         return {
                             keyboardPreviewCommitKind:
                                 oe?.keyboardPreviewCommitState?.kind ?? null,
                             inTransaction:
                                 w.patchSyncEngine?.inTransaction === true,
-                            modelWidth:
-                                drawing?.width == null
+                            modelNodeX:
+                                modelNode?.x == null
                                     ? null
-                                    : Number(drawing.width),
-                            drawingWidth:
-                                oe?.drawingData?.width == null
+                                    : Number(modelNode.x),
+                            drawingNodeX:
+                                drawingNode?.x == null
                                     ? null
-                                    : Number(oe.drawingData.width)
+                                    : Number(drawingNode.x)
                         };
                     });
                     expect(
                         l2FlushState,
-                        'offline pause (FH-212b / PM-391): L2 flushPendingKeyboardPreviewCommit() caught ReadOnlyFontError refusal without throwing and reverted beh-ar/M1 width'
+                        'offline pause (FH-213b / PM-392): L2 flushPendingKeyboardPreviewCommit() caught ReadOnlyFontError refusal without throwing and rolled back beh-ar/M1 point 0:0 without any remote rebuild'
                     ).toEqual({
                         keyboardPreviewCommitKind: 'idle',
                         inTransaction: false,
-                        modelWidth: pauseWidthBefore,
-                        drawingWidth: pauseWidthBefore
+                        modelNodeX: l2Armed.x0,
+                        drawingNodeX: l2Armed.x0
                     });
                     await applyFuzzEdit(
                         mainPage,
@@ -23174,12 +23181,6 @@ test.describe('cloud collaboration fuzz', () => {
                                     const drawing = w.currentFontModel
                                         ?.findGlyph?.('beh-ar')
                                         ?.findDrawingById?.('M1');
-                                    const modelNode =
-                                        drawing?.shapes?.[0]?.asPath?.()
-                                            ?.nodes?.[0];
-                                    const drawingNode =
-                                        oe?.drawingData?.shapes?.[0]
-                                            ?.nodes?.[0];
                                     return {
                                         keyboardPreviewCommitKind:
                                             oe?.keyboardPreviewCommitState
@@ -23187,14 +23188,6 @@ test.describe('cloud collaboration fuzz', () => {
                                         inTransaction:
                                             w.patchSyncEngine?.inTransaction ===
                                             true,
-                                        modelNodeX:
-                                            modelNode?.x == null
-                                                ? null
-                                                : Number(modelNode.x),
-                                        drawingNodeX:
-                                            drawingNode?.x == null
-                                                ? null
-                                                : Number(drawingNode.x),
                                         modelWidth:
                                             drawing?.width == null
                                                 ? null
@@ -23209,14 +23202,12 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'offline pause (FH-212b / PM-391): I beforeGlyphModelRebuild caught ReadOnlyFontError refusal without aborting M +2 width rebuild'
+                                    'offline pause (FH-213b / PM-391): I beforeGlyphModelRebuild caught ReadOnlyFontError refusal on keyboard-sidebearing without aborting M +2 width rebuild'
                             }
                         )
                         .toEqual({
                             keyboardPreviewCommitKind: 'idle',
                             inTransaction: false,
-                            modelNodeX: iArmed.x0,
-                            drawingNodeX: iArmed.x0,
                             modelWidth: pauseWidthBefore + 2,
                             drawingWidth: pauseWidthBefore + 2
                         });
@@ -28936,7 +28927,7 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 4d-drag-commit (FH-208b / FH-210b / PM-387): committed OutlineEditor pointer drag with pending remote refresh ─
+            // ── Phase 4d-drag-commit (FH-208b / FH-210b / PM-387 / FH-213a / PM-393): committed OutlineEditor pointer drag with pending remote refresh ─
             // Real canvas pointer drag (`mouse.move` -> `mouse.down` ->
             // `mouse.move`) on `a/M1` on M opens a real PatchSyncEngine drag
             // transaction and streams live drag preview to L1. Before the drag
@@ -28945,10 +28936,17 @@ test.describe('cloud collaboration fuzz', () => {
             // guides on `a/M1` (`guides` non-empty -> omitted/empty `[]`) and M
             // receives them mid-drag (`pendingRemoteRefreshAfterDrag === true`).
             // Real `mouse.up` on M commits the drag, runs the deferred remote
-            // refresh, pushes 1 undo history item, clears L1's live preview,
-            // and converges all 5 windows with the committed node drag, O2's
-            // +11 width edit, and `guides: []` (not resurrected). Zero
-            // private-method monkey-patching.
+            // refresh, pushes 1 undo history item, and clears L1's live preview.
+            // Immediately after (before the single `checkAll`), FH-213a (PM-393)
+            // runs a real-pointer anchor drag on `a/M1`'s `top` anchor on M,
+            // commits a mid-drag +7 width edit from O2, performs a second
+            // `mouse.move` on M (invoking `prepareLiveVisibleAnchorDependentRefresh`
+            // -> `syncEditorDrawingIntoModelForRecomposition`) while asserting
+            // `currentFontModel`'s `a/M1` width stays `anchorDragWidth0 + 7`
+            // mid-drag, releases `mouse.up`, and lets the existing `checkAll`
+            // verify all 5 windows converged with M's dragged node, M's dragged
+            // `top` anchor, O2's +11 and +7 width edits (`width0 + 18`), and
+            // `guides: []` (not resurrected). Zero private-method monkey-patching.
             {
                 const dragGlyph = 'a';
                 const o2Page = windows[2].page;
@@ -29539,12 +29537,534 @@ test.describe('cloud collaboration fuzz', () => {
                         `committed pointer drag (FH-208b): committed node (${committedCoords!.x}, ${committedCoords!.y}) matches dragged node (${draggedCoords!.x}, ${draggedCoords!.y})`
                     ).toBe(true);
 
+                    // FH-213a (PM-393): real-pointer anchor drag on `a/M1`'s
+                    // `top` anchor with a mid-drag O2 +7 width edit followed by
+                    // a second `mouse.move()` (invoking
+                    // `prepareLiveVisibleAnchorDependentRefresh()` ->
+                    // `syncEditorDrawingIntoModelForRecomposition()`), verifying
+                    // `currentFontModel`'s `a/M1` width is NOT clobbered back
+                    // mid-drag, then committing and converging in the single
+                    // `checkAll()` below.
+                    const hasTopAnchorOnO2 = await o2Page.evaluate((name) => {
+                        const drawing = (window as any).currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1');
+                        return (drawing?.anchors ?? []).some(
+                            (a: any) => a?.name === 'top'
+                        );
+                    }, dragGlyph);
+                    if (!hasTopAnchorOnO2) {
+                        const addedTop = await o2Page.evaluate(async (name) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !drawing) return false;
+                            bridge.beginTransaction(
+                                'Fuzz FH-213a ensure top anchor',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                drawing.addAnchor(250, 520, 'top');
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            await bridge.waitForPendingCloudCommits?.();
+                            return true;
+                        }, dragGlyph);
+                        expect(
+                            addedTop,
+                            `anchor pointer drag (FH-213a / PM-393): ensured top anchor on ${dragGlyph}/M1`
+                        ).toBe(true);
+                        await Promise.all([
+                            waitForCloudLiveIdle(o2Page),
+                            waitForCloudLiveIdle(mainPage)
+                        ]);
+                    }
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    const inModel = (
+                                        drawing?.anchors ?? []
+                                    ).some((a: any) => a?.name === 'top');
+                                    const inEditor = (
+                                        oe?.drawingData?.anchors ?? []
+                                    ).some((a: any) => a?.name === 'top');
+                                    return inModel && inEditor;
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message: `anchor pointer drag (FH-213a / PM-393): M sees top anchor on ${dragGlyph}/M1 in model and editor`
+                            }
+                        )
+                        .toBe(true);
+
+                    const preAnchorDrag = await mainPage.evaluate((name) => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        const vm = gc?.viewportManager;
+                        if (!gc?.canvas || !oe || !vm) return null;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1');
+                        const modelAnchor = (drawing?.anchors ?? []).find(
+                            (a: any) => a?.name === 'top'
+                        );
+                        const editorAnchor = (
+                            oe?.drawingData?.anchors ?? []
+                        ).find((a: any) => a?.name === 'top');
+                        if (!drawing || !modelAnchor || !editorAnchor) {
+                            return null;
+                        }
+                        if (oe.isPreviewMode) {
+                            oe.isPreviewMode = false;
+                        }
+                        if (
+                            oe.activeEditTool &&
+                            oe.activeEditTool !== 'select'
+                        ) {
+                            oe.activeEditTool = 'select';
+                        }
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = null;
+
+                        const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                            x: 0,
+                            y: 0
+                        };
+                        const fontX = origin.x + Number(editorAnchor.x);
+                        const fontY = (origin.y || 0) + Number(editorAnchor.y);
+                        const frame = gc.getCanvasContentFrame?.() ?? {
+                            left: 0,
+                            top: 0,
+                            width: gc.canvas.clientWidth,
+                            height: gc.canvas.clientHeight
+                        };
+                        const targetScreenX = frame.left + frame.width * 0.5;
+                        const targetScreenY = frame.top + frame.height * 0.5;
+                        const sc = vm.fontToScreenCoordinates(fontX, fontY);
+                        vm.panX += targetScreenX - sc.x;
+                        vm.panY += targetScreenY - sc.y;
+                        gc.render();
+                        return {
+                            ax0: Number(modelAnchor.x),
+                            ay0: Number(modelAnchor.y),
+                            anchorDragWidth0: Number(drawing.width)
+                        };
+                    }, dragGlyph);
+                    expect(
+                        preAnchorDrag,
+                        `anchor pointer drag (FH-213a / PM-393): resolved pre-drag top anchor & width on ${dragGlyph}/M1`
+                    ).not.toBeNull();
+                    const { ax0, ay0, anchorDragWidth0 } = preAnchorDrag!;
+                    expect(
+                        anchorDragWidth0,
+                        `anchor pointer drag (FH-213a / PM-393): pre-anchor-drag width matches point-drag converged width (${width0 + 11})`
+                    ).toBe(width0 + 11);
+
+                    let anchorStartX = 0;
+                    let anchorStartY = 0;
+                    await expect
+                        .poll(
+                            async () => {
+                                const livePt = await mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const anchor = (
+                                        oe?.drawingData?.anchors ?? []
+                                    ).find((a: any) => a?.name === 'top');
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !anchor ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
+                                        return null;
+                                    }
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((Number(anchor.x) - p0.glyphX) / dx) *
+                                        100;
+                                    const canvasY =
+                                        ((Number(anchor.y) - p0.glyphY) / dy) *
+                                        100;
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
+                                    };
+                                });
+                                if (!livePt) return false;
+                                anchorStartX = livePt.clientX;
+                                anchorStartY = livePt.clientY;
+                                await mainPage.mouse.move(
+                                    anchorStartX - 3,
+                                    anchorStartY - 3
+                                );
+                                await mainPage.mouse.move(
+                                    anchorStartX,
+                                    anchorStartY
+                                );
+                                return await mainPage.evaluate(async () => {
+                                    await new Promise<void>((resolve) =>
+                                        requestAnimationFrame(() =>
+                                            requestAnimationFrame(() =>
+                                                resolve()
+                                            )
+                                        )
+                                    );
+                                    const oe = (window as any).glyphCanvas
+                                        ?.outlineEditor;
+                                    const idx = oe?.hoveredAnchorIndex;
+                                    if (idx == null) return false;
+                                    return (
+                                        oe?.drawingData?.anchors?.[idx]
+                                            ?.name === 'top'
+                                    );
+                                });
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message: `anchor pointer drag (FH-213a / PM-393): real mouse hover hit top anchor on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    record(
+                        `anchor pointer drag (FH-213a / PM-393): M drags top anchor on ${dragGlyph}/M1 while O2 commits width +7, then M continues drag with second mouse.move and commits`
+                    );
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(
+                        anchorStartX + 25,
+                        anchorStartY + 12,
+                        { steps: 5 }
+                    );
+
+                    let midDragAnchorCoords: { x: number; y: number } | null =
+                        null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await mainPage.evaluate(
+                                    ({ origX, origY }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const anchor = (
+                                            oe?.drawingData?.anchors ?? []
+                                        ).find((a: any) => a?.name === 'top');
+                                        const ax =
+                                            anchor?.x == null
+                                                ? null
+                                                : Number(anchor.x);
+                                        const ay =
+                                            anchor?.y == null
+                                                ? null
+                                                : Number(anchor.y);
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            dragType: oe?._dragType ?? null,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            hasMoved: oe?._hasMoved === true,
+                                            moved:
+                                                ax !== null &&
+                                                ay !== null &&
+                                                (ax !== origX || ay !== origY),
+                                            ax,
+                                            ay
+                                        };
+                                    },
+                                    { origX: ax0, origY: ay0 }
+                                );
+                                if (state.ax !== null && state.ay !== null) {
+                                    midDragAnchorCoords = {
+                                        x: state.ax,
+                                        y: state.ay
+                                    };
+                                }
+                                return {
+                                    inTransaction: state.inTransaction,
+                                    dragType: state.dragType,
+                                    draggingSomething: state.draggingSomething,
+                                    hasMoved: state.hasMoved,
+                                    moved: state.moved
+                                };
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'anchor pointer drag (FH-213a / PM-393): M started real pointer anchor drag on top anchor'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'anchor',
+                            draggingSomething: true,
+                            hasMoved: true,
+                            moved: true
+                        });
+                    expect(
+                        midDragAnchorCoords,
+                        'anchor pointer drag (FH-213a / PM-393): captured first-move anchor coordinates'
+                    ).not.toBeNull();
+
+                    // Mid-drag, O2 commits a disjoint +7 width edit on a/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            dw: 7
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        dragType: oe?._dragType ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        width:
+                                            drawing?.width == null
+                                                ? null
+                                                : Number(drawing.width)
+                                    };
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message: `anchor pointer drag (FH-213a / PM-393): M received O2's +7 width edit mid-drag with pendingRemoteRefreshAfterDrag === true`
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'anchor',
+                            draggingSomething: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            width: anchorDragWidth0 + 7
+                        });
+
+                    // Second mouse.move() on M after O2's remote width edit
+                    // invokes prepareLiveVisibleAnchorDependentRefresh() ->
+                    // syncEditorDrawingIntoModelForRecomposition(): assert
+                    // currentFontModel's a/M1 width stays anchorDragWidth0 + 7
+                    // mid-drag (not clobbered back to anchorDragWidth0).
+                    await mainPage.mouse.move(
+                        anchorStartX + 45,
+                        anchorStartY + 24,
+                        { steps: 5 }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ name, prevX, prevY }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const modelAnchor = (
+                                            drawing?.anchors ?? []
+                                        ).find((a: any) => a?.name === 'top');
+                                        const mx =
+                                            modelAnchor?.x == null
+                                                ? null
+                                                : Number(modelAnchor.x);
+                                        const my =
+                                            modelAnchor?.y == null
+                                                ? null
+                                                : Number(modelAnchor.y);
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            dragType: oe?._dragType ?? null,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            modelAnchorMovedFurther:
+                                                mx !== null &&
+                                                my !== null &&
+                                                (mx !== prevX || my !== prevY),
+                                            modelWidth:
+                                                drawing?.width == null
+                                                    ? null
+                                                    : Number(drawing.width)
+                                        };
+                                    },
+                                    {
+                                        name: dragGlyph,
+                                        prevX: midDragAnchorCoords!.x,
+                                        prevY: midDragAnchorCoords!.y
+                                    }
+                                ),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'anchor pointer drag (FH-213a / PM-393): second mouse.move synced anchor to model without clobbering O2 +7 width mid-drag'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'anchor',
+                            draggingSomething: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            modelAnchorMovedFurther: true,
+                            modelWidth: anchorDragWidth0 + 7
+                        });
+
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    let committedAnchorCoords: { x: number; y: number } | null =
+                        null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const mAnchorPost = await mainPage.evaluate(
+                                    ({ name, origX, origY }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const bridge = w.patchSyncEngine;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const modelAnchor = (
+                                            drawing?.anchors ?? []
+                                        ).find((a: any) => a?.name === 'top');
+                                        const ax =
+                                            modelAnchor?.x == null
+                                                ? null
+                                                : Number(modelAnchor.x);
+                                        const ay =
+                                            modelAnchor?.y == null
+                                                ? null
+                                                : Number(modelAnchor.y);
+                                        return {
+                                            inTransaction:
+                                                bridge?.inTransaction === true,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            anchorMoved:
+                                                ax !== null &&
+                                                ay !== null &&
+                                                (ax !== origX || ay !== origY),
+                                            ax,
+                                            ay,
+                                            width:
+                                                drawing?.width == null
+                                                    ? null
+                                                    : Number(drawing.width),
+                                            guidesCount: (drawing?.guides ?? [])
+                                                .length
+                                        };
+                                    },
+                                    { name: dragGlyph, origX: ax0, origY: ay0 }
+                                );
+                                if (
+                                    mAnchorPost.ax !== null &&
+                                    mAnchorPost.ay !== null
+                                ) {
+                                    committedAnchorCoords = {
+                                        x: mAnchorPost.ax,
+                                        y: mAnchorPost.ay
+                                    };
+                                }
+                                return {
+                                    inTransaction: mAnchorPost.inTransaction,
+                                    draggingSomething:
+                                        mAnchorPost.draggingSomething,
+                                    pendingRemoteRefreshAfterDrag:
+                                        mAnchorPost.pendingRemoteRefreshAfterDrag,
+                                    anchorMoved: mAnchorPost.anchorMoved,
+                                    width: mAnchorPost.width,
+                                    guidesCount: mAnchorPost.guidesCount
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'anchor pointer drag (FH-213a / PM-393): M committed anchor drag, flushed pendingRemoteRefreshAfterDrag, and preserved O2 +7 width'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: false,
+                            draggingSomething: false,
+                            pendingRemoteRefreshAfterDrag: false,
+                            anchorMoved: true,
+                            width: anchorDragWidth0 + 7,
+                            guidesCount: 0
+                        });
+                    expect(
+                        committedAnchorCoords,
+                        'anchor pointer drag (FH-213a / PM-393): captured committed top anchor coordinates'
+                    ).not.toBeNull();
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+
                     snapshot = await checkAll(
-                        'after committed pointer drag during remote edit (FH-208b)',
+                        'after committed pointer drag + anchor drag during remote edits (FH-208b/FH-213a)',
                         { convergeTimeout: 90000, expectChange: true }
                     );
                     const convergedNode = (snapshot.glyphs[dragGlyph] as any)
                         ?.M1?.shapes?.[contourIndex]?.nodes?.[nodeIndex];
+                    const convergedTopAnchor = (
+                        ((snapshot.glyphs[dragGlyph] as any)?.M1?.anchors ??
+                            []) as Array<[string, number, number]>
+                    ).find((a) => a[0] === 'top');
                     expect(
                         {
                             x: Number(convergedNode?.[0]),
@@ -29554,14 +30074,25 @@ test.describe('cloud collaboration fuzz', () => {
                             ),
                             guides:
                                 (snapshot.glyphs[dragGlyph] as any)?.M1
-                                    ?.guides ?? []
+                                    ?.guides ?? [],
+                            topAnchor: convergedTopAnchor ?? null,
+                            topAnchorMoved:
+                                convergedTopAnchor != null &&
+                                (convergedTopAnchor[1] !== ax0 ||
+                                    convergedTopAnchor[2] !== ay0)
                         },
-                        `committed pointer drag (FH-208b/FH-210b/PM-387): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}), O2 width ${width0 + 11}, and guides: [] (not resurrected)`
+                        `committed pointer drag (FH-208b/FH-210b/PM-387/FH-213a/PM-393): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}), dragged top anchor (${committedAnchorCoords!.x}, ${committedAnchorCoords!.y}), O2 width ${width0 + 18}, and guides: [] (not resurrected)`
                     ).toEqual({
                         x: committedCoords!.x,
                         y: committedCoords!.y,
-                        width: width0 + 11,
-                        guides: []
+                        width: width0 + 18,
+                        guides: [],
+                        topAnchor: [
+                            'top',
+                            committedAnchorCoords!.x,
+                            committedAnchorCoords!.y
+                        ],
+                        topAnchorMoved: true
                     });
                 } finally {
                     if (mouseDown) {

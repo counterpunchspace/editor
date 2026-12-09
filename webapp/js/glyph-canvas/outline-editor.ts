@@ -23233,6 +23233,10 @@ export class OutlineEditor {
                     typeof directModelDrawing.syncFromEditorDrawingData ===
                         'function'
                 ) {
+                    this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                        currentDrawingData,
+                        directModelDrawing
+                    );
                     const directModelDrawingData =
                         typeof directModelDrawing.toJSON === 'function'
                             ? directModelDrawing.toJSON()
@@ -23616,7 +23620,10 @@ export class OutlineEditor {
             (this._dragType === 'point' ||
                 this._dragType === 'component' ||
                 this._dragType === 'slide-point' ||
-                this._dragType === 'sidebearing')
+                this._dragType === 'sidebearing' ||
+                this._dragType === 'guide' ||
+                (this._dragType === 'transform' &&
+                    (this.selectedAnchors?.length ?? 0) === 0))
         ) {
             currentDrawingData.anchors = Array.isArray(storedJson.anchors)
                 ? JSON.parse(JSON.stringify(storedJson.anchors))
@@ -23625,12 +23632,15 @@ export class OutlineEditor {
         if (
             storedJson &&
             (this._dragType === 'anchor' ||
-                this._dragType === 'transient-anchor') &&
-            Array.isArray(storedJson.shapes)
+                this._dragType === 'transient-anchor' ||
+                this._dragType === 'guide' ||
+                (this._dragType === 'transform' &&
+                    (this.selectedPoints?.length ?? 0) === 0 &&
+                    (this.selectedComponents?.length ?? 0) === 0))
         ) {
-            currentDrawingData.shapes = JSON.parse(
-                JSON.stringify(storedJson.shapes)
-            );
+            currentDrawingData.shapes = Array.isArray(storedJson.shapes)
+                ? JSON.parse(JSON.stringify(storedJson.shapes))
+                : [];
         }
         if (storedJson && this._dragType !== 'guide') {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
@@ -23797,6 +23807,13 @@ export class OutlineEditor {
         // With glyph_stack approach: we DON'T swap drawingData, we just update the stack
         // drawingData ALWAYS remains the root glyph's data
         // skipUIUpdate: if true, skip UI updates (useful when rebuilding component stack)
+        if (this.hasPendingKeyboardPreviewCommit()) {
+            await this.flushPendingKeyboardPreviewCommit();
+            if (!this.active) {
+                return;
+            }
+        }
+
         if (
             !this.drawingData ||
             !this.drawingData.shapes ||

@@ -630,6 +630,13 @@ export class TextRunEditor {
 
     async selectGlyphByIndex(glyphIndex: number, fromKeyboard = false) {
         // Select a glyph by its index in the shaped glyphs array
+        const outlineEditor = window.glyphCanvas?.outlineEditor;
+        if (
+            outlineEditor?.active &&
+            outlineEditor.hasPendingKeyboardPreviewCommit?.()
+        ) {
+            await outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
 
         this.call('exitcomponentediting'); // Ensure any component editing is exited
 

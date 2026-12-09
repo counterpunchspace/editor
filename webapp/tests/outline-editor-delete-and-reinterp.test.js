@@ -4669,4 +4669,395 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             window.patchSyncEngine = prevBridge;
         }
     });
+
+    test('PM-395: enterComponentEditing() flushes pending keyboard preview commit before mutating stack and aborts if inactive or component disappeared', async () => {
+        // Case 1: flushes pending commit before mutating selections/glyphStack/currentGlyphName/selectedDrawingId, then enters component.
+        const order = [];
+        let resolveFlush;
+        const flushPromise = new Promise((resolve) => {
+            resolveFlush = resolve;
+        });
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.glyphStack = 'adieresis@L1';
+        editor.currentGlyphName = 'adieresis';
+        editor.selectedDrawingId = 'L1';
+        editor.drawingData = {
+            id: 'L1',
+            width: 500,
+            shapes: [
+                {
+                    reference: 'a',
+                    transform: [1, 0, 0, 1, 0, 0],
+                    layerData: { id: 'L1', width: 500, shapes: [] }
+                }
+            ]
+        };
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => true);
+        editor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush:start');
+            await flushPromise;
+            order.push('flush:end');
+        });
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+        editor.saveCurrentDrawingSelectionState = jest.fn(() => {
+            order.push('saveSelection');
+        });
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'adieresis', layerId: 'L1' }
+        ]);
+        editor.clearAllSelections = jest.fn(() => {
+            order.push('clearSelections');
+        });
+        editor.getComponentDepth = jest.fn(() => 0);
+        editor.getRootDrawingStackToken = jest.fn(() => 'L1');
+        editor.buildGlyphStack = jest.fn(() => {
+            order.push('buildGlyphStack');
+            editor.glyphStack = 'adieresis@L1/0:a@L1';
+        });
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.fetchDrawingData = jest.fn(async () => {
+            order.push('fetchDrawingData');
+        });
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'adieresis')
+        };
+
+        const enterTask = editor.enterComponentEditing(0, true);
+        // While flush is in flight, nothing on the editor stack/selection has been mutated.
+        expect(order).toEqual(['flush:start']);
+        expect(editor.glyphStack).toBe('adieresis@L1');
+        expect(editor.currentGlyphName).toBe('adieresis');
+        expect(editor.clearAllSelections).not.toHaveBeenCalled();
+
+        resolveFlush();
+        await enterTask;
+
+        expect(order).toEqual([
+            'flush:start',
+            'flush:end',
+            'saveSelection',
+            'clearSelections',
+            'buildGlyphStack',
+            'fetchDrawingData'
+        ]);
+        expect(editor.currentGlyphName).toBe('a');
+        expect(editor.glyphStack).toBe('adieresis@L1/0:a@L1');
+
+        // Case 2: if editor becomes inactive during flush, abort without mutating stack.
+        const inactiveEditor = Object.create(OutlineEditor.prototype);
+        inactiveEditor.active = true;
+        inactiveEditor.glyphStack = 'adieresis@L1';
+        inactiveEditor.currentGlyphName = 'adieresis';
+        inactiveEditor.selectedDrawingId = 'L1';
+        inactiveEditor.drawingData = {
+            id: 'L1',
+            shapes: [{ reference: 'a', transform: [1, 0, 0, 1, 0, 0] }]
+        };
+        inactiveEditor.hasPendingKeyboardPreviewCommit = jest.fn(() => true);
+        inactiveEditor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            inactiveEditor.active = false;
+        });
+        inactiveEditor.saveCurrentDrawingSelectionState = jest.fn();
+        inactiveEditor.buildGlyphStack = jest.fn();
+
+        await inactiveEditor.enterComponentEditing(0, true);
+        expect(
+            inactiveEditor.saveCurrentDrawingSelectionState
+        ).not.toHaveBeenCalled();
+        expect(inactiveEditor.buildGlyphStack).not.toHaveBeenCalled();
+        expect(inactiveEditor.currentGlyphName).toBe('adieresis');
+
+        // Case 3: if component at componentIndex is no longer a component after flush, abort cleanly.
+        const decomposedEditor = Object.create(OutlineEditor.prototype);
+        decomposedEditor.active = true;
+        decomposedEditor.glyphStack = 'adieresis@L1';
+        decomposedEditor.currentGlyphName = 'adieresis';
+        decomposedEditor.selectedDrawingId = 'L1';
+        decomposedEditor.drawingData = {
+            id: 'L1',
+            shapes: [{ reference: 'a', transform: [1, 0, 0, 1, 0, 0] }]
+        };
+        decomposedEditor.hasPendingKeyboardPreviewCommit = jest.fn(() => true);
+        decomposedEditor.flushPendingKeyboardPreviewCommit = jest.fn(
+            async () => {
+                decomposedEditor.drawingData = {
+                    id: 'L1',
+                    shapes: [{ Path: { nodes: [], closed: true } }]
+                };
+            }
+        );
+        decomposedEditor.getCurrentDrawingDataFromStack = jest.fn(
+            () => decomposedEditor.drawingData
+        );
+        decomposedEditor.saveCurrentDrawingSelectionState = jest.fn();
+        decomposedEditor.buildGlyphStack = jest.fn();
+
+        await decomposedEditor.enterComponentEditing(0, true);
+        expect(
+            decomposedEditor.saveCurrentDrawingSelectionState
+        ).not.toHaveBeenCalled();
+        expect(decomposedEditor.buildGlyphStack).not.toHaveBeenCalled();
+        expect(decomposedEditor.currentGlyphName).toBe('adieresis');
+    });
+
+    test('PM-395: TextRunEditor.selectGlyphByIndex() flushes pending keyboard preview commit before exiting component editing or emitting glyphselected', async () => {
+        const { TextRunEditor } = require('../js/glyph-canvas/textrun');
+        const prevGlyphCanvas = window.glyphCanvas;
+        const order = [];
+        let resolveFlush;
+        const flushPromise = new Promise((resolve) => {
+            resolveFlush = resolve;
+        });
+
+        window.glyphCanvas = {
+            outlineEditor: {
+                active: true,
+                hasPendingKeyboardPreviewCommit: jest.fn(() => true),
+                flushPendingKeyboardPreviewCommit: jest.fn(async () => {
+                    order.push('flush:start');
+                    await flushPromise;
+                    order.push('flush:end');
+                })
+            }
+        };
+
+        try {
+            const textRun = Object.create(TextRunEditor.prototype);
+            textRun.selectedGlyphIndex = 0;
+            textRun.shapedGlyphs = [{ cl: 0 }, { cl: 1 }];
+            textRun.cursorPosition = 0;
+            textRun.clearSelection = jest.fn(() => {
+                order.push('clearSelection');
+            });
+            textRun.updateCursorVisualPosition = jest.fn();
+            textRun.call = jest.fn((eventName) => {
+                order.push(`call:${eventName}`);
+            });
+
+            const selectTask = textRun.selectGlyphByIndex(1, true);
+            expect(order).toEqual(['flush:start']);
+            expect(textRun.selectedGlyphIndex).toBe(0);
+
+            resolveFlush();
+            await selectTask;
+
+            expect(order).toEqual([
+                'flush:start',
+                'flush:end',
+                'call:exitcomponentediting',
+                'clearSelection',
+                'call:glyphselected'
+            ]);
+            expect(textRun.selectedGlyphIndex).toBe(1);
+        } finally {
+            window.glyphCanvas = prevGlyphCanvas;
+        }
+    });
+
+    test('PM-396: _syncCurrentGlyphToYDoc() reconciles remote width/shapes/anchors before syncFromEditorDrawingData on drawing-guide drag', () => {
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            assertLocalWriteAllowed: jest.fn(),
+            syncDrawingSnapshotsFromJson: jest.fn()
+        };
+
+        const remoteShapes = [
+            { Path: { nodes: [[50, 60, 'Line']], closed: true } }
+        ];
+        const remoteAnchors = [{ name: 'top', x: 240, y: 680 }];
+        const draggedGuides = [{ pos: { x: 100, y: 200, angle: 0 } }];
+        let syncedPayload = null;
+
+        const drawingModel = {
+            width: 640,
+            toJSON: () => ({
+                id: 'L1',
+                master: { type: 'DefaultForMaster', master: 'M1' },
+                width: 640,
+                shapes: remoteShapes,
+                anchors: remoteAnchors,
+                guides: [{ pos: { x: 10, y: 20, angle: 0 } }]
+            }),
+            syncFromEditorDrawingData: jest.fn((payload) => {
+                syncedPayload = payload;
+            })
+        };
+
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({
+                fontModel: {
+                    findGlyph: (name) =>
+                        name === 'A'
+                            ? {
+                                  findDrawingById: (id) =>
+                                      id === 'L1' ? drawingModel : null
+                              }
+                            : null,
+                    invalidateLayoutCachesForGlyphs: jest.fn()
+                },
+                babelfontData: {
+                    glyphs: [{ name: 'A', layers: [{ id: 'L1' }] }]
+                }
+            });
+
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.pendingRemoteRefreshAfterDrag = true;
+            editor._dragType = 'guide';
+            editor.selectedDrawingId = 'L1';
+            editor.selectedPoints = [];
+            editor.selectedAnchors = [];
+            editor.selectedComponents = [];
+            editor.parseGlyphStack = jest.fn(() => [
+                { glyphName: 'A', layerId: 'L1' }
+            ]);
+            editor.getCurrentDrawingId = jest.fn(() => 'L1');
+            editor.getCurrentSelectionEditKinds = jest.fn(() => new Set());
+            editor.getAuthoritativeOptionalDrawingFields = jest.fn(
+                () => new Set()
+            );
+            const cachedDrawing = {
+                id: 'L1',
+                width: 500,
+                shapes: [{ Path: { nodes: [[0, 0, 'Line']], closed: true } }],
+                anchors: [{ name: 'stale', x: 1, y: 2 }],
+                guides: draggedGuides
+            };
+            editor.getCurrentDrawingDataFromStack = jest.fn(
+                () => cachedDrawing
+            );
+
+            editor._syncCurrentGlyphToYDoc('Move guide');
+
+            expect(
+                drawingModel.syncFromEditorDrawingData
+            ).toHaveBeenCalledTimes(1);
+            expect(syncedPayload.width).toBe(640);
+            expect(syncedPayload.shapes).toEqual(remoteShapes);
+            expect(syncedPayload.anchors).toEqual(remoteAnchors);
+            expect(syncedPayload.guides).toEqual(draggedGuides);
+        } finally {
+            currentFontSpy.mockRestore();
+            window.patchSyncEngine = prevBridge;
+        }
+    });
+
+    test('PM-396: _reconcilePendingRemoteDrawingFieldsBeforeDragSave handles guide drag, single-category transform drags, and omitted storedJson.shapes', () => {
+        // 1) Guide drag where collaborator deleted the last shape (storedJson.shapes omitted)
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._dragType = 'guide';
+        editor.selectedPoints = [];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+
+        const guideDrawing = {
+            id: 'L1',
+            width: 500,
+            shapes: [{ Path: { nodes: [[0, 0, 'Line']], closed: true } }],
+            anchors: [{ name: 'stale', x: 1, y: 2 }],
+            guides: [{ pos: { x: 80, y: 0, angle: 90 } }]
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            guideDrawing,
+            {
+                width: 610,
+                toJSON: () => ({
+                    id: 'L1',
+                    width: 610,
+                    // shapes omitted because collaborator deleted the last shape
+                    anchors: [{ name: 'remote', x: 300, y: 700 }],
+                    guides: [{ pos: { x: 10, y: 0, angle: 90 } }]
+                })
+            }
+        );
+        expect(guideDrawing.width).toBe(610);
+        expect(guideDrawing.shapes).toEqual([]);
+        expect(guideDrawing.anchors).toEqual([
+            { name: 'remote', x: 300, y: 700 }
+        ]);
+        expect(guideDrawing.guides).toEqual([
+            { pos: { x: 80, y: 0, angle: 90 } }
+        ]);
+
+        // 2) Points-only transform drag (selectedAnchors empty): reconciles remote anchors, keeps transformed shapes.
+        editor._dragType = 'transform';
+        editor.selectedPoints = [{ pathIndex: 0, nodeIndex: 0 }];
+        editor.selectedComponents = [];
+        editor.selectedAnchors = [];
+        const pointsTransformDrawing = {
+            id: 'L1',
+            width: 500,
+            shapes: [{ Path: { nodes: [[99, 99, 'Line']], closed: true } }],
+            anchors: [{ name: 'stale', x: 1, y: 2 }],
+            guides: []
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            pointsTransformDrawing,
+            {
+                width: 620,
+                toJSON: () => ({
+                    id: 'L1',
+                    width: 620,
+                    shapes: [
+                        { Path: { nodes: [[0, 0, 'Line']], closed: true } }
+                    ],
+                    anchors: [{ name: 'remote', x: 250, y: 650 }],
+                    guides: [{ pos: { x: 40, y: 0, angle: 90 } }]
+                })
+            }
+        );
+        expect(pointsTransformDrawing.width).toBe(620);
+        expect(pointsTransformDrawing.shapes).toEqual([
+            { Path: { nodes: [[99, 99, 'Line']], closed: true } }
+        ]);
+        expect(pointsTransformDrawing.anchors).toEqual([
+            { name: 'remote', x: 250, y: 650 }
+        ]);
+        expect(pointsTransformDrawing.guides).toEqual([
+            { pos: { x: 40, y: 0, angle: 90 } }
+        ]);
+
+        // 3) Anchor-only transform drag (selectedPoints and selectedComponents empty):
+        // reconciles remote shapes (including omitted shapes -> []), keeps transformed anchors.
+        editor._dragType = 'transform';
+        editor.selectedPoints = [];
+        editor.selectedComponents = [];
+        editor.selectedAnchors = [0];
+        const anchorTransformDrawing = {
+            id: 'L1',
+            width: 500,
+            shapes: [{ Path: { nodes: [[1, 2, 'Line']], closed: true } }],
+            anchors: [{ name: 'top', x: 333, y: 777 }],
+            guides: []
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            anchorTransformDrawing,
+            {
+                width: 630,
+                toJSON: () => ({
+                    id: 'L1',
+                    width: 630,
+                    // shapes omitted
+                    anchors: [{ name: 'top', x: 100, y: 500 }],
+                    guides: [{ pos: { x: 60, y: 0, angle: 90 } }]
+                })
+            }
+        );
+        expect(anchorTransformDrawing.width).toBe(630);
+        expect(anchorTransformDrawing.shapes).toEqual([]);
+        expect(anchorTransformDrawing.anchors).toEqual([
+            { name: 'top', x: 333, y: 777 }
+        ]);
+        expect(anchorTransformDrawing.guides).toEqual([
+            { pos: { x: 60, y: 0, angle: 90 } }
+        ]);
+    });
 });
