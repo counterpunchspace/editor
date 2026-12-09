@@ -3116,7 +3116,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ? members.filter((glyph) => glyph !== 'l')
                         : [...members, 'l'];
                     if (!members.length) {
-                        members = ['l'];
+                        members = ['a'];
                     }
                 }
                 return {
