@@ -3484,7 +3484,7 @@ class GlyphCanvas {
             this.render();
         });
         this.textRunEditor!.on('exitcomponentediting', () => {
-            this.outlineEditor.exitAllComponentEditing();
+            void this.outlineEditor.exitAllComponentEditing();
         });
         this.textRunEditor!.on('activatePreviewMode', () => {
             // Activate preview mode when space key timer expires in text mode
@@ -5312,6 +5312,7 @@ class GlyphCanvas {
             const selectFeatureVariation = async (
                 featureVariationId: string | null
             ): Promise<void> => {
+                await this.outlineEditor.flushPendingKeyboardPreviewCommit();
                 this.outlineEditor.setRootFeatureVariationSelection(
                     featureVariationId,
                     { clearDrawingSelection: true }
@@ -5744,18 +5745,21 @@ class GlyphCanvas {
 
             item.addEventListener('click', () => {
                 if (isEditMode && drawing) {
-                    this.outlineEditor.selectRootFeatureVariationForDrawing(
-                        drawing.id
-                    );
-                    void this.outlineEditor.selectDrawing({
-                        id: drawing.id,
-                        name: drawing.name,
-                        master: drawing.station,
-                        location: drawing.location,
-                        shapes: drawing.shapes || [],
-                        width: drawing.width,
-                        isInterpolated: false
-                    } as any);
+                    void (async () => {
+                        await this.outlineEditor.flushPendingKeyboardPreviewCommit();
+                        this.outlineEditor.selectRootFeatureVariationForDrawing(
+                            drawing.id
+                        );
+                        await this.outlineEditor.selectDrawing({
+                            id: drawing.id,
+                            name: drawing.name,
+                            master: drawing.station,
+                            location: drawing.location,
+                            shapes: drawing.shapes || [],
+                            width: drawing.width,
+                            isInterpolated: false
+                        } as any);
+                    })();
                 } else {
                     void this.selectStation(
                         station.id!,

@@ -1040,9 +1040,9 @@ async function enterNestedBaseForAnchorDrag(page: Page): Promise<void> {
 }
 
 async function exitNestedComponentEditing(page: Page): Promise<void> {
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
         const oe = (window as any).glyphCanvas?.outlineEditor;
-        oe?.exitAllComponentEditing?.();
+        await oe?.exitAllComponentEditing?.();
         oe?.clearAllSelections?.();
     });
 }

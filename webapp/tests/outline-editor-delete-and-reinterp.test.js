@@ -749,7 +749,7 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         });
 
         startPointDrag(editor);
-        const exited = editor.exitComponentEditing();
+        const exited = await editor.exitComponentEditing();
 
         expect(exited).toBe(true);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
@@ -4026,7 +4026,7 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         expect(editor.glyphCanvas.exitGlyphEditMode).toHaveBeenCalledTimes(1);
     });
 
-    test('PM-390: exitComponentEditing() commits pending keyboard preview before popping the glyph stack', () => {
+    test('PM-390: exitComponentEditing() commits pending keyboard preview before popping the glyph stack', async () => {
         const order = [];
         const editor = Object.create(OutlineEditor.prototype);
         editor._hasOpenDragTransaction = false;
@@ -4039,14 +4039,13 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         };
         editor.isEditingComponent = jest.fn(() => true);
         editor.getComponentDepth = jest.fn(() => 1);
-        editor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
-            order.push(`commit:${reason}`);
+        editor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-preview');
             editor._keyboardPreviewCommitState = {
                 kind: 'idle',
                 guard: null,
                 sidebearingActive: false
             };
-            return true;
         });
         editor.saveCurrentDrawingSelectionState = jest.fn(() => {
             order.push('save-selection');
@@ -4067,16 +4066,12 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             getCurrentGlyphName: jest.fn(() => 'Aacute')
         };
 
-        const exited = editor.exitComponentEditing();
+        const exited = await editor.exitComponentEditing();
 
         expect(exited).toBe(true);
-        expect(order).toEqual([
-            'commit:exit-component-editing',
-            'save-selection',
-            'pop-stack'
-        ]);
-        expect(editor.commitPendingKeyboardPreviewNow).toHaveBeenCalledWith(
-            'exit-component-editing'
+        expect(order).toEqual(['flush-preview', 'save-selection', 'pop-stack']);
+        expect(editor.flushPendingKeyboardPreviewCommit).toHaveBeenCalledTimes(
+            1
         );
     });
 
@@ -5059,5 +5054,327 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         expect(anchorTransformDrawing.guides).toEqual([
             { pos: { x: 60, y: 0, angle: 90 } }
         ]);
+    });
+});
+
+describe('Cycle 121 fixes (PM-397..PM-400)', () => {
+    afterEach(() => {
+        jest.restoreAllMocks();
+        delete window.patchSyncEngine;
+    });
+
+    test('PM-397: onBlur() mid-drag calls cancelActivePointerDrag() before reset and flushes pendingRemoteRefreshAfterDrag', () => {
+        const order = [];
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._hasOpenDragTransaction = true;
+        editor.isDraggingPoint = true;
+        editor.isPreviewMode = false;
+        editor.cancelQueuedKeyboardPreviewMoves = jest.fn();
+        editor.setCommandKeyPressed = jest.fn();
+        editor.cancelActivePointerDrag = jest.fn(() => {
+            order.push('cancelActivePointerDrag');
+            editor._hasOpenDragTransaction = false;
+            editor.isDraggingPoint = false;
+        });
+        editor.resetInteractionState = jest.fn(() => {
+            order.push('resetInteractionState');
+        });
+        editor.glyphCanvas = { render: jest.fn() };
+
+        editor.onBlur();
+
+        expect(order).toEqual(['cancelActivePointerDrag']);
+        expect(editor.cancelActivePointerDrag).toHaveBeenCalledTimes(1);
+        expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+    });
+
+    test('PM-397: onBlur() during marquee or transient anchor drag flushes pendingRemoteRefreshAfterDrag', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._hasOpenDragTransaction = false;
+        editor.isMarqueeSelecting = true;
+        editor.isPreviewMode = false;
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor.cancelQueuedKeyboardPreviewMoves = jest.fn();
+        editor.setCommandKeyPressed = jest.fn();
+        editor.resetMarqueeSelection = jest.fn();
+        editor.flushPendingRemoteRefreshAfterDrag = jest.fn(() => {
+            editor.pendingRemoteRefreshAfterDrag = false;
+        });
+
+        editor.onBlur();
+
+        expect(editor.isMarqueeSelecting).toBe(false);
+        expect(editor.resetMarqueeSelection).toHaveBeenCalledTimes(1);
+        expect(editor.flushPendingRemoteRefreshAfterDrag).toHaveBeenCalledTimes(
+            1
+        );
+        expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+    });
+
+    test('PM-398: onMouseUp() early returns (marquee, transient anchor) and cancelGuideDrag() flush pendingRemoteRefreshAfterDrag', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.glyphCanvas = { render: jest.fn() };
+        editor.clearAllSelections = jest.fn();
+        editor.hasMarqueeDragged = jest.fn(() => true);
+        editor.resetMarqueeSelection = jest.fn();
+        editor.resetDragGestureState = jest.fn();
+        editor.getCurrentDrawingModel = jest.fn(() => null);
+        editor.getCurrentGlyphModel = jest.fn(() => null);
+        editor.abortActiveDragTransaction = jest.fn();
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.flushPendingRemoteRefreshAfterDrag = jest.fn(() => {
+            editor.pendingRemoteRefreshAfterDrag = false;
+        });
+
+        // 1) Marquee early return
+        editor.isMarqueeSelecting = true;
+        editor.pendingRemoteRefreshAfterDrag = true;
+        await editor.onMouseUp({});
+        expect(editor.flushPendingRemoteRefreshAfterDrag).toHaveBeenCalledTimes(
+            1
+        );
+
+        // 2) Transient anchor early return
+        editor.isMarqueeSelecting = false;
+        editor.isDraggingTransientAnchor = true;
+        editor._hasMoved = false;
+        editor._transientDrag = null;
+        editor.pendingRemoteRefreshAfterDrag = true;
+        await editor.onMouseUp({});
+        expect(editor.flushPendingRemoteRefreshAfterDrag).toHaveBeenCalledTimes(
+            2
+        );
+
+        // 3) cancelGuideDrag()
+        editor.isDraggingGuide = true;
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor.cancelGuideDrag();
+        expect(editor.abortActiveDragTransaction).toHaveBeenCalledTimes(1);
+        expect(
+            editor.syncCurrentExactDrawingDataFromModel
+        ).toHaveBeenCalledTimes(1);
+        expect(editor.glyphCanvas.render).toHaveBeenCalled();
+        expect(editor.flushPendingRemoteRefreshAfterDrag).toHaveBeenCalledTimes(
+            3
+        );
+    });
+
+    test('PM-399: onSliderMouseDown() and onSliderChange() commit pending keyboard preview before clearing selectedDrawingId', () => {
+        const order = [];
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.selectedDrawingId = 'M1';
+        editor.isPreviewMode = false;
+        editor.isInterpolating = false;
+        editor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Arrow key' },
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false
+        };
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(
+            () => editor._keyboardPreviewCommitState.kind !== 'idle'
+        );
+        editor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit:${reason}:sel=${editor.selectedDrawingId}`);
+            editor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
+            return true;
+        });
+        editor.captureInterpolationBboxCenterAnchor = jest.fn();
+        editor.findMatchingDrawingForActiveEdit = jest.fn(() => null);
+        editor.escapeState = { save: jest.fn(() => false) };
+        editor.updateDrawingSelection = jest.fn(() => {
+            order.push(`updateSelection:sel=${editor.selectedDrawingId}`);
+        });
+        editor.glyphCanvas = {
+            axesManager: { variationSettings: {} },
+            render: jest.fn()
+        };
+
+        editor.onSliderMouseDown();
+        expect(order).toEqual(['commit:axis-slider:sel=M1']);
+
+        // Re-arm pending state and test direct onSliderChange() without mousedown
+        order.length = 0;
+        editor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Arrow key' },
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false
+        };
+        editor.onSliderChange('wght', 550);
+        expect(order).toEqual([
+            'commit:axis-slider:sel=M1',
+            'updateSelection:sel=null'
+        ]);
+    });
+
+    test('PM-399: commitPendingKeyboardPreviewCommit() aborts without writing if target drawing changed mid-await', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        const guard = {
+            glyphName: 'a',
+            drawingId: 'M1',
+            modelDrawing: {},
+            modelBaseline: 'b0',
+            editorBaseline: 'b0',
+            editorExpected: 'b1'
+        };
+        editor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Arrow key' },
+            guard,
+            sidebearingActive: true,
+            refreshAfterCommit: false
+        };
+        editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+            () => 'keyboard-sidebearing'
+        );
+        editor.getCommittedCompileMetadata = jest.fn(() => ({
+            changeSource: 'keyboard-sidebearing',
+            editType: 'sidebearing'
+        }));
+        let currentTarget = { glyphName: 'a', drawingId: 'M1' };
+        editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+            async () => {
+                // Target changes while awaiting sidebearing worker refresh
+                currentTarget = { glyphName: 'b', drawingId: 'M2' };
+            }
+        );
+        editor.isPreviewEditTargetCurrent = jest.fn(
+            (g) =>
+                g.glyphName === currentTarget.glyphName &&
+                g.drawingId === currentTarget.drawingId
+        );
+        editor.previewEditConflicts = jest.fn(() => false);
+        editor.saveDrawingData = jest.fn(async () => {});
+        editor.writeKeyboardPreviewCommit = jest.fn();
+        editor.finishKeyboardPreviewCommit = jest.fn(() => {
+            editor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
+        });
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+
+        await editor.commitPendingKeyboardPreviewCommit();
+
+        expect(editor.saveDrawingData).not.toHaveBeenCalled();
+        expect(editor.writeKeyboardPreviewCommit).not.toHaveBeenCalled();
+        expect(window.patchSyncEngine.abortTransaction).toHaveBeenCalledTimes(
+            1
+        );
+        expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+    });
+
+    test('PM-399: exitComponentEditing() awaits in-flight committing keyboard preview before popping glyphStack', async () => {
+        const order = [];
+        let resolveInFlight;
+        const inFlight = new Promise((resolve) => {
+            resolveInFlight = resolve;
+        });
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._hasOpenDragTransaction = false;
+        editor._keyboardPreviewCommitState = {
+            kind: 'committing',
+            commit: { preMoveDesc: 'Arrow key' },
+            guard: null,
+            sidebearingActive: true,
+            refreshAfterCommit: false,
+            inFlight
+        };
+        editor.isEditingComponent = jest.fn(() => true);
+        editor.getComponentDepth = jest.fn(() => 1);
+        editor.saveCurrentDrawingSelectionState = jest.fn(() => {
+            order.push('save-selection');
+        });
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'adieresis' },
+            { glyphName: 'a', componentIndex: 0 }
+        ]);
+        editor.getRootDrawingStackToken = jest.fn(() => 'M1');
+        editor.buildGlyphStack = jest.fn(() => {
+            order.push('pop-stack');
+        });
+        editor.getCurrentDrawingId = jest.fn(() => 'M1');
+        editor.clearAllSelections = jest.fn();
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'adieresis')
+        };
+
+        const exitPromise = editor.exitComponentEditing();
+        await Promise.resolve();
+        expect(order).toEqual([]);
+
+        order.push('in-flight-done');
+        editor._keyboardPreviewCommitState = {
+            kind: 'idle',
+            guard: null,
+            sidebearingActive: false
+        };
+        resolveInFlight();
+
+        const exited = await exitPromise;
+        expect(exited).toBe(true);
+        expect(order).toEqual([
+            'in-flight-done',
+            'save-selection',
+            'pop-stack'
+        ]);
+    });
+
+    test('PM-400: enterComponentEditing() validates componentIndex against current stack drawing, not root drawingData', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => false);
+        // Root glyph has only 1 shape (index 0); nested component at depth 1 has 2 shapes (index 0, 1).
+        editor.drawingData = {
+            shapes: [{ reference: 'nestedParent' }]
+        };
+        const nestedDrawing = {
+            shapes: [{ reference: 'firstChild' }, { reference: 'secondChild' }]
+        };
+        editor.getCurrentDrawingDataFromStack = jest.fn(() => nestedDrawing);
+        editor.saveCurrentDrawingSelectionState = jest.fn();
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'rootGlyph', layerId: 'M1' },
+            {
+                glyphName: 'nestedParent',
+                layerId: 'M1',
+                componentIndex: 0
+            }
+        ]);
+        editor.clearAllSelections = jest.fn();
+        editor.getComponentDepth = jest.fn(() => 1);
+        editor.getRootDrawingStackToken = jest.fn(() => 'M1');
+        editor.buildGlyphStack = jest.fn();
+        editor.getCurrentDrawingId = jest.fn(() => 'M1');
+        editor.fetchDrawingData = jest.fn(async () => {});
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'rootGlyph')
+        };
+
+        await editor.enterComponentEditing(1, true);
+
+        expect(editor.buildGlyphStack).toHaveBeenCalledWith(
+            'rootGlyph',
+            'M1',
+            [0, 1]
+        );
+        expect(editor.currentGlyphName).toBe('secondChild');
     });
 });

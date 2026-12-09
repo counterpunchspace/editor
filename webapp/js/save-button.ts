@@ -125,6 +125,19 @@ class SaveButton {
             return;
         }
 
+        const glyphCanvas = (
+            window as Window & {
+                glyphCanvas?: {
+                    flushLiveKerningPreview?: () => void;
+                    outlineEditor?: {
+                        flushPendingKeyboardPreviewCommit?: () => Promise<void>;
+                    };
+                };
+            }
+        ).glyphCanvas;
+        glyphCanvas?.flushLiveKerningPreview?.();
+        await glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+
         // A linked window shows its main window's font. The main window holds
         // the file, its folder layout and the access to it, so it saves.
         const main = this.reachableMainWindow();

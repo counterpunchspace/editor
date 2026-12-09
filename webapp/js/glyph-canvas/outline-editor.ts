@@ -2286,7 +2286,7 @@ export class OutlineEditor {
         }
 
         const sourceGlyphName = this.getAuthoringGlyphName(
-            this.glyphCanvas.getCurrentGlyphName()
+            this.glyphCanvas?.getCurrentGlyphName?.()
         );
         if (this.getGlyphModelByName(sourceGlyphName)) {
             this.authoringRootGlyphName = sourceGlyphName;
@@ -5384,6 +5384,12 @@ export class OutlineEditor {
                     }
 
                     const guard = this._keyboardPreviewCommitState.guard;
+                    if (guard && !this.isPreviewEditTargetCurrent(guard)) {
+                        console.warn(
+                            `[OutlineEditor] Pending arrow-key edit of ${guard.glyphName}/${guard.drawingId} not written (debounced-commit): another drawing is selected`
+                        );
+                        return;
+                    }
                     if (guard && this.previewEditConflicts(guard)) {
                         // The documents changed this drawing under the pending
                         // edit; writing the editor's drawing would undo that.
@@ -6417,14 +6423,14 @@ export class OutlineEditor {
     }
 
     private resetLiveAnchorRefreshState(): void {
-        this.liveDragEditFunnel.clearQueued();
+        this.liveDragEditFunnel?.clearQueued?.();
         this._cachedAnchorDragScopeSourceGlyphName = null;
         this._cachedAnchorDragScopeVisibleKey = '';
         this._cachedAnchorDragScopeGlyphNames = null;
         this._lastLiveAnchorPreviewTargets = [];
         this._lastLiveAnchorRecomposeTargets = [];
         this._anchorDragHasCascadeDependents = false;
-        this._anchorPreviewGate.reset();
+        this._anchorPreviewGate?.reset?.();
         this.resetLiveOutlineRefreshState();
         this.resetLiveSidebearingRefreshState();
     }
@@ -11746,7 +11752,7 @@ export class OutlineEditor {
         }
 
         if (this.isEditingComponent()) {
-            this.exitComponentEditing();
+            await this.exitComponentEditing();
             return;
         }
 
@@ -11808,6 +11814,11 @@ export class OutlineEditor {
 
     onSliderMouseDown() {
         if (!this.active) return;
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('axis-slider');
+        } else if (this.hasPendingKeyboardPreviewCommit()) {
+            void this.flushPendingKeyboardPreviewCommit();
+        }
         this.captureInterpolationBboxCenterAnchor();
         // Remember if preview was already on (from keyboard toggle)
         this.previewModeBeforeSlider = this.isPreviewMode;
@@ -11834,6 +11845,9 @@ export class OutlineEditor {
             isInterpolating: this.isInterpolating,
             selectedDrawingId: this.selectedDrawingId
         });
+        if (this.active && this.hasPendingKeyboardPreviewCommit()) {
+            await this.flushPendingKeyboardPreviewCommit();
+        }
         if (this.active && this.isPreviewMode) {
             // Only exit preview mode if we entered it via slider
             // If it was already on (from keyboard), keep it on
@@ -11925,6 +11939,11 @@ export class OutlineEditor {
 
         // Save current state before leaving a selected drawing (once per session).
         // Stay selected when the slider is still on that stored location.
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('axis-slider');
+        } else if (this.hasPendingKeyboardPreviewCommit()) {
+            void this.flushPendingKeyboardPreviewCommit();
+        }
         if (this.selectedDrawingId !== null) {
             if (
                 this.escapeState.save(
@@ -12557,7 +12576,7 @@ export class OutlineEditor {
         }
 
         if (componentPath.length === 0) {
-            this.exitAllComponentEditing();
+            await this.exitAllComponentEditing();
             this.clearAllSelections();
             this.currentGlyphName = this.glyphCanvas.getCurrentGlyphName();
             this.glyphCanvas.updateComponentBreadcrumb();
@@ -12566,7 +12585,7 @@ export class OutlineEditor {
             return;
         }
 
-        this.exitAllComponentEditing();
+        await this.exitAllComponentEditing();
         this.selectedComponents = [];
 
         for (let i = 0; i < componentPath.length; i++) {
@@ -14968,6 +14987,10 @@ export class OutlineEditor {
         this.resetLiveSidebearingRefreshState();
         fontManager.clearLiveDragPreview?.();
         this.syncCurrentExactDrawingDataFromModel();
+        this.flushPendingRemoteRefreshAfterDrag();
+    }
+
+    private flushPendingRemoteRefreshAfterDrag(): void {
         if (this.pendingRemoteRefreshAfterDrag) {
             this.pendingRemoteRefreshAfterDrag = false;
             void queueCanvasRefreshFromCommittedModel();
@@ -14981,6 +15004,9 @@ export class OutlineEditor {
         this._dragType = null;
         this.resetInteractionState();
         this.abortActiveDragTransaction();
+        this.syncCurrentExactDrawingDataFromModel();
+        this.glyphCanvas?.render?.();
+        this.flushPendingRemoteRefreshAfterDrag();
     }
 
     _updateDraggedGuide(deltaX: number, deltaY: number): void {
@@ -15328,6 +15354,7 @@ export class OutlineEditor {
                 this.glyphCanvas.render();
             }
             this.resetMarqueeSelection();
+            this.flushPendingRemoteRefreshAfterDrag();
             return;
         }
 
@@ -15367,6 +15394,7 @@ export class OutlineEditor {
             }
             this.resetDragGestureState();
             this.glyphCanvas.render();
+            this.flushPendingRemoteRefreshAfterDrag();
             return;
         }
 
@@ -20083,7 +20111,11 @@ export class OutlineEditor {
             );
         };
 
-        if (!currentDrawingData || !currentDrawingModel) {
+        if (
+            !currentDrawingData ||
+            !currentDrawingModel ||
+            typeof currentDrawingModel.toJSON !== 'function'
+        ) {
             restoreRetainedVerticalMetrics();
             return;
         }
@@ -21608,7 +21640,34 @@ export class OutlineEditor {
         this.cancelQueuedKeyboardPreviewMoves();
         this.setCommandKeyPressed(false);
         this.spaceKeyPressed = false;
-        this.resetInteractionState();
+        const wasDragging =
+            this._hasOpenDragTransaction ||
+            this.isResizingSelection ||
+            this.isDraggingPoint ||
+            this.isDraggingAnchor ||
+            this.isDraggingComponent ||
+            this.isDraggingSidebearing ||
+            this.isDraggingGuide;
+        const wasMarqueeSelecting = this.isMarqueeSelecting;
+        const wasDraggingTransientAnchor = this.isDraggingTransientAnchor;
+        if (wasDragging) {
+            this.cancelActivePointerDrag();
+            this.glyphCanvas?.render?.();
+        } else {
+            this.resetInteractionState();
+            if (wasMarqueeSelecting) {
+                this.resetMarqueeSelection();
+            }
+            if (wasDraggingTransientAnchor) {
+                this._dragType = null;
+                this._transientDrag = null;
+                this._hasMoved = false;
+                this.resetDragGestureState();
+            }
+            if (wasMarqueeSelecting || wasDraggingTransientAnchor) {
+                this.flushPendingRemoteRefreshAfterDrag();
+            }
+        }
         this.isSlidingSmoothPointAlongCurve = false;
         this.isSnappedToCloseOpenPath = false;
         // Exit preview mode if active
@@ -23814,19 +23873,12 @@ export class OutlineEditor {
             }
         }
 
-        if (
-            !this.drawingData ||
-            !this.drawingData.shapes ||
-            !this.drawingData.shapes[componentIndex]
-        ) {
-            return;
-        }
-
         // Get the component shape from current position in stack
         const currentDrawingData =
             this.getCurrentDrawingDataFromStack() || this.drawingData;
 
         if (
+            !currentDrawingData ||
             !currentDrawingData.shapes ||
             !currentDrawingData.shapes[componentIndex]
         ) {
@@ -23926,7 +23978,9 @@ export class OutlineEditor {
         }
     }
 
-    exitComponentEditing(skipUIUpdate: boolean = false): boolean {
+    async exitComponentEditing(
+        skipUIUpdate: boolean = false
+    ): Promise<boolean> {
         // Exit current component editing level
         // With glyph_stack: we DON'T restore drawingData, we just update the stack
         // drawingData ALWAYS remains the root glyph's data
@@ -23944,8 +23998,11 @@ export class OutlineEditor {
             this.cancelActivePointerDrag();
         }
 
-        if (this._keyboardPreviewCommitState?.kind === 'pending') {
-            this.commitPendingKeyboardPreviewNow('exit-component-editing');
+        if ((this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle') {
+            await this.flushPendingKeyboardPreviewCommit();
+            if (!this.isEditingComponent()) {
+                return false;
+            }
         }
 
         this.saveCurrentDrawingSelectionState();
@@ -23989,11 +24046,11 @@ export class OutlineEditor {
         return true;
     }
 
-    exitAllComponentEditing(): void {
+    async exitAllComponentEditing(): Promise<void> {
         // If we're in nested component mode, exit all levels first
         // Skip UI updates during batch exit to avoid duplicate drawing interfaces
         while (this.isEditingComponent()) {
-            this.exitComponentEditing(true); // Skip UI updates
+            await this.exitComponentEditing(true); // Skip UI updates
         }
     }
 
@@ -24073,13 +24130,15 @@ export class OutlineEditor {
                 }
 
                 item.addEventListener('click', () => {
-                    const levelsToExit = parsedStack.length - 1 - index;
-                    for (let i = 0; i < levelsToExit; i++) {
-                        this.exitComponentEditing(true);
-                    }
-                    if (levelsToExit > 0) {
-                        this.glyphCanvas.doUIUpdate();
-                    }
+                    void (async () => {
+                        const levelsToExit = parsedStack.length - 1 - index;
+                        for (let i = 0; i < levelsToExit; i++) {
+                            await this.exitComponentEditing(true);
+                        }
+                        if (levelsToExit > 0) {
+                            this.glyphCanvas.doUIUpdate();
+                        }
+                    })();
                 });
 
                 glyphNameElement.appendChild(item);

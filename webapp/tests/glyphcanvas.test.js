@@ -15225,14 +15225,16 @@ describe('GlyphCanvas component editing stack', () => {
             featureComponentDrawing
         );
 
-        expect(canvas.outlineEditor.exitComponentEditing(true)).toBe(true);
+        expect(await canvas.outlineEditor.exitComponentEditing(true)).toBe(
+            true
+        );
         expect(canvas.outlineEditor.glyphStack).toBe(
             'dollar.feaVar.0@feature-root-layer'
         );
     });
 
-    test('should exit component editing when not in component mode', () => {
-        const result = canvas.outlineEditor.exitComponentEditing();
+    test('should exit component editing when not in component mode', async () => {
+        const result = await canvas.outlineEditor.exitComponentEditing();
         expect(result).toBe(false);
         expect(canvas.outlineEditor.isEditingComponent()).toBe(false);
     });

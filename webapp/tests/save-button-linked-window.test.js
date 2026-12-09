@@ -60,6 +60,7 @@ describe('Save in a linked window', () => {
     afterEach(() => {
         delete window.windowRole;
         delete window.fontManager;
+        delete window.glyphCanvas;
         Object.defineProperty(window, 'opener', {
             value: null,
             configurable: true
@@ -133,5 +134,50 @@ describe('Save in a linked window', () => {
         await window.saveButton.handleSave();
 
         expect(main.saveButton.handleSave).not.toHaveBeenCalled();
+    });
+
+    test('PM-401: handleSave() flushes pending keyboard preview and live kerning before syncing/saving non-cloud fonts', async () => {
+        const order = [];
+        let dirty = false;
+        window.windowRole = { isLinkedWindow: () => false };
+        window.glyphCanvas = {
+            flushLiveKerningPreview: jest.fn(() => {
+                order.push('flush-kerning');
+            }),
+            outlineEditor: {
+                flushPendingKeyboardPreviewCommit: jest.fn(async () => {
+                    order.push('flush-keyboard-start');
+                    await Promise.resolve();
+                    dirty = true;
+                    order.push('flush-keyboard-done');
+                })
+            }
+        };
+        window.fontManager = {
+            currentFontId: 'f1',
+            currentFont: {
+                path: '/local/Test.glyphs',
+                hasUnsavedChanges: false,
+                sourcePlugin: { getId: () => 'memory', getIcon: () => '' },
+                syncJsonFromModel: jest.fn(() => {
+                    order.push('syncJsonFromModel');
+                }),
+                save: jest.fn(async () => {
+                    order.push('save');
+                })
+            },
+            hasUnsyncedChanges: () => dirty,
+            updateDirtyIndicator: jest.fn(async () => {})
+        };
+
+        await window.saveButton.handleSave();
+
+        expect(order).toEqual([
+            'flush-kerning',
+            'flush-keyboard-start',
+            'flush-keyboard-done',
+            'syncJsonFromModel',
+            'save'
+        ]);
     });
 });
