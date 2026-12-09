@@ -27986,14 +27986,16 @@ test.describe('cloud collaboration fuzz', () => {
                     sc = vm.fontToScreenCoordinates(fontX, fontY);
                     const rect = gc.canvas.getBoundingClientRect();
                     const changeLog = bridge?.getChangeLog?.() ?? [];
-                    const historyItemCount = new Set(
-                        changeLog.map((entry: any) => entry?.historyItemId)
-                    ).size;
+                    const lastHistoryItemId =
+                        changeLog.length > 0
+                            ? (changeLog[changeLog.length - 1]?.historyItemId ??
+                              null)
+                            : null;
                     return {
                         clientX: rect.left + sc.x,
                         clientY: rect.top + sc.y,
                         width0: Number(drawing.width),
-                        historyItemCount
+                        lastHistoryItemId
                     };
                 }, dragGlyph);
                 expect(
@@ -28003,7 +28005,7 @@ test.describe('cloud collaboration fuzz', () => {
                 let startX = preDrag!.clientX;
                 let startY = preDrag!.clientY;
                 const width0 = preDrag!.width0;
-                const historyItemCountBefore = preDrag!.historyItemCount;
+                const lastHistoryItemIdBefore = preDrag!.lastHistoryItemId;
 
                 let mouseDown = false;
                 try {
@@ -28280,12 +28282,20 @@ test.describe('cloud collaboration fuzz', () => {
                                                 : null;
                                             const changeLog =
                                                 bridge?.getChangeLog?.() ?? [];
-                                            const historyItemCount = new Set(
-                                                changeLog.map(
-                                                    (entry: any) =>
-                                                        entry?.historyItemId
-                                                )
-                                            ).size;
+                                            const lastEntry =
+                                                changeLog.length > 0
+                                                    ? changeLog[
+                                                          changeLog.length - 1
+                                                      ]
+                                                    : null;
+                                            const pushedDragHistoryItem =
+                                                Boolean(
+                                                    lastEntry?.historyItemId
+                                                ) &&
+                                                lastEntry.historyItemId !==
+                                                    prevHistoryId &&
+                                                lastEntry.transactionLabel ===
+                                                    'Drag point';
                                             return {
                                                 inTransaction:
                                                     bridge?.inTransaction ===
@@ -28306,7 +28316,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                 width: drawing
                                                     ? Number(drawing.width)
                                                     : null,
-                                                historyItemCount,
+                                                pushedDragHistoryItem,
                                                 senderKind:
                                                     w.windowSync
                                                         ?.livePreviewSenderState
@@ -28318,7 +28328,9 @@ test.describe('cloud collaboration fuzz', () => {
                                             ci: contourIndex,
                                             ni: nodeIndex,
                                             origX: x0,
-                                            origY: y0
+                                            origY: y0,
+                                            prevHistoryId:
+                                                lastHistoryItemIdBefore
                                         }
                                     ),
                                     linkedPage.evaluate(() => {
@@ -28347,8 +28359,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             mPost.pendingRemoteRefreshAfterDrag,
                                         nodeMoved: mPost.nodeMoved,
                                         width: mPost.width,
-                                        historyItemCount:
-                                            mPost.historyItemCount,
+                                        pushedDragHistoryItem:
+                                            mPost.pushedDragHistoryItem,
                                         senderKind: mPost.senderKind
                                     },
                                     l1Post
@@ -28368,7 +28380,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 pendingRemoteRefreshAfterDrag: false,
                                 nodeMoved: true,
                                 width: width0 + 11,
-                                historyItemCount: historyItemCountBefore + 1,
+                                pushedDragHistoryItem: true,
                                 senderKind: 'idle'
                             },
                             l1Post: {
