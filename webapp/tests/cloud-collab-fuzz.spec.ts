@@ -29097,6 +29097,11 @@ test.describe('cloud collaboration fuzz', () => {
                             ) {
                                 oe.activeEditTool = 'select';
                             }
+                            const prevGuidelinesVisible =
+                                oe.guidelinesVisible === true;
+                            if (!prevGuidelinesVisible) {
+                                oe.setGuidelinesVisible?.(true);
+                            }
                             oe.selectedPoints = [];
                             oe.selectedAnchors = [];
                             oe.selectedComponents = [];
@@ -29131,7 +29136,8 @@ test.describe('cloud collaboration fuzz', () => {
                                 clientY: rect.top + sc.y,
                                 guideX0: Number(modelGuide.pos.x),
                                 guideY0: Number(modelGuide.pos.y),
-                                width0: Number(drawing.width)
+                                width0: Number(drawing.width),
+                                prevGuidelinesVisible
                             };
                         },
                         dragGlyph
@@ -29343,6 +29349,20 @@ test.describe('cloud collaboration fuzz', () => {
                     } finally {
                         if (guideMouseDown) {
                             await mainPage.mouse.up().catch(() => {});
+                        }
+                        if (
+                            preGuideDrag &&
+                            !preGuideDrag.prevGuidelinesVisible
+                        ) {
+                            await mainPage
+                                .evaluate(() => {
+                                    (
+                                        window as any
+                                    ).glyphCanvas?.outlineEditor?.setGuidelinesVisible?.(
+                                        false
+                                    );
+                                })
+                                .catch(() => {});
                         }
                     }
                 }
