@@ -9618,15 +9618,34 @@ export class OutlineEditor {
     }
 
     private getExactDrawingDataForSelection(
-        glyphName: string,
+        rootGlyphName: string,
         drawingId: string
     ): any | null {
+        if (this.isEditingComponent()) {
+            // `this.drawingData` must always hold the root glyph’s drawing
+            // (with nested component `layerData` populated recursively).
+            // Building from the nested component’s flat drawing corrupts
+            // `resolveStackLevel()` / `getCurrentDrawingDataFromStack()`
+            // ("Shape at index 0 is not a component", PM-384b).
+            const parsedStack = this.parseGlyphStack();
+            const rootSelectionGlyphName =
+                parsedStack[0]?.glyphName || rootGlyphName;
+            const rootDrawingId = this.getRootDrawingId();
+            if (!rootSelectionGlyphName || !rootDrawingId) {
+                return null;
+            }
+            return this.buildExactDrawingDataFromModel(
+                rootSelectionGlyphName,
+                rootDrawingId
+            );
+        }
+
         const owningGlyph = this.resolveOwningGlyphForDrawing(
             drawingId,
-            glyphName
+            rootGlyphName
         );
         return this.buildExactDrawingDataFromModel(
-            owningGlyph?.glyphName || glyphName,
+            owningGlyph?.glyphName || rootGlyphName,
             drawingId
         );
     }
@@ -9677,7 +9696,7 @@ export class OutlineEditor {
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.selectionGlyphName,
+                target.glyphName,
                 selectedDrawingId
             );
             if (!exactDrawingData) {
@@ -22384,7 +22403,7 @@ export class OutlineEditor {
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.selectionGlyphName,
+                target.glyphName,
                 this.selectedDrawingId
             );
             if (!exactDrawingData) {
@@ -22751,7 +22770,7 @@ export class OutlineEditor {
         let exactDrawingData: any | null = null;
         try {
             exactDrawingData = this.getExactDrawingDataForSelection(
-                selectionGlyphName,
+                glyphName,
                 this.selectedDrawingId
             );
         } catch (error) {

@@ -3066,4 +3066,53 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             rootDrawing.shapes[0].layerData
         );
     });
+
+    test('PM-384b: getExactDrawingDataForSelection and refreshSelectedDrawingFromModel always build from root glyph even when resolveExactDrawingTarget returns nested selectionGlyphName', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.selectedDrawingId = 'M1';
+        editor.glyphStack = 'adieresis@M1/0:a@M1';
+        editor.isEditingComponent = jest.fn(() => true);
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'adieresis', layerId: 'M1' },
+            { glyphName: 'a', layerId: 'M1', componentIndex: 0 }
+        ]);
+        editor.getRootDrawingId = jest.fn(() => 'M1');
+        editor.protectPendingPreviewBeforeReload = jest.fn(() => 'proceed');
+        editor.resolveExactDrawingTarget = jest.fn(() => ({
+            glyphName: 'adieresis',
+            selectionGlyphName: 'a'
+        }));
+        const rootDrawing = {
+            id: 'M1',
+            width: 508,
+            shapes: [
+                {
+                    reference: 'a',
+                    transform: [1, 0, 0, 1, 0, 0],
+                    layerData: { id: 'M1', width: 508, shapes: [] }
+                }
+            ]
+        };
+        editor.buildExactDrawingDataFromModel = jest.fn(
+            (glyphName, drawingId) =>
+                glyphName === 'adieresis' && drawingId === 'M1'
+                    ? rootDrawing
+                    : null
+        );
+        editor.applyExactSelectedDrawingData = jest.fn((data) => {
+            editor.drawingData = data;
+        });
+
+        const ok = editor.refreshSelectedDrawingFromModel();
+
+        expect(ok).toBe(true);
+        expect(editor.buildExactDrawingDataFromModel).toHaveBeenCalledWith(
+            'adieresis',
+            'M1'
+        );
+        expect(editor.getCurrentDrawingDataFromStack()).toEqual(
+            rootDrawing.shapes[0].layerData
+        );
+    });
 });
