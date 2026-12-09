@@ -14891,6 +14891,7 @@ export class OutlineEditor {
         this.cancelPendingDragMetricsUpdate();
         this.resetLiveOutlineRefreshState();
         this.resetLiveAnchorRefreshState();
+        this.revertLiveSidebearingSessionAdvances();
         this.resetLiveSidebearingRefreshState();
         fontManager.clearLiveDragPreview?.();
         this.syncCurrentExactDrawingDataFromModel();
@@ -15499,6 +15500,7 @@ export class OutlineEditor {
         if (wasDragging) {
             let commitPromise: Promise<void> | null = null;
             commitPromise = (async () => {
+                let abortedInCatch = false;
                 try {
                     await this.drainLiveDragRefreshBeforeCommit();
                     if ((this._dragTransactionGeneration ?? 0) !== dragGen) {
@@ -15858,7 +15860,11 @@ export class OutlineEditor {
                     if ((this._dragTransactionGeneration ?? 0) !== dragGen) {
                         return;
                     }
+                    abortedInCatch = true;
                     abortDragTransaction();
+                    if (endingSidebearingDrag) {
+                        this.revertLiveSidebearingSessionAdvances();
+                    }
                     reportRefusedEdit(error);
                     this.syncCurrentExactDrawingDataFromModel();
                     this.glyphCanvas.updatePropertyPanel();
@@ -15867,7 +15873,10 @@ export class OutlineEditor {
                     if (this._activeDragCommitPromise === commitPromise) {
                         this._activeDragCommitPromise = null;
                     }
-                    if ((this._dragTransactionGeneration ?? 0) === dragGen) {
+                    if (
+                        (this._dragTransactionGeneration ?? 0) === dragGen ||
+                        abortedInCatch
+                    ) {
                         // Always clear the worker overlay after Yjs so drag-2 cannot
                         // inherit a prior physical generation (sidebearing + anchor).
                         fontManager.clearLiveDragPreview();
@@ -15881,7 +15890,9 @@ export class OutlineEditor {
                         this.isDraggingSidebearing = false;
                         this.resetLiveSidebearingRefreshState({
                             preservePendingBboxAnchor:
-                                endingSidebearingDrag && this._hasMoved
+                                !abortedInCatch &&
+                                endingSidebearingDrag &&
+                                this._hasMoved
                         });
                         this._hasMoved = false;
                         this._preDragDesc = null;

@@ -10870,11 +10870,14 @@ test.describe('cloud collaboration fuzz', () => {
                     name: partedGlyph
                 });
                 await converge('after adding fuzz.parted', 90000);
-                // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as both O2's
-                // and M's active editor glyph so both open live glyph WebSockets:
-                // O2 enters `sending-parted` (with mid-part `tail_full` retry +
-                // mid-part WS drop & resume), while M holds O2's leading part in
-                // `_partedInbound` and commits a concurrent edit (FG-1).
+                // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as O2's,
+                // M's, and I's active editor glyph so all three open live glyph
+                // WebSockets: O2 enters `sending-parted` (with mid-part
+                // `tail_full` retry + mid-part WS drop & resume), M holds O2's
+                // leading part in `_partedInbound` and commits a concurrent edit
+                // (FG-1), and I holds O2's leading part in `_partedInbound`
+                // before switching away to `'a'` so I's glyph WS closes mid-part
+                // and I must catch up via HTTP once O2 finishes (FH-210a/CT-354).
                 const activateLiveParted = async (page: Page) => {
                     await page.evaluate((name) => {
                         const w = window as any;
@@ -10947,7 +10950,8 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 await Promise.all([
                     activateLiveParted(windows[2].page),
-                    activateLiveParted(mainPage)
+                    activateLiveParted(mainPage),
+                    activateLiveParted(inviteePage)
                 ]);
                 const {
                     width: initialMainPartedWidth,
@@ -11171,35 +11175,43 @@ test.describe('cloud collaboration fuzz', () => {
                         partedResult.sent,
                         'multipart split: large geometry update committed on O2'
                     ).toBe(true);
-                    // FG-1: while O2's part 2/N is held, wait for M to hold
-                    // part 1/N in `_partedInbound`, then commit a concurrent
-                    // small edit on M and verify M does not poison the document.
+                    // FG-1 + FH-210a (CT-354): while O2's part 2/N is held, wait
+                    // for both M and I to hold part 1/N in `_partedInbound`,
+                    // commit a concurrent small edit on M, and switch I away to
+                    // `'a'` so I's glyph WS closes mid-part before FG-2.
                     const concurrentMainDelta = 17;
                     try {
-                        await mainPage.waitForFunction(
-                            (name) => {
-                                const w = window as any;
-                                const docId =
-                                    w.patchSyncEngine?.glyphDocumentIdForName?.(
-                                        name
-                                    );
-                                const st = docId
-                                    ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
-                                          docId
-                                      )
-                                    : null;
-                                const adapter =
-                                    st &&
-                                    (st.kind === 'socket' ||
-                                        st.kind === 'draining' ||
-                                        st.kind === 'connecting')
-                                        ? st.adapter
+                        const waitForPartedInbound = (page: Page) =>
+                            page.waitForFunction(
+                                (name) => {
+                                    const w = window as any;
+                                    const docId =
+                                        w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                            name
+                                        );
+                                    const st = docId
+                                        ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                              docId
+                                          )
                                         : null;
-                                return (adapter?._partedInbound?.size ?? 0) > 0;
-                            },
-                            partedGlyph,
-                            { timeout: 30000 }
-                        );
+                                    const adapter =
+                                        st &&
+                                        (st.kind === 'socket' ||
+                                            st.kind === 'draining' ||
+                                            st.kind === 'connecting')
+                                            ? st.adapter
+                                            : null;
+                                    return (
+                                        (adapter?._partedInbound?.size ?? 0) > 0
+                                    );
+                                },
+                                partedGlyph,
+                                { timeout: 30000 }
+                            );
+                        await Promise.all([
+                            waitForPartedInbound(mainPage),
+                            waitForPartedInbound(inviteePage)
+                        ]);
                         record(
                             `multipart split (FG-1): M holds O2 part 1/N in _partedInbound; committing concurrent edit on M`
                         );
@@ -11274,6 +11286,42 @@ test.describe('cloud collaboration fuzz', () => {
                             mainMidPartHealth.lifecycleKind,
                             'multipart split (FG-1): M live socket stayed healthy across interleaved ownRow'
                         ).toBe('live');
+                        // FH-210a (CT-354): while O2 still holds Part 2/N,
+                        // switch I away to `'a'` so I's glyph WS closes while
+                        // holding unapplied leading Part 1/N in `_partedInbound`
+                        // (still letting I run FG-2's mid-part HTTP GET /live).
+                        record(
+                            `multipart split (FH-210a/CT-354): I holds O2 part 1/N in _partedInbound; switching I away to 'a' to close glyph WS mid-part`
+                        );
+                        await releaseLivePartedPin(inviteePage);
+                        await openFuzzGlyph(
+                            inviteePage,
+                            'a',
+                            FUZZ_STATIONS[0].id
+                        );
+                        await inviteePage.waitForFunction(
+                            (name) => {
+                                const w = window as any;
+                                const docId =
+                                    w.patchSyncEngine?.glyphDocumentIdForName?.(
+                                        name
+                                    );
+                                const st = docId
+                                    ? w.cloudPlugin?._liveSession?.getGlyphTransportState?.(
+                                          docId
+                                      )
+                                    : null;
+                                return !(
+                                    st &&
+                                    (st.kind === 'socket' ||
+                                        st.kind === 'draining' ||
+                                        st.kind === 'connecting') &&
+                                    st.adapter
+                                );
+                            },
+                            partedGlyph,
+                            { timeout: 15000 }
+                        );
                         // FG-2 (WS mid-part): while O2 still holds Part 2/N,
                         // trigger an HTTP GET /live catch-up on I (passing
                         // `matchCoreRevision: false`) so I observes Part 1/N
@@ -11397,6 +11445,58 @@ test.describe('cloud collaboration fuzz', () => {
                             .catch(() => {});
                     }
                     await waitForCloudLiveIdle(windows[2].page, 120000);
+                    // FH-210a (CT-354): before I reconnects WS to fuzz.parted,
+                    // verify I catches up fuzz.parted via HTTP after closing
+                    // its glyph WS while holding unapplied leading part 1/N.
+                    await expect
+                        .poll(
+                            () =>
+                                inviteePage.evaluate((name) => {
+                                    const w = window as any;
+                                    const m1 = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    const fs = m1?.format_specific ?? {};
+                                    let partedKeyCount = 0;
+                                    for (const k of Object.keys(fs)) {
+                                        if (
+                                            k.startsWith(
+                                                'com.counterpunch.fuzzParted.'
+                                            )
+                                        ) {
+                                            partedKeyCount += 1;
+                                        }
+                                    }
+                                    return {
+                                        shapes: m1?.shapes?.length ?? 0,
+                                        hasFirst:
+                                            typeof fs[
+                                                'com.counterpunch.fuzzParted.0'
+                                            ] === 'string',
+                                        hasLast:
+                                            typeof fs[
+                                                'com.counterpunch.fuzzParted.599'
+                                            ] === 'string',
+                                        partedKeyCount,
+                                        broken: (
+                                            w.__collabBrokenDocuments?.() ?? []
+                                        ).length
+                                    };
+                                }, partedGlyph),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'multipart split (FH-210a/CT-354): I caught up fuzz.parted via HTTP after closing glyph WS mid-part with all 40 contours, format_specific keys, and zero broken docs'
+                            }
+                        )
+                        .toEqual({
+                            shapes: partedResult.contours,
+                            hasFirst: true,
+                            hasLast: true,
+                            partedKeyCount: partedResult.keys,
+                            broken: 0
+                        });
                     // FG-1 (WS sync-page over uncompacted parted geometry tail):
                     // connect I's glyph WebSocket and force a reconnect while
                     // O2's parted geometry tail is uncompacted in the room,
@@ -12476,7 +12576,8 @@ test.describe('cloud collaboration fuzz', () => {
                 } finally {
                     await Promise.all([
                         releaseLivePartedPin(windows[2].page),
-                        releaseLivePartedPin(mainPage)
+                        releaseLivePartedPin(mainPage),
+                        releaseLivePartedPin(inviteePage)
                     ]);
                     await windows[2].page
                         .evaluate(() => {
@@ -28278,16 +28379,19 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 4d-drag-commit (FH-208b): committed OutlineEditor pointer drag with pending remote refresh ─
+            // ── Phase 4d-drag-commit (FH-208b / FH-210b / PM-387): committed OutlineEditor pointer drag with pending remote refresh ─
             // Real canvas pointer drag (`mouse.move` -> `mouse.down` ->
             // `mouse.move`) on `a/M1` on M opens a real PatchSyncEngine drag
-            // transaction and streams live drag preview to L1. While M's drag
-            // is open, O2 commits a disjoint width edit (+11) on `a/M1` and M
-            // receives it mid-drag (`pendingRemoteRefreshAfterDrag === true`).
+            // transaction and streams live drag preview to L1. Before the drag
+            // starts, `a/M1` is ensured to have at least 1 guide. While M's drag
+            // is open, O2 commits a disjoint width edit (+11) AND deletes all
+            // guides on `a/M1` (`guides` non-empty -> omitted/empty `[]`) and M
+            // receives them mid-drag (`pendingRemoteRefreshAfterDrag === true`).
             // Real `mouse.up` on M commits the drag, runs the deferred remote
             // refresh, pushes 1 undo history item, clears L1's live preview,
-            // and converges all 5 windows with both the committed node drag
-            // and O2's +11 width edit. Zero private-method monkey-patching.
+            // and converges all 5 windows with the committed node drag, O2's
+            // +11 width edit, and `guides: []` (not resurrected). Zero
+            // private-method monkey-patching.
             {
                 const dragGlyph = 'a';
                 const o2Page = windows[2].page;
@@ -28309,6 +28413,59 @@ test.describe('cloud collaboration fuzz', () => {
                     waitForCloudLiveIdle(linkedPage),
                     waitForCloudLiveIdle(o2Page)
                 ]);
+
+                // FH-210b (PM-387): ensure `a/M1` has at least 1 guide before
+                // M's pointer drag starts so O2's mid-drag guide deletion
+                // transitions `guides` from non-empty -> omitted/empty `[]`.
+                const initialO2GuideCount = await o2Page.evaluate(
+                    (name) =>
+                        (window as any).currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1')?.guides?.length ?? 0,
+                    dragGlyph
+                );
+                if (initialO2GuideCount === 0) {
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'guide',
+                            scope: 'drawing',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            op: 'add',
+                            index: 0,
+                            name: 'fh210b-temp',
+                            x: -200,
+                            y: -250,
+                            angle: 0
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+                    await Promise.all([
+                        waitForCloudLiveIdle(o2Page),
+                        waitForCloudLiveIdle(mainPage)
+                    ]);
+                }
+                await expect
+                    .poll(
+                        () =>
+                            mainPage.evaluate(
+                                (name) =>
+                                    (
+                                        (window as any).currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')?.guides ??
+                                        []
+                                    ).length >= 1,
+                                dragGlyph
+                            ),
+                        {
+                            timeout: 15000,
+                            intervals: [25, 50, 100, 200],
+                            message: `committed pointer drag (FH-210b/PM-387): M sees at least 1 guide on ${dragGlyph}/M1 before drag starts`
+                        }
+                    )
+                    .toBe(true);
 
                 const preDrag = await mainPage.evaluate(async (name) => {
                     const w = window as any;
@@ -28587,7 +28744,8 @@ test.describe('cloud collaboration fuzz', () => {
                     ).not.toBeNull();
 
                     // While M's drag transaction is open, O2 commits a disjoint
-                    // width edit (+11) on a/M1.
+                    // width edit (+11) AND deletes all guides on a/M1
+                    // (FH-210b/PM-387: non-empty guides -> omitted/empty []).
                     await applyFuzzEdit(
                         o2Page,
                         {
@@ -28598,8 +28756,33 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         { skipOpen: true, awaitCloud: true }
                     );
+                    const guidesToDeleteCount = await o2Page.evaluate(
+                        (name) =>
+                            (window as any).currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1')?.guides?.length ?? 0,
+                        dragGlyph
+                    );
+                    expect(
+                        guidesToDeleteCount,
+                        `committed pointer drag (FH-210b/PM-387): O2 sees >= 1 guide on ${dragGlyph}/M1 to delete mid-drag`
+                    ).toBeGreaterThanOrEqual(1);
+                    for (let gi = guidesToDeleteCount - 1; gi >= 0; gi -= 1) {
+                        await applyFuzzEdit(
+                            o2Page,
+                            {
+                                kind: 'guide',
+                                scope: 'drawing',
+                                glyph: dragGlyph,
+                                master: 'M1',
+                                op: 'remove',
+                                index: gi
+                            },
+                            { skipOpen: true, awaitCloud: true }
+                        );
+                    }
 
-                    // Wait for M to receive O2's remote update while still
+                    // Wait for M to receive O2's remote updates while still
                     // mid-drag (`pendingRemoteRefreshAfterDrag === true`).
                     await expect
                         .poll(
@@ -28607,11 +28790,10 @@ test.describe('cloud collaboration fuzz', () => {
                                 mainPage.evaluate((name) => {
                                     const w = window as any;
                                     const oe = w.glyphCanvas?.outlineEditor;
-                                    const width =
-                                        w.currentFontModel
-                                            ?.findGlyph?.(name)
-                                            ?.findDrawingById?.('M1')?.width ??
-                                        null;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    const width = drawing?.width ?? null;
                                     return {
                                         inTransaction:
                                             w.patchSyncEngine?.inTransaction ===
@@ -28622,19 +28804,22 @@ test.describe('cloud collaboration fuzz', () => {
                                         width:
                                             width === null
                                                 ? null
-                                                : Number(width)
+                                                : Number(width),
+                                        guidesCount: (drawing?.guides ?? [])
+                                            .length
                                     };
                                 }, dragGlyph),
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
-                                message: `committed pointer drag (FH-208b): M received O2's +11 width edit mid-drag with pendingRemoteRefreshAfterDrag === true`
+                                message: `committed pointer drag (FH-208b/FH-210b): M received O2's +11 width edit and guide deletion mid-drag with pendingRemoteRefreshAfterDrag === true`
                             }
                         )
                         .toEqual({
                             inTransaction: true,
                             pendingRemoteRefreshAfterDrag: true,
-                            width: width0 + 11
+                            width: width0 + 11,
+                            guidesCount: 0
                         });
 
                     // Commit the drag via real mouse.up on M (no Escape).
@@ -28708,6 +28893,9 @@ test.describe('cloud collaboration fuzz', () => {
                                                 width: drawing
                                                     ? Number(drawing.width)
                                                     : null,
+                                                guidesCount: (
+                                                    drawing?.guides ?? []
+                                                ).length,
                                                 pushedDragHistoryItem,
                                                 senderKind:
                                                     w.windowSync
@@ -28751,6 +28939,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             mPost.pendingRemoteRefreshAfterDrag,
                                         nodeMoved: mPost.nodeMoved,
                                         width: mPost.width,
+                                        guidesCount: mPost.guidesCount,
                                         pushedDragHistoryItem:
                                             mPost.pushedDragHistoryItem,
                                         senderKind: mPost.senderKind
@@ -28772,6 +28961,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 pendingRemoteRefreshAfterDrag: false,
                                 nodeMoved: true,
                                 width: width0 + 11,
+                                guidesCount: 0,
                                 pushedDragHistoryItem: true,
                                 senderKind: 'idle'
                             },
@@ -28804,13 +28994,17 @@ test.describe('cloud collaboration fuzz', () => {
                             y: Number(convergedNode?.[1]),
                             width: Number(
                                 (snapshot.glyphs[dragGlyph] as any)?.M1?.width
-                            )
+                            ),
+                            guides:
+                                (snapshot.glyphs[dragGlyph] as any)?.M1
+                                    ?.guides ?? []
                         },
-                        `committed pointer drag (FH-208b): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}) and O2 width ${width0 + 11}`
+                        `committed pointer drag (FH-208b/FH-210b/PM-387): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}), O2 width ${width0 + 11}, and guides: [] (not resurrected)`
                     ).toEqual({
                         x: committedCoords!.x,
                         y: committedCoords!.y,
-                        width: width0 + 11
+                        width: width0 + 11,
+                        guides: []
                     });
                 } finally {
                     if (mouseDown) {

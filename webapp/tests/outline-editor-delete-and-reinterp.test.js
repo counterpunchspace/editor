@@ -3690,4 +3690,298 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         expect(currentDrawingData.anchors).toEqual([]);
         expect(currentDrawingData.guides).toEqual([]);
     });
+
+    test('PM-389: anchor drag refusal in onMouseUp still runs finally cleanup after abortActiveDragTransaction increments generation', async () => {
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        const bridge = {
+            abortTransaction: jest.fn(),
+            endTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const clearLiveDragPreviewSpy = jest
+            .spyOn(fontManager, 'clearLiveDragPreview')
+            .mockImplementation(() => {});
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        const queueRefreshSpy = jest
+            .spyOn(changeBridgeInit, 'queueCanvasRefreshFromCommittedModel')
+            .mockResolvedValue(undefined);
+
+        try {
+            const refusalError = Object.assign(
+                new Error('Anchor edit refused'),
+                {
+                    name: 'ReadOnlyFontError',
+                    reason: 'read-only'
+                }
+            );
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor.currentGlyphName = 'A';
+            editor.isDraggingAnchor = true;
+            editor._dragType = 'anchor';
+            editor._hasMoved = true;
+            editor._hasOpenDragTransaction = true;
+            editor._dragTransactionGeneration = 7;
+            editor._pointerReleaseGeneration = 0;
+            editor._activeDragCommitPromise = null;
+            editor.pendingRemoteRefreshAfterDrag = true;
+            editor.selectedPoints = [];
+            editor.selectedAnchors = [0];
+            editor.selectedComponents = [];
+            editor.selectedGuideHandle = null;
+            editor._anchorPreviewGate = { isDirty: false };
+            editor._outlinePreviewGate = { isDirty: false };
+            editor._sidebearingAffectedGlyphNames = new Set();
+            editor._anchorAffectedGlyphNames = new Set(['Aacute']);
+            editor.glyphCanvas = {
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+            editor.getCurrentDrawingDataFromStack = jest.fn(() => ({
+                shapes: []
+            }));
+            editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            editor.cancelPendingDragMetricsUpdate = jest.fn();
+            editor.drainLiveDragRefreshBeforeCommit = jest
+                .fn()
+                .mockResolvedValue(undefined);
+            editor.saveDrawingData = jest.fn(() => {
+                throw refusalError;
+            });
+            editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+            editor.resetLiveAnchorRefreshState = jest.fn();
+            editor.resetLiveSidebearingRefreshState = jest.fn();
+
+            expect(editor.draggingSomething).toBe(true);
+            expect(editor.isDraggingAnchor).toBe(true);
+
+            await editor.onMouseUp({});
+
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+            expect(editor.isDraggingAnchor).toBe(false);
+            expect(editor.draggingSomething).toBe(false);
+            expect(editor._activeDragCommitPromise).toBeNull();
+            expect(editor._dragType).toBeNull();
+            expect(editor._hasMoved).toBe(false);
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueRefreshSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = previousPatchSyncEngine;
+            clearLiveDragPreviewSpy.mockRestore();
+            reportRefusedEditSpy.mockRestore();
+            queueRefreshSpy.mockRestore();
+        }
+    });
+
+    test('PM-389: sidebearing drag refusal in onMouseUp reverts session advances, clears preview and bbox anchor, and flushes deferred remote refresh', async () => {
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        const bridge = {
+            abortTransaction: jest.fn(),
+            endTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const clearLiveDragPreviewSpy = jest
+            .spyOn(fontManager, 'clearLiveDragPreview')
+            .mockImplementation(() => {});
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        const queueRefreshSpy = jest
+            .spyOn(changeBridgeInit, 'queueCanvasRefreshFromCommittedModel')
+            .mockResolvedValue(undefined);
+
+        try {
+            const refusalError = Object.assign(
+                new Error('Sidebearing edit refused'),
+                {
+                    name: 'ReadOnlyFontError',
+                    reason: 'read-only'
+                }
+            );
+            const shapedGlyphs = [
+                { ax: 560, explicitGlyphName: 'A' },
+                { ax: 600, explicitGlyphName: 'B' }
+            ];
+            const intrinsicGlyphAdvances = new Map([
+                ['A', 560],
+                ['B', 600]
+            ]);
+            const textRunEditor = {
+                shapedGlyphs,
+                intrinsicGlyphAdvances,
+                buildClusterMap: jest.fn(),
+                updateCursorVisualPosition: jest.fn()
+            };
+
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor.currentGlyphName = 'A';
+            editor.isDraggingSidebearing = true;
+            editor._dragType = 'sidebearing';
+            Object.defineProperty(editor, 'liveDragEditFunnel', {
+                value: { clearQueued: jest.fn() },
+                configurable: true
+            });
+            editor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                sidebearingActive: false
+            };
+            editor._sidebearingPreviewGate = { reset: jest.fn() };
+            editor._hasMoved = true;
+            editor._hasOpenDragTransaction = true;
+            editor._dragTransactionGeneration = 3;
+            editor._pointerReleaseGeneration = 0;
+            editor._activeDragCommitPromise = null;
+            editor.pendingRemoteRefreshAfterDrag = true;
+            editor.selectedPoints = [];
+            editor.selectedAnchors = [];
+            editor.selectedComponents = [];
+            editor.selectedGuideHandle = null;
+            editor._anchorPreviewGate = { isDirty: false };
+            editor._outlinePreviewGate = { isDirty: false };
+            editor._sidebearingAffectedGlyphNames = new Set(['A']);
+            editor._anchorAffectedGlyphNames = new Set();
+            editor._liveSidebearingSessionStartShapedAx = [500, 600];
+            editor._pendingSidebearingBboxCenterAnchorScreen = { x: 10, y: 20 };
+            editor.glyphCanvas = {
+                textRunEditor,
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+            editor.flushSidebearingDragFrame = jest.fn();
+            editor.getCurrentDrawingDataFromStack = jest.fn(() => ({
+                shapes: []
+            }));
+            editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            editor.cancelPendingDragMetricsUpdate = jest.fn();
+            editor.drainLiveDragRefreshBeforeCommit = jest
+                .fn()
+                .mockResolvedValue(undefined);
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest
+                .fn()
+                .mockRejectedValue(refusalError);
+            editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+            editor.resetLiveAnchorRefreshState = jest.fn();
+
+            const revertSpy = jest.spyOn(
+                editor,
+                'revertLiveSidebearingSessionAdvances'
+            );
+            const resetSidebearingSpy = jest.spyOn(
+                editor,
+                'resetLiveSidebearingRefreshState'
+            );
+
+            await editor.onMouseUp({});
+
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(revertSpy).toHaveBeenCalledTimes(1);
+            expect(shapedGlyphs[0].ax).toBe(500);
+            expect(intrinsicGlyphAdvances.get('A')).toBe(500);
+            expect(resetSidebearingSpy).toHaveBeenCalledWith({
+                preservePendingBboxAnchor: false
+            });
+            expect(editor._pendingSidebearingBboxCenterAnchorScreen).toBeNull();
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(editor.isDraggingSidebearing).toBe(false);
+            expect(editor.draggingSomething).toBe(false);
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(false);
+            expect(queueRefreshSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = previousPatchSyncEngine;
+            clearLiveDragPreviewSpy.mockRestore();
+            reportRefusedEditSpy.mockRestore();
+            queueRefreshSpy.mockRestore();
+        }
+    });
+
+    test('PM-389: cancelActivePointerDrag reverts live sidebearing session advances before resetting sidebearing refresh state', () => {
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        const bridge = {
+            abortTransaction: jest.fn(),
+            endTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const clearLiveDragPreviewSpy = jest
+            .spyOn(fontManager, 'clearLiveDragPreview')
+            .mockImplementation(() => {});
+
+        try {
+            const shapedGlyphs = [
+                { ax: 540, explicitGlyphName: 'A' },
+                { ax: 600, explicitGlyphName: 'B' }
+            ];
+            const intrinsicGlyphAdvances = new Map([
+                ['A', 540],
+                ['B', 600]
+            ]);
+            const textRunEditor = {
+                shapedGlyphs,
+                intrinsicGlyphAdvances,
+                buildClusterMap: jest.fn(),
+                updateCursorVisualPosition: jest.fn()
+            };
+
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor.currentGlyphName = 'A';
+            editor.isDraggingSidebearing = true;
+            editor._dragType = 'sidebearing';
+            Object.defineProperty(editor, 'liveDragEditFunnel', {
+                value: { clearQueued: jest.fn() },
+                configurable: true
+            });
+            editor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                sidebearingActive: false
+            };
+            editor._sidebearingPreviewGate = { reset: jest.fn() };
+            editor._hasMoved = true;
+            editor._hasOpenDragTransaction = true;
+            editor._dragTransactionGeneration = 2;
+            editor._pointerReleaseGeneration = 0;
+            editor._liveSidebearingSessionStartShapedAx = [500, 600];
+            editor._pendingSidebearingBboxCenterAnchorScreen = { x: 10, y: 20 };
+            editor.pendingRemoteRefreshAfterDrag = false;
+            editor.glyphCanvas = { textRunEditor };
+            editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            editor.cancelPendingDragMetricsUpdate = jest.fn();
+            editor.resetLiveOutlineRefreshState = jest.fn();
+            editor.resetLiveAnchorRefreshState = jest.fn();
+            editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+
+            const revertSpy = jest.spyOn(
+                editor,
+                'revertLiveSidebearingSessionAdvances'
+            );
+
+            editor.cancelActivePointerDrag();
+
+            expect(revertSpy).toHaveBeenCalledTimes(1);
+            expect(shapedGlyphs[0].ax).toBe(500);
+            expect(intrinsicGlyphAdvances.get('A')).toBe(500);
+            expect(editor._liveSidebearingSessionStartShapedAx).toBeNull();
+            expect(editor.isDraggingSidebearing).toBe(false);
+            expect(editor.draggingSomething).toBe(false);
+            expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = previousPatchSyncEngine;
+            clearLiveDragPreviewSpy.mockRestore();
+        }
+    });
 });
