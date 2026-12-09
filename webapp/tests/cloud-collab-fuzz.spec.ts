@@ -22831,6 +22831,27 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                 };
+                // Ensure any in-flight credential refresh from the preceding
+                // role-demotion phase settles before mounting the terminal 403
+                // `/room-token` intercept so `_refreshCredentialsOnce` starts a
+                // fresh request instead of joining the prior refresh (FH-211b).
+                await expect
+                    .poll(
+                        () =>
+                            o2Page.evaluate(
+                                () =>
+                                    (window as any).cloudPlugin?._liveSession
+                                        ?._credentialRefreshState?.kind ??
+                                    'idle'
+                            ),
+                        {
+                            timeout: 15000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'access-revoked terminal 403 (FG-2): prior credential refresh settled before mounting 403 intercept'
+                        }
+                    )
+                    .toBe('idle');
                 await o2Page.route(
                     '**/api/cloud/assets/*/room-token*',
                     o2RevokedTokenHandler
