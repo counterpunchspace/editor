@@ -28117,16 +28117,21 @@ test.describe('cloud collaboration fuzz', () => {
                             const tre = w.glyphCanvas?.textRunEditor;
                             const oe = w.glyphCanvas?.outlineEditor;
                             const shaped = tre?.shapedGlyphs ?? [];
+                            const nameBuf = tre?.glyphNameBuffer ?? [];
                             const otherIdx = shaped.findIndex(
-                                (sg: any) =>
-                                    (sg?.glyphName === 'a' ||
-                                        sg?.name === 'a') &&
-                                    sg?.glyphName !== fromGlyph &&
-                                    sg?.name !== fromGlyph
+                                (sg: any, i: number) => {
+                                    const gName =
+                                        sg?.explicitGlyphName ??
+                                        nameBuf[i] ??
+                                        sg?.glyphName ??
+                                        sg?.name ??
+                                        null;
+                                    return gName === 'a' && gName !== fromGlyph;
+                                }
                             );
                             if (otherIdx < 0) {
                                 throw new Error(
-                                    `FH-214a: could not find 'a' in shapedGlyphs (from ${fromGlyph})`
+                                    `FH-214a: could not find 'a' in shapedGlyphs/glyphNameBuffer (from ${fromGlyph}, len=${shaped.length}, names=${JSON.stringify(nameBuf.slice(0, 12))})`
                                 );
                             }
                             await tre.selectGlyphByIndex(otherIdx, true);
