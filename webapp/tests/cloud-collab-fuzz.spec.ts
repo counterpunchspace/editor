@@ -20705,8 +20705,11 @@ test.describe('cloud collaboration fuzz', () => {
                         await waitForCloudLiveIdle(o2Page, 60000);
 
                         // Verify I resolves the swapped names without corrupting
-                        // the resident glyph's index while B's shard (now A)
-                        // remains dormant.
+                        // the resident glyph's index. B's shard (now A) either
+                        // remains dormant (resolvedAResident === null) or was
+                        // already lazily hydrated by I's Overview thumbnail
+                        // hydrator under its new name (resolvedAResident ===
+                        // origDocIdB, never origDocIdA — FH-211c).
                         await expect
                             .poll(
                                 () =>
@@ -20720,11 +20723,18 @@ test.describe('cloud collaboration fuzz', () => {
                                         }) => {
                                             const w = window as any;
                                             const bridge = w.patchSyncEngine;
+                                            const resolvedA =
+                                                bridge?.glyphDocumentIdForName?.(
+                                                    a
+                                                ) ?? null;
+                                            const origBResident =
+                                                bridge?.hasResidentGlyphDocument?.(
+                                                    origDocIdB
+                                                ) === true;
                                             return {
-                                                resolvedAResident:
-                                                    bridge?.glyphDocumentIdForName?.(
-                                                        a
-                                                    ) ?? null,
+                                                resolvedAValid: origBResident
+                                                    ? resolvedA === origDocIdB
+                                                    : resolvedA === null,
                                                 catalogNameForOrigB:
                                                     bridge?._catalogGlyphName?.(
                                                         origRawIdB
@@ -20736,10 +20746,6 @@ test.describe('cloud collaboration fuzz', () => {
                                                 origAResident:
                                                     bridge?.hasResidentGlyphDocument?.(
                                                         origDocIdA
-                                                    ) === true,
-                                                origBResident:
-                                                    bridge?.hasResidentGlyphDocument?.(
-                                                        origDocIdB
                                                     ) === true,
                                                 bWidth:
                                                     w.currentFontModel
@@ -20760,15 +20766,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 {
                                     timeout: 30000,
                                     intervals: [50, 100, 200],
-                                    message: `sparse cyclic rename (FH-204): I resolved swapped names (${sparseSwapA} -> docB dormant, ${sparseSwapB} -> docA resident width 410)`
+                                    message: `sparse cyclic rename (FH-204): I resolved swapped names (${sparseSwapA} -> docB dormant or hydrated, ${sparseSwapB} -> docA resident width 410)`
                                 }
                             )
                             .toEqual({
-                                resolvedAResident: null,
+                                resolvedAValid: true,
                                 catalogNameForOrigB: sparseSwapA,
                                 resolvedB: docIdA,
                                 origAResident: true,
-                                origBResident: false,
                                 bWidth: 410
                             });
 
