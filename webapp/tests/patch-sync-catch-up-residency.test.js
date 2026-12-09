@@ -259,4 +259,41 @@ describe('restoring unsent edits', () => {
         engine.destroy();
         expect(engine.hasLoadedDocumentState('font-core')).toBe(false);
     });
+
+    test('linked-window Settle collaborator cascade update stays out of undo log and allows sparse eviction (CT-349)', () => {
+        const { writer, shardsBefore, row, documentB } = writerWithUnsentEdit();
+        const receiver = new PatchSyncEngine('cascade-settle-receiver');
+        receiver.setFontJson(
+            JSON.parse(JSON.stringify(writer.getFontJsonSnapshot()))
+        );
+        receiver.applySnapshotBytes(shardsBefore);
+
+        const [glyphA] = receiver._fontJson.glyphs;
+        const cascadeEnvelope = {
+            ...row.collaborationMessage,
+            label: 'Settle collaborator cascade',
+            metadata: {
+                ...row.collaborationMessage.metadata,
+                compileChangeSource: 'remote-cascade-preview'
+            }
+        };
+
+        receiver.applyRemoteUpdate(
+            row.update,
+            undefined,
+            [cascadeEnvelope],
+            documentB,
+            { fromLinkedWindow: true }
+        );
+
+        expect(receiver.getChangeLog()).toHaveLength(0);
+        const unloaded = receiver.unloadCleanGlyphDocuments([glyphA.id], {
+            ignorePeers: true
+        });
+        expect(unloaded).toContain(documentB.slice('glyph:'.length));
+        expect(receiver.hasResidentGlyphDocument(documentB)).toBe(false);
+
+        receiver.destroy();
+        writer.destroy();
+    });
 });

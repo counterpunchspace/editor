@@ -363,6 +363,20 @@ export const EXTERNAL_SOURCE_RELOAD_SOURCE = 'external-source-reload';
 /** Compile source stamped on what a collaborator catch-up changed here. */
 export const CATCH_UP_COMPILE_SOURCE = 'remote-catch-up';
 
+/**
+ * Compile sources emitted for system/housekeeping updates (collaborator
+ * cascade settlement, room layout, font-deps, catalog projection) that are
+ * never committed to the sender’s undo log and must never enter a linked
+ * window’s `_changeLog` either (which would violate author-only undo and pin
+ * affected glyphs against sparse eviction).
+ */
+const NON_UNDO_COMPILE_CHANGE_SOURCES = new Set<string>([
+    'remote-cascade-preview',
+    'cloud-room-layout',
+    'cloud-font-deps',
+    'cloud-catalog'
+]);
+
 /** A resident document as it was before a catch-up applied. */
 type CatchUpDescription =
     | { kind: 'glyph'; glyphId: string; snapshot: Record<string, unknown> }
@@ -13731,14 +13745,21 @@ export class PatchSyncEngine {
                       ...wholeDocumentGlyphEntries.map(({ entry }) => entry)
                   ]
                 : describedEntries;
-            const snapshotFillEntries = captureInUndo
+            const undoableRemoteEntries = captureInUndo
                 ? effectiveRemoteEntries.filter(
                       (entry) =>
-                          entry.op === 'set' &&
-                          isSnapshotRootPath(entry.path) &&
-                          !isReplayableHistoryEntry(entry)
+                          !entry.compileChangeSource ||
+                          !NON_UNDO_COMPILE_CHANGE_SOURCES.has(
+                              entry.compileChangeSource
+                          )
                   )
                 : [];
+            const snapshotFillEntries = undoableRemoteEntries.filter(
+                (entry) =>
+                    entry.op === 'set' &&
+                    isSnapshotRootPath(entry.path) &&
+                    !isReplayableHistoryEntry(entry)
+            );
             const snapshotsBefore = snapshotFillEntries.map((entry) =>
                 this._readReplaySnapshot(entry.path)
             );
@@ -13847,14 +13868,10 @@ export class PatchSyncEngine {
                 this._onAfterSync?.();
             }
             this._onDirty?.();
-            if (
-                captureInUndo &&
-                effectiveRemoteEntries &&
-                effectiveRemoteEntries.length > 0
-            ) {
+            if (undoableRemoteEntries.length > 0) {
                 this._appendChangeLogEntries(
                     this._withRemoteReplaySnapshots(
-                        effectiveRemoteEntries,
+                        undoableRemoteEntries,
                         snapshotFillEntries,
                         snapshotsBefore
                     )
