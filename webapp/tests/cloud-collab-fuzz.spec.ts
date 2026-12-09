@@ -28262,7 +28262,14 @@ test.describe('cloud collaboration fuzz', () => {
                             async () => {
                                 const [mPost, l1Post] = await Promise.all([
                                     mainPage.evaluate(
-                                        ({ name, ci, ni, origX, origY }) => {
+                                        ({
+                                            name,
+                                            ci,
+                                            ni,
+                                            origX,
+                                            origY,
+                                            prevHistoryId
+                                        }) => {
                                             const w = window as any;
                                             const oe =
                                                 w.glyphCanvas?.outlineEditor;
