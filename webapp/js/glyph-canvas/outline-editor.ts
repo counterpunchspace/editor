@@ -4209,6 +4209,13 @@ export class OutlineEditor {
         if (!glyph || !drawingModel || !rawDrawing) {
             return null;
         }
+        // Preserve any concurrent remote fields (e.g. width/anchors/guides)
+        // that landed on `drawingModel` mid-drag before metrics writeback
+        // overwrites `drawingModel` from `currentDrawingData` (PM-383).
+        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            currentDrawingData,
+            drawingModel
+        );
 
         const previousWidth = Number(currentDrawingData.width) || 0;
         const previousSidebearings =
