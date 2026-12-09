@@ -13537,17 +13537,41 @@ test.describe('cloud collaboration fuzz', () => {
                 ).toBe(width0 + 37);
 
                 record(
-                    `rename-race (FH-208c): O2 undoes offline width edit on renamed ${renRaceTo}`
+                    `rename-race (FH-208c): O2 pre-rename undo is blocked by collaborator rename, then post-rename edit + undo on ${renRaceTo} succeeds`
                 );
-                const renRaceUndone = await o2Page.evaluate(async () => {
+                const preRenameUndone = await o2Page.evaluate(async () => {
                     const w = window as any;
                     const ok = Boolean(w.patchSyncEngine?.undo?.());
                     await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                     return ok;
                 });
                 expect(
-                    renRaceUndone,
-                    'rename-race (FH-208c): O2 undo of offline edit after remote rename succeeded'
+                    preRenameUndone,
+                    'rename-race (FH-208c): pre-rename undo is cleanly refused after collaborator rename'
+                ).toBe(false);
+                await applyFuzzEdit(o2Page, {
+                    kind: 'width',
+                    glyph: renRaceTo,
+                    master: 'M1',
+                    dw: 13
+                });
+                snapshot = await checkAll(
+                    'after rename-race post-rename edit on O2 (FH-208c)',
+                    { convergeTimeout: 120000, expectChange: true }
+                );
+                expect(
+                    Number((snapshot.glyphs[renRaceTo] as any)?.M1?.width),
+                    `rename-race (FH-208c): post-rename ${renRaceTo}/M1 width updated to ${width0 + 50}`
+                ).toBe(width0 + 50);
+                const postRenameUndone = await o2Page.evaluate(async () => {
+                    const w = window as any;
+                    const ok = Boolean(w.patchSyncEngine?.undo?.());
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    return ok;
+                });
+                expect(
+                    postRenameUndone,
+                    'rename-race (FH-208c): O2 undo of post-rename edit on renamed glyph succeeded'
                 ).toBe(true);
                 snapshot = await checkAll(
                     'after rename-race undo on O2 (FH-208c)',
@@ -13555,8 +13579,8 @@ test.describe('cloud collaboration fuzz', () => {
                 );
                 expect(
                     Number((snapshot.glyphs[renRaceTo] as any)?.M1?.width),
-                    `rename-race (FH-208c): O2 undo reverted ${renRaceTo}/M1 width to ${width0} with binary compile parity`
-                ).toBe(width0);
+                    `rename-race (FH-208c): O2 undo reverted ${renRaceTo}/M1 width to ${width0 + 37} with binary compile parity`
+                ).toBe(width0 + 37);
 
                 // Clean up temporary glyph so later phases see the untouched glyph set.
                 await applyFuzzEdit(mainPage, {
