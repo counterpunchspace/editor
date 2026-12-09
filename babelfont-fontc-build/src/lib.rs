@@ -2886,6 +2886,170 @@ fn remove_background_layers_for_generation(font: &mut babelfont::Font) {
     }
 }
 
+/// Strip dangling references to axes that no longer exist in `font.axes`
+/// (CW-256). Deleting an axis can leave stale axis tags in master/instance
+/// locations, cross-axis mappings, free-drawing `layer.location` maps, and
+/// positional `axisRules` arrays on feature-variation layers, which otherwise
+/// cause `fontir` / `fontdrasil` to fail with `UnknownAxis` or
+/// `BadGlyph(DuplicateLocation)`.
+pub(crate) fn sanitize_dangling_axis_references(font: &mut babelfont::Font) {
+    let valid_tags: HashSet<babelfont::Tag> = font.axes.iter().map(|axis| axis.tag).collect();
+    let axis_count = font.axes.len();
+
+    for master in &mut font.masters {
+        master.location.retain(|tag, _| valid_tags.contains(tag));
+    }
+    for instance in &mut font.instances {
+        instance.location.retain(|tag, _| valid_tags.contains(tag));
+    }
+    font.cross_axis_mappings.retain_mut(|mapping| {
+        mapping.input.retain(|tag, _| valid_tags.contains(tag));
+        mapping.output.retain(|tag, _| valid_tags.contains(tag));
+        mapping.input.iter().next().is_some() && mapping.output.iter().next().is_some()
+    });
+
+    let master_locations: HashMap<String, fontdrasil::coords::DesignLocation> = font
+        .masters
+        .iter()
+        .map(|master| (master.id.clone(), master.location.clone()))
+        .collect();
+    let drasil_axes = font.fontdrasil_axes().ok();
+
+    let normalize = |loc: &fontdrasil::coords::DesignLocation|
+     -> Option<fontdrasil::coords::NormalizedLocation> {
+        drasil_axes
+            .as_ref()
+            .and_then(|axes| loc.to_normalized(axes).ok())
+    };
+
+    let effective_normalized_loc =
+        |layer: &babelfont::Layer| -> Option<fontdrasil::coords::NormalizedLocation> {
+            let loc = if let Some(loc) = layer.location.as_ref() {
+                Some(loc)
+            } else {
+                match &layer.master {
+                    babelfont::LayerType::DefaultForMaster(id) => master_locations.get(id),
+                    babelfont::LayerType::AssociatedWithMaster(id)
+                        if layer.is_feature_variation() =>
+                    {
+                        master_locations.get(id)
+                    }
+                    _ => None,
+                }
+            }?;
+            normalize(loc)
+        };
+
+    let layer_group_key = |layer: &babelfont::Layer| -> Option<String> {
+        layer
+            .feature_variation_rules()
+            .map(|rules| serde_json::to_string(rules).unwrap_or_default())
+    };
+
+    for glyph in font.glyphs.iter_mut() {
+        // 1. Truncate positional `axisRules` to `axis_count`, pop trailing
+        //    empty `{}` objects, and drop variation layers whose rules become
+        //    empty.
+        glyph.layers.retain_mut(|layer| {
+            let mut drop_layer = false;
+            if let Some(mut attrs) = layer
+                .format_specific
+                .remove(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY)
+            {
+                if let Some(rules) = attrs
+                    .as_object_mut()
+                    .and_then(|obj| obj.get_mut("axisRules"))
+                    .and_then(|rules| rules.as_array_mut())
+                {
+                    if rules.len() > axis_count {
+                        rules.truncate(axis_count);
+                    }
+                    while rules
+                        .last()
+                        .and_then(|entry| entry.as_object())
+                        .is_some_and(|obj| obj.is_empty())
+                    {
+                        rules.pop();
+                    }
+                    if rules.is_empty()
+                        && !layer.is_background
+                        && matches!(layer.master, babelfont::LayerType::AssociatedWithMaster(_))
+                    {
+                        drop_layer = true;
+                    }
+                }
+                if !drop_layer {
+                    layer.format_specific.insert(
+                        babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+                        attrs,
+                    );
+                }
+            }
+            !drop_layer
+        });
+
+        // 2. Strip unknown axis tags from `layer.location`; clear to `None` if
+        //    emptied, otherwise record for duplicate-location deduplication.
+        let mut stripped_indices: Vec<usize> = Vec::new();
+        for (idx, layer) in glyph.layers.iter_mut().enumerate() {
+            if let Some(loc) = layer.location.as_mut() {
+                if loc.iter().any(|(tag, _)| !valid_tags.contains(tag)) {
+                    loc.retain(|tag, _| valid_tags.contains(tag));
+                    if loc.iter().next().is_none() {
+                        layer.location = None;
+                    } else {
+                        stripped_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        // 3. Clear `layer.location = None` on any stripped non-`DefaultForMaster`
+        //    non-background layer whose normalized location collides with an
+        //    already-claimed location in the same variation group.
+        if !stripped_indices.is_empty() {
+            let stripped_set: HashSet<usize> = stripped_indices.iter().copied().collect();
+            let mut claimed: HashMap<
+                Option<String>,
+                HashSet<fontdrasil::coords::NormalizedLocation>,
+            > = HashMap::new();
+            for (idx, layer) in glyph.layers.iter().enumerate() {
+                if layer.is_background {
+                    continue;
+                }
+                let is_default_master =
+                    matches!(layer.master, babelfont::LayerType::DefaultForMaster(_));
+                if stripped_set.contains(&idx) && !is_default_master {
+                    continue;
+                }
+                if let Some(norm) = effective_normalized_loc(layer) {
+                    claimed
+                        .entry(layer_group_key(layer))
+                        .or_default()
+                        .insert(norm);
+                }
+            }
+            for idx in stripped_indices {
+                let layer = &glyph.layers[idx];
+                if layer.is_background
+                    || matches!(layer.master, babelfont::LayerType::DefaultForMaster(_))
+                {
+                    continue;
+                }
+                let group = layer_group_key(layer);
+                let collides = layer
+                    .location
+                    .as_ref()
+                    .and_then(normalize)
+                    .is_some_and(|norm| !claimed.entry(group).or_default().insert(norm));
+                if collides {
+                    glyph.layers[idx].location = None;
+                }
+            }
+        }
+    }
+}
+
 /// Apply generation filters to a font already reduced by `RetainGlyphs`.
 /// Repeating retention would re-parse the reduced feature source against the
 /// subset glyph universe, where global references may no longer resolve.
@@ -2948,6 +3112,7 @@ fn apply_filter_pipeline_inner(
         filtered.features = babelfont::Features::default();
     }
     remove_background_layers_for_generation(&mut filtered);
+    sanitize_dangling_axis_references(&mut filtered);
 
     Fip001Boolean
         .apply(&mut filtered)
@@ -4311,6 +4476,7 @@ fn compile_and_splice_mini_font(
     base_name_to_gid: Option<&HashMap<SmolStr, u16>>,
 ) -> Option<Vec<u8>> {
     remove_background_layers_for_generation(&mut mini_font);
+    sanitize_dangling_axis_references(&mut mini_font);
     if options.drop_incompatible_paths {
         DropIncompatiblePaths::new(vec![])
             .apply(&mut mini_font)
@@ -4635,6 +4801,7 @@ fn compile_filtered_with_feature_debug_context(
     options: &CompilationOptions,
     context: &str,
 ) -> Result<Vec<u8>, JsValue> {
+    sanitize_dangling_axis_references(&mut font);
     prepare_features_for_compile(&mut font, options);
     let result = if can_compile_already_filtered(&font, options) {
         let source = BabelfontIrSource::new(font, options.clone());
@@ -5311,6 +5478,7 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
 
     let options = parse_compilation_options(options);
     let mut font = font;
+    sanitize_dangling_axis_references(&mut font);
     bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
     if options.drop_incompatible_paths {
         if font_has_fip001_boolean(&font) {
@@ -12267,6 +12435,7 @@ fn compile_cached_font_inner(
     // so background layers at a station location would otherwise fail fontir with
     // `BadGlyph(DuplicateLocation)`.
     remove_background_layers_for_generation(&mut font_clone);
+    sanitize_dangling_axis_references(&mut font_clone);
     drop(_cache_read_span);
 
     // Handle subset_glyphs option if present
@@ -29328,5 +29497,277 @@ mod tests {
 
         clear_font_cache();
         reset_ydoc_set();
+    }
+
+    fn cw256_square_path(width: f64) -> babelfont::Shape {
+        babelfont::Shape::Path(babelfont::Path {
+            nodes: vec![
+                babelfont::Node {
+                    x: 0.0,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                babelfont::Node {
+                    x: width,
+                    y: 0.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                babelfont::Node {
+                    x: width,
+                    y: 500.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+                babelfont::Node {
+                    x: 0.0,
+                    y: 500.0,
+                    nodetype: babelfont::NodeType::Line,
+                    ..Default::default()
+                },
+            ],
+            closed: true,
+            ..Default::default()
+        })
+    }
+
+    fn cw256_one_axis_font() -> (babelfont::Font, babelfont::Tag, babelfont::Tag) {
+        use fontdrasil::coords::{DesignCoord, DesignLocation, UserCoord};
+
+        let wght = babelfont::Tag::new(b"wght");
+        let slnt = babelfont::Tag::new(b"slnt");
+
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        font.names
+            .family_name
+            .insert("dflt".to_string(), "CW256Test".to_string());
+        let mut axis = babelfont::Axis::new("Weight", wght);
+        axis.min = Some(UserCoord::new(400.0));
+        axis.default = Some(UserCoord::new(400.0));
+        axis.max = Some(UserCoord::new(700.0));
+        font.axes.push(axis);
+
+        let mut m0 = babelfont::Master::new(
+            "Regular",
+            "m0",
+            DesignLocation::from(vec![(wght, DesignCoord::new(400.0))]),
+        );
+        m0.metrics.insert(babelfont::MetricType::Ascender, 700);
+        m0.metrics.insert(babelfont::MetricType::Descender, -200);
+        let mut m1 = babelfont::Master::new(
+            "Bold",
+            "m1",
+            DesignLocation::from(vec![(wght, DesignCoord::new(700.0))]),
+        );
+        m1.metrics.insert(babelfont::MetricType::Ascender, 800);
+        m1.metrics.insert(babelfont::MetricType::Descender, -250);
+        font.masters.push(m0);
+        font.masters.push(m1);
+
+        let mut notdef = babelfont::Glyph::new(".notdef");
+        notdef.exported = true;
+        let mut nd0 = babelfont::Layer::new(500.0);
+        nd0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        nd0.shapes.push(cw256_square_path(400.0));
+        let mut nd1 = babelfont::Layer::new(600.0);
+        nd1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        nd1.shapes.push(cw256_square_path(500.0));
+        notdef.layers = vec![nd0, nd1];
+        font.glyphs.push(notdef);
+
+        let mut glyph_a = babelfont::Glyph::new("A");
+        glyph_a.exported = true;
+        glyph_a.codepoints = vec![0x41];
+        let mut l0 = babelfont::Layer::new(500.0);
+        l0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        l0.shapes.push(cw256_square_path(400.0));
+        let mut l1 = babelfont::Layer::new(700.0);
+        l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        l1.shapes.push(cw256_square_path(600.0));
+        glyph_a.layers = vec![l0, l1];
+        font.glyphs.push(glyph_a);
+
+        (font, wght, slnt)
+    }
+
+    #[test]
+    fn cw256_sanitize_dangling_axis_free_drawings_compiles_cleanly() {
+        use fontdrasil::coords::{DesignCoord, DesignLocation};
+
+        let (mut font, wght, slnt) = cw256_one_axis_font();
+        let glyph_a = font.glyphs.get_mut("A").unwrap();
+
+        // 1. Only dangling axis -> location cleared to None.
+        let mut only_slnt = babelfont::Layer::new(510.0);
+        only_slnt.master = babelfont::LayerType::FreeFloating;
+        only_slnt.location = Some(DesignLocation::from(vec![(slnt, DesignCoord::new(-9.0))]));
+        only_slnt.shapes.push(cw256_square_path(410.0));
+
+        // 2. Collides with master m0 ({ wght: 400 }) after stripping slnt -> location cleared to None.
+        let mut colliding = babelfont::Layer::new(520.0);
+        colliding.master = babelfont::LayerType::FreeFloating;
+        colliding.location = Some(DesignLocation::from(vec![
+            (wght, DesignCoord::new(400.0)),
+            (slnt, DesignCoord::new(-9.0)),
+        ]));
+        colliding.shapes.push(cw256_square_path(420.0));
+
+        // 3. Non-colliding ({ wght: 500, slnt: -9 }) -> kept at { wght: 500 }.
+        let mut non_colliding = babelfont::Layer::new(560.0);
+        non_colliding.master = babelfont::LayerType::FreeFloating;
+        non_colliding.location = Some(DesignLocation::from(vec![
+            (wght, DesignCoord::new(500.0)),
+            (slnt, DesignCoord::new(-9.0)),
+        ]));
+        non_colliding.shapes.push(cw256_square_path(460.0));
+
+        glyph_a.layers.push(only_slnt);
+        glyph_a.layers.push(colliding);
+        glyph_a.layers.push(non_colliding);
+
+        let mut sanitized = font.clone();
+        sanitize_dangling_axis_references(&mut sanitized);
+        let sanitized_a = sanitized.glyphs.get("A").unwrap();
+        assert_eq!(sanitized_a.layers[2].location, None);
+        assert_eq!(sanitized_a.layers[3].location, None);
+        assert_eq!(
+            sanitized_a.layers[4].location,
+            Some(DesignLocation::from(vec![(wght, DesignCoord::new(500.0))]))
+        );
+
+        let opts = CompilationOptions::default();
+        // Exercise boundary 1 (apply_filter_pipeline_inner) + boundary 3
+        // (compile_filtered_with_feature_debug_context) on the unsanitized font.
+        let filtered = apply_filter_pipeline_owned(font.clone(), &opts, false)
+            .expect("CW-256: apply_filter_pipeline_owned must succeed");
+        let ttf_filtered =
+            compile_filtered_with_feature_debug_context(filtered, &opts, "cw256_filtered")
+                .expect("CW-256: filtered compile must succeed without UnknownAxis or DuplicateLocation");
+        assert!(!ttf_filtered.is_empty());
+
+        // Exercise boundary 3 directly on the unsanitized font.
+        let ttf_direct =
+            compile_filtered_with_feature_debug_context(font.clone(), &opts, "cw256_direct")
+                .expect("CW-256: direct filtered compile must succeed without UnknownAxis or DuplicateLocation");
+        assert!(!ttf_direct.is_empty());
+
+        // Exercise the exact compile_babelfont sanitize + compile path.
+        let ttf_babelfont =
+            compile_with_feature_debug_context(sanitized, &opts, "cw256_compile_babelfont")
+                .expect("CW-256: compile_with_feature_debug_context must succeed");
+        assert!(!ttf_babelfont.is_empty());
+    }
+
+    #[test]
+    fn cw256_sanitize_dangling_axis_rules_truncates_and_drops_empty_variation() {
+        let (mut font, _, _) = cw256_one_axis_font();
+        let glyph_a = font.glyphs.get_mut("A").unwrap();
+
+        // Variation layer 1: 2 positional rules on a 1-axis font -> truncated to [{ "min": 550 }].
+        let mut var_kept_truncated = babelfont::Layer::new(500.0);
+        var_kept_truncated.name = Some("var_kept_truncated".to_string());
+        var_kept_truncated.master = babelfont::LayerType::AssociatedWithMaster("m0".to_string());
+        var_kept_truncated.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            serde_json::json!({ "axisRules": [{ "min": 550 }, { "min": -10 }] }),
+        );
+
+        // Variation layer 2: rule only on deleted 2nd axis -> truncated to [{}], popped to [], dropped.
+        let mut var_dropped = babelfont::Layer::new(500.0);
+        var_dropped.name = Some("var_dropped".to_string());
+        var_dropped.master = babelfont::LayerType::AssociatedWithMaster("m0".to_string());
+        var_dropped.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            serde_json::json!({ "axisRules": [{}, { "min": -10 }] }),
+        );
+
+        // Variation layer 3: trailing empty {} popped -> [{ "min": 550 }].
+        let mut var_kept_popped = babelfont::Layer::new(700.0);
+        var_kept_popped.name = Some("var_kept_popped".to_string());
+        var_kept_popped.master = babelfont::LayerType::AssociatedWithMaster("m1".to_string());
+        var_kept_popped.format_specific.insert(
+            babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+            serde_json::json!({ "axisRules": [{ "min": 550 }, {}] }),
+        );
+
+        glyph_a.layers.push(var_kept_truncated);
+        glyph_a.layers.push(var_dropped);
+        glyph_a.layers.push(var_kept_popped);
+
+        sanitize_dangling_axis_references(&mut font);
+
+        let sanitized_a = font.glyphs.get("A").unwrap();
+        let var_layers: Vec<&babelfont::Layer> = sanitized_a
+            .layers
+            .iter()
+            .filter(|l| l.is_feature_variation())
+            .collect();
+        assert_eq!(var_layers.len(), 2);
+        assert_eq!(var_layers[0].name.as_deref(), Some("var_kept_truncated"));
+        assert_eq!(
+            var_layers[0].feature_variation_rules(),
+            Some(&vec![serde_json::json!({ "min": 550 })])
+        );
+        assert_eq!(var_layers[1].name.as_deref(), Some("var_kept_popped"));
+        assert_eq!(
+            var_layers[1].feature_variation_rules(),
+            Some(&vec![serde_json::json!({ "min": 550 })])
+        );
+    }
+
+    #[test]
+    fn cw256_interpolation_succeeds_with_dangling_axis_tags() {
+        use fontdrasil::coords::{DesignCoord, DesignLocation};
+
+        let (mut font, wght, slnt) = cw256_one_axis_font();
+        font.masters[0]
+            .location
+            .insert(slnt, DesignCoord::new(0.0));
+        font.masters[1]
+            .location
+            .insert(slnt, DesignCoord::new(0.0));
+
+        let glyph_a = font.glyphs.get_mut("A").unwrap();
+        let mut only_slnt = babelfont::Layer::new(999.0);
+        only_slnt.master = babelfont::LayerType::FreeFloating;
+        only_slnt.location = Some(DesignLocation::from(vec![(slnt, DesignCoord::new(-9.0))]));
+        only_slnt.shapes.push(cw256_square_path(900.0));
+
+        let mut colliding = babelfont::Layer::new(888.0);
+        colliding.master = babelfont::LayerType::FreeFloating;
+        colliding.location = Some(DesignLocation::from(vec![
+            (wght, DesignCoord::new(400.0)),
+            (slnt, DesignCoord::new(-9.0)),
+        ]));
+        colliding.shapes.push(cw256_square_path(800.0));
+
+        glyph_a.layers.push(only_slnt);
+        glyph_a.layers.push(colliding);
+
+        let target = DesignLocation::from(vec![
+            (wght, DesignCoord::new(550.0)),
+            (slnt, DesignCoord::new(-5.0)),
+        ]);
+
+        let interpolated = interpolation::interpolate_glyph_layer(&font, "A", &target, false)
+            .expect("CW-256: interpolate_glyph_layer must succeed with dangling slnt tags");
+        assert!(
+            (interpolated.width - 600.0).abs() < 1e-3,
+            "expected midpoint width ~600, got {}",
+            interpolated.width
+        );
+
+        let metrics = interpolation::interpolate_vertical_metrics(&font, &target, false)
+            .expect("CW-256: interpolate_vertical_metrics must succeed with dangling slnt tags");
+        let ascender = metrics.get("Ascender").and_then(|v| v.as_f64()).unwrap();
+        let descender = metrics.get("Descender").and_then(|v| v.as_f64()).unwrap();
+        assert!((ascender - 750.0).abs() < 1e-3, "got Ascender={}", ascender);
+        assert!(
+            (descender - -225.0).abs() < 1e-3,
+            "got Descender={}",
+            descender
+        );
     }
 }

@@ -14,13 +14,65 @@ use std::str::FromStr;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
+fn location_has_unknown_axis(font: &babelfont::Font, location: &DesignLocation) -> bool {
+    location
+        .iter()
+        .any(|(tag, _)| !font.axes.iter().any(|axis| axis.tag == *tag))
+}
+
+fn strip_unknown_axes_from_location(
+    font: &babelfont::Font,
+    location: &DesignLocation,
+) -> DesignLocation {
+    let mut cleaned = location.clone();
+    cleaned.retain(|tag, _| font.axes.iter().any(|axis| axis.tag == *tag));
+    cleaned
+}
+
 pub fn interpolate_glyph_layer(
     font: &babelfont::Font,
     glyph_name: &str,
     target_location: &DesignLocation,
     extrapolate: bool,
 ) -> Result<Layer, String> {
-    font.interpolate_glyph_with_extrapolation(glyph_name, target_location, extrapolate)
+    let target_dirty = location_has_unknown_axis(font, target_location);
+    let masters_dirty = font
+        .masters
+        .iter()
+        .any(|master| location_has_unknown_axis(font, &master.location));
+    let glyph_layers_dirty = font.glyphs.get(glyph_name).is_some_and(|glyph| {
+        glyph.layers.iter().any(|layer| {
+            !layer.is_background
+                && !layer.is_feature_variation()
+                && layer
+                    .location
+                    .as_ref()
+                    .is_some_and(|loc| location_has_unknown_axis(font, loc))
+        })
+    });
+
+    if !target_dirty && !masters_dirty && !glyph_layers_dirty {
+        return font
+            .interpolate_glyph_with_extrapolation(glyph_name, target_location, extrapolate)
+            .map_err(|e| format!("{:?}", e));
+    }
+
+    let Some(glyph) = font.glyphs.get(glyph_name) else {
+        return font
+            .interpolate_glyph_with_extrapolation(glyph_name, target_location, extrapolate)
+            .map_err(|e| format!("{:?}", e));
+    };
+
+    let mut stub = babelfont::Font {
+        upm: font.upm,
+        axes: font.axes.clone(),
+        masters: font.masters.clone(),
+        glyphs: babelfont::GlyphList(vec![glyph.clone()]),
+        ..babelfont::Font::default()
+    };
+    crate::sanitize_dangling_axis_references(&mut stub);
+    let cleaned_target = strip_unknown_axes_from_location(&stub, target_location);
+    stub.interpolate_glyph_with_extrapolation(glyph_name, &cleaned_target, extrapolate)
         .map_err(|e| format!("{:?}", e))
 }
 
@@ -136,7 +188,7 @@ pub(crate) fn interpolate_vertical_metrics(
 ) -> Result<JsonValue, String> {
     let axis_order: Vec<babelfont::Tag> = font.axes.iter().map(|axis| axis.tag).collect();
     let target_normalized = font
-        .normalize_location(target_location.clone())
+        .normalize_location(strip_unknown_axes_from_location(font, target_location))
         .map_err(|e| format!("Failed to normalize target location: {:?}", e))?;
 
     // Deduplicate normalized master locations (preserving last-master-wins
@@ -150,7 +202,7 @@ pub(crate) fn interpolate_vertical_metrics(
 
     for master in &font.masters {
         let normalized_location = font
-            .normalize_location(master.location.clone())
+            .normalize_location(strip_unknown_axes_from_location(font, &master.location))
             .map_err(|e| format!("Failed to normalize master location: {:?}", e))?;
         let loc_idx = if let Some(&idx) = loc_to_index.get(&normalized_location) {
             idx
