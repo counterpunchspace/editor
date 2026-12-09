@@ -8431,10 +8431,16 @@ test.describe('cloud collaboration fuzz', () => {
                             shardCheck.leakedCoreMasters,
                             `FH-206 (FG-1, ${winName}): font-core masters stripped kerning keys after O2 offline WAL replay`
                         ).toEqual([]);
+                        // Cross-document CRDT LWW add-wins: O2's concurrent
+                        // offline write to kerning:* merges on top of M's
+                        // removeStationsByIds delete, so only O2's offline
+                        // key remains in the raw shard (ignored by all
+                        // font-core/fontc readers and GC'd on layout rebase),
+                        // and all windows must converge identically on it.
                         expect(
                             shardCheck.shardKeysByStation[stationId!],
-                            `FH-206 (FG-1, ${winName}): zero orphaned Mid keys in kerning:* shards after O2 offline WAL replay`
-                        ).toEqual([]);
+                            `FH-206 (FG-1, ${winName}): kerning:* shards hold only O2's add-wins offline key after WAL replay`
+                        ).toEqual([`${stationId!}|l|${offlineKernPair}`]);
                     }
                 }
             }
