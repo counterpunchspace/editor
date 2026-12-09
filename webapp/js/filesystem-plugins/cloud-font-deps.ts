@@ -692,11 +692,12 @@ function metricsWriteTargets(options: {
 }
 
 /**
- * Every glyph whose stored data an edit of `sourceIds` may rewrite:
- * reverse* over component and metrics-key edges (composites rebuild from
- * their parts, metrics keys follow their source). In a sparse session all
- * of these must be resident before a source is edited, or the cascade
- * silently skips them and their stored data goes stale.
+ * Every glyph that must be resident before `sourceIds` are edited or
+ * replayed: downstream dependents (`reverse*` over component and metrics-key
+ * edges, so composites and metrics-key inheritors stay in sync) and all
+ * upstream prerequisites (`forward*` over `sourceIds ∪ reverse*(sourceIds)`,
+ * so rebuilding a composite or resolving a metrics key never reads an
+ * unloaded component/base).
  */
 export function sparseWriteClosureIds(options: {
     sourceIds: Iterable<string>;
@@ -704,10 +705,12 @@ export function sparseWriteClosureIds(options: {
     catalog?: HydrationCatalogEntry[];
 }): string[] {
     const sources = [...new Set(options.sourceIds)].filter(Boolean);
-    const closed = closeSet(
-        sources,
-        invertForwardEdges(mergeHydrationEdges(options.edges, options.catalog))
-    );
+    const mergedEdges = mergeHydrationEdges(options.edges, options.catalog);
+    const reverseClosed = closeSet(sources, invertForwardEdges(mergedEdges));
+    const closed = closeSet([...sources, ...reverseClosed], mergedEdges);
+    for (const id of reverseClosed) {
+        closed.add(id);
+    }
     for (const id of sources) {
         closed.delete(id);
     }

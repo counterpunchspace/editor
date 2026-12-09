@@ -28,6 +28,7 @@ const {
     patchSourceEdges,
     readFontDepsIndex,
     seedGlyphIdsFromText,
+    sparseWriteClosureIds,
     resolveHydrationSeeds,
     writeFontDepsYMap,
     writeCompleteFontDepsIfLoaded
@@ -105,6 +106,7 @@ const {
     toYType
 } = require('../js/change-bridge-ydoc');
 const { PatchSyncEngine } = require('../js/patch-sync-engine');
+const { Font } = require('../js/babelfont-model');
 
 const TEST_STATION_ID = 'station-regular';
 
@@ -6126,6 +6128,416 @@ describe('sparse hydration integrity regressions', () => {
             expect(problems).toHaveLength(0);
             expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(500);
         } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-347: sparseWriteClosureIds closes forward prerequisites of both sources and reverse*(sources)', () => {
+        const edges = {
+            adieresis: { a: 'component', dieresiscomb: 'component' },
+            adieresis_alt: { adieresis: 'component' }
+        };
+
+        // Editing or replaying a composite requires its upstream base & mark parts
+        // as well as its downstream composite dependents.
+        expect(
+            sparseWriteClosureIds({ sourceIds: ['adieresis'], edges }).sort()
+        ).toEqual(['a', 'adieresis_alt', 'dieresiscomb']);
+
+        // Editing a base requires its downstream composites AND sibling parts
+        // needed to rebuild those composites.
+        expect(
+            sparseWriteClosureIds({ sourceIds: ['a'], edges }).sort()
+        ).toEqual(['adieresis', 'adieresis_alt', 'dieresiscomb']);
+    });
+
+    test('CT-347: sparse undo of retained adieresis while clean base/mark is unloaded is blocked without zeroing width', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [{ name: 'top', x: 250, y: 500 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'dieresiscomb',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 0,
+                            shapes: [],
+                            anchors: [{ name: '_top', x: 100, y: 500 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'adieresis',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    reference: 'a',
+                                    transform: [1, 0, 0, 1, 0, 0]
+                                },
+                                {
+                                    reference: 'dieresiscomb',
+                                    transform: [1, 0, 0, 1, 150, 0]
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-347-sparse-undo-adieresis');
+        try {
+            bridge.initFromJson(fontJson);
+            const aId = fontJson.glyphs[0].id;
+            const markId = fontJson.glyphs[1].id;
+            const adieresisId = fontJson.glyphs[2].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            // Edit adieresis while all prerequisites are resident.
+            bridge.recordChange(
+                ['glyphs', 'adieresis', 'layers', 'M1'],
+                'width',
+                500,
+                520
+            );
+            expect(bridge._fontJson.glyphs[2].layers[0].width).toBe(520);
+
+            // Snapshot a and dieresiscomb, enter sparse mode retaining only adieresis,
+            // and unload clean base/mark shards.
+            const aState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(aId))
+            );
+            const markState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(markId))
+            );
+            bridge.beginSparseWorkingSet([adieresisId]);
+            bridge.unloadCleanGlyphDocuments([adieresisId], {
+                ignorePeers: true
+            });
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(aId))).toBe(
+                false
+            );
+            expect(
+                bridge.hasResidentGlyphDocument(glyphDocumentId(markId))
+            ).toBe(false);
+            expect(
+                bridge.hasResidentGlyphDocument(glyphDocumentId(adieresisId))
+            ).toBe(true);
+
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+
+            // Undo of adieresis must be blocked (not corrupt adieresis width to 0).
+            expect(bridge.undo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'undo'
+            });
+            expect(problems[0].documentIds).toEqual(
+                expect.arrayContaining([
+                    glyphDocumentId(aId),
+                    glyphDocumentId(markId)
+                ])
+            );
+            const adieresisAfterBlocked = bridge._fontJson.glyphs.find(
+                (g) => g.name === 'adieresis'
+            );
+            expect(adieresisAfterBlocked.layers[0].width).toBe(520);
+
+            // Once both prerequisites are hydrated, undo succeeds cleanly.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(aId), bytes: aState },
+                { documentId: glyphDocumentId(markId), bytes: markState }
+            ]);
+            expect(bridge.undo()).toBeTruthy();
+            const adieresisAfterUndo = bridge._fontJson.glyphs.find(
+                (g) => g.name === 'adieresis'
+            );
+            expect(adieresisAfterUndo.layers[0].width).toBe(500);
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-347: sparse kerning edit and undo are blocked when automatic ligature a_v is resident but base a or v is unloaded', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: { 'a:v': 0 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 480,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'a_v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 980,
+                            shapes: [{ reference: 'a' }, { reference: 'v' }],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine(
+            'ct-347-sparse-kerning-resident-lig'
+        );
+        try {
+            bridge.initFromJson(fontJson);
+            const aId = fontJson.glyphs[0].id;
+            const vId = fontJson.glyphs[1].id;
+            const ligId = fontJson.glyphs[2].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            // Record kerning edit while all three glyphs are resident.
+            bridge.recordChange(['masters', 0, 'kerning'], 'a:v', 0, -40);
+            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(-40);
+
+            // Snapshot a, enter sparse mode with a_v and v resident, and unload a.
+            const aState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(aId))
+            );
+            bridge.beginSparseWorkingSet([ligId, vId]);
+            bridge.unloadCleanGlyphDocuments([ligId, vId], {
+                ignorePeers: true
+            });
+            expect(
+                bridge.hasResidentGlyphDocument(glyphDocumentId(ligId))
+            ).toBe(true);
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(vId))).toBe(
+                true
+            );
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(aId))).toBe(
+                false
+            );
+            expect(bridge.isSparseGlyphUnloaded('a')).toBe(true);
+            expect(bridge.isSparseGlyphUnloaded('v')).toBe(false);
+            expect(bridge.isSparseGlyphUnloaded('a_v')).toBe(false);
+
+            // Direct blocker check reports missing base `a` even though `a_v` is resident.
+            const kerningCheck = bridge._listSparseKerningWriteBlockerGlyphIds(
+                ['masters', 0, 'kerning', 'a:v'],
+                -40,
+                -60
+            );
+            expect(kerningCheck.kind).toBe('kerning');
+            expect(kerningCheck.blockerGlyphIds).toContain(aId);
+
+            // New kerning edit is rejected while `a` is unloaded.
+            expect(() =>
+                bridge.recordChange(['masters', 0, 'kerning'], 'a:v', -40, -60)
+            ).toThrow(/still on the server/);
+
+            // Undo of the earlier kerning edit is also blocked on missing `a`.
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+            expect(bridge.undo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'undo'
+            });
+            expect(problems[0].documentIds).toContain(glyphDocumentId(aId));
+            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(-40);
+
+            // Once `a` is hydrated, undo succeeds.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(aId), bytes: aState }
+            ]);
+            expect(bridge.isSparseGlyphUnloaded('a')).toBe(false);
+            expect(bridge.undo()).toBeTruthy();
+            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(0);
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-347: defense-in-depth rebuildAutomaticComposition leaves adieresis intact when component base is unloaded in sparse session', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [{ name: 'top', x: 250, y: 500 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'dieresiscomb',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 0,
+                            shapes: [],
+                            anchors: [{ name: '_top', x: 100, y: 500 }],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'adieresis',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [
+                                {
+                                    reference: 'a',
+                                    transform: [1, 0, 0, 1, 0, 0]
+                                },
+                                {
+                                    reference: 'dieresiscomb',
+                                    transform: [1, 0, 0, 1, 150, 0]
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-347-defense-in-depth-rebuild');
+        const prevWindowEngine =
+            typeof window !== 'undefined' ? window.patchSyncEngine : undefined;
+        const prevGlobalEngine = globalThis.patchSyncEngine;
+        try {
+            bridge.initFromJson(fontJson);
+            const aId = fontJson.glyphs[0].id;
+            const adieresisId = fontJson.glyphs[2].id;
+
+            // Enter sparse mode keeping adieresis resident and unloading `a`.
+            bridge.beginSparseWorkingSet([adieresisId]);
+            bridge.unloadCleanGlyphDocuments([adieresisId], {
+                ignorePeers: true
+            });
+            expect(bridge.isSparseGlyphUnloaded('a')).toBe(true);
+
+            if (typeof window !== 'undefined') {
+                window.patchSyncEngine = bridge;
+            }
+            globalThis.patchSyncEngine = bridge;
+
+            // Build a Font model matching the sparse in-memory JSON (where `a` is absent).
+            const model = new Font(bridge._fontJson);
+            const adieresisGlyph = model.findGlyph('adieresis');
+            expect(adieresisGlyph).toBeTruthy();
+            const drawing = adieresisGlyph.drawings[0];
+            expect(drawing.width).toBe(500);
+            expect(drawing.components[1].transform.translation).toEqual([
+                150, 0
+            ]);
+
+            // Defense-in-depth: rebuildAutomaticComposition() must bail out
+            // instead of collapsing width to 0 and zeroing translations.
+            expect(drawing.rebuildAutomaticComposition()).toBe(false);
+            expect(drawing.width).toBe(500);
+            expect(drawing.components[1].transform.translation).toEqual([
+                150, 0
+            ]);
+        } finally {
+            if (typeof window !== 'undefined') {
+                window.patchSyncEngine = prevWindowEngine;
+            }
+            globalThis.patchSyncEngine = prevGlobalEngine;
             bridge.destroy();
         }
     });

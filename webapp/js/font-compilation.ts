@@ -3325,12 +3325,6 @@ async function requestWorkerFontOpen<T>(
     const shouldPreserveWorkerCache =
         messageType === 'openFont' && preserveWorkerCache === true;
 
-    if (!shouldPreserveWorkerCache) {
-        // openFont / openFontSparse call clear_font_cache() in Rust, so drop
-        // JS-side worker document readiness and queued shard replaces up front (CW-30).
-        fontCompilation.resetWorkerDocumentTracking();
-    }
-
     const transferList: Transferable[] = [];
     const seenBuffers = new Set<Transferable>();
     const adoptBytes = (
@@ -3393,7 +3387,15 @@ async function requestWorkerFontOpen<T>(
             ? Promise.race([sendPromise, directErrorPromise])
             : sendPromise
     )
-        .then((data) => parseResponse(data as Record<string, unknown>))
+        .then((data) => {
+            if (!shouldPreserveWorkerCache) {
+                // CW-255: Only drop JS-side worker document tracking after the
+                // worker open succeeds, so a failed open never wipes or poisons
+                // the currently open font's live workerDocCacheState.
+                fontCompilation.resetWorkerDocumentTracking();
+            }
+            return parseResponse(data as Record<string, unknown>);
+        })
         .finally(() => {
             if (onDirectMessage) {
                 worker.removeEventListener('message', onDirectMessage);
@@ -3404,9 +3406,6 @@ async function requestWorkerFontOpen<T>(
         });
     // Suppress unhandled rejection on the losing branch of Promise.race.
     sendPromise.catch(() => undefined);
-    if (!shouldPreserveWorkerCache) {
-        fontCompilation.trackWorkerDocumentSync(openPromise);
-    }
     return await openPromise;
 }
 

@@ -9837,6 +9837,80 @@ fn sanitize_imported_font(font: &mut babelfont::Font) {
     }
 }
 
+fn parse_font_from_source(
+    filename: &str,
+    text_contents: Option<&str>,
+    ttf_bytes: Option<&[u8]>,
+) -> Result<babelfont::Font, String> {
+    let path = std::path::PathBuf::from(filename);
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut font: babelfont::Font = match extension.as_str() {
+        "ttf" => {
+            let bytes = ttf_bytes.ok_or_else(|| "Missing .ttf bytes".to_string())?;
+            babelfont::convertors::ttf::load_bytes(bytes)
+                .map_err(|e| format!("Failed to load .ttf file: {}", e))?
+        }
+        _ => {
+            let contents = text_contents.unwrap_or("");
+            match extension.as_str() {
+                "babelfont" => serde_json::from_str(contents)
+                    .map_err(|e| format!("Failed to parse .babelfont JSON: {}", e))?,
+
+                "glyphs" => babelfont::convertors::glyphs3::load_str(contents, path.clone())
+                    .map_err(|e| format!("Failed to load .glyphs file: {:?}", e))?,
+
+                "glyphspackage" => {
+                    let entries: HashMap<String, String> = serde_json::from_str(contents)
+                        .map_err(|e| {
+                            format!("Failed to parse .glyphspackage entries JSON: {}", e)
+                        })?;
+
+                    babelfont::convertors::glyphs3::load_package_entries(path.clone(), &entries)
+                        .map_err(|e| format!("Failed to load .glyphspackage: {:?}", e))?
+                }
+
+                "vfj" => babelfont::convertors::fontlab::load_str(contents)
+                    .map_err(|e| format!("Failed to load .vfj file: {:?}", e))?,
+
+                "sfd" => babelfont::convertors::fontforge::load_str(contents)
+                    .map_err(|e| format!("Failed to load .sfd file: {:?}", e))?,
+
+                "ufo" => {
+                    let entries: HashMap<String, String> = serde_json::from_str(contents)
+                        .map_err(|e| format!("Failed to parse .ufo entries JSON: {}", e))?;
+
+                    babelfont::convertors::ufo::load_entries(path.clone(), &entries)
+                        .map_err(|e| format!("Failed to load .ufo: {:?}", e))?
+                }
+
+                "designspace" => {
+                    let entries: HashMap<String, String> = serde_json::from_str(contents)
+                        .map_err(|e| {
+                            format!("Failed to parse .designspace entries JSON: {}", e)
+                        })?;
+
+                    babelfont::convertors::designspace::load_entries(path.clone(), &entries)
+                        .map_err(|e| format!("Failed to load .designspace: {:?}", e))?
+                }
+
+                _ => {
+                    return Err(format!(
+                        "Unsupported file format: .{}. Supported formats: .babelfont, .glyphs, .glyphspackage, .ufo, .designspace, .vfj, .sfd, .ttf",
+                        extension
+                    ));
+                }
+            }
+        }
+    };
+    sanitize_imported_font(&mut font);
+    Ok(font)
+}
+
 fn parse_font_from_file(filename: &str, raw_contents: JsValue) -> Result<babelfont::Font, JsValue> {
     let path = std::path::PathBuf::from(filename);
     let extension = path
@@ -9847,83 +9921,14 @@ fn parse_font_from_file(filename: &str, raw_contents: JsValue) -> Result<babelfo
 
     // Parse inside an inner scope so raw source text / package entry maps are
     // freed BEFORE returning (WASM linear memory can never shrink).
-    let mut font: babelfont::Font = {
-        let text_contents = if extension == "ttf" {
-            String::new()
-        } else {
-            js_open_font_contents_to_str(&raw_contents)?
-        };
-        let contents = text_contents.as_str();
-
-        match extension.as_str() {
-            "ttf" => {
-                let bytes = js_open_font_contents_to_bytes(&raw_contents)?;
-                babelfont::convertors::ttf::load_bytes(&bytes)
-                    .map_err(|e| JsValue::from_str(&format!("Failed to load .ttf file: {}", e)))?
-            }
-
-            "babelfont" => serde_json::from_str(contents).map_err(|e| {
-                JsValue::from_str(&format!("Failed to parse .babelfont JSON: {}", e))
-            })?,
-
-            "glyphs" => babelfont::convertors::glyphs3::load_str(contents, path.clone())
-                .map_err(|e| JsValue::from_str(&format!("Failed to load .glyphs file: {:?}", e)))?,
-
-            "glyphspackage" => {
-                let entries: HashMap<String, String> =
-                    serde_json::from_str(contents).map_err(|e| {
-                        JsValue::from_str(&format!(
-                            "Failed to parse .glyphspackage entries JSON: {}",
-                            e
-                        ))
-                    })?;
-
-                babelfont::convertors::glyphs3::load_package_entries(path.clone(), &entries)
-                    .map_err(|e| {
-                        JsValue::from_str(&format!("Failed to load .glyphspackage: {:?}", e))
-                    })?
-            }
-
-            "vfj" => babelfont::convertors::fontlab::load_str(contents)
-                .map_err(|e| JsValue::from_str(&format!("Failed to load .vfj file: {:?}", e)))?,
-
-            "sfd" => babelfont::convertors::fontforge::load_str(contents)
-                .map_err(|e| JsValue::from_str(&format!("Failed to load .sfd file: {:?}", e)))?,
-
-            "ufo" => {
-                let entries: HashMap<String, String> =
-                    serde_json::from_str(contents).map_err(|e| {
-                        JsValue::from_str(&format!("Failed to parse .ufo entries JSON: {}", e))
-                    })?;
-
-                babelfont::convertors::ufo::load_entries(path.clone(), &entries)
-                    .map_err(|e| JsValue::from_str(&format!("Failed to load .ufo: {:?}", e)))?
-            }
-
-            "designspace" => {
-                let entries: HashMap<String, String> =
-                    serde_json::from_str(contents).map_err(|e| {
-                        JsValue::from_str(&format!(
-                            "Failed to parse .designspace entries JSON: {}",
-                            e
-                        ))
-                    })?;
-
-                babelfont::convertors::designspace::load_entries(path.clone(), &entries).map_err(
-                    |e| JsValue::from_str(&format!("Failed to load .designspace: {:?}", e)),
-                )?
-            }
-
-            _ => {
-                return Err(JsValue::from_str(&format!(
-                    "Unsupported file format: .{}. Supported formats: .babelfont, .glyphs, .glyphspackage, .ufo, .designspace, .vfj, .sfd, .ttf",
-                    extension
-                )));
-            }
-        }
-    };
-    sanitize_imported_font(&mut font);
-    Ok(font)
+    if extension == "ttf" {
+        let bytes = js_open_font_contents_to_bytes(&raw_contents)?;
+        parse_font_from_source(filename, None, Some(&bytes)).map_err(|e| JsValue::from_str(&e))
+    } else {
+        let text_contents = js_open_font_contents_to_str(&raw_contents)?;
+        parse_font_from_source(filename, Some(text_contents.as_str()), None)
+            .map_err(|e| JsValue::from_str(&e))
+    }
 }
 
 /// Extract the referenced glyph name from a Glyphs metrics-key string,
@@ -10097,15 +10102,14 @@ pub fn open_font_file(filename: &str, contents: JsValue) -> Result<String, JsVal
     Ok(json)
 }
 
-/// Zero-monolithic-JSON local sparse open: parses the source ONCE into
-/// `FONT_CACHE`, populates `CANONICAL_GLYPH_INDEX_CACHE` & feature caches,
-/// and returns only `{ coreFontJson, glyphOrder, glyphCatalog }` (no drawings).
-#[wasm_bindgen]
-pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String, JsValue> {
-    web_sys::console::log_1(&format!("[Rust] Opening font file (sparse): {}", filename).into());
-    reset_ydoc_set();
-    let mut font = parse_font_from_file(filename, contents)?;
+fn open_font_file_sparse_with_parser<E, F>(parse: F) -> Result<String, E>
+where
+    F: FnOnce() -> Result<babelfont::Font, E>,
+    E: From<String>,
+{
+    let mut font = parse()?;
 
+    #[cfg(target_arch = "wasm32")]
     web_sys::console::log_1(
         &format!(
             "[Rust] Successfully loaded sparse local font with {} glyphs",
@@ -10120,11 +10124,8 @@ pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String
     // without cloning or serializing any glyph outlines.
     let all_glyphs = std::mem::take(&mut font.glyphs);
     let core_font_json = serde_json::to_string(&font)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize core font JSON: {}", e)))?;
+        .map_err(|e| E::from(format!("Failed to serialize core font JSON: {}", e)))?;
     font.glyphs = all_glyphs;
-
-    install_native_font_cache(font);
-    LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
 
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -10139,8 +10140,26 @@ pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String
         glyph_order: &glyph_order,
         glyph_catalog: &glyph_catalog,
     };
-    serde_json::to_string(&envelope)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize sparse open response: {}", e)))
+    let envelope_json = serde_json::to_string(&envelope)
+        .map_err(|e| E::from(format!("Failed to serialize sparse open response: {}", e)))?;
+
+    // CW-255: Commit new worker state only after every fallible parse and
+    // serialization step succeeds so a failed sparse open never wipes the
+    // currently open font's FONT_CACHE / Y_DOC / LOCAL_SPARSE_BACKED_FONT.
+    reset_ydoc_set();
+    install_native_font_cache(font);
+    LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
+
+    Ok(envelope_json)
+}
+
+/// Zero-monolithic-JSON local sparse open: parses the source ONCE into
+/// `FONT_CACHE`, populates `CANONICAL_GLYPH_INDEX_CACHE` & feature caches,
+/// and returns only `{ coreFontJson, glyphOrder, glyphCatalog }` (no drawings).
+#[wasm_bindgen]
+pub fn open_font_file_sparse(filename: &str, contents: JsValue) -> Result<String, JsValue> {
+    web_sys::console::log_1(&format!("[Rust] Opening font file (sparse): {}", filename).into());
+    open_font_file_sparse_with_parser(|| parse_font_from_file(filename, contents))
 }
 
 /// Hydrate a batch of glyphs directly from `FONT_CACHE` as a JSON array string.
@@ -29184,6 +29203,128 @@ mod tests {
             Some(&-45),
             "Layout 1 inline kerning must be preserved when KERNING_DOCS is empty"
         );
+
+        clear_font_cache();
+        reset_ydoc_set();
+    }
+
+    #[test]
+    fn cw255_failed_open_font_file_sparse_preserves_existing_font_cache_and_ydoc() {
+        clear_font_cache();
+        reset_ydoc_set();
+
+        // Install an existing font into FONT_CACHE, seed Y_DOC, and mark as local sparse-backed.
+        let mut existing_font = babelfont::Font::new();
+        existing_font.upm = 1000;
+        existing_font
+            .names
+            .family_name
+            .insert("dflt".to_string(), "ExistingLiveFont".to_string());
+        let mut glyph_a = babelfont::Glyph::new("A");
+        glyph_a.codepoints.push(0x41);
+        existing_font.glyphs.push(glyph_a);
+
+        install_native_font_cache(existing_font);
+        LOCAL_SPARSE_BACKED_FONT.store(true, Ordering::Relaxed);
+
+        let existing_doc = yrs::Doc::with_client_id(1);
+        {
+            let mut txn = existing_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", 1000i64);
+        }
+        let existing_state = existing_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        seed_ydoc_document(FONT_CORE_DOCUMENT_ID, &existing_state).unwrap();
+        assert!(lock_unpoisoned(&Y_DOC).is_some());
+
+        // Attempt sparse open with malformed input: must return Err AND leave
+        // FONT_CACHE, Y_DOC, and LOCAL_SPARSE_BACKED_FONT intact.
+        let err = open_font_file_sparse_with_parser(|| {
+            parse_font_from_source("broken.babelfont", Some("{ not valid json"), None)
+        })
+        .expect_err("CW-255: malformed input must fail open_font_file_sparse");
+        assert!(
+            err.contains("Failed to parse .babelfont JSON"),
+            "unexpected error: {}",
+            err
+        );
+
+        assert!(
+            LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed),
+            "CW-255: failed sparse open must preserve LOCAL_SPARSE_BACKED_FONT"
+        );
+        assert!(
+            lock_unpoisoned(&Y_DOC).is_some(),
+            "CW-255: failed sparse open must preserve Y_DOC"
+        );
+        {
+            let cache_guard = lock_unpoisoned(&FONT_CACHE);
+            let cached = cache_guard
+                .as_ref()
+                .expect("CW-255: failed sparse open must preserve FONT_CACHE");
+            assert_eq!(
+                cached.names.family_name.get_default().map(|s| s.as_str()),
+                Some("ExistingLiveFont")
+            );
+            assert_eq!(cached.glyphs.len(), 1);
+            assert_eq!(cached.glyphs[0].name.as_str(), "A");
+        }
+
+        // Also verify LOCAL_SPARSE_BACKED_FONT=false is preserved on failure.
+        LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
+        assert!(
+            open_font_file_sparse_with_parser(|| {
+                parse_font_from_source("unsupported.xyz", Some("nope"), None)
+            })
+            .is_err()
+        );
+        assert!(
+            !LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed),
+            "CW-255: failed sparse open must not flip LOCAL_SPARSE_BACKED_FONT to true"
+        );
+        assert!(
+            lock_unpoisoned(&FONT_CACHE).is_some(),
+            "CW-255: failed sparse open must keep FONT_CACHE installed"
+        );
+
+        // Now verify a valid sparse open succeeds, resets Y_DOC, installs the
+        // new font in FONT_CACHE, and sets LOCAL_SPARSE_BACKED_FONT=true.
+        let mut replacement_font = babelfont::Font::new();
+        replacement_font.upm = 2048;
+        replacement_font
+            .names
+            .family_name
+            .insert("dflt".to_string(), "ReplacementFont".to_string());
+        replacement_font.glyphs.push(babelfont::Glyph::new("B"));
+        let replacement_json = serde_json::to_string(&replacement_font).unwrap();
+
+        let envelope_json = open_font_file_sparse_with_parser(|| {
+            parse_font_from_source("replacement.babelfont", Some(&replacement_json), None)
+        })
+        .expect("valid sparse open must succeed");
+        assert!(envelope_json.contains("ReplacementFont"));
+        assert!(
+            LOCAL_SPARSE_BACKED_FONT.load(Ordering::Relaxed),
+            "successful sparse open must set LOCAL_SPARSE_BACKED_FONT=true"
+        );
+        assert!(
+            lock_unpoisoned(&Y_DOC).is_none(),
+            "successful sparse open must reset Y_DOC"
+        );
+        {
+            let cache_guard = lock_unpoisoned(&FONT_CACHE);
+            let cached = cache_guard
+                .as_ref()
+                .expect("successful sparse open must install replacement font in FONT_CACHE");
+            assert_eq!(
+                cached.names.family_name.get_default().map(|s| s.as_str()),
+                Some("ReplacementFont")
+            );
+            assert_eq!(cached.glyphs.len(), 1);
+            assert_eq!(cached.glyphs[0].name.as_str(), "B");
+        }
 
         clear_font_cache();
         reset_ydoc_set();

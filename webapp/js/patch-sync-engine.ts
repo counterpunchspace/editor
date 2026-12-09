@@ -4814,9 +4814,24 @@ export class PatchSyncEngine {
         return this._sparseWorkingGlyphIds.has(glyphId);
     }
 
-    private _listSparseWriteBlockerGlyphIdsForSourceIds(
-        sourceIds: Iterable<string>,
-        liveCatalogIds?: Set<string>
+    isSparseGlyphUnloaded(glyphName: string): boolean {
+        if (!this._sparseSession || !glyphName) {
+            return false;
+        }
+        const knownId = this._glyphIdByName.get(glyphName);
+        if (knownId && this._hasHeldGlyphDoc(knownId)) {
+            return false;
+        }
+        for (const glyphId of this.listLiveCatalogGlyphIds()) {
+            if (this._catalogGlyphName(glyphId) === glyphName) {
+                return !this._hasHeldGlyphDoc(glyphId);
+            }
+        }
+        return false;
+    }
+
+    private _sparseWriteClosureGlyphIdsForSourceIds(
+        sourceIds: Iterable<string>
     ): string[] {
         if (!this._sparseSession) {
             return [];
@@ -4845,6 +4860,18 @@ export class PatchSyncEngine {
             });
             this._sparseWriteDepsCache.closures.set(sourceKey, closureIds);
         }
+        return closureIds;
+    }
+
+    private _listSparseWriteBlockerGlyphIdsForSourceIds(
+        sourceIds: Iterable<string>,
+        liveCatalogIds?: Set<string>
+    ): string[] {
+        const closureIds =
+            this._sparseWriteClosureGlyphIdsForSourceIds(sourceIds);
+        if (!closureIds.length) {
+            return [];
+        }
         const missing = closureIds.filter((id) => !this._hasHeldGlyphDoc(id));
         if (!missing.length) {
             return [];
@@ -4853,19 +4880,17 @@ export class PatchSyncEngine {
         return missing.filter((id) => live.has(id));
     }
 
-    private _listSparseWriteBlockerGlyphIds(
-        glyphNames: Iterable<string>
-    ): string[] {
-        if (!this._sparseSession) {
-            return [];
-        }
+    private _resolveSparseSourceGlyphIds(glyphNames: Iterable<string>): {
+        sourceIds: Set<string>;
+        liveCatalogIds?: Set<string>;
+    } {
         const uniqueNames = [...new Set(glyphNames)];
+        const sourceIds = new Set<string>();
         if (!uniqueNames.length) {
-            return [];
+            return { sourceIds };
         }
-        let liveCatalogIds: Set<string> | null = null;
+        let liveCatalogIds: Set<string> | undefined;
         let catalogIdByName: Map<string, string> | null = null;
-        const sourceIdSet = new Set<string>();
         for (const name of uniqueNames) {
             let id = this._glyphIdByName.get(name);
             if (!id) {
@@ -4883,12 +4908,26 @@ export class PatchSyncEngine {
                 id = catalogIdByName.get(name);
             }
             if (id) {
-                sourceIdSet.add(id);
+                sourceIds.add(id);
             }
         }
+        return { sourceIds, liveCatalogIds };
+    }
+
+    private _listSparseWriteBlockerGlyphIds(
+        glyphNames: Iterable<string>
+    ): string[] {
+        if (!this._sparseSession) {
+            return [];
+        }
+        const { sourceIds, liveCatalogIds } =
+            this._resolveSparseSourceGlyphIds(glyphNames);
+        if (!sourceIds.size) {
+            return [];
+        }
         return this._listSparseWriteBlockerGlyphIdsForSourceIds(
-            sourceIdSet,
-            liveCatalogIds ?? undefined
+            sourceIds,
+            liveCatalogIds
         );
     }
 
@@ -5009,6 +5048,7 @@ export class PatchSyncEngine {
                 }
             }
             const blockers = new Set<string>();
+            let liveCatalogIds: Set<string> | undefined;
             const isRtl = path[2] === 'kerning_rtl';
             for (const pairKey of changedPairs) {
                 const sep = pairKey.indexOf(':');
@@ -5026,16 +5066,57 @@ export class PatchSyncEngine {
                 if (!firstGlyphs.length || !secondGlyphs.length) {
                     continue;
                 }
-                const firstBlockers =
-                    this._listSparseWriteBlockerGlyphIds(firstGlyphs);
-                if (!firstBlockers.length) {
+                const firstResolved =
+                    this._resolveSparseSourceGlyphIds(firstGlyphs);
+                if (firstResolved.liveCatalogIds) {
+                    liveCatalogIds = firstResolved.liveCatalogIds;
+                }
+                if (!firstResolved.sourceIds.size) {
                     continue;
                 }
-                const secondBlockerSet = new Set(
-                    this._listSparseWriteBlockerGlyphIds(secondGlyphs)
+                const secondResolved =
+                    this._resolveSparseSourceGlyphIds(secondGlyphs);
+                if (secondResolved.liveCatalogIds) {
+                    liveCatalogIds = secondResolved.liveCatalogIds;
+                }
+                if (!secondResolved.sourceIds.size) {
+                    continue;
+                }
+                const firstClosure =
+                    this._sparseWriteClosureGlyphIdsForSourceIds(
+                        firstResolved.sourceIds
+                    );
+                if (!firstClosure.length) {
+                    continue;
+                }
+                const secondClosureSet = new Set(
+                    this._sparseWriteClosureGlyphIdsForSourceIds(
+                        secondResolved.sourceIds
+                    )
                 );
-                for (const id of firstBlockers) {
-                    if (secondBlockerSet.has(id)) {
+                const affectedLigatureIds = firstClosure.filter((id) =>
+                    secondClosureSet.has(id)
+                );
+                if (!affectedLigatureIds.length) {
+                    continue;
+                }
+                const requiredIds = new Set<string>([
+                    ...affectedLigatureIds,
+                    ...this._sparseWriteClosureGlyphIdsForSourceIds(
+                        affectedLigatureIds
+                    )
+                ]);
+                const missingIds = [...requiredIds].filter(
+                    (id) => !this._hasHeldGlyphDoc(id)
+                );
+                if (!missingIds.length) {
+                    continue;
+                }
+                if (!liveCatalogIds) {
+                    liveCatalogIds = new Set(this.listLiveCatalogGlyphIds());
+                }
+                for (const id of missingIds) {
+                    if (liveCatalogIds.has(id)) {
                         blockers.add(id);
                     }
                 }

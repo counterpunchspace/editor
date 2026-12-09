@@ -2791,25 +2791,41 @@ export class OutlineEditor {
                 layerId: String(drawing?.id || '')
             }))
         );
+        const prevSelectedPoints = this.cloneSelectedPoints();
+        const prevSelectedComponents = [...this.selectedComponents];
         let mapping: Map<number, number> = new Map();
-        const moved = this.withSyncTransaction(label, () => {
-            withSuppressedModelRecording(() => {
-                mapping = currentDrawing.moveShapes(indexes, command);
+        let moved: boolean;
+        try {
+            moved = this.withSyncTransaction(label, () => {
+                withSuppressedModelRecording(() => {
+                    mapping = currentDrawing.moveShapes(indexes, command);
+                });
+                const changed = [...mapping.entries()].some(
+                    ([from, to]) => from !== to
+                );
+                if (!changed) {
+                    return false;
+                }
+                this.remapSelectionAfterShapeMove(mapping);
+                this.syncCurrentExactDrawingDataFromModel();
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: drawingTargets.length
+                        ? drawingTargets
+                        : undefined
+                });
+                return true;
             });
-            const changed = [...mapping.entries()].some(
-                ([from, to]) => from !== to
-            );
-            if (!changed) {
-                return false;
-            }
-            this.remapSelectionAfterShapeMove(mapping);
+        } catch (error) {
+            this.selectedPoints = prevSelectedPoints;
+            this.selectedComponents = prevSelectedComponents;
             this.syncCurrentExactDrawingDataFromModel();
-            this.commitStructuralOutlineChange(label, {
-                reuseTransaction: true,
-                layerTargets: drawingTargets.length ? drawingTargets : undefined
-            });
-            return true;
-        });
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return false;
+        }
         if (!moved) {
             return false;
         }
@@ -2895,8 +2911,10 @@ export class OutlineEditor {
                 return true;
             });
         } catch (error) {
+            this.syncCurrentExactDrawingDataFromModel();
             reportRefusedEdit(error);
             this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
             return false;
         }
         if (!changed) {
@@ -17214,51 +17232,65 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed('Add point')) {
             return null;
         }
-        this.withSyncTransaction(
-            'Add point',
-            () => {
-                withSuppressedModelRecording(() => {
-                    insertedNodeIndex = activePath._addPoint(
-                        preview.segmentId,
-                        preview.t,
-                        true
-                    );
+        try {
+            this.withSyncTransaction(
+                'Add point',
+                () => {
+                    withSuppressedModelRecording(() => {
+                        insertedNodeIndex = activePath._addPoint(
+                            preview.segmentId,
+                            preview.t,
+                            true
+                        );
+
+                        if (insertedNodeIndex !== null) {
+                            for (const linkedDrawing of linkedDrawings) {
+                                const linkedPath =
+                                    linkedDrawing.paths?.[preview.pathIndex];
+                                if (!linkedPath) {
+                                    continue;
+                                }
+                                linkedPath._addPoint(
+                                    preview.segmentId,
+                                    preview.t,
+                                    true
+                                );
+                            }
+                        }
+                    });
 
                     if (insertedNodeIndex !== null) {
-                        for (const linkedDrawing of linkedDrawings) {
-                            const linkedPath =
-                                linkedDrawing.paths?.[preview.pathIndex];
-                            if (!linkedPath) {
-                                continue;
-                            }
-                            linkedPath._addPoint(
-                                preview.segmentId,
-                                preview.t,
-                                true
+                        const activePathData = activePath.toJSON();
+                        const activeShape =
+                            currentDrawingData.shapes?.[preview.shapeIndex];
+                        const activeContour = getPathShapeData(activeShape);
+                        if (
+                            activeContour &&
+                            typeof activeContour === 'object'
+                        ) {
+                            activeContour.nodes = activePathData.nodes.map(
+                                (node: Babelfont.Node) => ({ ...node })
+                            );
+                            activeContour.closed = Boolean(
+                                activePathData.closed
                             );
                         }
+                        this.commitStructuralOutlineChange('Add point', {
+                            reuseTransaction: true,
+                            layerTargets: structuralDrawingTargets
+                        });
                     }
-                });
-
-                if (insertedNodeIndex !== null) {
-                    const activePathData = activePath.toJSON();
-                    const activeShape =
-                        currentDrawingData.shapes?.[preview.shapeIndex];
-                    const activeContour = getPathShapeData(activeShape);
-                    if (activeContour && typeof activeContour === 'object') {
-                        activeContour.nodes = activePathData.nodes.map(
-                            (node: Babelfont.Node) => ({ ...node })
-                        );
-                        activeContour.closed = Boolean(activePathData.closed);
-                    }
-                    this.commitStructuralOutlineChange('Add point', {
-                        reuseTransaction: true,
-                        layerTargets: structuralDrawingTargets
-                    });
-                }
-            },
-            { onlyIfNotInTransaction: true }
-        );
+                },
+                { onlyIfNotInTransaction: true }
+            );
+        } catch (error) {
+            this.syncCurrentExactDrawingDataFromModel();
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return null;
+        }
 
         if (insertedNodeIndex === null) {
             return null;
@@ -18181,62 +18213,74 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed(label)) {
             return false;
         }
-        const changed = this.withSyncTransaction(label, () => {
-            let didChange = false;
-            withSuppressedModelRecording(() => {
-                for (const shapeIndex of shapeIndices) {
-                    for (const drawing of drawings) {
-                        const shape = drawing.shapes?.[shapeIndex];
-                        if (!shape?.isComponent?.()) {
-                            continue;
-                        }
-                        const inserted = shape.asComponent().decompose();
-                        if (inserted === null) {
-                            continue;
-                        }
-                        didChange = true;
-                        if (drawing !== currentDrawingModel) {
-                            continue;
-                        }
-                        insertedShapeIndices = insertedShapeIndices.map(
-                            (existingIndex) =>
-                                existingIndex >= shapeIndex
-                                    ? existingIndex + (inserted - 1)
-                                    : existingIndex
-                        );
-                        for (
-                            let pathOffset = 0;
-                            pathOffset < inserted;
-                            pathOffset++
-                        ) {
-                            insertedShapeIndices.push(shapeIndex + pathOffset);
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, () => {
+                let didChange = false;
+                withSuppressedModelRecording(() => {
+                    for (const shapeIndex of shapeIndices) {
+                        for (const drawing of drawings) {
+                            const shape = drawing.shapes?.[shapeIndex];
+                            if (!shape?.isComponent?.()) {
+                                continue;
+                            }
+                            const inserted = shape.asComponent().decompose();
+                            if (inserted === null) {
+                                continue;
+                            }
+                            didChange = true;
+                            if (drawing !== currentDrawingModel) {
+                                continue;
+                            }
+                            insertedShapeIndices = insertedShapeIndices.map(
+                                (existingIndex) =>
+                                    existingIndex >= shapeIndex
+                                        ? existingIndex + (inserted - 1)
+                                        : existingIndex
+                            );
+                            for (
+                                let pathOffset = 0;
+                                pathOffset < inserted;
+                                pathOffset++
+                            ) {
+                                insertedShapeIndices.push(
+                                    shapeIndex + pathOffset
+                                );
+                            }
                         }
                     }
+                });
+
+                if (!didChange) {
+                    return false;
                 }
+
+                this.syncCurrentExactDrawingDataFromModel();
+                const bboxCenterAnchorScreen =
+                    this.getBoundingBoxCenterScreenPosition();
+                const affectedGlyphNames = this.recomputeMetricsKeysForGlyph(
+                    currentGlyphModel.name
+                );
+                this.commitStructuralOutlineChange(label, {
+                    reuseTransaction: true,
+                    layerTargets: structuralDrawingTargets.length
+                        ? structuralDrawingTargets
+                        : undefined
+                });
+                this.refreshKeyedMetricsAfterStructuralEdit(
+                    affectedGlyphNames,
+                    bboxCenterAnchorScreen
+                );
+                return true;
             });
-
-            if (!didChange) {
-                return false;
-            }
-
+        } catch (error) {
             this.syncCurrentExactDrawingDataFromModel();
-            const bboxCenterAnchorScreen =
-                this.getBoundingBoxCenterScreenPosition();
-            const affectedGlyphNames = this.recomputeMetricsKeysForGlyph(
-                currentGlyphModel.name
-            );
-            this.commitStructuralOutlineChange(label, {
-                reuseTransaction: true,
-                layerTargets: structuralDrawingTargets.length
-                    ? structuralDrawingTargets
-                    : undefined
-            });
-            this.refreshKeyedMetricsAfterStructuralEdit(
-                affectedGlyphNames,
-                bboxCenterAnchorScreen
-            );
-            return true;
-        });
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return false;
+        }
         if (!changed) {
             return false;
         }
@@ -18308,34 +18352,44 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed(label)) {
             return false;
         }
-        const changed = this.withSyncTransaction(label, (bridge) => {
-            let didChange = false;
-            withSuppressedModelRecording(() => {
-                didChange = mutate(activePath, 0);
-                if (!didChange) return;
-                for (
-                    let drawingIndex = 0;
-                    drawingIndex < linkedDrawings.length;
-                    drawingIndex++
-                ) {
-                    const linkedDrawing = linkedDrawings[drawingIndex];
-                    const linkedPath = linkedDrawing.paths?.[pathIndex];
-                    if (!linkedPath) continue;
-                    mutate(linkedPath, drawingIndex + 1);
-                }
-            });
-
-            if (didChange) {
-                this.syncCurrentExactDrawingDataFromModel();
-                this.commitStructuralOutlineChange(label, {
-                    reuseTransaction: Boolean(bridge),
-                    layerTargets: drawingTargets.length
-                        ? drawingTargets
-                        : undefined
+        let changed: boolean;
+        try {
+            changed = this.withSyncTransaction(label, (bridge) => {
+                let didChange = false;
+                withSuppressedModelRecording(() => {
+                    didChange = mutate(activePath, 0);
+                    if (!didChange) return;
+                    for (
+                        let drawingIndex = 0;
+                        drawingIndex < linkedDrawings.length;
+                        drawingIndex++
+                    ) {
+                        const linkedDrawing = linkedDrawings[drawingIndex];
+                        const linkedPath = linkedDrawing.paths?.[pathIndex];
+                        if (!linkedPath) continue;
+                        mutate(linkedPath, drawingIndex + 1);
+                    }
                 });
-            }
-            return didChange;
-        });
+
+                if (didChange) {
+                    this.syncCurrentExactDrawingDataFromModel();
+                    this.commitStructuralOutlineChange(label, {
+                        reuseTransaction: Boolean(bridge),
+                        layerTargets: drawingTargets.length
+                            ? drawingTargets
+                            : undefined
+                    });
+                }
+                return didChange;
+            });
+        } catch (error) {
+            this.syncCurrentExactDrawingDataFromModel();
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return false;
+        }
         if (!changed) return false;
 
         this.performHitDetection(null);
@@ -19236,38 +19290,47 @@ export class OutlineEditor {
             this.getCurrentGlyphStructuralDrawingTargets();
         let result: T | null | false = null;
 
-        this.withSyncTransaction(
-            options.label,
-            () => {
-                withSuppressedModelRecording(() => {
-                    result = options.mutate(ctx, activePath, pathIndex);
-                });
-                if (!result) return;
-                if (options.syncContourBeforeCommit) {
-                    this.syncCurrentContourDataFromModel(
-                        pathIndex,
-                        options.contourIndex
-                    );
-                }
-                const bboxCenterAnchorScreen = options.recomputeKeyedMetrics
-                    ? this.getBoundingBoxCenterScreenPosition()
-                    : null;
-                const affectedGlyphNames = options.recomputeKeyedMetrics
-                    ? this.recomputeMetricsKeysForGlyph(ctx.glyph.name)
-                    : null;
-                this.commitStructuralOutlineChange(options.label, {
-                    reuseTransaction: true,
-                    layerTargets: structuralDrawingTargets
-                });
-                if (affectedGlyphNames) {
-                    this.refreshKeyedMetricsAfterStructuralEdit(
-                        affectedGlyphNames,
-                        bboxCenterAnchorScreen
-                    );
-                }
-            },
-            options.transactionOptions
-        );
+        try {
+            this.withSyncTransaction(
+                options.label,
+                () => {
+                    withSuppressedModelRecording(() => {
+                        result = options.mutate(ctx, activePath, pathIndex);
+                    });
+                    if (!result) return;
+                    if (options.syncContourBeforeCommit) {
+                        this.syncCurrentContourDataFromModel(
+                            pathIndex,
+                            options.contourIndex
+                        );
+                    }
+                    const bboxCenterAnchorScreen = options.recomputeKeyedMetrics
+                        ? this.getBoundingBoxCenterScreenPosition()
+                        : null;
+                    const affectedGlyphNames = options.recomputeKeyedMetrics
+                        ? this.recomputeMetricsKeysForGlyph(ctx.glyph.name)
+                        : null;
+                    this.commitStructuralOutlineChange(options.label, {
+                        reuseTransaction: true,
+                        layerTargets: structuralDrawingTargets
+                    });
+                    if (affectedGlyphNames) {
+                        this.refreshKeyedMetricsAfterStructuralEdit(
+                            affectedGlyphNames,
+                            bboxCenterAnchorScreen
+                        );
+                    }
+                },
+                options.transactionOptions
+            );
+        } catch (error) {
+            this.syncCurrentExactDrawingDataFromModel();
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return false;
+        }
 
         if (!result) return false;
         this._finalizeSelectedPointAfterPathEdit(

@@ -156,7 +156,9 @@ describe('fontc-worker openFont conversion', () => {
                 1
             );
 
-            // 3. openFontSparse unconditionally resets even if preserveWorkerCache is set.
+            // 3. openFontSparse bumps closure sentinels even if preserveWorkerCache is set,
+            // without calling reset_ydoc_set() from JS (Rust open_font_file_sparse already
+            // atomically resets Y.Doc before installing FONT_CACHE on success).
             wasmMock.reset_ydoc_set.mockClear();
             wasmMock.prime_layout_closure_cache.mockClear();
             await global.self.onmessage({
@@ -168,7 +170,7 @@ describe('fontc-worker openFont conversion', () => {
                     preserveWorkerCache: true
                 }
             });
-            expect(wasmMock.reset_ydoc_set).toHaveBeenCalledTimes(1);
+            expect(wasmMock.reset_ydoc_set).not.toHaveBeenCalled();
 
             await global.self.onmessage({
                 data: {
@@ -186,6 +188,135 @@ describe('fontc-worker openFont conversion', () => {
                 1
             );
         } finally {
+            global.self.postMessage = originalPostMessage;
+        }
+    });
+
+    test('CW-255: failing openFont and openFontSparse do not call reset_ydoc_set or bump closure sentinels', async () => {
+        const posted = [];
+        const originalPostMessage = global.self.postMessage;
+        global.self.postMessage = (message) => posted.push(message);
+
+        wasmMock.prime_layout_closure_cache.mockClear();
+        wasmMock.prime_layout_closure_cache.mockReturnValue(2);
+        wasmMock.compile_cached_font_from_last_layout_closure.mockClear();
+        wasmMock.compile_cached_font_from_last_layout_closure.mockReturnValue(
+            new Uint8Array([0, 1, 0, 0])
+        );
+        wasmMock.reset_ydoc_set.mockClear();
+
+        const originalOpenFontFile = wasmMock.open_font_file;
+        const originalOpenFontFileSparse = wasmMock.open_font_file_sparse;
+
+        try {
+            await global.self.onmessage({ data: { type: 'init', id: 200 } });
+
+            // Prime layout closure for subset ['B'] (distinct from previous test's ['A']).
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 201,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['B'],
+                    subsetKey: 'B',
+                    layoutClosureKey: 'B\u001e',
+                    fontRevisionKey: '10'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).toHaveBeenCalledTimes(
+                1
+            );
+
+            // 1. Failing openFont must not call reset_ydoc_set() or bump closure sentinels.
+            wasmMock.open_font_file.mockImplementationOnce(() => {
+                throw new Error('Failed to parse malformed font');
+            });
+            wasmMock.reset_ydoc_set.mockClear();
+            wasmMock.prime_layout_closure_cache.mockClear();
+
+            await global.self.onmessage({
+                data: {
+                    type: 'openFont',
+                    id: 202,
+                    filename: 'broken.babelfont',
+                    contents: '{ bad json'
+                }
+            });
+            expect(wasmMock.reset_ydoc_set).not.toHaveBeenCalled();
+            expect(
+                posted.find((msg) => msg.id === 202 && msg.type === 'openFont')
+            ).toEqual(
+                expect.objectContaining({
+                    id: 202,
+                    type: 'openFont',
+                    error: expect.stringContaining(
+                        'Failed to parse malformed font'
+                    )
+                })
+            );
+
+            // Closure sentinel must still be warm (no re-priming needed).
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 203,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['B'],
+                    subsetKey: 'B',
+                    layoutClosureKey: 'B\u001e',
+                    fontRevisionKey: '11'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).not.toHaveBeenCalled();
+
+            // 2. Failing openFontSparse must not call reset_ydoc_set() or bump closure sentinels.
+            wasmMock.open_font_file_sparse.mockImplementationOnce(() => {
+                throw new Error('Failed to parse malformed sparse font');
+            });
+            wasmMock.reset_ydoc_set.mockClear();
+            wasmMock.prime_layout_closure_cache.mockClear();
+
+            await global.self.onmessage({
+                data: {
+                    type: 'openFontSparse',
+                    id: 204,
+                    filename: 'broken.glyphs',
+                    contents: 'corrupt'
+                }
+            });
+            expect(wasmMock.reset_ydoc_set).not.toHaveBeenCalled();
+            expect(
+                posted.find(
+                    (msg) => msg.id === 204 && msg.type === 'openFontSparse'
+                )
+            ).toEqual(
+                expect.objectContaining({
+                    id: 204,
+                    type: 'openFontSparse',
+                    error: expect.stringContaining(
+                        'Failed to parse malformed sparse font'
+                    )
+                })
+            );
+
+            await global.self.onmessage({
+                data: {
+                    type: 'compileEditingCached',
+                    id: 205,
+                    babelfontJson: '__incremental_drawing__',
+                    options: {},
+                    subsetGlyphs: ['B'],
+                    subsetKey: 'B',
+                    layoutClosureKey: 'B\u001e',
+                    fontRevisionKey: '12'
+                }
+            });
+            expect(wasmMock.prime_layout_closure_cache).not.toHaveBeenCalled();
+        } finally {
+            wasmMock.open_font_file = originalOpenFontFile;
+            wasmMock.open_font_file_sparse = originalOpenFontFileSparse;
             global.self.postMessage = originalPostMessage;
         }
     });

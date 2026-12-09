@@ -8736,6 +8736,17 @@ export class Drawing extends ArrayElementBase {
                   this.getFont()?.findGlyph(input.reference)?.drawings?.[0])
                 : undefined;
             if (!componentDrawing) {
+                const syncEngine =
+                    typeof window !== 'undefined'
+                        ? (window as Unsafe).patchSyncEngine
+                        : (globalThis as Unsafe).patchSyncEngine;
+                if (
+                    input.reference &&
+                    syncEngine?.isSparseGlyphUnloaded?.(input.reference) ===
+                        true
+                ) {
+                    return null;
+                }
                 placements.push({
                     translationX: 0,
                     translationY: 0,

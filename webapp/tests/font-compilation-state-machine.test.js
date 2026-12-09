@@ -1,4 +1,9 @@
-const { FontCompilation } = require('../js/font-compilation');
+const {
+    FontCompilation,
+    fontCompilation,
+    requestOpenFontConversion,
+    requestOpenFontSparse
+} = require('../js/font-compilation');
 
 describe('FontCompilation WorkerDocCacheState state machine', () => {
     function createHarness() {
@@ -426,6 +431,137 @@ describe('FontCompilation WorkerDocCacheState state machine', () => {
             await replacePromise;
         } finally {
             window.fontManager = previousFontManager;
+        }
+    });
+
+    test('CW-255: failing requestWorkerFontOpen preserves seeded workerDocCacheState and never poisons it; succeeding open resets tracking', async () => {
+        const previousWorker = fontCompilation.worker;
+        const previousIsInitialized = fontCompilation.isInitialized;
+        const posted = [];
+        fontCompilation.worker = {
+            postMessage: jest.fn((message) => {
+                posted.push(message);
+            }),
+            onmessage: (e) => fontCompilation.handleWorkerMessage(e)
+        };
+        fontCompilation.isInitialized = true;
+        fontCompilation.resetWorkerDocumentTracking();
+
+        const replySuccess = (index, extra = {}) => {
+            const msg = posted[index];
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: msg.id,
+                    type: msg.type,
+                    success: true,
+                    ...extra
+                }
+            });
+        };
+        const replyError = (index, error) => {
+            const msg = posted[index];
+            fontCompilation.handleWorkerMessage({
+                data: {
+                    id: msg.id,
+                    type: msg.type,
+                    error
+                }
+            });
+        };
+
+        try {
+            // Seed the live font's worker documents to 'ready'.
+            const seedPromise = fontCompilation.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            await Promise.resolve();
+            replySuccess(0);
+            await seedPromise;
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
+            const readyEpoch = fontCompilation.workerDocCacheState.epoch;
+
+            // 1. Failing openFont must NOT reset or poison workerDocCacheState.
+            const failedOpen = requestOpenFontConversion({
+                filename: 'broken.babelfont',
+                contents: '{ bad json'
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(posted[1].type).toBe('openFont');
+            // Still seeded while in flight.
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+
+            replyError(1, 'Failed to parse .babelfont JSON');
+            await expect(failedOpen).rejects.toThrow(
+                'Failed to parse .babelfont JSON'
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.workerDocCacheState.epoch).toBe(readyEpoch);
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
+            expect(fontCompilation.workerHoldsDocument('font-core')).toBe(true);
+
+            // 2. Failing openFontSparse must NOT reset or poison workerDocCacheState.
+            const failedSparse = requestOpenFontSparse({
+                filename: 'broken.glyphs',
+                contents: 'corrupt'
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(posted[2].type).toBe('openFontSparse');
+            replyError(2, 'Failed to load .glyphs file');
+            await expect(failedSparse).rejects.toThrow(
+                'Failed to load .glyphs file'
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.workerDocCacheState.epoch).toBe(readyEpoch);
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
+
+            // 3. Succeeding openFont with preserveWorkerCache: true preserves tracking.
+            const preserveOpen = requestOpenFontConversion({
+                filename: 'reload.babelfont',
+                contents: '{}',
+                preserveWorkerCache: true
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(posted[3].type).toBe('openFont');
+            expect(posted[3].preserveWorkerCache).toBe(true);
+            replySuccess(3, { babelfontJson: '{}' });
+            await expect(preserveOpen).resolves.toBe('{}');
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('ready');
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(true);
+
+            // 4. Succeeding openFont without preserveWorkerCache resets tracking cleanly.
+            const goodOpen = requestOpenFontConversion({
+                filename: 'next.babelfont',
+                contents: '{}'
+            });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(posted[4].type).toBe('openFont');
+            replySuccess(4, { babelfontJson: '{"upm":1000}' });
+            await expect(goodOpen).resolves.toBe('{"upm":1000}');
+
+            expect(fontCompilation.workerDocCacheState.kind).toBe('unseeded');
+            expect(fontCompilation.workerDocCacheState.epoch).toBe(
+                readyEpoch + 1
+            );
+            expect(fontCompilation.hasSeededWorkerDocuments()).toBe(false);
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
+            expect(fontCompilation.workerHoldsDocument('font-core')).toBe(
+                false
+            );
+        } finally {
+            fontCompilation.resetWorkerDocumentTracking();
+            fontCompilation.worker = previousWorker;
+            fontCompilation.isInitialized = previousIsInitialized;
         }
     });
 });

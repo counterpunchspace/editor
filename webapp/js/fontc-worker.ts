@@ -322,17 +322,6 @@ function handleOpenFontMessage(
 
     try {
         timelineMark(`font.worker.${config.messageType}.started`);
-        if (!(
-            config.messageType === 'openFont' &&
-            data.preserveWorkerCache === true
-        )) {
-            // Opening a new font starts a fresh worker document. Drop any cached
-            // subset/layout-closure and Y.Doc state from the previous font before
-            // input conversion so a malformed entry map or first compile cannot
-            // observe stale state from the previous font.
-            reset_ydoc_set();
-            resetWorkerClosureSentinels('bump');
-        }
 
         const payload =
             entryMap && typeof entryMap === 'object'
@@ -349,6 +338,22 @@ function handleOpenFontMessage(
         }
 
         const result = config.wasmOpen(filename, payload);
+
+        // CW-255: Only reset worker caches/sentinels after parsing succeeds so
+        // a failed openFont / openFontSparse never wipes the currently open
+        // font's live FONT_CACHE / Y_DOC or closure sentinels.
+        if (
+            config.messageType === 'openFont' &&
+            data.preserveWorkerCache !== true
+        ) {
+            reset_ydoc_set();
+            resetWorkerClosureSentinels('bump');
+        } else if (config.messageType === 'openFontSparse') {
+            // Rust `open_font_file_sparse` already atomically called
+            // `reset_ydoc_set()` + `install_native_font_cache(font)` on
+            // success; do NOT call `reset_ydoc_set()` again here.
+            resetWorkerClosureSentinels('bump');
+        }
 
         self.postMessage({
             id,
