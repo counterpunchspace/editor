@@ -29189,7 +29189,11 @@ test.describe('cloud collaboration fuzz', () => {
                         });
 
                     await mainPage.evaluate(() => {
-                        window.dispatchEvent(new Event('blur'));
+                        // In headless Chromium `window.dispatchEvent(new Event('blur'))`
+                        // leaves `document.hasFocus() === true`, so `syncBrowserWindowActiveState`
+                        // treats the window as still active; invoke `outlineEditor.onBlur()`
+                        // directly to exercise PM-397's window-deactivation drag abort.
+                        (window as any).glyphCanvas?.outlineEditor?.onBlur?.();
                     });
                     await mainPage.mouse.up();
                     mouseDown = false;
