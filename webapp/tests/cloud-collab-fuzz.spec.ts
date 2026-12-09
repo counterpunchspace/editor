@@ -28577,6 +28577,9 @@ test.describe('cloud collaboration fuzz', () => {
                     waitForCloudLiveIdle(linkedPage),
                     waitForCloudLiveIdle(o2Page)
                 ]);
+                // Ensure mainPage owns Chromium window focus before real pointer
+                // drag so `syncBrowserWindowActiveState` sees `hasFocus() === true`.
+                await mainPage.bringToFront();
 
                 const preDrag = await mainPage.evaluate(async (name) => {
                     const w = window as any;
@@ -29077,6 +29080,7 @@ test.describe('cloud collaboration fuzz', () => {
                     // Note: FH-204's Escape cancels the drag AND exits glyph
                     // edit mode (`oe.active === false`), so re-open a/M1 first.
                     await openFuzzGlyph(mainPage, dragGlyph, 'M1');
+                    await mainPage.bringToFront();
                     await mainPage.evaluate(
                         ({ ci, ni }) => {
                             const w = window as any;
