@@ -8240,6 +8240,203 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toEqual([]);
                     }
                 }
+
+                // ── FH-206 (FG-1): O2 offline WAL edit on Mid (glyph drawing +
+                // Layout 2 kerning) vs concurrent remote M removeStationsByIds ─
+                // Undo O2's last removal to bring Mid live again without an
+                // extra addStation cycle, take O2 offline, commit a width +9
+                // edit on `a`/Mid and a Layout 2 kerning edit (`a:o = -23`) on
+                // Mid while offline, have M remove Mid remotely, then bring O2
+                // back online to replay its offline WAL against the removed
+                // station. Verify zero orphaned station drawings, zero orphaned
+                // kerning keys, 5-window convergence, linked-window relay, and
+                // fontc binary compilation parity.
+                {
+                    record(
+                        'station lifecycle (FH-206 / FG-1): O2 restores Mid via undo before offline edit vs remote removeStationsByIds'
+                    );
+                    const restoredMidForFh206 = await ownerSecondPage.evaluate(
+                        async () => {
+                            const w = window as any;
+                            const ok = Boolean(
+                                w.patchSyncEngine.undo(
+                                    undefined,
+                                    undefined,
+                                    undefined,
+                                    'font'
+                                )
+                            );
+                            if (ok) {
+                                await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                            }
+                            return ok;
+                        }
+                    );
+                    expect(
+                        restoredMidForFh206,
+                        'FH-206 (FG-1): O2 undid removeStationsByIds to restore Mid across all 5 windows'
+                    ).toBe(true);
+                    snapshot = await checkAll(
+                        'station lifecycle (FH-206 / FG-1): Mid restored before offline edit vs remove'
+                    );
+                    expect(
+                        ((snapshot.font as any).stations ?? []).some(
+                            (s: any) => s.id === stationId
+                        ),
+                        'FH-206 (FG-1): Mid station is live across all 5 windows before O2 goes offline'
+                    ).toBe(true);
+                    expect(
+                        (snapshot.glyphs.a as any)?.[stationId!],
+                        'FH-206 (FG-1): a/Mid drawing is live before O2 goes offline'
+                    ).toBeTruthy();
+
+                    const offlineKernPair = 'a:o';
+                    const offlineKernVal = -23;
+                    record(
+                        'station lifecycle (FH-206 / FG-1): O2 goes offline, edits a/Mid width (+9) + Mid kerning (a:o = -23), while M removes Mid'
+                    );
+                    await ownerSecondContext.setOffline(true);
+                    try {
+                        await ownerSecondPage.evaluate(
+                            ({ id, pair, val }) => {
+                                const w = window as any;
+                                const font = w.currentFontModel;
+                                const bridge = w.patchSyncEngine;
+                                // 1. Offline glyph drawing edit on Mid (a, width +9)
+                                bridge.beginTransaction(
+                                    'FH-206 offline a/Mid width edit',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-sidebearing',
+                                        compileEditType: null
+                                    }
+                                );
+                                try {
+                                    const drawing = font
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingById?.(id);
+                                    if (!drawing) {
+                                        throw new Error(
+                                            `a/${id} drawing not found on O2`
+                                        );
+                                    }
+                                    drawing.width = Number(drawing.width) + 9;
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                                // 2. Offline Layout 2 kerning edit on Mid (a:o = -23)
+                                bridge.beginTransaction(
+                                    'FH-206 offline Mid kerning edit',
+                                    null,
+                                    {
+                                        compileChangeSource:
+                                            'keyboard-kerning-value',
+                                        compileEditType: 'kerning-value'
+                                    }
+                                );
+                                try {
+                                    const station = (font.stations ?? []).find(
+                                        (s: any) => s.id === id
+                                    );
+                                    if (!station) {
+                                        throw new Error(
+                                            `Station ${id} not found on O2`
+                                        );
+                                    }
+                                    station.kerning = {
+                                        ...(station.kerning ?? {}),
+                                        [pair]: val
+                                    };
+                                } finally {
+                                    bridge.endTransaction();
+                                }
+                            },
+                            {
+                                id: stationId!,
+                                pair: offlineKernPair,
+                                val: offlineKernVal
+                            }
+                        );
+
+                        // While O2 is still offline, M removes Mid remotely.
+                        await mainPage.evaluate(async (id) => {
+                            const w = window as any;
+                            await w.currentFontModel.removeStationsByIds([id]);
+                            await w.patchSyncEngine.waitForPendingCloudCommits?.();
+                        }, stationId!);
+                    } finally {
+                        await ownerSecondContext.setOffline(false);
+                        record(
+                            'station lifecycle (FH-206 / FG-1): O2 back online to replay offline WAL against removed Mid'
+                        );
+                    }
+
+                    await waitForCloudLiveIdle(ownerSecondPage, 120000);
+                    snapshot = await checkAll(
+                        'after O2 offline station edit vs remote removeStationsByIds (FH-206)',
+                        { convergeTimeout: 180000 }
+                    );
+                    expect(
+                        ((snapshot.font as any).stations ?? []).map(
+                            (station: any) => station.id
+                        ),
+                        'FH-206 (FG-1): only fixture stations remain after O2 offline WAL replay vs M removeStationsByIds'
+                    ).toEqual(FUZZ_STATIONS.map((station) => station.id));
+                    const lingeringAfterFh206 = FUZZ_GLYPHS.filter((name) => {
+                        if (!snapshot.glyphs[name]) {
+                            return false;
+                        }
+                        const layerMeta = ((snapshot.props[name] as any)
+                            ?.layers ?? {}) as Record<string, unknown[]>;
+                        const boundToRemovedStation = Object.values(
+                            layerMeta
+                        ).some((meta) => meta?.[1] === stationId);
+                        if (boundToRemovedStation) {
+                            return true;
+                        }
+                        if ((snapshot.glyphs[name] as any)[stationId!]) {
+                            return (
+                                layerMeta[stationId!]?.[0] !== 'FreeFloating'
+                            );
+                        }
+                        return false;
+                    });
+                    expect(
+                        lingeringAfterFh206,
+                        'FH-206 (FG-1): zero orphaned station drawings retained after O2 offline WAL replay vs M removeStationsByIds'
+                    ).toEqual([]);
+                    expect(
+                        snapshot.kerning[stationId!],
+                        'FH-206 (FG-1): zero orphaned Mid LTR kerning after O2 offline WAL replay vs M removeStationsByIds'
+                    ).toBeUndefined();
+                    expect(
+                        snapshot.kerningRtl[stationId!],
+                        'FH-206 (FG-1): zero orphaned Mid RTL kerning after O2 offline WAL replay vs M removeStationsByIds'
+                    ).toBeUndefined();
+                    for (const [page, winName] of [
+                        [mainPage, 'M'],
+                        [inviteePage, 'I'],
+                        [ownerSecondPage, 'O2']
+                    ] as const) {
+                        const shardCheck = await inspectLayout2KerningShards(
+                            page,
+                            [stationId!]
+                        );
+                        expect(
+                            shardCheck.hasLayout2,
+                            `FH-206 (FG-1, ${winName}): Room Layout 2 active`
+                        ).toBe(true);
+                        expect(
+                            shardCheck.leakedCoreMasters,
+                            `FH-206 (FG-1, ${winName}): font-core masters stripped kerning keys after O2 offline WAL replay`
+                        ).toEqual([]);
+                        expect(
+                            shardCheck.shardKeysByStation[stationId!],
+                            `FH-206 (FG-1, ${winName}): zero orphaned Mid keys in kerning:* shards after O2 offline WAL replay`
+                        ).toEqual([]);
+                    }
+                }
             }
 
             // ── Phase 2e: 5 windows edit the same glyph concurrently ─────
@@ -27030,6 +27227,240 @@ test.describe('cloud collaboration fuzz', () => {
                     if (mouseDown) {
                         await mainPage.mouse.up().catch(() => {});
                     }
+                }
+                step++;
+            }
+
+            // ── Phase 4d-comp (FH-206 / FG-2): OutlineEditor component-in-place editing (enterComponentEditing) under concurrent remote edit + exitComponentEditing ─
+            // Opens composite glyph `adieresis` on M, L1, and O2, enters
+            // component-in-place editing on M via `enterComponentEditing(0)`
+            // (`parseGlyphStack().length === 2`), commits a real remote edit on
+            // the base glyph (`width += 7`) from O2 while M is inside the
+            // component stack, verifies M receives it cleanly without
+            // corrupting `glyphStack`, exits via `exitComponentEditing()`, and
+            // converges all 5 windows. Zero private-method monkey-patching.
+            {
+                const compositeGlyph = 'adieresis';
+                const o2Page = windows[2].page;
+                await Promise.all([
+                    focusView(mainPage, 'ControlOrMeta+Shift+E', 'view-editor'),
+                    focusView(
+                        linkedPage,
+                        'ControlOrMeta+Shift+E',
+                        'view-editor'
+                    )
+                ]);
+                await Promise.all([
+                    openFuzzGlyph(mainPage, compositeGlyph, 'M1'),
+                    openFuzzGlyph(linkedPage, compositeGlyph, 'M1'),
+                    openFuzzGlyph(o2Page, compositeGlyph, 'M1')
+                ]);
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(linkedPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+
+                const preComp = await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const tre = gc?.textRunEditor;
+                    if (!gc || !oe || !tre) {
+                        return null;
+                    }
+                    const shapedIdx = (tre.shapedGlyphs ?? []).findIndex(
+                        (sg: any) => sg?.glyphName === name || sg?.name === name
+                    );
+                    if (
+                        shapedIdx >= 0 &&
+                        tre.selectedGlyphIndex !== shapedIdx
+                    ) {
+                        await tre.selectGlyphByIndex?.(shapedIdx, true);
+                        await gc.doUIUpdateAsync?.();
+                    }
+                    if (oe.isPreviewMode) {
+                        oe.isPreviewMode = false;
+                    }
+                    if (oe.activeEditTool && oe.activeEditTool !== 'select') {
+                        oe.activeEditTool = 'select';
+                    }
+                    const shapes: any[] = oe.drawingData?.shapes ?? [];
+                    const compIdx = shapes.findIndex(
+                        (s: any) =>
+                            s && 'reference' in s && Boolean(s.reference)
+                    );
+                    if (compIdx < 0) {
+                        return null;
+                    }
+                    const baseGlyph = String(shapes[compIdx].reference);
+                    const baseDrawing = w.currentFontModel
+                        ?.findGlyph?.(baseGlyph)
+                        ?.findDrawingById?.('M1');
+                    if (!baseDrawing) {
+                        return null;
+                    }
+                    return {
+                        compIdx,
+                        baseGlyph,
+                        baseWidth0: Number(baseDrawing.width),
+                        stackDepthBefore: (oe.parseGlyphStack?.() ?? []).length
+                    };
+                }, compositeGlyph);
+                expect(
+                    preComp,
+                    `component-in-place editing (FH-206 / FG-2): resolved component on ${compositeGlyph}/M1`
+                ).not.toBeNull();
+                const { compIdx, baseGlyph, baseWidth0 } = preComp!;
+                expect(
+                    compIdx,
+                    `component-in-place editing (FH-206 / FG-2): ${compositeGlyph}/M1 shape 0 is a component`
+                ).toBe(0);
+                expect(
+                    preComp!.stackDepthBefore,
+                    'component-in-place editing (FH-206 / FG-2): initial glyphStack depth is 1'
+                ).toBe(1);
+
+                try {
+                    record(
+                        `component-in-place editing (FH-206 / FG-2): M enters ${compositeGlyph} component[${compIdx}] (${baseGlyph}) while O2 edits ${baseGlyph}/M1 width (+7)`
+                    );
+                    const enteredState = await mainPage.evaluate(
+                        async (idx) => {
+                            const w = window as any;
+                            const oe = w.glyphCanvas?.outlineEditor;
+                            await oe.enterComponentEditing(idx);
+                            const parsed = oe.parseGlyphStack?.() ?? [];
+                            return {
+                                stackLen: parsed.length,
+                                componentDepth: oe.getComponentDepth?.() ?? -1,
+                                isEditingComponent:
+                                    oe.isEditingComponent?.() === true,
+                                currentGlyphName: oe.currentGlyphName ?? null,
+                                inTransaction:
+                                    w.patchSyncEngine?.inTransaction === true
+                            };
+                        },
+                        compIdx
+                    );
+                    expect(
+                        enteredState,
+                        `component-in-place editing (FH-206 / FG-2): M entered component ${baseGlyph} with glyphStack length 2`
+                    ).toEqual({
+                        stackLen: 2,
+                        componentDepth: 1,
+                        isEditingComponent: true,
+                        currentGlyphName: baseGlyph,
+                        inTransaction: false
+                    });
+
+                    // While M is in component-in-place editing on baseGlyph,
+                    // O2 commits a real width edit (+7) on baseGlyph/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: baseGlyph,
+                            master: 'M1',
+                            dw: 7
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    // Verify M receives O2's edit cleanly while staying in
+                    // component-in-place editing without corrupting glyphStack.
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((base) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const parsed =
+                                        oe?.parseGlyphStack?.() ?? [];
+                                    const baseWidth =
+                                        w.currentFontModel
+                                            ?.findGlyph?.(base)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    return {
+                                        baseWidth:
+                                            baseWidth === null
+                                                ? null
+                                                : Number(baseWidth),
+                                        stackLen: parsed.length,
+                                        componentDepth:
+                                            oe?.getComponentDepth?.() ?? -1,
+                                        isEditingComponent:
+                                            oe?.isEditingComponent?.() === true,
+                                        currentGlyphName:
+                                            oe?.currentGlyphName ?? null,
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true
+                                    };
+                                }, baseGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 50, 100],
+                                message: `component-in-place editing (FH-206 / FG-2): M received O2's +7 width edit on ${baseGlyph}/M1 without corrupting glyphStack`
+                            }
+                        )
+                        .toEqual({
+                            baseWidth: baseWidth0 + 7,
+                            stackLen: 2,
+                            componentDepth: 1,
+                            isEditingComponent: true,
+                            currentGlyphName: baseGlyph,
+                            inTransaction: false
+                        });
+
+                    // M exits component-in-place editing via exitComponentEditing().
+                    const exitedState = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        const exited = oe.exitComponentEditing();
+                        const parsed = oe.parseGlyphStack?.() ?? [];
+                        return {
+                            exited,
+                            stackLen: parsed.length,
+                            componentDepth: oe.getComponentDepth?.() ?? -1,
+                            isEditingComponent:
+                                oe.isEditingComponent?.() === true,
+                            currentGlyphName: oe.currentGlyphName ?? null,
+                            inTransaction:
+                                w.patchSyncEngine?.inTransaction === true
+                        };
+                    });
+                    expect(
+                        exitedState,
+                        'component-in-place editing (FH-206 / FG-2): M exited component editing cleanly (glyphStack length 1, inTransaction false)'
+                    ).toEqual({
+                        exited: true,
+                        stackLen: 1,
+                        componentDepth: 0,
+                        isEditingComponent: false,
+                        currentGlyphName: compositeGlyph,
+                        inTransaction: false
+                    });
+
+                    snapshot = await checkAll(
+                        'after component-in-place editing under concurrent remote edit (FH-206)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        Number((snapshot.glyphs[baseGlyph] as any)?.M1?.width),
+                        `component-in-place editing (FH-206 / FG-2): all 5 windows converged ${baseGlyph}/M1 width to ${baseWidth0 + 7}`
+                    ).toBe(baseWidth0 + 7);
+                } finally {
+                    await mainPage
+                        .evaluate(() => {
+                            const oe = (window as any).glyphCanvas
+                                ?.outlineEditor;
+                            if (oe?.isEditingComponent?.()) {
+                                oe.exitAllComponentEditing?.();
+                            }
+                        })
+                        .catch(() => {});
                 }
                 step++;
             }
