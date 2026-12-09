@@ -6,7 +6,22 @@
  * focused on a deleted glyph, exit back to text mode.
  */
 
+import { parseFeatureVariationGlyphName } from './babelfont-model';
 import { parseGlyphStackSegment } from './rename-glyphs-ui-context';
+
+function isDeletedGlyphName(
+    glyphName: string,
+    deletedNames: ReadonlySet<string>
+): boolean {
+    if (!glyphName) {
+        return false;
+    }
+    if (deletedNames.has(glyphName)) {
+        return true;
+    }
+    const fv = parseFeatureVariationGlyphName(glyphName);
+    return !!fv && deletedNames.has(fv.baseName);
+}
 
 /** True when any glyph_stack segment names a deleted glyph. */
 export function glyphStackReferencesDeletedGlyph(
@@ -18,7 +33,7 @@ export function glyphStackReferencesDeletedGlyph(
     }
     return stack.split('>').some((segment) => {
         const parsed = parseGlyphStackSegment(segment);
-        return !!parsed && deletedNames.has(parsed.glyphName);
+        return !!parsed && isDeletedGlyphName(parsed.glyphName, deletedNames);
     });
 }
 
@@ -34,7 +49,10 @@ export function applyGlyphDeleteUiContext(
     const outlineEditor = canvas?.outlineEditor;
     const editingDeletedGlyph =
         !!outlineEditor?.active &&
-        (deletedNames.has(outlineEditor.currentGlyphName || '') ||
+        (isDeletedGlyphName(
+            outlineEditor.currentGlyphName || '',
+            deletedNames
+        ) ||
             glyphStackReferencesDeletedGlyph(
                 outlineEditor.glyphStack || '',
                 deletedNames

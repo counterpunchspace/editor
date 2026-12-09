@@ -28185,6 +28185,107 @@ test.describe('cloud collaboration fuzz', () => {
                             l1Kind: 'idle'
                         });
 
+                    // FH-215b (PM-399): Drawings-panel click while a keyboard
+                    // preview burst is pending on a/M1 must flush the pending
+                    // commit before switching to M2.
+                    const aX0 = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const node = w.currentFontModel
+                            ?.findGlyph?.('a')
+                            ?.findDrawingById?.('M1')
+                            ?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                        if (!node) {
+                            throw new Error('FH-215b: missing a/M1 point 0:0');
+                        }
+                        return Number(node.x);
+                    });
+                    const drawingSwitchBurst = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas.outlineEditor;
+                        editor.selectedPoints = [
+                            { contourIndex: 0, nodeIndex: 0 }
+                        ];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        w.glyphCanvas.canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return {
+                            commitKind:
+                                editor.keyboardPreviewCommitState?.kind ?? null
+                        };
+                    });
+                    expect(
+                        drawingSwitchBurst.commitKind,
+                        'keyboard preview (FH-215b / PM-399): M entered keyboardPreviewCommitState pending on a/M1'
+                    ).toBe('pending');
+
+                    await mainPage.evaluate(() => {
+                        const item = document.querySelector(
+                            '.editor-drawing-item[data-drawing-id="M2"]'
+                        ) as HTMLElement | null;
+                        if (!item) {
+                            throw new Error(
+                                'FH-215b: Drawings panel item .editor-drawing-item[data-drawing-id="M2"] not found'
+                            );
+                        }
+                        item.click();
+                    });
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Kind] = await Promise.all([
+                                    mainPage.evaluate(() => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        return {
+                                            selectedDrawingId:
+                                                oe?.selectedDrawingId ?? null,
+                                            commitKind:
+                                                oe?.keyboardPreviewCommitState
+                                                    ?.kind ?? null,
+                                            senderKind:
+                                                w.windowSync
+                                                    ?.livePreviewSenderState
+                                                    ?.kind ?? null
+                                        };
+                                    }),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                return { ...mState, l1Kind };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FH-215b / PM-399): clicking M2 flushed a/M1 commit, switched selectedDrawingId to M2, and returned M/L1 to idle'
+                            }
+                        )
+                        .toEqual({
+                            selectedDrawingId: 'M2',
+                            commitKind: 'idle',
+                            senderKind: 'idle',
+                            l1Kind: 'idle'
+                        });
+
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+
                     snapshot = await checkAll('after keyboard preview burst', {
                         convergeTimeout: 90000,
                         expectChange: true
@@ -28196,6 +28297,13 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `keyboard preview (FG-2 Part A): all 5 windows converged to x0 + 30 on ${kbdGlyph}/M1`
                     ).toBe(x0 + 30);
+                    expect(
+                        Number(
+                            (snapshot.glyphs['a'] as any)?.M1?.shapes?.[0]
+                                ?.nodes?.[0]?.[0]
+                        ),
+                        `keyboard preview (FH-215b / PM-399): all 5 windows converged to aX0 + 10 on a/M1`
+                    ).toBe(aX0 + 10);
 
                     const kbdUndone = await mainPage.evaluate(async (name) => {
                         const w = window as any;
@@ -28934,8 +29042,257 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         });
 
+                    // FH-215a (PM-397): Repeat real-pointer drag on the same
+                    // a/M1 node, commit a disjoint O2 width delta (+4) mid-drag,
+                    // and abort via window blur instead of Escape.
+                    await mainPage.mouse.move(startX, startY);
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ ci, ni }) => {
+                                        const hovered = (window as any)
+                                            .glyphCanvas?.outlineEditor
+                                            ?.hoveredPointIndex;
+                                        return (
+                                            hovered?.contourIndex === ci &&
+                                            hovered?.nodeIndex === ni
+                                        );
+                                    },
+                                    { ci: contourIndex, ni: nodeIndex }
+                                ),
+                            {
+                                timeout: 10000,
+                                intervals: [20, 50, 100],
+                                message: `pointer drag blur abort (FH-215a / PM-397): real mouse hover re-acquired node on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(startX + 35, startY + 15, {
+                        steps: 5
+                    });
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Previewing] =
+                                    await Promise.all([
+                                        mainPage.evaluate(
+                                            ({ ci, ni, origX, origY }) => {
+                                                const w = window as any;
+                                                const oe =
+                                                    w.glyphCanvas
+                                                        ?.outlineEditor;
+                                                const node =
+                                                    oe?.drawingData?.shapes?.[
+                                                        ci
+                                                    ]?.nodes?.[ni];
+                                                return {
+                                                    inTransaction:
+                                                        w.patchSyncEngine
+                                                            ?.inTransaction ===
+                                                        true,
+                                                    isDraggingPoint:
+                                                        oe?.isDraggingPoint ===
+                                                        true,
+                                                    moved:
+                                                        Boolean(node) &&
+                                                        (Number(node.x) !==
+                                                            origX ||
+                                                            Number(node.y) !==
+                                                                origY),
+                                                    senderKind:
+                                                        w.windowSync
+                                                            ?.livePreviewSenderState
+                                                            ?.kind ?? null
+                                                };
+                                            },
+                                            {
+                                                ci: contourIndex,
+                                                ni: nodeIndex,
+                                                origX: x0,
+                                                origY: y0
+                                            }
+                                        ),
+                                        linkedPage.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?._livePreviewReceiver
+                                                    ?.isPreviewing === true
+                                        )
+                                    ]);
+                                return { ...mState, l1Previewing };
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'pointer drag blur abort (FH-215a / PM-397): M opened second real drag transaction and streamed live preview to L1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            isDraggingPoint: true,
+                            moved: true,
+                            senderKind: 'active',
+                            l1Previewing: true
+                        });
+
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            dw: 4
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const width =
+                                        w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        width:
+                                            width === null
+                                                ? null
+                                                : Number(width)
+                                    };
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [20, 50, 100],
+                                message: `pointer drag blur abort (FH-215a / PM-397): M received O2's +4 width edit mid-drag with pendingRemoteRefreshAfterDrag === true`
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            width: width0 + 17
+                        });
+
+                    await mainPage.evaluate(() => {
+                        window.dispatchEvent(new Event('blur'));
+                    });
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mPost, l1Post] = await Promise.all([
+                                    mainPage.evaluate(
+                                        ({ name, ci, ni }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const bridge = w.patchSyncEngine;
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1');
+                                            const node =
+                                                drawing?.shapes?.[
+                                                    ci
+                                                ]?.asPath?.()?.nodes?.[ni];
+                                            const changeLog =
+                                                bridge?.getChangeLog?.() ?? [];
+                                            const historyItemCount = new Set(
+                                                changeLog.map(
+                                                    (entry: any) =>
+                                                        entry?.historyItemId
+                                                )
+                                            ).size;
+                                            return {
+                                                inTransaction:
+                                                    bridge?.inTransaction ===
+                                                    true,
+                                                isDraggingPoint:
+                                                    oe?.isDraggingPoint ===
+                                                    true,
+                                                pendingRemoteRefreshAfterDrag:
+                                                    oe?.pendingRemoteRefreshAfterDrag ===
+                                                    true,
+                                                nodeX: node
+                                                    ? Number(node.x)
+                                                    : null,
+                                                nodeY: node
+                                                    ? Number(node.y)
+                                                    : null,
+                                                width: drawing
+                                                    ? Number(drawing.width)
+                                                    : null,
+                                                changeLogLen: changeLog.length,
+                                                historyItemCount,
+                                                senderKind:
+                                                    w.windowSync
+                                                        ?.livePreviewSenderState
+                                                        ?.kind ?? null
+                                            };
+                                        },
+                                        {
+                                            name: dragGlyph,
+                                            ci: contourIndex,
+                                            ni: nodeIndex
+                                        }
+                                    ),
+                                    linkedPage.evaluate(() => {
+                                        const receiver = (window as any)
+                                            .windowSync?._livePreviewReceiver;
+                                        return {
+                                            isPreviewing:
+                                                receiver?.isPreviewing === true,
+                                            lifecycleKind:
+                                                receiver?.lifecycleState
+                                                    ?.kind ?? null
+                                        };
+                                    })
+                                ]);
+                                return { mPost, l1Post };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [15, 30, 60],
+                                message:
+                                    'pointer drag blur abort (FH-215a / PM-397): M aborted transaction, reverted node, pushed no undo entry, kept O2 width edit (+17), and L1 cleared live preview'
+                            }
+                        )
+                        .toEqual({
+                            mPost: {
+                                inTransaction: false,
+                                isDraggingPoint: false,
+                                pendingRemoteRefreshAfterDrag: false,
+                                nodeX: x0,
+                                nodeY: y0,
+                                width: width0 + 17,
+                                changeLogLen: changeLogLenBefore,
+                                historyItemCount: historyItemCountBefore,
+                                senderKind: 'idle'
+                            },
+                            l1Post: {
+                                isPreviewing: false,
+                                lifecycleKind: 'idle'
+                            }
+                        });
+
                     snapshot = await checkAll(
-                        'after Escape-aborted pointer drag during remote edit (FH-204)',
+                        'after Escape- and blur-aborted pointer drags during remote edits (FH-204 / FH-215a)',
                         { convergeTimeout: 90000, expectChange: true }
                     );
                     const convergedNode = (snapshot.glyphs[dragGlyph] as any)
@@ -28948,11 +29305,11 @@ test.describe('cloud collaboration fuzz', () => {
                                 (snapshot.glyphs[dragGlyph] as any)?.M1?.width
                             )
                         },
-                        `pointer drag Escape abort (FH-204): all 5 windows converged to pre-drag node (${x0}, ${y0}) and O2 width ${width0 + 13}`
+                        `pointer drag Escape/blur abort (FH-204 / FH-215a): all 5 windows converged to pre-drag node (${x0}, ${y0}) and O2 width ${width0 + 17}`
                     ).toEqual({
                         x: x0,
                         y: y0,
-                        width: width0 + 13
+                        width: width0 + 17
                     });
                 } finally {
                     if (mouseDown) {

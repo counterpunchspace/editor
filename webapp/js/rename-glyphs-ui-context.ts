@@ -3,6 +3,11 @@
  * Pure helpers so Jest can cover encoding without the full canvas.
  */
 
+import {
+    formatFeatureVariationGlyphName,
+    parseFeatureVariationGlyphName
+} from './babelfont-model';
+
 const WHITESPACE_RE = /\s/;
 
 function isWhitespaceCharacter(char: string): boolean {
@@ -91,6 +96,24 @@ export function parseGlyphStackSegment(
     };
 }
 
+function rewriteGlyphNameForRenames(
+    glyphName: string,
+    renames: ReadonlyMap<string, string>
+): string {
+    const direct = renames.get(glyphName);
+    if (direct) {
+        return direct;
+    }
+    const fv = parseFeatureVariationGlyphName(glyphName);
+    if (fv) {
+        const renamedBase = renames.get(fv.baseName);
+        if (renamedBase) {
+            return formatFeatureVariationGlyphName(renamedBase, fv.index);
+        }
+    }
+    return glyphName;
+}
+
 export function rewriteGlyphStackForGlyphRenames(
     stack: string,
     renames: ReadonlyMap<string, string>
@@ -106,7 +129,7 @@ export function rewriteGlyphStackForGlyphRenames(
             if (!parsed) {
                 return segment;
             }
-            return `${parsed.prefix}${renames.get(parsed.glyphName) || parsed.glyphName}@${parsed.drawingId}`;
+            return `${parsed.prefix}${rewriteGlyphNameForRenames(parsed.glyphName, renames)}@${parsed.drawingId}`;
         })
         .join('>');
 }
@@ -137,6 +160,7 @@ export function applyGlyphRenameUiContext(
     }
 
     const outlineEditor = canvas?.outlineEditor;
+    outlineEditor?.applyGlyphRenamesToFeatureVariationContext?.(renames);
     if (!outlineEditor?.glyphStack) {
         return;
     }

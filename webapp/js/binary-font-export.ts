@@ -390,6 +390,23 @@ async function runBinaryFontExport(
     exportFeedbackReset?.();
     exportFeedbackReset = beginExportFeedback();
     try {
+        const glyphCanvas = (
+            window as Window & {
+                glyphCanvas?: {
+                    flushLiveKerningPreview?: () => void;
+                    outlineEditor?: {
+                        flushPendingKeyboardPreviewCommit?: () => Promise<void>;
+                    };
+                };
+            }
+        ).glyphCanvas;
+        glyphCanvas?.flushLiveKerningPreview?.();
+        const pendingKeyboardFlush =
+            glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
+        if (pendingKeyboardFlush) {
+            await pendingKeyboardFlush;
+        }
+
         const currentFont = getCurrentFont();
         const storageKey = getExportDestinationStorageKey(currentFont);
         const assertActiveFontUnchanged = (phase: string) => {

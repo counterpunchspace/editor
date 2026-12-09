@@ -612,4 +612,44 @@ describe('binary font export', () => {
             )
         );
     });
+
+    test('PM-404: flushes live kerning preview and pending keyboard preview commit before compiling', async () => {
+        const previousCanvas = window.glyphCanvas;
+        const order = [];
+        const flushLiveKerningPreview = jest.fn(() => {
+            order.push('flush-kern');
+        });
+        const flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-kbd');
+        });
+        compileCachedMock.mockImplementationOnce(async () => {
+            order.push('compile');
+            return {
+                result: new Uint8Array([1, 2, 3]),
+                filename: 'Example.ttf',
+                time_taken: 12
+            };
+        });
+        window.glyphCanvas = {
+            flushLiveKerningPreview,
+            outlineEditor: {
+                flushPendingKeyboardPreviewCommit
+            }
+        };
+
+        try {
+            const { exportBinaryFont } = require('../js/binary-font-export');
+            const exportPromise = exportBinaryFont();
+            await flushAsyncWork();
+            await flushAsyncWork();
+            finishPicker();
+            await exportPromise;
+
+            expect(flushLiveKerningPreview).toHaveBeenCalledTimes(1);
+            expect(flushPendingKeyboardPreviewCommit).toHaveBeenCalledTimes(1);
+            expect(order).toEqual(['flush-kern', 'flush-kbd', 'compile']);
+        } finally {
+            window.glyphCanvas = previousCanvas;
+        }
+    });
 });

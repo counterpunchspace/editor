@@ -23654,6 +23654,31 @@ export class OutlineEditor {
      * model so the drag commit never clobbers a concurrent disjoint edit
      * (PM-383).
      */
+    applyGlyphRenamesToFeatureVariationContext(
+        renames: ReadonlyMap<string, string>
+    ): void {
+        if (renames.size === 0) {
+            return;
+        }
+        if (this.authoringRootGlyphName) {
+            const renamedRoot = renames.get(this.authoringRootGlyphName);
+            if (renamedRoot) {
+                this.authoringRootGlyphName = renamedRoot;
+            }
+        }
+        if (this.rootFeatureVariationSelection) {
+            const renamedSelection = renames.get(
+                this.rootFeatureVariationSelection.glyphName
+            );
+            if (renamedSelection) {
+                this.rootFeatureVariationSelection = {
+                    ...this.rootFeatureVariationSelection,
+                    glyphName: renamedSelection
+                };
+            }
+        }
+    }
+
     private _reconcilePendingRemoteDrawingFieldsBeforeDragSave(
         currentDrawingData: Babelfont.Layer,
         activeStoredDrawing: { width?: number; toJSON?: () => unknown }
@@ -23679,7 +23704,8 @@ export class OutlineEditor {
             (this._dragType === 'point' ||
                 this._dragType === 'component' ||
                 this._dragType === 'slide-point' ||
-                this._dragType === 'sidebearing' ||
+                (this._dragType === 'sidebearing' &&
+                    this.selectedSidebearingHandle?.side !== 'left') ||
                 this._dragType === 'guide' ||
                 (this._dragType === 'transform' &&
                     (this.selectedAnchors?.length ?? 0) === 0))
@@ -23692,6 +23718,8 @@ export class OutlineEditor {
             storedJson &&
             (this._dragType === 'anchor' ||
                 this._dragType === 'transient-anchor' ||
+                (this._dragType === 'sidebearing' &&
+                    this.selectedSidebearingHandle?.side === 'right') ||
                 this._dragType === 'guide' ||
                 (this._dragType === 'transform' &&
                     (this.selectedPoints?.length ?? 0) === 0 &&

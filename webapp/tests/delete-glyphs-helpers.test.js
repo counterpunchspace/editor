@@ -8,7 +8,8 @@ const {
     flattenKerningMap
 } = require('../js/delete-glyphs-preflight');
 const {
-    glyphStackReferencesDeletedGlyph
+    glyphStackReferencesDeletedGlyph,
+    applyGlyphDeleteUiContext
 } = require('../js/delete-glyphs-ui-context');
 const { highlightFeaSource } = require('../js/delete-glyphs-dialog');
 
@@ -129,5 +130,35 @@ describe('delete glyphs helpers', () => {
         expect(
             glyphStackReferencesDeletedGlyph('B@layer1', new Set(['A']))
         ).toBe(false);
+        expect(
+            glyphStackReferencesDeletedGlyph(
+                'A.feaVar.0@layer1',
+                new Set(['A'])
+            )
+        ).toBe(true);
+    });
+
+    test('PM-403: applyGlyphDeleteUiContext exits glyph edit mode and clears stack for deleted .feaVar.<index> base glyph', () => {
+        const previousCanvas = window.glyphCanvas;
+        const previousStateManager = window.stateManager;
+        const exitGlyphEditMode = jest.fn();
+        window.stateManager = { editor_glyph_stack: 'A.feaVar.0@layer1' };
+        window.glyphCanvas = {
+            exitGlyphEditMode,
+            outlineEditor: {
+                active: true,
+                currentGlyphName: 'A.feaVar.0',
+                glyphStack: 'A.feaVar.0@layer1'
+            }
+        };
+        try {
+            applyGlyphDeleteUiContext(new Set(['A']), new Map());
+            expect(exitGlyphEditMode).toHaveBeenCalledTimes(1);
+            expect(window.glyphCanvas.outlineEditor.glyphStack).toBe('');
+            expect(window.stateManager.editor_glyph_stack).toBe('');
+        } finally {
+            window.glyphCanvas = previousCanvas;
+            window.stateManager = previousStateManager;
+        }
     });
 });

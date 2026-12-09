@@ -5055,6 +5055,87 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             { pos: { x: 60, y: 0, angle: 90 } }
         ]);
     });
+
+    test('PM-402: _reconcilePendingRemoteDrawingFieldsBeforeDragSave keeps LSB-translated anchors and preserves remote shapes on RSB drag', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._dragType = 'sidebearing';
+
+        // 1) LSB drag translates both shapes and anchors: neither should be overwritten by storedJson.
+        editor.selectedSidebearingHandle = { side: 'left' };
+        const lsbDrawing = {
+            id: 'L1',
+            width: 540,
+            shapes: [{ Path: { nodes: [[40, 0, 'Line']], closed: true } }],
+            anchors: [{ name: 'top', x: 240, y: 700 }],
+            guides: []
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(lsbDrawing, {
+            width: 500,
+            toJSON: () => ({
+                id: 'L1',
+                width: 500,
+                shapes: [{ Path: { nodes: [[0, 0, 'Line']], closed: true } }],
+                anchors: [{ name: 'top', x: 200, y: 700 }],
+                guides: [{ pos: { x: 10, y: 0, angle: 90 } }]
+            })
+        });
+        expect(lsbDrawing.width).toBe(540);
+        expect(lsbDrawing.shapes).toEqual([
+            { Path: { nodes: [[40, 0, 'Line']], closed: true } }
+        ]);
+        expect(lsbDrawing.anchors).toEqual([{ name: 'top', x: 240, y: 700 }]);
+        expect(lsbDrawing.guides).toEqual([
+            { pos: { x: 10, y: 0, angle: 90 } }
+        ]);
+
+        // 2) RSB drag never modifies shapes or anchors: both should reconcile from storedJson.
+        editor.selectedSidebearingHandle = { side: 'right' };
+        const rsbDrawing = {
+            id: 'L1',
+            width: 560,
+            shapes: [{ Path: { nodes: [[0, 0, 'Line']], closed: true } }],
+            anchors: [{ name: 'top', x: 200, y: 700 }],
+            guides: []
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(rsbDrawing, {
+            width: 500,
+            toJSON: () => ({
+                id: 'L1',
+                width: 500,
+                shapes: [{ Path: { nodes: [[88, 99, 'Line']], closed: true } }],
+                anchors: [{ name: 'top', x: 260, y: 700 }],
+                guides: [{ pos: { x: 20, y: 0, angle: 90 } }]
+            })
+        });
+        expect(rsbDrawing.width).toBe(560);
+        expect(rsbDrawing.shapes).toEqual([
+            { Path: { nodes: [[88, 99, 'Line']], closed: true } }
+        ]);
+        expect(rsbDrawing.anchors).toEqual([{ name: 'top', x: 260, y: 700 }]);
+        expect(rsbDrawing.guides).toEqual([
+            { pos: { x: 20, y: 0, angle: 90 } }
+        ]);
+    });
+
+    test('PM-403: applyGlyphRenamesToFeatureVariationContext updates authoringRootGlyphName and rootFeatureVariationSelection', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.authoringRootGlyphName = 'dollar';
+        editor.rootFeatureVariationSelection = {
+            glyphName: 'dollar',
+            featureVariationId: 'fv-1'
+        };
+
+        editor.applyGlyphRenamesToFeatureVariationContext(
+            new Map([['dollar', 'dollar.alt']])
+        );
+
+        expect(editor.authoringRootGlyphName).toBe('dollar.alt');
+        expect(editor.rootFeatureVariationSelection).toEqual({
+            glyphName: 'dollar.alt',
+            featureVariationId: 'fv-1'
+        });
+    });
 });
 
 describe('Cycle 121 fixes (PM-397..PM-400)', () => {

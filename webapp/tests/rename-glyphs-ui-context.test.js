@@ -47,6 +47,12 @@ describe('rename glyphs UI context', () => {
         expect(rewriteGlyphStackForGlyphRenames('b@layer-1', renames)).toBe(
             'b@layer-1'
         );
+        expect(
+            rewriteGlyphStackForGlyphRenames(
+                'a.feaVar.0@layer-1>0:acutecomb.feaVar.2@layer-2',
+                renames
+            )
+        ).toBe('aaa.feaVar.0@layer-1>0:acute.feaVar.2@layer-2');
     });
 
     test('applyGlyphRenameUiContext updates text buffer and glyph stack', () => {
@@ -102,6 +108,49 @@ describe('rename glyphs UI context', () => {
             expect(doUIUpdate).toHaveBeenCalled();
         } finally {
             window.removeEventListener('glyphStackChanged', onStack);
+            window.glyphCanvas = previousCanvas;
+            window.stateManager = previousStateManager;
+        }
+    });
+
+    test('PM-403: applyGlyphRenameUiContext rewrites .feaVar.<index> stack and updates feature variation context', () => {
+        const previousCanvas = window.glyphCanvas;
+        const previousStateManager = window.stateManager;
+        const applyGlyphRenamesToFeatureVariationContext = jest.fn();
+        const onGlyphSelected = jest.fn();
+        const doUIUpdate = jest.fn();
+
+        window.stateManager = { editor_glyph_stack: 'dollar.feaVar.0@layer-1' };
+        window.glyphCanvas = {
+            outlineEditor: {
+                glyphStack: 'dollar.feaVar.0@layer-1',
+                currentGlyphName: 'dollar.feaVar.0',
+                parseGlyphStack: jest.fn(() => [
+                    { glyphName: 'dollar.alt.feaVar.0', layerId: 'layer-1' }
+                ]),
+                applyGlyphRenamesToFeatureVariationContext,
+                onGlyphSelected
+            },
+            doUIUpdate
+        };
+
+        try {
+            const renames = new Map([['dollar', 'dollar.alt']]);
+            applyGlyphRenameUiContext(renames);
+
+            expect(
+                applyGlyphRenamesToFeatureVariationContext
+            ).toHaveBeenCalledWith(renames);
+            expect(window.glyphCanvas.outlineEditor.glyphStack).toBe(
+                'dollar.alt.feaVar.0@layer-1'
+            );
+            expect(window.glyphCanvas.outlineEditor.currentGlyphName).toBe(
+                'dollar.alt.feaVar.0'
+            );
+            expect(window.stateManager.editor_glyph_stack).toBe(
+                'dollar.alt.feaVar.0@layer-1'
+            );
+        } finally {
             window.glyphCanvas = previousCanvas;
             window.stateManager = previousStateManager;
         }

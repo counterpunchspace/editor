@@ -1,7 +1,7 @@
 use babelfont::{
     convertors::fontir::{BabelfontIrSource, CompilationOptions},
     filters::{
-        path_is_subtraction, DropIncompatiblePaths, Fip001Boolean, FontFilter as _,
+        path_is_subtraction, Fip001Boolean, FontFilter as _,
         GlyphsBracketLayers, GlyphsData, GlyphsNumberValue, GlyphsStylisticSetLabel, RetainGlyphs,
         RewriteSmartAxes,
     },
@@ -3069,33 +3069,122 @@ fn apply_filter_pipeline_owned(
     apply_filter_pipeline_inner(filtered, options, retain_exported_glyphs, false)
 }
 
-/// Drop incompatible paths and strip any resulting pure-component glyphs whose
-/// interpolating masters disagree on component sets (`fontir` panics otherwise).
+/// Local replacement for `babelfont::filters::DropIncompatiblePaths::apply`
+/// that uses `continue` instead of `break` when a glyph's interpolating layers
+/// disagree on path count, so every glyph in `font.glyphs` is checked (CW-259).
+fn drop_incompatible_paths_in_font(font: &mut babelfont::Font) {
+    for glyph in font.glyphs.iter_mut() {
+        let effective_layers: Vec<&babelfont::Layer> = glyph
+            .layers
+            .iter()
+            .filter(|layer| layer_should_interpolate(layer))
+            .collect();
+        if effective_layers.len() < 2 {
+            continue;
+        }
+        let Some((first, others)) = effective_layers.split_first() else {
+            continue;
+        };
+        let first_path_count = first.paths().count();
+        if others
+            .iter()
+            .any(|layer| layer.paths().count() != first_path_count)
+        {
+            for layer in glyph.layers.iter_mut() {
+                layer
+                    .shapes
+                    .retain(|shape| !matches!(shape, babelfont::Shape::Path(_)));
+            }
+            continue;
+        }
+        let mut incompatible_path_indices: Vec<usize> = Vec::new();
+        for path_index in 0..first_path_count {
+            let Some(first_path) = first.paths().nth(path_index) else {
+                continue;
+            };
+            let is_incompatible = others.iter().any(|other| {
+                let Some(other_path) = other.paths().nth(path_index) else {
+                    return true;
+                };
+                if first_path.nodes.len() != other_path.nodes.len() {
+                    return true;
+                }
+                first_path
+                    .nodes
+                    .iter()
+                    .zip(other_path.nodes.iter())
+                    .any(|(a, b)| a.nodetype != b.nodetype)
+            });
+            if is_incompatible {
+                incompatible_path_indices.push(path_index);
+            }
+        }
+        if !incompatible_path_indices.is_empty() {
+            for layer in glyph.layers.iter_mut() {
+                let mut path_counter = 0usize;
+                layer.shapes.retain(|shape| {
+                    if matches!(shape, babelfont::Shape::Path(_)) {
+                        let keep = !incompatible_path_indices.contains(&path_counter);
+                        path_counter += 1;
+                        keep
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Drop incompatible paths and strip incompatible components in editing mode,
+/// or preflight exported glyphs for incompatible component sets in strict/export
+/// mode so `fontir` never hits a hard panic (`has N unique sets of components;
+/// must have exactly 1`) (CW-258, CW-259).
 /// Shared across `apply_filter_pipeline_inner`, `compile_cached_font_inner`, and
 /// `compile_babelfont` so full/debug compiles match editing-canvas parity.
-fn drop_incompatible_paths_and_components(
+fn drop_incompatible_paths_and_components_inner(
     font: &mut babelfont::Font,
     options: &CompilationOptions,
-) -> Result<(), JsValue> {
+) -> Result<(), String> {
     if !options.drop_incompatible_paths {
+        let offending: Vec<String> = font
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.exported && glyph_has_incompatible_components(glyph))
+            .map(|glyph| glyph.name.to_string())
+            .collect();
+        if !offending.is_empty() {
+            return Err(format!(
+                "Incompatible component sets across stations in glyph(s): {}",
+                offending.join(", ")
+            ));
+        }
         return Ok(());
     }
-    DropIncompatiblePaths::new(vec![])
-        .apply(font)
-        .map_err(|e| JsValue::from_str(&format!("DropIncompatiblePaths failed: {:?}", e)))?;
-    // `DropIncompatiblePaths` can strip all paths from a mixed glyph, leaving
-    // a pure-component glyph whose masters have incompatible component sets;
-    // `fontir` panics with `has N unique sets of components; must have exactly 1`.
+    drop_incompatible_paths_in_font(font);
+    // Strip `Shape::Component` from any glyph whose interpolating layers have
+    // incompatible component sets, keeping any compatible `Shape::Path`
+    // contours intact; `fontir` panics otherwise.
     for glyph in font.glyphs.iter_mut() {
-        if glyph_has_incompatible_components(glyph) && glyph_has_no_interpolating_paths(glyph) {
+        if glyph_has_incompatible_components(glyph) {
             for layer in glyph.layers.iter_mut() {
                 if layer_should_interpolate(layer) {
-                    layer.shapes.clear();
+                    layer
+                        .shapes
+                        .retain(|shape| !matches!(shape, babelfont::Shape::Component(_)));
                 }
             }
         }
     }
     Ok(())
+}
+
+fn drop_incompatible_paths_and_components(
+    font: &mut babelfont::Font,
+    options: &CompilationOptions,
+) -> Result<(), JsValue> {
+    drop_incompatible_paths_and_components_inner(font, options)
+        .map_err(|msg| JsValue::from_str(&msg))
 }
 
 /// `names_and_features_only` drops every shape once smart components have
@@ -4310,19 +4399,6 @@ fn glyph_has_incompatible_components(glyph: &babelfont::Glyph) -> bool {
     false
 }
 
-fn glyph_has_no_interpolating_paths(glyph: &babelfont::Glyph) -> bool {
-    glyph
-        .layers
-        .iter()
-        .filter(|layer| layer_should_interpolate(layer))
-        .all(|layer| {
-            !layer
-                .shapes
-                .iter()
-                .any(|shape| matches!(shape, babelfont::Shape::Path(_)))
-        })
-}
-
 /// Precompute base glyph names that have `<name>.VAR.<n>` entries in
 /// `base_glyph_order` in a single O(|base_glyph_order|) pass. For fonts without
 /// bracket layers (the common case), returns `None` with zero heap allocations.
@@ -4478,9 +4554,7 @@ fn compile_and_splice_mini_font(
     remove_background_layers_for_generation(&mut mini_font);
     sanitize_dangling_axis_references(&mut mini_font);
     if options.drop_incompatible_paths {
-        DropIncompatiblePaths::new(vec![])
-            .apply(&mut mini_font)
-            .ok()?;
+        drop_incompatible_paths_in_font(&mut mini_font);
     }
     // Match `apply_filter_pipeline_inner`: run `GlyphsData` unconditionally
     // even when `dont_use_production_names` is true so `Unknown`-category marks
@@ -5486,8 +5560,8 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
                 .apply(&mut font)
                 .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
         }
-        drop_incompatible_paths_and_components(&mut font, &options)?;
     }
+    drop_incompatible_paths_and_components(&mut font, &options)?;
 
     let _ir_compile_span = PerfSpan::start("compile_babelfont.ir_compile");
     let compiled_font = compile_with_feature_debug_context(font, &options, "compile_babelfont")?;
@@ -12463,8 +12537,8 @@ fn compile_cached_font_inner(
                 .apply(&mut font_clone)
                 .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
         }
-        drop_incompatible_paths_and_components(&mut font_clone, &compilation_options)?;
     }
+    drop_incompatible_paths_and_components(&mut font_clone, &compilation_options)?;
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
     let compiled_font = compile_cached_with_feature_debug_context(
@@ -29768,6 +29842,154 @@ mod tests {
             (descender - -225.0).abs() < 1e-3,
             "got Descender={}",
             descender
+        );
+    }
+
+    #[test]
+    fn cw258_mixed_compatible_paths_and_incompatible_components_editing_mode() {
+        let (mut font, _, _) = cw256_one_axis_font();
+        // Add a second base glyph "B" so components "A" and "B" are valid.
+        let mut glyph_b = babelfont::Glyph::new("B");
+        glyph_b.exported = true;
+        let mut b0 = babelfont::Layer::new(500.0);
+        b0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        b0.shapes.push(cw256_square_path(400.0));
+        let mut b1 = babelfont::Layer::new(700.0);
+        b1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        b1.shapes.push(cw256_square_path(600.0));
+        glyph_b.layers.push(b0);
+        glyph_b.layers.push(b1);
+        font.glyphs.push(glyph_b);
+
+        // Mixed glyph: compatible path on both stations + incompatible components (A vs B).
+        let mut mixed = babelfont::Glyph::new("mixed");
+        mixed.exported = true;
+        let mut ml0 = babelfont::Layer::new(500.0);
+        ml0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        ml0.shapes.push(cw256_square_path(200.0));
+        ml0.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("A"),
+                ..Default::default()
+            }));
+        let mut ml1 = babelfont::Layer::new(700.0);
+        ml1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        ml1.shapes.push(cw256_square_path(300.0));
+        ml1.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("B"),
+                ..Default::default()
+            }));
+        mixed.layers.push(ml0);
+        mixed.layers.push(ml1);
+        font.glyphs.push(mixed);
+
+        let opts = CompilationOptions {
+            drop_incompatible_paths: true,
+            ..Default::default()
+        };
+        let filtered = apply_filter_pipeline_owned(font, &opts, false)
+            .expect("CW-258: editing mode filter pipeline should succeed");
+        let cleaned = filtered.glyphs.get("mixed").expect("mixed glyph present");
+        for layer in cleaned.layers.iter().filter(|l| layer_should_interpolate(l)) {
+            assert_eq!(
+                layer.paths().count(),
+                1,
+                "compatible path must be preserved when stripping incompatible components"
+            );
+            assert!(
+                layer
+                    .shapes
+                    .iter()
+                    .all(|s| !matches!(s, babelfont::Shape::Component(_))),
+                "incompatible components must be stripped"
+            );
+        }
+        let compiled = compile_with_feature_debug_context(filtered, &opts, "cw258_editing")
+            .expect("CW-258: editing mode compile must succeed without fontir panic");
+        assert!(!compiled.is_empty());
+    }
+
+    #[test]
+    fn cw258_incompatible_components_strict_export_returns_err_instead_of_panic() {
+        let (mut font, _, _) = cw256_one_axis_font();
+        let mut mixed = babelfont::Glyph::new("badcomp");
+        mixed.exported = true;
+        let mut ml0 = babelfont::Layer::new(500.0);
+        ml0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        ml0.shapes.push(cw256_square_path(200.0));
+        ml0.shapes
+            .push(babelfont::Shape::Component(babelfont::Component {
+                reference: SmolStr::from("A"),
+                ..Default::default()
+            }));
+        let mut ml1 = babelfont::Layer::new(700.0);
+        ml1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        ml1.shapes.push(cw256_square_path(300.0));
+        mixed.layers.push(ml0);
+        mixed.layers.push(ml1);
+        font.glyphs.push(mixed);
+
+        let strict_opts = CompilationOptions {
+            drop_incompatible_paths: false,
+            ..Default::default()
+        };
+        let err = drop_incompatible_paths_and_components_inner(&mut font, &strict_opts)
+            .expect_err("CW-258: strict/export mode must return Err on incompatible components");
+        assert!(
+            err.contains("badcomp"),
+            "error should name offending glyph, got: {}",
+            err
+        );
+
+        // Unexported glyph with incompatible components must not fail strict/export preflight.
+        font.glyphs.get_mut("badcomp").unwrap().exported = false;
+        drop_incompatible_paths_and_components_inner(&mut font, &strict_opts)
+            .expect("unexported glyph with incompatible components should be ignored");
+    }
+
+    #[test]
+    fn cw259_drop_incompatible_paths_handles_multiple_incompatible_glyphs() {
+        let (mut font, _, _) = cw256_one_axis_font();
+
+        for name in ["incompat1", "incompat2"] {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            let mut l0 = babelfont::Layer::new(500.0);
+            l0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            l0.shapes.push(cw256_square_path(200.0));
+            let mut l1 = babelfont::Layer::new(700.0);
+            l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            l1.shapes.push(cw256_square_path(200.0));
+            l1.shapes.push(cw256_square_path(300.0));
+            g.layers.push(l0);
+            g.layers.push(l1);
+            font.glyphs.push(g);
+        }
+
+        let opts = CompilationOptions {
+            drop_incompatible_paths: true,
+            ..Default::default()
+        };
+        drop_incompatible_paths_and_components_inner(&mut font, &opts)
+            .expect("CW-259: drop_incompatible_paths_and_components_inner should succeed");
+
+        for name in ["incompat1", "incompat2"] {
+            let g = font.glyphs.get(name).unwrap();
+            assert!(
+                g.layers.iter().all(|l| l.paths().count() == 0),
+                "CW-259: glyph '{}' must have its incompatible paths dropped",
+                name
+            );
+        }
+        // Compatible glyph "A" must remain untouched.
+        let a = font.glyphs.get("A").unwrap();
+        assert!(
+            a.layers
+                .iter()
+                .filter(|l| layer_should_interpolate(l))
+                .all(|l| l.paths().count() == 1),
+            "compatible glyph 'A' must keep its path"
         );
     }
 }
