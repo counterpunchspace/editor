@@ -20251,43 +20251,72 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                             .toEqual({ refused: true, relayCount: 1 });
                         await waitForCloudLiveIdle(iPage, 60000);
-                        const unloadedWhileRo = await iPage.evaluate(
-                            ({ docId, rawId }) => {
-                                const w = window as any;
-                                const bridge = w.patchSyncEngine;
-                                const liveIds: string[] =
-                                    bridge?.listLiveGlyphDocumentIds?.() ?? [];
-                                const keepIds = liveIds
-                                    .map((d: string) =>
-                                        d.replace(/^glyph:/, '')
-                                    )
-                                    .filter((id: string) => id !== rawId);
-                                bridge?.beginSparseWorkingSet?.(keepIds);
-                                bridge?.unloadCleanGlyphDocuments?.(keepIds, {
-                                    ignorePeers: true
-                                });
-                                return {
-                                    resident:
-                                        bridge?.hasResidentGlyphDocument?.(
-                                            docId
-                                        ) === true,
-                                    refusedCount:
-                                        w.windowSync?.refusedWhileReadOnlyCount?.(
-                                            docId
-                                        ) ?? 0,
-                                    isReadOnly: bridge?.isReadOnly?.() === true
-                                };
-                            },
-                            { docId: roDocId as string, rawId: roRawId }
-                        );
+                        // Wait out any brief in-flight HTTP catch-up (e.g. from
+                        // the just-relayed linked edit) that temporarily shields
+                        // `fuzz.ro_unloaded` via `glyph-unload-kept-catch-up`.
+                        let unloadedWhileRo = {
+                            resident: true,
+                            refusedCount: 0,
+                            isReadOnly: false
+                        };
+                        await expect
+                            .poll(
+                                async () => {
+                                    unloadedWhileRo = await iPage.evaluate(
+                                        ({ docId, rawId }) => {
+                                            const w = window as any;
+                                            const bridge = w.patchSyncEngine;
+                                            const liveIds: string[] =
+                                                bridge?.listLiveGlyphDocumentIds?.() ??
+                                                [];
+                                            const keepIds = liveIds
+                                                .map((d: string) =>
+                                                    d.replace(/^glyph:/, '')
+                                                )
+                                                .filter(
+                                                    (id: string) => id !== rawId
+                                                );
+                                            bridge?.beginSparseWorkingSet?.(
+                                                keepIds
+                                            );
+                                            bridge?.unloadCleanGlyphDocuments?.(
+                                                keepIds,
+                                                {
+                                                    ignorePeers: true
+                                                }
+                                            );
+                                            return {
+                                                resident:
+                                                    bridge?.hasResidentGlyphDocument?.(
+                                                        docId
+                                                    ) === true,
+                                                refusedCount:
+                                                    w.windowSync?.refusedWhileReadOnlyCount?.(
+                                                        docId
+                                                    ) ?? 0,
+                                                isReadOnly:
+                                                    bridge?.isReadOnly?.() ===
+                                                    true
+                                            };
+                                        },
+                                        {
+                                            docId: roDocId as string,
+                                            rawId: roRawId
+                                        }
+                                    );
+                                    return unloadedWhileRo.resident;
+                                },
+                                {
+                                    timeout: 10000,
+                                    intervals: [25, 50, 100, 200],
+                                    message: `linked read-only unloaded replay (FG-1): ${roGlyph} unloaded on I while read-only`
+                                }
+                            )
+                            .toBe(false);
                         expect(
                             unloadedWhileRo.isReadOnly,
                             'linked read-only unloaded replay (FG-1): I remained read-only during eviction'
                         ).toBe(true);
-                        expect(
-                            unloadedWhileRo.resident,
-                            `linked read-only unloaded replay (FG-1): ${roGlyph} unloaded on I while read-only`
-                        ).toBe(false);
                         expect(
                             unloadedWhileRo.refusedCount,
                             `linked read-only unloaded replay (FG-1): refused linked packet still held on I after unloading ${roGlyph}`
