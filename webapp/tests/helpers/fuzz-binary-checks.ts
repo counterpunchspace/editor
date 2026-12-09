@@ -3597,8 +3597,8 @@ export async function collectBinaryFacts(
                             )
                         });
                     }
-                    const variations = (glyph.featureVariations ?? []).map(
-                        (variation: any) => {
+                    const variations = (glyph.featureVariations ?? [])
+                        .map((variation: any) => {
                             const byStation: Record<string, any> = {};
                             const varDrawings: Array<{
                                 id: string;
@@ -3638,22 +3638,36 @@ export async function collectBinaryFacts(
                                     varWillDecompose
                                 );
                             }
+                            // Match Rust `sanitize_dangling_axis_references`
+                            // (CW-256): ignore positional `axisRules` slots
+                            // beyond live `axes.length` (e.g. after concurrent
+                            // offline edit vs remote axis removal).
+                            const liveRules = (variation.axisRules ?? [])
+                                .slice(0, axes.length)
+                                .map((rule: any, index: number) => ({
+                                    axis: axes[index]?.tag ?? '',
+                                    ...(rule?.min !== undefined
+                                        ? { min: Number(rule.min) }
+                                        : {}),
+                                    ...(rule?.max !== undefined
+                                        ? { max: Number(rule.max) }
+                                        : {})
+                                }));
+                            while (
+                                liveRules.length > 0 &&
+                                liveRules[liveRules.length - 1].min ===
+                                    undefined &&
+                                liveRules[liveRules.length - 1].max ===
+                                    undefined
+                            ) {
+                                liveRules.pop();
+                            }
                             return {
-                                rules: (variation.axisRules ?? []).map(
-                                    (rule: any, index: number) => ({
-                                        axis: axes[index]?.tag ?? '',
-                                        ...(rule?.min !== undefined
-                                            ? { min: Number(rule.min) }
-                                            : {}),
-                                        ...(rule?.max !== undefined
-                                            ? { max: Number(rule.max) }
-                                            : {})
-                                    })
-                                ),
+                                rules: liveRules,
                                 stations: byStation
                             };
-                        }
-                    );
+                        })
+                        .filter((v: any) => v.rules.length > 0);
                     const category = categoryName(plain(glyph.category));
                     return {
                         name: String(glyph.name),
