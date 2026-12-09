@@ -1303,7 +1303,15 @@ export async function readFuzzConvergeState(
                                             ? 'background'
                                             : (layer.master?.type ?? 'none'),
                                         layer.master?.master ?? null,
-                                        layer.location ?? null,
+                                        layer.location
+                                            ? Object.fromEntries(
+                                                  Object.entries(
+                                                      layer.location
+                                                  ).sort(([left], [right]) =>
+                                                      left.localeCompare(right)
+                                                  )
+                                              )
+                                            : null,
                                         layer.background_layer_id ?? null,
                                         drawing?.leftMetricsKey ??
                                             layer.format_specific?.[
