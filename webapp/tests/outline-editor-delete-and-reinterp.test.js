@@ -2983,4 +2983,45 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             reportRefusedEditSpy.mockRestore();
         }
     });
+
+    test('PM-383: _reconcilePendingRemoteDrawingFieldsBeforeDragSave preserves remote width/anchors/guides during point drag', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._dragType = 'point';
+
+        const cachedDrawing = {
+            id: 'M1',
+            width: 493,
+            shapes: [{ Path: { nodes: [[10, 20, 'Line']], closed: true } }],
+            anchors: [{ name: 'top', x: 100, y: 500 }],
+            guides: []
+        };
+        const storedDrawing = {
+            width: 504,
+            toJSON: () => ({
+                id: 'M1',
+                width: 504,
+                shapes: [{ Path: { nodes: [[0, 0, 'Line']], closed: true } }],
+                anchors: [{ name: 'top', x: 120, y: 510 }],
+                guides: [{ pos: { x: 50, y: 0, angle: 90 } }]
+            })
+        };
+
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            cachedDrawing,
+            storedDrawing
+        );
+
+        // Remote width, anchors, and guides are preserved; dragged shapes stay intact.
+        expect(cachedDrawing.width).toBe(504);
+        expect(cachedDrawing.anchors).toEqual([
+            { name: 'top', x: 120, y: 510 }
+        ]);
+        expect(cachedDrawing.guides).toEqual([
+            { pos: { x: 50, y: 0, angle: 90 } }
+        ]);
+        expect(cachedDrawing.shapes).toEqual([
+            { Path: { nodes: [[10, 20, 'Line']], closed: true } }
+        ]);
+    });
 });

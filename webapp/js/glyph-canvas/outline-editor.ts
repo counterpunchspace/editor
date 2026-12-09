@@ -23317,6 +23317,67 @@ export class OutlineEditor {
         return `${scopeLabel}${nameLabel}: ${pos}`;
     }
 
+    /**
+     * When a collaborator updated the authoritative model drawing mid-drag
+     * (`pendingRemoteRefreshAfterDrag === true`), preserve untouched remote
+     * fields (such as width, anchors, guides, or shapes) on the editor’s
+     * cached `drawingData` before `saveDrawingData()` writes back to the
+     * model so the drag commit never clobbers a concurrent disjoint edit
+     * (PM-383).
+     */
+    private _reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+        currentDrawingData: Babelfont.Layer,
+        activeStoredDrawing: { width?: number; toJSON?: () => unknown }
+    ): void {
+        if (!this.pendingRemoteRefreshAfterDrag || !this._dragType) {
+            return;
+        }
+        const storedJson =
+            typeof activeStoredDrawing.toJSON === 'function'
+                ? (activeStoredDrawing.toJSON() as Babelfont.Layer)
+                : null;
+        const storedWidth =
+            typeof storedJson?.width === 'number'
+                ? storedJson.width
+                : typeof activeStoredDrawing.width === 'number'
+                  ? activeStoredDrawing.width
+                  : null;
+        if (this._dragType !== 'sidebearing' && storedWidth !== null) {
+            currentDrawingData.width = storedWidth;
+        }
+        if (
+            storedJson &&
+            (this._dragType === 'point' ||
+                this._dragType === 'component' ||
+                this._dragType === 'slide-point' ||
+                this._dragType === 'sidebearing') &&
+            Array.isArray(storedJson.anchors)
+        ) {
+            currentDrawingData.anchors = JSON.parse(
+                JSON.stringify(storedJson.anchors)
+            );
+        }
+        if (
+            storedJson &&
+            (this._dragType === 'anchor' ||
+                this._dragType === 'transient-anchor') &&
+            Array.isArray(storedJson.shapes)
+        ) {
+            currentDrawingData.shapes = JSON.parse(
+                JSON.stringify(storedJson.shapes)
+            );
+        }
+        if (
+            storedJson &&
+            this._dragType !== 'guide' &&
+            Array.isArray(storedJson.guides)
+        ) {
+            currentDrawingData.guides = JSON.parse(
+                JSON.stringify(storedJson.guides)
+            );
+        }
+    }
+
     async saveDrawingData(changeSource: string = 'unknown'): Promise<void> {
         // Save drawing data back to Python using from_dict()
         if (!this.drawingData) {
@@ -23369,6 +23430,12 @@ export class OutlineEditor {
                 // Root editing mode: persist the root glyph drawing.
                 const currentDrawingData =
                     this.getCurrentDrawingDataFromStack() || this.drawingData;
+                if (activeStoredDrawing) {
+                    this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                        currentDrawingData,
+                        activeStoredDrawing
+                    );
+                }
                 console.log(
                     `[SaveDrawingData] Saving ROOT glyph "${rootGlyphName}" with stack: ${this.glyphStack}`
                 );
@@ -23384,6 +23451,12 @@ export class OutlineEditor {
                 const currentDrawingData =
                     this.getCurrentDrawingDataFromStack();
                 if (currentDrawingData) {
+                    if (activeStoredDrawing) {
+                        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+                            currentDrawingData,
+                            activeStoredDrawing
+                        );
+                    }
                     // Get the currently edited glyph name from the stack
                     const componentGlyphName =
                         parsed[parsed.length - 1].glyphName;
