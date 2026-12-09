@@ -3984,4 +3984,383 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             clearLiveDragPreviewSpy.mockRestore();
         }
     });
+
+    test('PM-390: requestExitGlyphEditMode() awaits flushPendingKeyboardPreviewCommit() before exiting edit mode', async () => {
+        const order = [];
+        let resolveFlush;
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor._hasOpenDragTransaction = false;
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => true);
+        editor.flushPendingKeyboardPreviewCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    order.push('flush-start');
+                    resolveFlush = () => {
+                        order.push('flush-end');
+                        resolve();
+                    };
+                })
+        );
+        editor.escapeState = { peek: jest.fn(() => null) };
+        editor.isEditingComponent = jest.fn(() => false);
+        editor.finalizePendingCommandPathEdit = jest.fn();
+        editor.glyphCanvas = {
+            axesManager: { isLoopAnimating: false },
+            exitGlyphEditMode: jest.fn(() => {
+                order.push('exit-edit-mode');
+            })
+        };
+
+        const exitPromise = editor.requestExitGlyphEditMode();
+        expect(order).toEqual(['flush-start']);
+        expect(editor.glyphCanvas.exitGlyphEditMode).not.toHaveBeenCalled();
+
+        resolveFlush();
+        await exitPromise;
+
+        expect(order).toEqual(['flush-start', 'flush-end', 'exit-edit-mode']);
+        expect(editor.flushPendingKeyboardPreviewCommit).toHaveBeenCalledTimes(
+            1
+        );
+        expect(editor.glyphCanvas.exitGlyphEditMode).toHaveBeenCalledTimes(1);
+    });
+
+    test('PM-390: exitComponentEditing() commits pending keyboard preview before popping the glyph stack', () => {
+        const order = [];
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._hasOpenDragTransaction = false;
+        editor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Move node' },
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false
+        };
+        editor.isEditingComponent = jest.fn(() => true);
+        editor.getComponentDepth = jest.fn(() => 1);
+        editor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit:${reason}`);
+            editor._keyboardPreviewCommitState = {
+                kind: 'idle',
+                guard: null,
+                sidebearingActive: false
+            };
+            return true;
+        });
+        editor.saveCurrentDrawingSelectionState = jest.fn(() => {
+            order.push('save-selection');
+        });
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'Aacute' },
+            { glyphName: 'A', componentIndex: 0 }
+        ]);
+        editor.getRootDrawingStackToken = jest.fn(() => 'L1');
+        editor.buildGlyphStack = jest.fn(() => {
+            order.push('pop-stack');
+        });
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.clearAllSelections = jest.fn();
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'Aacute')
+        };
+
+        const exited = editor.exitComponentEditing();
+
+        expect(exited).toBe(true);
+        expect(order).toEqual([
+            'commit:exit-component-editing',
+            'save-selection',
+            'pop-stack'
+        ]);
+        expect(editor.commitPendingKeyboardPreviewNow).toHaveBeenCalledWith(
+            'exit-component-editing'
+        );
+    });
+
+    test('PM-390: clearState() cancels pending keyboard preview timer and resets non-idle commit state to idle', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        const cancelPendingCommit = jest.fn();
+        Object.defineProperty(editor, 'keyboardPreviewEditFunnel', {
+            value: {
+                cancelPendingCommit,
+                hasPendingWork: jest.fn(() => false),
+                flushPendingCommit: jest.fn(async () => {}),
+                clearQueued: jest.fn()
+            },
+            configurable: true
+        });
+        Object.defineProperty(editor, 'liveDragEditFunnel', {
+            value: { clearQueued: jest.fn() },
+            configurable: true
+        });
+        editor._hasOpenDragTransaction = false;
+        editor._keyboardPreviewCommitState = {
+            kind: 'pending',
+            commit: { preMoveDesc: 'Move node' },
+            guard: null,
+            sidebearingActive: false,
+            refreshAfterCommit: false
+        };
+        editor.cancelPendingDragMetricsUpdate = jest.fn();
+        editor.resetLiveOutlineRefreshState = jest.fn();
+        editor.resetLiveAnchorRefreshState = jest.fn();
+        editor.resetLiveSidebearingRefreshState = jest.fn();
+        editor.resetInteractionState = jest.fn();
+        editor.resetMarqueeSelection = jest.fn();
+        editor.notifyEditToolsChanged = jest.fn();
+        const finishSpy = jest.spyOn(editor, 'finishKeyboardPreviewCommit');
+
+        editor.clearState();
+
+        expect(cancelPendingCommit).toHaveBeenCalledTimes(1);
+        expect(finishSpy).toHaveBeenCalledWith({ discardPending: true });
+        expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+    });
+
+    test('PM-391: runKeyboardPreviewCommitTransaction() always calls finishKeyboardPreviewCommit({ discardPending: true }), aborts if open, and reverts sidebearing advances when endTransaction() throws', () => {
+        const prevBridge = window.patchSyncEngine;
+        const refusalErr = new Error('Edit refused by read-only room');
+        refusalErr.name = 'ReadOnlyFontError';
+        refusalErr.reason = 'read-only';
+        const bridge = {
+            inTransaction: true,
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(() => {
+                throw refusalErr;
+            }),
+            abortTransaction: jest.fn(() => {
+                bridge.inTransaction = false;
+            })
+        };
+        window.patchSyncEngine = bridge;
+
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.currentGlyphName = 'A';
+            editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+                activeDrawingId: 'L1',
+                sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+            }));
+            editor.verifyPreviewEditCommitted = jest.fn();
+            editor.revertLiveSidebearingSessionAdvances = jest.fn(() => true);
+            editor.finishKeyboardPreviewCommit = jest.fn();
+
+            expect(() =>
+                editor.runKeyboardPreviewCommitTransaction(
+                    'keyboard-sidebearing',
+                    'debounced-commit',
+                    (markWrote) => {
+                        markWrote();
+                    }
+                )
+            ).toThrow(refusalErr);
+
+            expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(editor.verifyPreviewEditCommitted).not.toHaveBeenCalled();
+            expect(
+                editor.revertLiveSidebearingSessionAdvances
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.finishKeyboardPreviewCommit).toHaveBeenCalledTimes(1);
+            expect(editor.finishKeyboardPreviewCommit).toHaveBeenCalledWith({
+                discardPending: true
+            });
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
+
+    test('PM-391: commitPendingKeyboardPreviewCommit() settles commitPromise after finish() and handles refusal errors without wedging state', async () => {
+        const prevBridge = window.patchSyncEngine;
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+
+        try {
+            // 1) Ordering: commitPromise resolves only after finishKeyboardPreviewCommit() runs.
+            const events = [];
+            window.patchSyncEngine = {
+                inTransaction: false,
+                beginTransaction: jest.fn(),
+                endTransaction: jest.fn(() => {
+                    events.push('endTransaction');
+                }),
+                abortTransaction: jest.fn()
+            };
+            const okEditor = Object.create(OutlineEditor.prototype);
+            okEditor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'Move node' },
+                guard: null,
+                sidebearingActive: false,
+                refreshAfterCommit: false
+            };
+            okEditor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-outline'
+            );
+            okEditor.saveDrawingData = jest.fn(async () => {});
+            okEditor.writeKeyboardPreviewCommit = jest.fn(() => {
+                events.push('write');
+            });
+            okEditor.verifyPreviewEditCommitted = jest.fn();
+            const origFinish =
+                OutlineEditor.prototype.finishKeyboardPreviewCommit;
+            okEditor.finishKeyboardPreviewCommit = jest.fn(function (opts) {
+                events.push('finish');
+                return origFinish.call(this, opts);
+            });
+
+            const commitTask = okEditor.commitPendingKeyboardPreviewCommit();
+            const inFlightPromise =
+                okEditor._keyboardPreviewCommitState.inFlight;
+            const waiter = inFlightPromise.then(() => {
+                events.push(
+                    `waiter:${okEditor._keyboardPreviewCommitState.kind}`
+                );
+            });
+            await Promise.all([commitTask, waiter]);
+
+            expect(events).toEqual(['write', 'finish', 'waiter:idle']);
+            expect(okEditor._keyboardPreviewCommitState.kind).toBe('idle');
+
+            // 2) Refusal error: caught cleanly, rolls back sidebearing advances, resyncs, reports refusal, and returns to idle.
+            const refusalErr = new Error('Station edit refused');
+            window.patchSyncEngine = {
+                inTransaction: true,
+                beginTransaction: jest.fn(),
+                endTransaction: jest.fn(() => {
+                    throw refusalErr;
+                }),
+                abortTransaction: jest.fn()
+            };
+            const errEditor = Object.create(OutlineEditor.prototype);
+            errEditor.currentGlyphName = 'A';
+            errEditor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            errEditor.getActiveDrawingSourceTargets = jest.fn(() => ({
+                activeDrawingId: 'L1',
+                sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+            }));
+            errEditor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'Adjust sidebearing' },
+                guard: null,
+                sidebearingActive: true,
+                refreshAfterCommit: false
+            };
+            errEditor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-sidebearing'
+            );
+            errEditor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+                async () => {}
+            );
+            errEditor.saveDrawingData = jest.fn(async () => {});
+            errEditor.writeKeyboardPreviewCommit = jest.fn();
+            errEditor.verifyPreviewEditCommitted = jest.fn();
+            errEditor.revertLiveSidebearingSessionAdvances = jest.fn(
+                () => true
+            );
+            errEditor.syncCurrentExactDrawingDataFromModel = jest.fn();
+            errEditor.glyphCanvas = {
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+
+            await expect(
+                errEditor.commitPendingKeyboardPreviewCommit()
+            ).resolves.toBeUndefined();
+
+            expect(errEditor._keyboardPreviewCommitState.kind).toBe('idle');
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalErr);
+            expect(
+                errEditor.revertLiveSidebearingSessionAdvances
+            ).toHaveBeenCalled();
+            expect(
+                errEditor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                errEditor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(errEditor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('PM-391: commitPendingKeyboardPreviewNow() catches refusal errors during beforeGlyphModelRebuild and returns false after rollback/resync/report', () => {
+        const prevBridge = window.patchSyncEngine;
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        const refusalErr = new Error('Read-only room');
+        refusalErr.name = 'ReadOnlyFontError';
+        refusalErr.reason = 'read-only';
+
+        window.patchSyncEngine = {
+            inTransaction: false,
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.currentGlyphName = 'A';
+            editor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'Move node' },
+                guard: null,
+                sidebearingActive: false,
+                refreshAfterCommit: false
+            };
+            Object.defineProperty(editor, 'keyboardPreviewEditFunnel', {
+                value: {
+                    cancelPendingCommit: jest.fn()
+                },
+                configurable: true
+            });
+            editor.glyphModelRebuildTouchesEdit = jest.fn(() => true);
+            editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-outline'
+            );
+            editor.saveDrawingData = jest.fn(async () => {});
+            editor.writeKeyboardPreviewCommit = jest.fn(() => {
+                throw refusalErr;
+            });
+            editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+            editor.glyphCanvas = {
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+
+            // Must not throw out of beforeGlyphModelRebuild (which would abort incoming remote model rebuilds).
+            expect(() =>
+                editor.beforeGlyphModelRebuild({
+                    cause: 'remote-apply',
+                    glyphs: ['A']
+                })
+            ).not.toThrow();
+
+            expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalErr);
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
 });

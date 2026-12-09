@@ -1353,6 +1353,9 @@ export class FontCompilation {
                     releaseQueuedMirror();
                     result = await sendPromise;
                 } catch (error) {
+                    if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                        return;
+                    }
                     if (isTerminalWorkerDocumentError(error)) {
                         throw markTerminalWorkerDocumentError(
                             error,
@@ -1360,6 +1363,9 @@ export class FontCompilation {
                         );
                     }
                     throw error;
+                }
+                if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                    return;
                 }
                 if (result?.skipped === 'ydoc_not_initialized') {
                     this.setWorkerCacheDocumentReady(false);
@@ -1641,7 +1647,9 @@ export class FontCompilation {
                     { skipSyncTracking: true, mutationStarted: true }
                 );
                 if (seedResult?.error) {
-                    this.setWorkerCacheDocumentReady(false);
+                    if (this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                        this.setWorkerCacheDocumentReady(false);
+                    }
                     throw new Error(
                         `Failed to seed worker Yjs document: ${seedResult.error}`
                     );

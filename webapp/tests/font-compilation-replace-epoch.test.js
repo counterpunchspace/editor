@@ -353,4 +353,181 @@ describe('FontCompilation.replaceWorkerDocuments epoch/replaceEpoch fence', () =
             expect(posted).toHaveLength(2);
         });
     });
+
+    describe('CW-257 stale-epoch guards in mirrorYjsUpdate and runSeedWorkerMutation', () => {
+        test('stale-epoch mirrorYjsUpdate returning ydoc_not_initialized does not poison newly opened font seeding state', async () => {
+            const { fc, posted, replySuccess } = createHarness({
+                initialized: true
+            });
+
+            // Seed Font A (epoch 0) to ready.
+            const seedA = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            await Promise.resolve();
+            replySuccess(0);
+            await seedA;
+            expect(fc.workerDocCacheState.kind).toBe('ready');
+
+            // Intercept Font A's applyYjsUpdate so it stays in flight across a font switch.
+            const mirrorGate = createDeferred();
+            const origSendMessage = fc.sendMessage.bind(fc);
+            jest.spyOn(fc, 'sendMessage').mockImplementation((msg, ...rest) => {
+                if (msg?.type === 'applyYjsUpdate') {
+                    return mirrorGate.promise;
+                }
+                return origSendMessage(msg, ...rest);
+            });
+            const setReadySpy = jest.spyOn(fc, 'setWorkerCacheDocumentReady');
+
+            const mirrorA = fc.mirrorYjsUpdate({
+                documentId: 'glyph:a',
+                update: new Uint8Array([7, 8, 9]),
+                changedGlyphs: ['a']
+            });
+            // Let mirrorYjsUpdate advance past ensureWorkerHoldsDocument and call sendMessage.
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            // Switch to Font B and leave it in 'seeding'.
+            fc.resetWorkerDocumentTracking();
+            const seedB = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([9, 8, 7]) }
+            ]);
+            await Promise.resolve();
+            expect(fc.workerDocCacheState.kind).toBe('seeding');
+            const epochB = fc.workerDocCacheState.epoch;
+            const replaceEpochB = fc.workerDocCacheState.replaceEpoch;
+
+            // Stale Font A mirror settles with ydoc_not_initialized.
+            mirrorGate.resolve({ skipped: 'ydoc_not_initialized' });
+            await expect(mirrorA).resolves.toBeUndefined();
+
+            expect(setReadySpy).not.toHaveBeenCalledWith(false);
+            expect(fc.workerDocCacheState.kind).toBe('seeding');
+            expect(fc.workerDocCacheState.epoch).toBe(epochB);
+            expect(fc.workerDocCacheState.replaceEpoch).toBe(replaceEpochB);
+
+            // Font B's seed finishes cleanly to ready.
+            const seedBIndex = posted.length - 1;
+            replySuccess(seedBIndex);
+            await seedB;
+            expect(fc.workerDocCacheState.kind).toBe('ready');
+        });
+
+        test('stale-epoch mirrorYjsUpdate rejecting with ClockGapError does not mark Font B document broken', async () => {
+            const { fc, posted, replySuccess } = createHarness({
+                initialized: true
+            });
+
+            // Seed Font A (epoch 0) to ready.
+            const seedA = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) },
+                { documentId: 'glyph:a', bytes: new Uint8Array([4, 5, 6]) }
+            ]);
+            await Promise.resolve();
+            replySuccess(0);
+            await seedA;
+
+            const mirrorGate = createDeferred();
+            const origSendMessage = fc.sendMessage.bind(fc);
+            jest.spyOn(fc, 'sendMessage').mockImplementation((msg, ...rest) => {
+                if (msg?.type === 'applyYjsUpdate') {
+                    return mirrorGate.promise;
+                }
+                return origSendMessage(msg, ...rest);
+            });
+
+            const markDocumentBroken = jest.fn();
+            const prevWindow = global.window;
+            global.window = {
+                ...(prevWindow || {}),
+                patchSyncEngine: { markDocumentBroken }
+            };
+
+            try {
+                const mirrorA = fc.mirrorYjsUpdate({
+                    documentId: 'glyph:a',
+                    update: new Uint8Array([7, 8, 9]),
+                    changedGlyphs: ['a']
+                });
+                await new Promise((resolve) => setTimeout(resolve, 0));
+
+                // Switch to Font B and seed it cleanly to ready.
+                fc.resetWorkerDocumentTracking();
+                const seedB = fc.seedWorkerDocumentSet([
+                    {
+                        documentId: 'font-core',
+                        bytes: new Uint8Array([9, 8, 7])
+                    }
+                ]);
+                await Promise.resolve();
+                replySuccess(posted.length - 1);
+                await seedB;
+                expect(fc.workerDocCacheState.kind).toBe('ready');
+                const epochB = fc.workerDocCacheState.epoch;
+
+                // Stale Font A mirror rejects with a terminal ClockGapError.
+                mirrorGate.reject(
+                    new Error('ClockGapError in glyph:a: missing clock')
+                );
+                await expect(mirrorA).resolves.toBeUndefined();
+
+                expect(markDocumentBroken).not.toHaveBeenCalled();
+                expect(fc.workerDocCacheState.epoch).toBe(epochB);
+                expect(fc.workerDocCacheState.kind).toBe('ready');
+            } finally {
+                if (prevWindow === undefined) {
+                    delete global.window;
+                } else {
+                    global.window = prevWindow;
+                }
+            }
+        });
+
+        test('stale-epoch runSeedWorkerMutation resolving with { error } does not poison newly opened font', async () => {
+            const { fc, posted, replySuccess } = createHarness({
+                initialized: true
+            });
+
+            const seedAGate = createDeferred();
+            const origSendMessage = fc.sendMessage.bind(fc);
+            let interceptedFirstSeed = false;
+            jest.spyOn(fc, 'sendMessage').mockImplementation((msg, ...rest) => {
+                if (msg?.type === 'seedYdoc' && !interceptedFirstSeed) {
+                    interceptedFirstSeed = true;
+                    return seedAGate.promise;
+                }
+                return origSendMessage(msg, ...rest);
+            });
+            const setReadySpy = jest.spyOn(fc, 'setWorkerCacheDocumentReady');
+
+            // Start Font A's seed (epoch 0) and hold it in flight.
+            const seedA = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([1, 2, 3]) }
+            ]);
+            await Promise.resolve();
+
+            // Switch to Font B (epoch 1) and seed it to ready.
+            fc.resetWorkerDocumentTracking();
+            const seedB = fc.seedWorkerDocumentSet([
+                { documentId: 'font-core', bytes: new Uint8Array([9, 8, 7]) }
+            ]);
+            await Promise.resolve();
+            replySuccess(posted.length - 1);
+            await seedB;
+            expect(fc.workerDocCacheState.kind).toBe('ready');
+            const epochB = fc.workerDocCacheState.epoch;
+
+            // Stale Font A seed resolves with an error payload.
+            seedAGate.resolve({ error: 'stale seed failure' });
+            await expect(seedA).rejects.toThrow(
+                /Failed to seed worker Yjs document: stale seed failure/
+            );
+
+            expect(setReadySpy).not.toHaveBeenCalledWith(false);
+            expect(fc.workerDocCacheState.epoch).toBe(epochB);
+            expect(fc.workerDocCacheState.kind).toBe('ready');
+        });
+    });
 });

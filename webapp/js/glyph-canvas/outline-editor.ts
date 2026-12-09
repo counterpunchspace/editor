@@ -5249,61 +5249,89 @@ export class OutlineEditor {
         execute: (markWrote: () => void) => T
     ): T {
         const bridge = window.patchSyncEngine;
-        const hasTransaction =
-            committedChangeSource === 'keyboard-sidebearing' &&
-            typeof bridge?.beginTransaction === 'function';
-        if (hasTransaction) {
-            bridge.beginTransaction('Arrow key', null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
-        }
-
+        let hasTransaction = false;
         let wrote = false;
         const finish = (failed: boolean) => {
-            if (hasTransaction) {
-                if (
-                    (failed || !wrote) &&
-                    typeof bridge.abortTransaction === 'function'
-                ) {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames: this.getActiveTransactionAbortGlyphNames()
-                    });
-                } else {
-                    bridge.endTransaction();
+            let endThrew = false;
+            try {
+                if (hasTransaction && bridge) {
+                    if (
+                        (failed || !wrote) &&
+                        typeof bridge.abortTransaction === 'function'
+                    ) {
+                        bridge.abortTransaction({
+                            restoreModel: true,
+                            glyphNames:
+                                this.getActiveTransactionAbortGlyphNames()
+                        });
+                    } else {
+                        try {
+                            bridge.endTransaction();
+                        } catch (endError) {
+                            endThrew = true;
+                            if (
+                                bridge.inTransaction !== false &&
+                                typeof bridge.abortTransaction === 'function'
+                            ) {
+                                bridge.abortTransaction({
+                                    restoreModel: true,
+                                    glyphNames:
+                                        this.getActiveTransactionAbortGlyphNames()
+                                });
+                            }
+                            throw endError;
+                        }
+                    }
                 }
+                if (wrote && !failed) {
+                    this.verifyPreviewEditCommitted(reason);
+                }
+            } finally {
+                if (
+                    committedChangeSource === 'keyboard-sidebearing' &&
+                    (!wrote || failed || endThrew)
+                ) {
+                    this.revertLiveSidebearingSessionAdvances();
+                }
+                this.finishKeyboardPreviewCommit({
+                    discardPending: !wrote || failed || endThrew
+                });
             }
-            if (wrote && !failed) {
-                this.verifyPreviewEditCommitted(reason);
-            }
-            this.finishKeyboardPreviewCommit({
-                discardPending: !wrote || failed
-            });
         };
 
+        let result: T;
         try {
-            const result = execute(() => {
+            if (
+                committedChangeSource === 'keyboard-sidebearing' &&
+                typeof bridge?.beginTransaction === 'function'
+            ) {
+                bridge.beginTransaction('Arrow key', null, {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
+                });
+                hasTransaction = true;
+            }
+            result = execute(() => {
                 wrote = true;
             });
-            if (result instanceof Promise) {
-                return result.then(
-                    (value) => {
-                        finish(false);
-                        return value;
-                    },
-                    (error) => {
-                        finish(true);
-                        throw error;
-                    }
-                ) as T;
-            }
-            finish(false);
-            return result;
         } catch (error) {
             finish(true);
             throw error;
         }
+        if (result instanceof Promise) {
+            return result.then(
+                (value) => {
+                    finish(false);
+                    return value;
+                },
+                (error) => {
+                    finish(true);
+                    throw error;
+                }
+            ) as T;
+        }
+        finish(false);
+        return result;
     }
 
     private async commitPendingKeyboardPreviewCommit(): Promise<void> {
@@ -5320,10 +5348,8 @@ export class OutlineEditor {
         const pendingCommit = state.commit;
 
         let resolveCommit!: () => void;
-        let rejectCommit!: (error: unknown) => void;
-        const commitPromise = new Promise<void>((resolve, reject) => {
+        const commitPromise = new Promise<void>((resolve) => {
             resolveCommit = resolve;
-            rejectCommit = reject;
         });
         // Enter `committing` before executing the commit body so a synchronous
         // conflict return or throw can never overwrite state after `finally`.
@@ -5338,12 +5364,14 @@ export class OutlineEditor {
 
         const committedChangeSource =
             this.getCommittedKeyboardSelectionChangeSource();
-        void this.runKeyboardPreviewCommitTransaction(
-            committedChangeSource,
-            'debounced-commit',
-            async (markWrote) => {
-                try {
-                    if (committedChangeSource === 'keyboard-sidebearing') {
+        const isKeyboardSidebearing =
+            committedChangeSource === 'keyboard-sidebearing';
+        try {
+            await this.runKeyboardPreviewCommitTransaction(
+                committedChangeSource,
+                'debounced-commit',
+                async (markWrote) => {
+                    if (isKeyboardSidebearing) {
                         await this.refreshFinalSidebearingWorkerStateBeforeCommit();
                     }
 
@@ -5356,7 +5384,6 @@ export class OutlineEditor {
                             'conflict',
                             'debounced-commit'
                         );
-                        resolveCommit();
                         return;
                     }
 
@@ -5371,14 +5398,19 @@ export class OutlineEditor {
                     );
                     markWrote();
                     await saved;
-                    resolveCommit();
-                } catch (error) {
-                    rejectCommit(error);
                 }
+            );
+        } catch (error) {
+            if (isKeyboardSidebearing) {
+                this.revertLiveSidebearingSessionAdvances();
             }
-        );
-
-        await commitPromise;
+            reportRefusedEdit(error);
+            this.syncCurrentExactDrawingDataFromModel();
+            this.glyphCanvas?.updatePropertyPanel?.();
+            this.glyphCanvas?.render?.();
+        } finally {
+            resolveCommit();
+        }
     }
 
     /**
@@ -5415,27 +5447,42 @@ export class OutlineEditor {
         this.keyboardPreviewEditFunnel.cancelPendingCommit();
         const committedChangeSource =
             this.getCommittedKeyboardSelectionChangeSource();
-        return this.runKeyboardPreviewCommitTransaction(
-            committedChangeSource,
-            reason,
-            (markWrote) => {
-                // Every write of saveDrawingData happens before its first await
-                // (the dirty indicator), so the stored font and the model hold
-                // the edit when this call returns.
-                this.saveDrawingData(committedChangeSource).catch((error) => {
-                    console.error(
-                        '[OutlineEditor] Saving the arrow-key edit failed:',
-                        error
+        const isKeyboardSidebearing =
+            committedChangeSource === 'keyboard-sidebearing';
+        try {
+            return this.runKeyboardPreviewCommitTransaction(
+                committedChangeSource,
+                reason,
+                (markWrote) => {
+                    // Every write of saveDrawingData happens before its first await
+                    // (the dirty indicator), so the stored font and the model hold
+                    // the edit when this call returns.
+                    this.saveDrawingData(committedChangeSource).catch(
+                        (error) => {
+                            console.error(
+                                '[OutlineEditor] Saving the arrow-key edit failed:',
+                                error
+                            );
+                        }
                     );
-                });
-                this.writeKeyboardPreviewCommit(
-                    pendingCommit,
-                    committedChangeSource
-                );
-                markWrote();
-                return true;
+                    this.writeKeyboardPreviewCommit(
+                        pendingCommit,
+                        committedChangeSource
+                    );
+                    markWrote();
+                    return true;
+                }
+            );
+        } catch (error) {
+            if (isKeyboardSidebearing) {
+                this.revertLiveSidebearingSessionAdvances();
             }
-        );
+            reportRefusedEdit(error);
+            this.syncCurrentExactDrawingDataFromModel();
+            this.glyphCanvas?.updatePropertyPanel?.();
+            this.glyphCanvas?.render?.();
+            return false;
+        }
     }
 
     /** The synchronous part of a keyboard preview commit. */
@@ -11347,6 +11394,13 @@ export class OutlineEditor {
             this._hasMoved = false;
             this._preDragDesc = null;
         }
+        this.keyboardPreviewEditFunnel?.cancelPendingCommit?.();
+        if (
+            this._keyboardPreviewCommitState &&
+            this._keyboardPreviewCommitState.kind !== 'idle'
+        ) {
+            this.finishKeyboardPreviewCommit({ discardPending: true });
+        }
         this.canvasContextMenuTippy?.hide();
         this.canvasContextMenuTarget = null;
         this.drawingData = null;
@@ -11641,6 +11695,13 @@ export class OutlineEditor {
 
         if (this._hasOpenDragTransaction) {
             this.cancelActivePointerDrag();
+        }
+
+        if (this.hasPendingKeyboardPreviewCommit()) {
+            await this.flushPendingKeyboardPreviewCommit();
+            if (!this.active) {
+                return;
+            }
         }
 
         if (this.glyphCanvas.axesManager?.isLoopAnimating) {
@@ -23852,6 +23913,10 @@ export class OutlineEditor {
 
         if (this._hasOpenDragTransaction) {
             this.cancelActivePointerDrag();
+        }
+
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('exit-component-editing');
         }
 
         this.saveCurrentDrawingSelectionState();

@@ -22197,18 +22197,27 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 3g-role-demotion (FG-4): editor → viewer demotion with queued WAL edit ─
+            // ── Phase 3g-role-demotion (FG-4 / FH-211 / PM-389): editor → viewer demotion mid-drag + queued WAL edit ─
             {
                 const o2Page = windows[2].page;
                 record(
-                    'role demotion (FG-4): O2 queues HTTP edit → 403 + /room-token returns viewer role → read-only-kept WAL preserved → editor credentials restored'
+                    'role demotion (FG-4/FH-211/PM-389): O2 queues HTTP edit → starts real pointer drag on a/M1 → 403 + /room-token viewer demotion mid-drag + M +3 width edit → mouse.up refuses cleanly → WAL preserved → editor credentials restored'
                 );
+                await focusView(o2Page, 'ControlOrMeta+Shift+E', 'view-editor');
                 await openFuzzGlyph(o2Page, 'a', FUZZ_STATIONS[0].id);
+                await waitForCloudLiveIdle(o2Page);
                 const demotionWidthBefore = Number(
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
                 );
                 let live403Left = 1;
+                let live403Hit = false;
+                let release403!: () => void;
+                const wait403 = new Promise<void>((r) => {
+                    release403 = r;
+                });
                 let viewerTokenIntercepted = false;
+                let mouseDown = false;
+                let aWidthBefore = 0;
                 const isBenignDemotionRouteError = (err: unknown) => {
                     const msg =
                         err instanceof Error ? err.message : String(err);
@@ -22246,6 +22255,8 @@ test.describe('cloud collaboration fuzz', () => {
                             live403Left > 0
                         ) {
                             live403Left -= 1;
+                            live403Hit = true;
+                            await wait403;
                             await route.fulfill({
                                 status: 403,
                                 contentType: 'application/json',
@@ -22324,6 +22335,216 @@ test.describe('cloud collaboration fuzz', () => {
                         'role demotion (FG-4): committed non-active beh-ar width edit on O2'
                     ).toBe(true);
                     await expect
+                        .poll(() => live403Hit, {
+                            timeout: 15000,
+                            intervals: [25, 50, 100, 200],
+                            message:
+                                'mid-drag role demotion (FH-211/PM-389): O2 POST /live hit the gated 403 route'
+                        })
+                        .toBe(true);
+
+                    // FH-211 (PM-389): start a real pointer drag on a/M1 on O2
+                    // before releasing the 403 gate so role demotion happens
+                    // mid-drag.
+                    const preDrag = await o2Page.evaluate(async (name) => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        const vm = gc?.viewportManager;
+                        const tre = gc?.textRunEditor;
+                        if (!gc?.canvas || !oe || !vm || !tre) {
+                            return null;
+                        }
+                        const shapedIdx = (tre.shapedGlyphs ?? []).findIndex(
+                            (sg: any) =>
+                                sg?.glyphName === name || sg?.name === name
+                        );
+                        if (
+                            shapedIdx >= 0 &&
+                            tre.selectedGlyphIndex !== shapedIdx
+                        ) {
+                            await tre.selectGlyphByIndex?.(shapedIdx, true);
+                            await gc.doUIUpdateAsync?.();
+                        }
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.(name)
+                            ?.findDrawingById?.('M1');
+                        const contour = oe?.drawingData?.shapes?.[0];
+                        const node = contour?.nodes?.[0];
+                        if (!drawing || !node) {
+                            return null;
+                        }
+                        if (oe.isPreviewMode) {
+                            oe.isPreviewMode = false;
+                        }
+                        if (
+                            oe.activeEditTool &&
+                            oe.activeEditTool !== 'select'
+                        ) {
+                            oe.activeEditTool = 'select';
+                        }
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = null;
+
+                        const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                            x: 0,
+                            y: 0
+                        };
+                        const fontX = origin.x + node.x;
+                        const fontY = (origin.y || 0) + node.y;
+                        const frame = gc.getCanvasContentFrame?.() ?? {
+                            left: 0,
+                            top: 0,
+                            width: gc.canvas.clientWidth,
+                            height: gc.canvas.clientHeight
+                        };
+                        const targetScreenX = frame.left + frame.width * 0.5;
+                        const targetScreenY = frame.top + frame.height * 0.5;
+                        let sc = vm.fontToScreenCoordinates(fontX, fontY);
+                        vm.panX += targetScreenX - sc.x;
+                        vm.panY += targetScreenY - sc.y;
+                        gc.render();
+                        sc = vm.fontToScreenCoordinates(fontX, fontY);
+                        const rect = gc.canvas.getBoundingClientRect();
+                        return {
+                            clientX: rect.left + sc.x,
+                            clientY: rect.top + sc.y,
+                            width0: Number(drawing.width)
+                        };
+                    }, 'a');
+                    expect(
+                        preDrag,
+                        'mid-drag role demotion (FH-211/PM-389): resolved pre-drag node & viewport state on a/M1 on O2'
+                    ).not.toBeNull();
+                    let startX = preDrag!.clientX;
+                    let startY = preDrag!.clientY;
+                    aWidthBefore = preDrag!.width0;
+
+                    let draggedRef: {
+                        contourIndex: number;
+                        nodeIndex: number;
+                        x0: number;
+                        y0: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const livePt = await o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const node =
+                                        oe?.drawingData?.shapes?.[0]
+                                            ?.nodes?.[0];
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !node ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
+                                        return null;
+                                    }
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((node.x - p0.glyphX) / dx) * 100;
+                                    const canvasY =
+                                        ((node.y - p0.glyphY) / dy) * 100;
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
+                                    };
+                                });
+                                if (!livePt) return false;
+                                startX = livePt.clientX;
+                                startY = livePt.clientY;
+                                await o2Page.mouse.move(startX - 3, startY - 3);
+                                await o2Page.mouse.move(startX, startY);
+                                draggedRef = await o2Page.evaluate(async () => {
+                                    await new Promise<void>((resolve) =>
+                                        requestAnimationFrame(() =>
+                                            requestAnimationFrame(() =>
+                                                resolve()
+                                            )
+                                        )
+                                    );
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const hovered = oe?.hoveredPointIndex;
+                                    if (!hovered) return null;
+                                    const modelNode = w.currentFontModel
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingById?.('M1')
+                                        ?.shapes?.[
+                                            hovered.contourIndex
+                                        ]?.asPath?.()?.nodes?.[
+                                        hovered.nodeIndex
+                                    ];
+                                    if (!modelNode) return null;
+                                    return {
+                                        contourIndex: hovered.contourIndex,
+                                        nodeIndex: hovered.nodeIndex,
+                                        x0: Number(modelNode.x),
+                                        y0: Number(modelNode.y)
+                                    };
+                                });
+                                return draggedRef !== null;
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'mid-drag role demotion (FH-211/PM-389): real mouse hover hit a node on a/M1 on O2'
+                            }
+                        )
+                        .toBe(true);
+                    const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
+
+                    await o2Page.mouse.down();
+                    mouseDown = true;
+                    await o2Page.mouse.move(startX + 35, startY + 15, {
+                        steps: 5
+                    });
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        hasMoved: oe?._hasMoved === true
+                                    };
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'mid-drag role demotion (FH-211/PM-389): O2 opened real drag transaction on a/M1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            draggingSomething: true,
+                            hasMoved: true
+                        });
+
+                    // Release the 403 gate so O2 demotes to viewer mid-drag.
+                    release403();
+                    await expect
                         .poll(
                             () =>
                                 o2Page.evaluate(() => {
@@ -22338,6 +22559,11 @@ test.describe('cloud collaboration fuzz', () => {
                                             lc?.kind === 'active'
                                                 ? lc.writeAccess
                                                 : null,
+                                        isReadOnly:
+                                            (
+                                                window as any
+                                            ).patchSyncEngine?.isReadOnly?.() ===
+                                            true,
                                         coreOutboundKind:
                                             coreAdapter?.outboundQueueState
                                                 ?.kind ?? null,
@@ -22350,15 +22576,146 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [50, 100, 250],
                                 message:
-                                    'role demotion (FG-4): O2 entered read-only with read-only-kept outbound queue and persisted WAL'
+                                    'role demotion (FG-4/FH-211): O2 entered read-only mid-drag with read-only-kept outbound queue and persisted WAL'
                             }
                         )
                         .toEqual({
                             lifecycleKind: 'active',
                             writeAccess: 'read-only',
+                            isReadOnly: true,
                             coreOutboundKind: 'read-only-kept',
                             walUnpersisted: 0,
                             walActiveDbOps: 0
+                        });
+
+                    // While O2 is still mid-drag (and now read-only), have M
+                    // commit a +3 width edit on a/M1 so O2 sets
+                    // `pendingRemoteRefreshAfterDrag === true`.
+                    await applyFuzzEdit(
+                        mainPage,
+                        { kind: 'width', glyph: 'a', master: 'M1', dw: 3 },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(() => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.('a')
+                                        ?.findDrawingById?.('M1');
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        width:
+                                            drawing?.width == null
+                                                ? null
+                                                : Number(drawing.width)
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'mid-drag role demotion (FH-211/PM-389): O2 received M +3 width edit on a/M1 mid-drag with pendingRemoteRefreshAfterDrag === true'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            draggingSomething: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            width: aWidthBefore + 3
+                        });
+
+                    // Real pointer release triggers ReadOnlyFontError refusal
+                    // inside OutlineEditor.onMouseUp and must cleanly unwind
+                    // drag state, revert the dragged node, and flush the
+                    // deferred remote refresh for M's +3 width edit.
+                    await o2Page.mouse.up();
+                    mouseDown = false;
+                    await expect
+                        .poll(
+                            () =>
+                                o2Page.evaluate(
+                                    ({ ci, ni }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M1');
+                                        const modelNode =
+                                            drawing?.shapes?.[ci]?.asPath?.()
+                                                ?.nodes?.[ni];
+                                        const drawingNode =
+                                            oe?.drawingData?.shapes?.[ci]
+                                                ?.nodes?.[ni];
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            hasMoved: oe?._hasMoved === true,
+                                            dragType: oe?._dragType ?? null,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            modelNodeX:
+                                                modelNode?.x == null
+                                                    ? null
+                                                    : Number(modelNode.x),
+                                            modelNodeY:
+                                                modelNode?.y == null
+                                                    ? null
+                                                    : Number(modelNode.y),
+                                            drawingNodeX:
+                                                drawingNode?.x == null
+                                                    ? null
+                                                    : Number(drawingNode.x),
+                                            drawingNodeY:
+                                                drawingNode?.y == null
+                                                    ? null
+                                                    : Number(drawingNode.y),
+                                            modelWidth:
+                                                drawing?.width == null
+                                                    ? null
+                                                    : Number(drawing.width),
+                                            drawingWidth:
+                                                oe?.drawingData?.width == null
+                                                    ? null
+                                                    : Number(
+                                                          oe.drawingData.width
+                                                      )
+                                        };
+                                    },
+                                    { ci: contourIndex, ni: nodeIndex }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'mid-drag role demotion (FH-211/PM-389): onMouseUp ReadOnlyFontError refusal cleared drag state, reverted dragged node, and retained M +3 width edit'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: false,
+                            draggingSomething: false,
+                            hasMoved: false,
+                            dragType: null,
+                            pendingRemoteRefreshAfterDrag: false,
+                            modelNodeX: x0,
+                            modelNodeY: y0,
+                            drawingNodeX: x0,
+                            drawingNodeY: y0,
+                            modelWidth: aWidthBefore + 3,
+                            drawingWidth: aWidthBefore + 3
                         });
                     const demotedWalPending = await o2Page.evaluate(
                         () =>
@@ -22431,6 +22788,11 @@ test.describe('cloud collaboration fuzz', () => {
                         readOnlyCalls: 0
                     });
                 } finally {
+                    release403();
+                    if (mouseDown) {
+                        mouseDown = false;
+                        await o2Page.mouse.up().catch(() => {});
+                    }
                     await o2Page
                         .unroute('**/live*', o2Live403Handler)
                         .catch(() => {});
@@ -22585,6 +22947,10 @@ test.describe('cloud collaboration fuzz', () => {
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
                     'role demotion (FG-4): O2 pre-demotion WAL edit replayed and converged across all 5 windows'
                 ).toBe(demotionWidthBefore + 4);
+                expect(
+                    (snapshot.glyphs['a'] as any)?.M1?.width,
+                    'mid-drag role demotion (FH-211/PM-389): M +3 width edit on a/M1 converged across all 5 windows'
+                ).toBe(aWidthBefore + 3);
                 step++;
             }
 
