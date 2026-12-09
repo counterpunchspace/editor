@@ -13549,12 +13549,31 @@ test.describe('cloud collaboration fuzz', () => {
                     preRenameUndone,
                     'rename-race (FH-208c): pre-rename undo is cleanly refused after collaborator rename'
                 ).toBe(false);
-                await applyFuzzEdit(o2Page, {
-                    kind: 'width',
-                    glyph: renRaceTo,
-                    master: 'M1',
-                    dw: 13
-                });
+                await o2Page.evaluate(
+                    async ({ name, nextWidth }) => {
+                        const w = window as any;
+                        const font = w.currentFontModel;
+                        const bridge = w.patchSyncEngine;
+                        const glyph = font?.findGlyph?.(name);
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        if (!drawing) return;
+                        bridge.beginTransaction(
+                            'Post-rename edit on renamed glyph',
+                            null,
+                            {
+                                compileChangeSource: 'outline-edit',
+                                compileEditType: 'outline'
+                            }
+                        );
+                        try {
+                            drawing.width = nextWidth;
+                        } finally {
+                            bridge.endTransaction();
+                        }
+                        await bridge?.waitForPendingCloudCommits?.();
+                    },
+                    { name: renRaceTo, nextWidth: width0 + 50 }
+                );
                 snapshot = await checkAll(
                     'after rename-race post-rename edit on O2 (FH-208c)',
                     { convergeTimeout: 120000, expectChange: true }
