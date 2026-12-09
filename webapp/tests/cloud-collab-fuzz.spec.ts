@@ -13435,6 +13435,150 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3c-rename-race (FH-208c): offline WAL glyph edit vs concurrent online renameGlyphs(A -> B) ─
+            // M adds temporary glyph `fuzz.renrace_a` and converges; O2 goes
+            // offline and queues a real WAL width edit (+37) on `fuzz.renrace_a/M1`
+            // while M runs `renameGlyphs(fuzz.renrace_a -> fuzz.renrace_b)`
+            // online. On reconnect O2 drains its WAL cleanly, all 5 windows
+            // converge with `fuzz.renrace_b` carrying O2's offline +37 width
+            // edit, O2's undo reverts the edit cleanly across all 5 windows
+            // with compiled binary parity, and M deletes the temporary glyph.
+            {
+                const o2Page = windows[2].page;
+                const renRaceFrom = `${FUZZ_NEW_GLYPH_PREFIX}renrace_a`;
+                const renRaceTo = `${FUZZ_NEW_GLYPH_PREFIX}renrace_b`;
+                record(`rename-race (FH-208c): M adds ${renRaceFrom}`);
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-add',
+                    master: 'M1',
+                    name: renRaceFrom
+                });
+                await converge('after adding fuzz.renrace_a (FH-208c)', 90000);
+
+                const renRaceWidth0 = await o2Page.evaluate((name) => {
+                    const drawing = (window as any).currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    return drawing ? Number(drawing.width) : null;
+                }, renRaceFrom);
+                expect(
+                    renRaceWidth0,
+                    `rename-race (FH-208c): resolved baseline width for ${renRaceFrom}/M1 on O2`
+                ).not.toBeNull();
+                const width0 = renRaceWidth0!;
+
+                record(
+                    `rename-race (FH-208c): O2 offline and edits ${renRaceFrom}/M1 width (+37) while M renames ${renRaceFrom} -> ${renRaceTo} online`
+                );
+                await ownerSecondContext.setOffline(true);
+                try {
+                    await o2Page.evaluate(
+                        ({ name, nextWidth }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const glyph = font?.findGlyph?.(name);
+                            const drawing = glyph?.findDrawingById?.('M1');
+                            if (!drawing) return;
+                            bridge.beginTransaction(
+                                'Offline edit before remote rename',
+                                null,
+                                {
+                                    compileChangeSource: 'outline-edit',
+                                    compileEditType: 'outline'
+                                }
+                            );
+                            try {
+                                drawing.width = nextWidth;
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                        },
+                        { name: renRaceFrom, nextWidth: width0 + 37 }
+                    );
+
+                    await mainPage.evaluate(
+                        async ({ from, to }) => {
+                            const w = window as any;
+                            w.currentFontModel.renameGlyphs(
+                                new Map([[from, to]])
+                            );
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        },
+                        { from: renRaceFrom, to: renRaceTo }
+                    );
+                    await waitForCloudLiveIdle(mainPage, 60000);
+                } finally {
+                    await ownerSecondContext.setOffline(false);
+                    record('rename-race (FH-208c): O2 online');
+                }
+
+                await waitForCloudLiveIdle(o2Page, 120000);
+                snapshot = await checkAll(
+                    'after rename-race reconnect (FH-208c)',
+                    { convergeTimeout: 180000 }
+                );
+                const o2PendingRenRace = await o2Page.evaluate(
+                    () =>
+                        (window as any).cloudPlugin?._liveSession
+                            ?.pendingSyncCount ?? 0
+                );
+                expect(
+                    o2PendingRenRace,
+                    'rename-race (FH-208c): O2 WAL drained cleanly'
+                ).toBe(0);
+                expect(
+                    snapshot.glyphs[renRaceFrom] ?? null,
+                    `rename-race (FH-208c): old name ${renRaceFrom} is absent across all 5 windows`
+                ).toBeNull();
+                expect(
+                    Number((snapshot.glyphs[renRaceTo] as any)?.M1?.width),
+                    `rename-race (FH-208c): renamed ${renRaceTo}/M1 preserved O2's offline width edit (${width0} + 37)`
+                ).toBe(width0 + 37);
+
+                record(
+                    `rename-race (FH-208c): O2 undoes offline width edit on renamed ${renRaceTo}`
+                );
+                const renRaceUndone = await o2Page.evaluate(async () => {
+                    const w = window as any;
+                    const ok = Boolean(w.patchSyncEngine?.undo?.());
+                    await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    return ok;
+                });
+                expect(
+                    renRaceUndone,
+                    'rename-race (FH-208c): O2 undo of offline edit after remote rename succeeded'
+                ).toBe(true);
+                snapshot = await checkAll(
+                    'after rename-race undo on O2 (FH-208c)',
+                    { convergeTimeout: 120000, expectChange: true }
+                );
+                expect(
+                    Number((snapshot.glyphs[renRaceTo] as any)?.M1?.width),
+                    `rename-race (FH-208c): O2 undo reverted ${renRaceTo}/M1 width to ${width0} with binary compile parity`
+                ).toBe(width0);
+
+                // Clean up temporary glyph so later phases see the untouched glyph set.
+                await applyFuzzEdit(mainPage, {
+                    kind: 'glyph-delete',
+                    master: 'M1',
+                    name: renRaceTo
+                });
+                snapshot = await checkAll(
+                    'after rename-race cleanup (FH-208c)',
+                    { convergeTimeout: 120000 }
+                );
+                expect(
+                    snapshot.glyphs[renRaceFrom] ?? null,
+                    `rename-race (FH-208c): ${renRaceFrom} absent after cleanup`
+                ).toBeNull();
+                expect(
+                    snapshot.glyphs[renRaceTo] ?? null,
+                    `rename-race (FH-208c): ${renRaceTo} absent after cleanup`
+                ).toBeNull();
+                step++;
+            }
+
             // ── Phase 3c-live-delete-race (FG-1): online live-WS glyph room edit vs concurrent remote glyph deletion ─
             // M adds scratch glyph `fuzz.livedel` and converges; O2 opens
             // `fuzz.livedel` in its outline editor so O2 holds a live synced
@@ -17500,6 +17644,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'sparse eviction (FH-207): retried q/M1 undo and fuzz.sparse_undo_dep cascade converged across all 5 windows'
                                 }
@@ -17541,6 +17686,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
                                     message:
                                         'sparse eviction (FH-207): fuzz.sparse_undo_dep deletion converged across all 5 windows'
                                 }
@@ -27704,14 +27850,541 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
-            // ── Phase 4d-comp (FH-206 / FG-2): OutlineEditor component-in-place editing (enterComponentEditing) under concurrent remote edit + exitComponentEditing ─
-            // Opens composite glyph `adieresis` on M, L1, and O2, enters
-            // component-in-place editing on M via `enterComponentEditing(0)`
+            // ── Phase 4d-drag-commit (FH-208b): committed OutlineEditor pointer drag with pending remote refresh ─
+            // Real canvas pointer drag (`mouse.move` -> `mouse.down` ->
+            // `mouse.move`) on `a/M1` on M opens a real PatchSyncEngine drag
+            // transaction and streams live drag preview to L1. While M's drag
+            // is open, O2 commits a disjoint width edit (+11) on `a/M1` and M
+            // receives it mid-drag (`pendingRemoteRefreshAfterDrag === true`).
+            // Real `mouse.up` on M commits the drag, runs the deferred remote
+            // refresh, pushes 1 undo history item, clears L1's live preview,
+            // and converges all 5 windows with both the committed node drag
+            // and O2's +11 width edit. Zero private-method monkey-patching.
+            {
+                const dragGlyph = 'a';
+                const o2Page = windows[2].page;
+                await Promise.all([
+                    focusView(mainPage, 'ControlOrMeta+Shift+E', 'view-editor'),
+                    focusView(
+                        linkedPage,
+                        'ControlOrMeta+Shift+E',
+                        'view-editor'
+                    )
+                ]);
+                await Promise.all([
+                    openFuzzGlyph(mainPage, dragGlyph, 'M1'),
+                    openFuzzGlyph(linkedPage, dragGlyph, 'M1'),
+                    openFuzzGlyph(o2Page, dragGlyph, 'M1')
+                ]);
+                await Promise.all([
+                    waitForCloudLiveIdle(mainPage),
+                    waitForCloudLiveIdle(linkedPage),
+                    waitForCloudLiveIdle(o2Page)
+                ]);
+
+                const preDrag = await mainPage.evaluate(async (name) => {
+                    const w = window as any;
+                    const gc = w.glyphCanvas;
+                    const oe = gc?.outlineEditor;
+                    const vm = gc?.viewportManager;
+                    const tre = gc?.textRunEditor;
+                    const bridge = w.patchSyncEngine;
+                    if (!gc?.canvas || !oe || !vm || !tre) {
+                        return null;
+                    }
+                    const shapedIdx = (tre.shapedGlyphs ?? []).findIndex(
+                        (sg: any) => sg?.glyphName === name || sg?.name === name
+                    );
+                    if (
+                        shapedIdx >= 0 &&
+                        tre.selectedGlyphIndex !== shapedIdx
+                    ) {
+                        await tre.selectGlyphByIndex?.(shapedIdx, true);
+                        await gc.doUIUpdateAsync?.();
+                    }
+                    const drawing = w.currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    const contour = oe?.drawingData?.shapes?.[0];
+                    const node = contour?.nodes?.[0];
+                    if (!drawing || !node) {
+                        return null;
+                    }
+                    if (oe.isPreviewMode) {
+                        oe.isPreviewMode = false;
+                    }
+                    if (oe.activeEditTool && oe.activeEditTool !== 'select') {
+                        oe.activeEditTool = 'select';
+                    }
+                    oe.selectedPoints = [];
+                    oe.selectedAnchors = [];
+                    oe.selectedComponents = [];
+                    oe.selectedGuideHandle = null;
+                    oe.selectedSidebearingHandle = null;
+
+                    const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                        x: 0,
+                        y: 0
+                    };
+                    const fontX = origin.x + node.x;
+                    const fontY = (origin.y || 0) + node.y;
+                    const frame = gc.getCanvasContentFrame?.() ?? {
+                        left: 0,
+                        top: 0,
+                        width: gc.canvas.clientWidth,
+                        height: gc.canvas.clientHeight
+                    };
+                    const targetScreenX = frame.left + frame.width * 0.5;
+                    const targetScreenY = frame.top + frame.height * 0.5;
+                    let sc = vm.fontToScreenCoordinates(fontX, fontY);
+                    vm.panX += targetScreenX - sc.x;
+                    vm.panY += targetScreenY - sc.y;
+                    gc.render();
+                    sc = vm.fontToScreenCoordinates(fontX, fontY);
+                    const rect = gc.canvas.getBoundingClientRect();
+                    const changeLog = bridge?.getChangeLog?.() ?? [];
+                    const historyItemCount = new Set(
+                        changeLog.map((entry: any) => entry?.historyItemId)
+                    ).size;
+                    return {
+                        clientX: rect.left + sc.x,
+                        clientY: rect.top + sc.y,
+                        width0: Number(drawing.width),
+                        historyItemCount
+                    };
+                }, dragGlyph);
+                expect(
+                    preDrag,
+                    `committed pointer drag (FH-208b): resolved pre-drag node & viewport state on ${dragGlyph}/M1`
+                ).not.toBeNull();
+                let startX = preDrag!.clientX;
+                let startY = preDrag!.clientY;
+                const width0 = preDrag!.width0;
+                const historyItemCountBefore = preDrag!.historyItemCount;
+
+                let mouseDown = false;
+                try {
+                    record(
+                        `committed pointer drag (FH-208b): M drags node on ${dragGlyph}/M1 while O2 commits width +11, then M releases mouse.up to commit`
+                    );
+
+                    let draggedRef: {
+                        contourIndex: number;
+                        nodeIndex: number;
+                        x0: number;
+                        y0: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const livePt = await mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const node =
+                                        oe?.drawingData?.shapes?.[0]
+                                            ?.nodes?.[0];
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !node ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
+                                        return null;
+                                    }
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((node.x - p0.glyphX) / dx) * 100;
+                                    const canvasY =
+                                        ((node.y - p0.glyphY) / dy) * 100;
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
+                                    };
+                                });
+                                if (!livePt) return false;
+                                startX = livePt.clientX;
+                                startY = livePt.clientY;
+                                await mainPage.mouse.move(
+                                    startX - 3,
+                                    startY - 3
+                                );
+                                await mainPage.mouse.move(startX, startY);
+                                draggedRef = await mainPage.evaluate(
+                                    async (name) => {
+                                        await new Promise<void>((resolve) =>
+                                            requestAnimationFrame(() =>
+                                                requestAnimationFrame(() =>
+                                                    resolve()
+                                                )
+                                            )
+                                        );
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const hovered = oe?.hoveredPointIndex;
+                                        if (!hovered) return null;
+                                        const modelNode = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')
+                                            ?.shapes?.[
+                                                hovered.contourIndex
+                                            ]?.asPath?.()?.nodes?.[
+                                            hovered.nodeIndex
+                                        ];
+                                        if (!modelNode) return null;
+                                        return {
+                                            contourIndex: hovered.contourIndex,
+                                            nodeIndex: hovered.nodeIndex,
+                                            x0: Number(modelNode.x),
+                                            y0: Number(modelNode.y)
+                                        };
+                                    },
+                                    dragGlyph
+                                );
+                                return draggedRef !== null;
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message: `committed pointer drag (FH-208b): real mouse hover hit a node on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
+
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(startX + 35, startY + 15, {
+                        steps: 5
+                    });
+
+                    let draggedCoords: { x: number; y: number } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Previewing] =
+                                    await Promise.all([
+                                        mainPage.evaluate(
+                                            ({ ci, ni, origX, origY }) => {
+                                                const w = window as any;
+                                                const oe =
+                                                    w.glyphCanvas
+                                                        ?.outlineEditor;
+                                                const node =
+                                                    oe?.drawingData?.shapes?.[
+                                                        ci
+                                                    ]?.nodes?.[ni];
+                                                const nx = node
+                                                    ? Number(node.x)
+                                                    : null;
+                                                const ny = node
+                                                    ? Number(node.y)
+                                                    : null;
+                                                return {
+                                                    inTransaction:
+                                                        w.patchSyncEngine
+                                                            ?.inTransaction ===
+                                                        true,
+                                                    isDraggingPoint:
+                                                        oe?.isDraggingPoint ===
+                                                        true,
+                                                    moved:
+                                                        nx !== null &&
+                                                        ny !== null &&
+                                                        (nx !== origX ||
+                                                            ny !== origY),
+                                                    nx,
+                                                    ny,
+                                                    senderKind:
+                                                        w.windowSync
+                                                            ?.livePreviewSenderState
+                                                            ?.kind ?? null
+                                                };
+                                            },
+                                            {
+                                                ci: contourIndex,
+                                                ni: nodeIndex,
+                                                origX: x0,
+                                                origY: y0
+                                            }
+                                        ),
+                                        linkedPage.evaluate(
+                                            () =>
+                                                (window as any).windowSync
+                                                    ?._livePreviewReceiver
+                                                    ?.isPreviewing === true
+                                        )
+                                    ]);
+                                if (mState.nx !== null && mState.ny !== null) {
+                                    draggedCoords = {
+                                        x: mState.nx,
+                                        y: mState.ny
+                                    };
+                                }
+                                return {
+                                    inTransaction: mState.inTransaction,
+                                    isDraggingPoint: mState.isDraggingPoint,
+                                    moved: mState.moved,
+                                    senderKind: mState.senderKind,
+                                    l1Previewing
+                                };
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'committed pointer drag (FH-208b): M opened real drag transaction and streamed live preview to L1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            isDraggingPoint: true,
+                            moved: true,
+                            senderKind: 'active',
+                            l1Previewing: true
+                        });
+                    expect(
+                        draggedCoords,
+                        'committed pointer drag (FH-208b): captured mid-drag node coordinates'
+                    ).not.toBeNull();
+
+                    // While M's drag transaction is open, O2 commits a disjoint
+                    // width edit (+11) on a/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            dw: 11
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    // Wait for M to receive O2's remote update while still
+                    // mid-drag (`pendingRemoteRefreshAfterDrag === true`).
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const width =
+                                        w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1')?.width ??
+                                        null;
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        width:
+                                            width === null
+                                                ? null
+                                                : Number(width)
+                                    };
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message: `committed pointer drag (FH-208b): M received O2's +11 width edit mid-drag with pendingRemoteRefreshAfterDrag === true`
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            width: width0 + 11
+                        });
+
+                    // Commit the drag via real mouse.up on M (no Escape).
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    let committedCoords: { x: number; y: number } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mPost, l1Post] = await Promise.all([
+                                    mainPage.evaluate(
+                                        ({ name, ci, ni, origX, origY }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const bridge = w.patchSyncEngine;
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1');
+                                            const node =
+                                                drawing?.shapes?.[
+                                                    ci
+                                                ]?.asPath?.()?.nodes?.[ni];
+                                            const nx = node
+                                                ? Number(node.x)
+                                                : null;
+                                            const ny = node
+                                                ? Number(node.y)
+                                                : null;
+                                            const changeLog =
+                                                bridge?.getChangeLog?.() ?? [];
+                                            const historyItemCount = new Set(
+                                                changeLog.map(
+                                                    (entry: any) =>
+                                                        entry?.historyItemId
+                                                )
+                                            ).size;
+                                            return {
+                                                inTransaction:
+                                                    bridge?.inTransaction ===
+                                                    true,
+                                                isDraggingPoint:
+                                                    oe?.isDraggingPoint ===
+                                                    true,
+                                                pendingRemoteRefreshAfterDrag:
+                                                    oe?.pendingRemoteRefreshAfterDrag ===
+                                                    true,
+                                                nodeMoved:
+                                                    nx !== null &&
+                                                    ny !== null &&
+                                                    (nx !== origX ||
+                                                        ny !== origY),
+                                                nx,
+                                                ny,
+                                                width: drawing
+                                                    ? Number(drawing.width)
+                                                    : null,
+                                                historyItemCount,
+                                                senderKind:
+                                                    w.windowSync
+                                                        ?.livePreviewSenderState
+                                                        ?.kind ?? null
+                                            };
+                                        },
+                                        {
+                                            name: dragGlyph,
+                                            ci: contourIndex,
+                                            ni: nodeIndex,
+                                            origX: x0,
+                                            origY: y0
+                                        }
+                                    ),
+                                    linkedPage.evaluate(() => {
+                                        const receiver = (window as any)
+                                            .windowSync?._livePreviewReceiver;
+                                        return {
+                                            isPreviewing:
+                                                receiver?.isPreviewing === true,
+                                            lifecycleKind:
+                                                receiver?.lifecycleState
+                                                    ?.kind ?? null
+                                        };
+                                    })
+                                ]);
+                                if (mPost.nx !== null && mPost.ny !== null) {
+                                    committedCoords = {
+                                        x: mPost.nx,
+                                        y: mPost.ny
+                                    };
+                                }
+                                return {
+                                    mPost: {
+                                        inTransaction: mPost.inTransaction,
+                                        isDraggingPoint: mPost.isDraggingPoint,
+                                        pendingRemoteRefreshAfterDrag:
+                                            mPost.pendingRemoteRefreshAfterDrag,
+                                        nodeMoved: mPost.nodeMoved,
+                                        width: mPost.width,
+                                        historyItemCount:
+                                            mPost.historyItemCount,
+                                        senderKind: mPost.senderKind
+                                    },
+                                    l1Post
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'committed pointer drag (FH-208b): M committed drag, flushed pendingRemoteRefreshAfterDrag, kept O2 width +11, pushed 1 undo item, and L1 cleared live preview'
+                            }
+                        )
+                        .toEqual({
+                            mPost: {
+                                inTransaction: false,
+                                isDraggingPoint: false,
+                                pendingRemoteRefreshAfterDrag: false,
+                                nodeMoved: true,
+                                width: width0 + 11,
+                                historyItemCount: historyItemCountBefore + 1,
+                                senderKind: 'idle'
+                            },
+                            l1Post: {
+                                isPreviewing: false,
+                                lifecycleKind: 'idle'
+                            }
+                        });
+
+                    expect(
+                        committedCoords,
+                        'committed pointer drag (FH-208b): captured committed node coordinates'
+                    ).not.toBeNull();
+                    expect(
+                        Math.abs(committedCoords!.x - draggedCoords!.x) <= 1 &&
+                            Math.abs(committedCoords!.y - draggedCoords!.y) <=
+                                1,
+                        `committed pointer drag (FH-208b): committed node (${committedCoords!.x}, ${committedCoords!.y}) matches dragged node (${draggedCoords!.x}, ${draggedCoords!.y})`
+                    ).toBe(true);
+
+                    snapshot = await checkAll(
+                        'after committed pointer drag during remote edit (FH-208b)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    const convergedNode = (snapshot.glyphs[dragGlyph] as any)
+                        ?.M1?.shapes?.[contourIndex]?.nodes?.[nodeIndex];
+                    expect(
+                        {
+                            x: Number(convergedNode?.[0]),
+                            y: Number(convergedNode?.[1]),
+                            width: Number(
+                                (snapshot.glyphs[dragGlyph] as any)?.M1?.width
+                            )
+                        },
+                        `committed pointer drag (FH-208b): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}) and O2 width ${width0 + 11}`
+                    ).toEqual({
+                        x: committedCoords!.x,
+                        y: committedCoords!.y,
+                        width: width0 + 11
+                    });
+                } finally {
+                    if (mouseDown) {
+                        await mainPage.mouse.up().catch(() => {});
+                    }
+                }
+                step++;
+            }
+
+            // ── Phase 4d-comp (FH-206 / FH-208d / FG-2): OutlineEditor component-in-place editing (enterComponentEditing) under concurrent remote edit + local edit, parent recomposition, and undo inside component mode + exitComponentEditing ─
+            // Opens composite glyph `adieresis` on M, L1, and O2 (ensuring
+            // automatic alignment on `adieresis/M1`), enters component-in-place
+            // editing on M via `enterComponentEditing(0)`
             // (`parseGlyphStack().length === 2`), commits a real remote edit on
             // the base glyph (`width += 7`) from O2 while M is inside the
-            // component stack, verifies M receives it cleanly without
-            // corrupting `glyphStack`, exits via `exitComponentEditing()`, and
-            // converges all 5 windows. Zero private-method monkey-patching.
+            // component stack, then while STILL inside component-in-place
+            // editing performs a real local right-sidebearing keyboard edit
+            // (`2x Shift+ArrowRight`, `+20`) + commit + parent-composite
+            // `adieresis/M1` recomposition + convergence + single-step undo
+            // inside component-in-place mode + convergence, and finally exits
+            // via `exitComponentEditing()`. Zero private-method monkey-patching.
             {
                 const compositeGlyph = 'adieresis';
                 const o2Page = windows[2].page;
@@ -27733,6 +28406,25 @@ test.describe('cloud collaboration fuzz', () => {
                     waitForCloudLiveIdle(linkedPage),
                     waitForCloudLiveIdle(o2Page)
                 ]);
+
+                const compAutoAligned = await mainPage.evaluate((name) => {
+                    const drawing = (window as any).currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    return drawing?.isAutomaticAlignedDrawing?.() === true;
+                }, compositeGlyph);
+                if (!compAutoAligned) {
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'align',
+                        glyph: compositeGlyph,
+                        master: 'M1',
+                        automatic: true
+                    });
+                    snapshot = await checkAll(
+                        'enable adieresis/M1 automatic alignment for component-in-place editing (FH-208d)',
+                        { convergeTimeout: 90000 }
+                    );
+                }
 
                 const preComp = await mainPage.evaluate(async (name) => {
                     const w = window as any;
@@ -27770,13 +28462,19 @@ test.describe('cloud collaboration fuzz', () => {
                     const baseDrawing = w.currentFontModel
                         ?.findGlyph?.(baseGlyph)
                         ?.findDrawingById?.('M1');
-                    if (!baseDrawing) {
+                    const compDrawing = w.currentFontModel
+                        ?.findGlyph?.(name)
+                        ?.findDrawingById?.('M1');
+                    if (!baseDrawing || !compDrawing) {
                         return null;
                     }
                     return {
                         compIdx,
                         baseGlyph,
                         baseWidth0: Number(baseDrawing.width),
+                        compWidth0: Number(compDrawing.width),
+                        compAutoAligned:
+                            compDrawing.isAutomaticAlignedDrawing?.() === true,
                         stackDepthBefore: (oe.parseGlyphStack?.() ?? []).length
                     };
                 }, compositeGlyph);
@@ -27784,11 +28482,15 @@ test.describe('cloud collaboration fuzz', () => {
                     preComp,
                     `component-in-place editing (FH-206 / FG-2): resolved component on ${compositeGlyph}/M1`
                 ).not.toBeNull();
-                const { compIdx, baseGlyph, baseWidth0 } = preComp!;
+                const { compIdx, baseGlyph, baseWidth0, compWidth0 } = preComp!;
                 expect(
                     compIdx,
                     `component-in-place editing (FH-206 / FG-2): ${compositeGlyph}/M1 shape 0 is a component`
                 ).toBe(0);
+                expect(
+                    preComp!.compAutoAligned,
+                    `component-in-place editing (FH-208d): ${compositeGlyph}/M1 is automatically aligned`
+                ).toBe(true);
                 expect(
                     preComp!.stackDepthBefore,
                     'component-in-place editing (FH-206 / FG-2): initial glyphStack depth is 1'
@@ -27840,52 +28542,283 @@ test.describe('cloud collaboration fuzz', () => {
                         { skipOpen: true, awaitCloud: true }
                     );
 
-                    // Verify M receives O2's edit cleanly while staying in
-                    // component-in-place editing without corrupting glyphStack.
+                    // Verify M receives O2's edit (and parent composite cascade)
+                    // cleanly while staying in component-in-place editing
+                    // without corrupting glyphStack.
                     await expect
                         .poll(
                             () =>
-                                mainPage.evaluate((base) => {
-                                    const w = window as any;
-                                    const oe = w.glyphCanvas?.outlineEditor;
-                                    const parsed =
-                                        oe?.parseGlyphStack?.() ?? [];
-                                    const baseWidth =
-                                        w.currentFontModel
-                                            ?.findGlyph?.(base)
-                                            ?.findDrawingById?.('M1')?.width ??
-                                        null;
-                                    return {
-                                        baseWidth:
-                                            baseWidth === null
-                                                ? null
-                                                : Number(baseWidth),
-                                        stackLen: parsed.length,
-                                        componentDepth:
-                                            oe?.getComponentDepth?.() ?? -1,
-                                        isEditingComponent:
-                                            oe?.isEditingComponent?.() === true,
-                                        currentGlyphName:
-                                            oe?.currentGlyphName ?? null,
-                                        inTransaction:
-                                            w.patchSyncEngine?.inTransaction ===
-                                            true
-                                    };
-                                }, baseGlyph),
+                                mainPage.evaluate(
+                                    ({ base, comp }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const parsed =
+                                            oe?.parseGlyphStack?.() ?? [];
+                                        const baseWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(base)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        const compWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(comp)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        return {
+                                            baseWidth:
+                                                baseWidth === null
+                                                    ? null
+                                                    : Number(baseWidth),
+                                            compWidth:
+                                                compWidth === null
+                                                    ? null
+                                                    : Number(compWidth),
+                                            stackLen: parsed.length,
+                                            componentDepth:
+                                                oe?.getComponentDepth?.() ?? -1,
+                                            isEditingComponent:
+                                                oe?.isEditingComponent?.() ===
+                                                true,
+                                            currentGlyphName:
+                                                oe?.currentGlyphName ?? null,
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true
+                                        };
+                                    },
+                                    { base: baseGlyph, comp: compositeGlyph }
+                                ),
                             {
                                 timeout: 15000,
                                 intervals: [20, 50, 100],
-                                message: `component-in-place editing (FH-206 / FG-2): M received O2's +7 width edit on ${baseGlyph}/M1 without corrupting glyphStack`
+                                message: `component-in-place editing (FH-206 / FG-2): M received O2's +7 width edit on ${baseGlyph}/M1 (and ${compositeGlyph}/M1 cascade) without corrupting glyphStack`
                             }
                         )
                         .toEqual({
                             baseWidth: baseWidth0 + 7,
+                            compWidth: compWidth0 + 7,
                             stackLen: 2,
                             componentDepth: 1,
                             isEditingComponent: true,
                             currentGlyphName: baseGlyph,
                             inTransaction: false
                         });
+
+                    // FH-208d: While STILL inside component-in-place editing,
+                    // perform a real local right-sidebearing keyboard edit
+                    // (+20) on baseGlyph/M1, commit it, verify parent composite
+                    // `adieresis/M1` recomposes (+20) and converges across all
+                    // 5 windows, then undo *inside* component-in-place editing
+                    // and verify both baseGlyph and parent composite revert and
+                    // converge cleanly across all 5 windows.
+                    record(
+                        `component-in-place editing (FH-208d): M edits ${baseGlyph}/M1 right sidebearing (+20) inside component mode, recomposing parent ${compositeGlyph}/M1, then undoes inside component mode`
+                    );
+                    await mainPage.evaluate(async () => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        const canvas = w.glyphCanvas?.canvas;
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = {
+                            side: 'right',
+                            editable: true
+                        };
+                        const init = {
+                            key: 'ArrowRight',
+                            code: 'ArrowRight',
+                            shiftKey: true,
+                            bubbles: true,
+                            cancelable: true
+                        };
+                        for (let i = 0; i < 2; i++) {
+                            canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', init)
+                            );
+                        }
+                        await oe.flushPendingKeyboardPreviewCommit?.();
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                    });
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ base, comp }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const parsed =
+                                            oe?.parseGlyphStack?.() ?? [];
+                                        const baseWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(base)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        const compWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(comp)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        return {
+                                            baseWidth:
+                                                baseWidth === null
+                                                    ? null
+                                                    : Number(baseWidth),
+                                            compWidth:
+                                                compWidth === null
+                                                    ? null
+                                                    : Number(compWidth),
+                                            stackLen: parsed.length,
+                                            componentDepth:
+                                                oe?.getComponentDepth?.() ?? -1,
+                                            isEditingComponent:
+                                                oe?.isEditingComponent?.() ===
+                                                true,
+                                            currentGlyphName:
+                                                oe?.currentGlyphName ?? null,
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true
+                                        };
+                                    },
+                                    { base: baseGlyph, comp: compositeGlyph }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message: `component-in-place editing (FH-208d): local +20 sidebearing edit committed on ${baseGlyph}/M1 and recomposed parent ${compositeGlyph}/M1 while staying in component mode`
+                            }
+                        )
+                        .toEqual({
+                            baseWidth: baseWidth0 + 27,
+                            compWidth: compWidth0 + 27,
+                            stackLen: 2,
+                            componentDepth: 1,
+                            isEditingComponent: true,
+                            currentGlyphName: baseGlyph,
+                            inTransaction: false
+                        });
+
+                    snapshot = await checkAll(
+                        'after local edit and parent recomposition inside component-in-place editing (FH-208d)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        {
+                            baseWidth: Number(
+                                (snapshot.glyphs[baseGlyph] as any)?.M1?.width
+                            ),
+                            compWidth: Number(
+                                (snapshot.glyphs[compositeGlyph] as any)?.M1
+                                    ?.width
+                            )
+                        },
+                        `component-in-place editing (FH-208d): all 5 windows converged ${baseGlyph}/M1 (+20) and recomposed ${compositeGlyph}/M1 (+20)`
+                    ).toEqual({
+                        baseWidth: baseWidth0 + 27,
+                        compWidth: compWidth0 + 27
+                    });
+
+                    // Undo inside component-in-place editing mode.
+                    const compLocalUndone = await mainPage.evaluate(
+                        async (base) => {
+                            const w = window as any;
+                            const bridge = w.patchSyncEngine;
+                            const ok = Boolean(
+                                bridge.undo(base, 'M1', null, 'canvas')
+                            );
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                            return ok;
+                        },
+                        baseGlyph
+                    );
+                    expect(
+                        compLocalUndone,
+                        'component-in-place editing (FH-208d): undo inside component mode succeeded'
+                    ).toBe(true);
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ base, comp }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const parsed =
+                                            oe?.parseGlyphStack?.() ?? [];
+                                        const baseWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(base)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        const compWidth =
+                                            w.currentFontModel
+                                                ?.findGlyph?.(comp)
+                                                ?.findDrawingById?.('M1')
+                                                ?.width ?? null;
+                                        return {
+                                            baseWidth:
+                                                baseWidth === null
+                                                    ? null
+                                                    : Number(baseWidth),
+                                            compWidth:
+                                                compWidth === null
+                                                    ? null
+                                                    : Number(compWidth),
+                                            stackLen: parsed.length,
+                                            componentDepth:
+                                                oe?.getComponentDepth?.() ?? -1,
+                                            isEditingComponent:
+                                                oe?.isEditingComponent?.() ===
+                                                true,
+                                            currentGlyphName:
+                                                oe?.currentGlyphName ?? null,
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true
+                                        };
+                                    },
+                                    { base: baseGlyph, comp: compositeGlyph }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message: `component-in-place editing (FH-208d): undo inside component mode reverted ${baseGlyph}/M1 and parent ${compositeGlyph}/M1 while keeping glyphStack intact`
+                            }
+                        )
+                        .toEqual({
+                            baseWidth: baseWidth0 + 7,
+                            compWidth: compWidth0 + 7,
+                            stackLen: 2,
+                            componentDepth: 1,
+                            isEditingComponent: true,
+                            currentGlyphName: baseGlyph,
+                            inTransaction: false
+                        });
+
+                    snapshot = await checkAll(
+                        'after undo inside component-in-place editing (FH-208d)',
+                        { convergeTimeout: 90000, expectChange: true }
+                    );
+                    expect(
+                        {
+                            baseWidth: Number(
+                                (snapshot.glyphs[baseGlyph] as any)?.M1?.width
+                            ),
+                            compWidth: Number(
+                                (snapshot.glyphs[compositeGlyph] as any)?.M1
+                                    ?.width
+                            )
+                        },
+                        `component-in-place editing (FH-208d): all 5 windows converged after undo inside component mode (${baseGlyph}/M1=${baseWidth0 + 7}, ${compositeGlyph}/M1=${compWidth0 + 7})`
+                    ).toEqual({
+                        baseWidth: baseWidth0 + 7,
+                        compWidth: compWidth0 + 7
+                    });
 
                     // M exits component-in-place editing via exitComponentEditing().
                     const exitedState = await mainPage.evaluate(() => {
@@ -27917,8 +28850,8 @@ test.describe('cloud collaboration fuzz', () => {
                     });
 
                     snapshot = await checkAll(
-                        'after component-in-place editing under concurrent remote edit (FH-206)',
-                        { convergeTimeout: 90000, expectChange: true }
+                        'after exiting component-in-place editing (FH-206 / FH-208d)',
+                        { convergeTimeout: 90000 }
                     );
                     expect(
                         Number((snapshot.glyphs[baseGlyph] as any)?.M1?.width),
