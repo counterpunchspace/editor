@@ -3456,4 +3456,35 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             reportRefusedEditSpy.mockRestore();
         }
     });
+
+    test('PM-388: finishKeyboardPreviewCommit clears fontManager stagedLinkedPreview alongside endLivePreview', () => {
+        const clearSpy = jest.spyOn(fontManager, 'clearStagedLinkedPreview');
+        const endLivePreview = jest.fn();
+        const prevWindowSync = window.windowSync;
+        window.windowSync = { endLivePreview };
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor._keyboardPreviewCommitState = {
+                kind: 'committing',
+                commit: {},
+                guard: null,
+                sidebearingActive: true,
+                refreshAfterCommit: false,
+                inFlight: Promise.resolve()
+            };
+            editor._metricsKeyEditedSide = 'right';
+            editor._metricsKeyInteractionSide = 'right';
+            editor._pendingSidebearingBboxCenterAnchorScreen = { x: 0, y: 0 };
+            editor.activeSidebearingDragLayout = { width: 520 };
+
+            editor.finishKeyboardPreviewCommit();
+
+            expect(clearSpy).toHaveBeenCalledTimes(1);
+            expect(endLivePreview).toHaveBeenCalledTimes(1);
+            expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+        } finally {
+            clearSpy.mockRestore();
+            window.windowSync = prevWindowSync;
+        }
+    });
 });

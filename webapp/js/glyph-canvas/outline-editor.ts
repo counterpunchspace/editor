@@ -5518,9 +5518,11 @@ export class OutlineEditor {
         this._metricsKeyInteractionSide = null;
         // Preserve the compile-facing overlay across the logical Yjs
         // commit. It is replaced by the next preview generation and
-        // never mutates either Yjs document. Still end the linked-window
-        // live-preview sender so peers receive `live-preview-end` and the
-        // sender state returns to `idle`.
+        // never mutates either Yjs document. Still clear any unconsumed
+        // staged linked-window preview buffer and end the linked-window
+        // live-preview sender so peers receive `live-preview-end` and both
+        // state machines return to `idle` (PM-388).
+        fontManager?.clearStagedLinkedPreview?.();
         window.windowSync?.endLivePreview?.(
             options?.discardPending ? { discardPending: true } : undefined
         );

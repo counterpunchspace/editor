@@ -8145,6 +8145,10 @@ class FontManager {
         }, undefined);
     }
 
+    clearStagedLinkedPreview(): void {
+        this._stagedLinkedPreview = null;
+    }
+
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
