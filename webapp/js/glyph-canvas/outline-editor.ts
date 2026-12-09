@@ -9032,17 +9032,44 @@ export class OutlineEditor {
             true
         );
 
-        if (this.isEditingComponent() && preservedExactNormalized) {
+        if (this.isEditingComponent()) {
+            if (!preservedExactNormalized) {
+                return;
+            }
             const useInterpolatedRoot =
                 !!interpolatedNormalized &&
                 !this.getRootDrawingModel()?.is_background;
-            const rootDrawingData = useInterpolatedRoot
-                ? this.cloneDrawingData(interpolatedNormalized)
-                : this.drawingData
-                  ? this.cloneDrawingData(this.drawingData)
-                  : null;
+            let rootDrawingData: any | null = null;
+            if (useInterpolatedRoot) {
+                rootDrawingData = this.cloneDrawingData(interpolatedNormalized);
+            } else {
+                const parsedStack = this.parseGlyphStack();
+                const rootSelectionGlyphName =
+                    parsedStack[0]?.glyphName ||
+                    this.getAuthoringRootGlyphName();
+                const rootDrawingId = this.getRootDrawingId();
+                const builtRoot =
+                    rootSelectionGlyphName && rootDrawingId
+                        ? this.buildExactDrawingDataFromModel(
+                              rootSelectionGlyphName,
+                              rootDrawingId
+                          )
+                        : null;
+                const builtRootNormalized = builtRoot
+                    ? this.preserveMissingDrawingFields(
+                          DrawingDataNormalizer.normalize(builtRoot, false),
+                          builtRoot
+                      )
+                    : null;
+                rootDrawingData = builtRootNormalized
+                    ? this.cloneDrawingData(builtRootNormalized)
+                    : this.drawingData
+                      ? this.cloneDrawingData(this.drawingData)
+                      : null;
+            }
 
             if (rootDrawingData) {
+                const previousDrawingData = this.drawingData;
                 this.assignDrawingData(
                     rootDrawingData,
                     interpolatedResult ?? rootDrawingData
@@ -9078,7 +9105,15 @@ export class OutlineEditor {
                     }
                     return;
                 }
+                // Restore previous root if stack replacement failed so we never
+                // leave a mismatched root drawing behind.
+                this.drawingData = previousDrawingData;
             }
+            // Never fall through to the non-component root-replacement path
+            // while editing a component: doing so overwrites `this.drawingData`
+            // with the nested component’s flat drawing and breaks
+            // `resolveStackLevel()` ("Shape at index 0 is not a component").
+            return;
         }
 
         if (
@@ -9618,34 +9653,15 @@ export class OutlineEditor {
     }
 
     private getExactDrawingDataForSelection(
-        rootGlyphName: string,
+        glyphName: string,
         drawingId: string
     ): any | null {
-        if (this.isEditingComponent()) {
-            // `this.drawingData` must always hold the root glyph’s drawing
-            // (with nested component `layerData` populated recursively).
-            // Building from the nested component’s flat drawing corrupts
-            // `resolveStackLevel()` / `getCurrentDrawingDataFromStack()`
-            // ("Shape at index 0 is not a component", PM-384b).
-            const parsedStack = this.parseGlyphStack();
-            const rootSelectionGlyphName =
-                parsedStack[0]?.glyphName || rootGlyphName;
-            const rootDrawingId = this.getRootDrawingId();
-            if (!rootSelectionGlyphName || !rootDrawingId) {
-                return null;
-            }
-            return this.buildExactDrawingDataFromModel(
-                rootSelectionGlyphName,
-                rootDrawingId
-            );
-        }
-
         const owningGlyph = this.resolveOwningGlyphForDrawing(
             drawingId,
-            rootGlyphName
+            glyphName
         );
         return this.buildExactDrawingDataFromModel(
-            owningGlyph?.glyphName || rootGlyphName,
+            owningGlyph?.glyphName || glyphName,
             drawingId
         );
     }
@@ -9696,7 +9712,7 @@ export class OutlineEditor {
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.glyphName,
+                target.selectionGlyphName,
                 selectedDrawingId
             );
             if (!exactDrawingData) {
@@ -22403,7 +22419,7 @@ export class OutlineEditor {
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                target.glyphName,
+                target.selectionGlyphName,
                 this.selectedDrawingId
             );
             if (!exactDrawingData) {
@@ -22770,7 +22786,7 @@ export class OutlineEditor {
         let exactDrawingData: any | null = null;
         try {
             exactDrawingData = this.getExactDrawingDataForSelection(
-                glyphName,
+                selectionGlyphName,
                 this.selectedDrawingId
             );
         } catch (error) {

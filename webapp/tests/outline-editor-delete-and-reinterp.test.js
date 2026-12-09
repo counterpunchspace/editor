@@ -3067,52 +3067,97 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         );
     });
 
-    test('PM-384b: getExactDrawingDataForSelection and refreshSelectedDrawingFromModel always build from root glyph even when resolveExactDrawingTarget returns nested selectionGlyphName', () => {
+    test('PM-384c: applyExactSelectedDrawingData rebuilds root from model when drawingData is null in component mode and never falls through to overwrite root with flat component', () => {
         const editor = Object.create(OutlineEditor.prototype);
         editor.active = true;
         editor.selectedDrawingId = 'M1';
         editor.glyphStack = 'adieresis@M1/0:a@M1';
+        editor.drawingData = null;
+        editor.selectedPoints = [];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
         editor.isEditingComponent = jest.fn(() => true);
         editor.parseGlyphStack = jest.fn(() => [
             { glyphName: 'adieresis', layerId: 'M1' },
             { glyphName: 'a', layerId: 'M1', componentIndex: 0 }
         ]);
+        editor.getAuthoringRootGlyphName = jest.fn(() => 'adieresis');
         editor.getRootDrawingId = jest.fn(() => 'M1');
-        editor.protectPendingPreviewBeforeReload = jest.fn(() => 'proceed');
-        editor.resolveExactDrawingTarget = jest.fn(() => ({
-            glyphName: 'adieresis',
-            selectionGlyphName: 'a'
-        }));
-        const rootDrawing = {
+        editor.getRootDrawingModel = jest.fn(() => ({ is_background: false }));
+        editor.setRenderVerticalMetrics = jest.fn();
+
+        const componentPathShape = {
+            Path: {
+                nodes: [
+                    { x: 0, y: 0, nodetype: 'Line' },
+                    { x: 100, y: 0, nodetype: 'Line' }
+                ],
+                closed: true
+            }
+        };
+        const freshComponentDrawing = {
+            id: 'M1',
+            width: 508,
+            shapes: [componentPathShape],
+            anchors: [{ name: 'top', x: 270, y: 463 }],
+            guides: []
+        };
+        const freshRootDrawing = {
             id: 'M1',
             width: 508,
             shapes: [
                 {
                     reference: 'a',
                     transform: [1, 0, 0, 1, 0, 0],
-                    layerData: { id: 'M1', width: 508, shapes: [] }
+                    layerData: {
+                        id: 'M1',
+                        width: 501,
+                        shapes: [componentPathShape],
+                        anchors: [],
+                        guides: []
+                    }
                 }
-            ]
+            ],
+            anchors: [],
+            guides: []
         };
+
         editor.buildExactDrawingDataFromModel = jest.fn(
             (glyphName, drawingId) =>
                 glyphName === 'adieresis' && drawingId === 'M1'
-                    ? rootDrawing
+                    ? freshRootDrawing
                     : null
         );
-        editor.applyExactSelectedDrawingData = jest.fn((data) => {
-            editor.drawingData = data;
-        });
 
-        const ok = editor.refreshSelectedDrawingFromModel();
+        // Case 1: this.drawingData is null (e.g. after reconcileSelectionAfterModelSync),
+        // interpolatedResult is null — must rebuild root adieresis from model and inject
+        // fresh `a` into shapes[0].layerData (never overwrite root with flat `a`).
+        editor.applyExactSelectedDrawingData(
+            {
+                ...freshComponentDrawing,
+                __preferExactComponentTransforms: true
+            },
+            null
+        );
 
-        expect(ok).toBe(true);
-        expect(editor.buildExactDrawingDataFromModel).toHaveBeenCalledWith(
-            'adieresis',
-            'M1'
+        expect(editor.drawingData).not.toBeNull();
+        expect(editor.drawingData.shapes[0].reference).toBe('a');
+        const activeComp = editor.getCurrentDrawingDataFromStack();
+        expect(activeComp).not.toBeNull();
+        expect(activeComp.width).toBe(508);
+        expect(activeComp.shapes[0].reference).toBeUndefined();
+
+        // Case 2: if root cannot be built and drawingData is null, must NOT fall through
+        // to overwrite this.drawingData with flat component `a`.
+        editor.drawingData = null;
+        editor.buildExactDrawingDataFromModel = jest.fn(() => null);
+        editor.applyExactSelectedDrawingData(
+            {
+                ...freshComponentDrawing,
+                __preferExactComponentTransforms: true
+            },
+            null
         );
-        expect(editor.getCurrentDrawingDataFromStack()).toEqual(
-            rootDrawing.shapes[0].layerData
-        );
+        expect(editor.drawingData).toBeNull();
     });
 });
