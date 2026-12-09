@@ -28,6 +28,7 @@ const {
     patchSourceEdges,
     readFontDepsIndex,
     seedGlyphIdsFromText,
+    sparseReverseDependentIds,
     sparseWriteClosureIds,
     resolveHydrationSeeds,
     writeFontDepsYMap,
@@ -6538,6 +6539,438 @@ describe('sparse hydration integrity regressions', () => {
                 window.patchSyncEngine = prevWindowEngine;
             }
             globalThis.patchSyncEngine = prevGlobalEngine;
+            bridge.destroy();
+        }
+    });
+
+    test('CT-350: sparseReverseDependentIds returns reverse+(sourceIds) without forward prerequisites', () => {
+        const edges = {
+            c: { o: 'metrics-key' },
+            e: { o: 'metrics-key' },
+            a_v: { a: 'component', v: 'component' },
+            a_v_alt: { a_v: 'component' }
+        };
+
+        // Shared upstream metrics ancestor `o` is NOT a reverse dependent of `c` or `e`.
+        expect(sparseReverseDependentIds({ sourceIds: ['c'], edges })).toEqual(
+            []
+        );
+        expect(sparseReverseDependentIds({ sourceIds: ['e'], edges })).toEqual(
+            []
+        );
+
+        // Downstream dependents are followed transitively without pulling in sibling bases.
+        expect(
+            sparseReverseDependentIds({ sourceIds: ['a'], edges }).sort()
+        ).toEqual(['a_v', 'a_v_alt']);
+        expect(
+            sparseReverseDependentIds({ sourceIds: ['v'], edges }).sort()
+        ).toEqual(['a_v', 'a_v_alt']);
+        expect(
+            sparseReverseDependentIds({ sourceIds: ['a_v'], edges }).sort()
+        ).toEqual(['a_v_alt']);
+    });
+
+    test('CT-350: kerning pairs sharing an upstream metrics ancestor are allowed, while affected ligatures and unloaded changed kern-group members are blocked', () => {
+        const fontJson = {
+            upm: 1000,
+            first_kern_groups: { G_C: [], G_A: [] },
+            second_kern_groups: {},
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: { 'c:e': 0, 'a:v': 0 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'c',
+                    leftMetricsKey: '=o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 480,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'e',
+                    leftMetricsKey: '=o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 490,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 480,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'a_v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 980,
+                            shapes: [{ reference: 'a' }, { reference: 'v' }],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-350-kerning-reverse-deps');
+        try {
+            bridge.initFromJson(fontJson);
+            const oId = fontJson.glyphs[0].id;
+            const cId = fontJson.glyphs[1].id;
+            const eId = fontJson.glyphs[2].id;
+            const aId = fontJson.glyphs[3].id;
+            const vId = fontJson.glyphs[4].id;
+            const ligId = fontJson.glyphs[5].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            const aState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(aId))
+            );
+            const ligState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(ligId))
+            );
+
+            // Unload `o` and `a_v`, keeping `c`, `e`, `a`, `v` resident.
+            bridge.beginSparseWorkingSet([cId, eId, aId, vId]);
+            bridge.unloadCleanGlyphDocuments([cId, eId, aId, vId], {
+                ignorePeers: true
+            });
+            expect(bridge.isSparseGlyphUnloaded('o')).toBe(true);
+            expect(bridge.isSparseGlyphUnloaded('a_v')).toBe(true);
+
+            // 1. Shared upstream metrics ancestor `o` must NOT block `c:e` kerning.
+            expect(() =>
+                bridge.recordChange(['masters', 0, 'kerning'], 'c:e', 0, -20)
+            ).not.toThrow();
+            expect(bridge._fontJson.masters[0].kerning['c:e']).toBe(-20);
+
+            // 2. Shared upstream metrics ancestor `o` must NOT block `first_kern_groups` edit for `c`.
+            expect(() =>
+                bridge.recordChange(['first_kern_groups'], 'G_C', [], ['c'])
+            ).not.toThrow();
+
+            // 3. Actual affected ligature `a_v` (unloaded) MUST block `a:v` kerning.
+            expect(() =>
+                bridge.recordChange(['masters', 0, 'kerning'], 'a:v', 0, -30)
+            ).toThrow(/still on the server/);
+
+            // 4. Hydrate `a_v` and unload `a`: changing `first_kern_groups` for unloaded `a`
+            //    MUST be blocked on `a` (needed to rebuild resident `a_v`), not dropped.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(ligId), bytes: ligState }
+            ]);
+            bridge.beginSparseWorkingSet([cId, eId, vId, ligId]);
+            bridge.unloadCleanGlyphDocuments([cId, eId, vId, ligId], {
+                ignorePeers: true
+            });
+            expect(bridge.isSparseGlyphUnloaded('a')).toBe(true);
+            expect(bridge.isSparseGlyphUnloaded('a_v')).toBe(false);
+
+            const groupCheck = bridge._listSparseKerningWriteBlockerGlyphIds(
+                ['first_kern_groups', 'G_A'],
+                [],
+                ['a']
+            );
+            expect(groupCheck.kind).toBe('kern-groups');
+            expect(groupCheck.blockerGlyphIds).toContain(aId);
+            expect(() =>
+                bridge.recordChange(['first_kern_groups'], 'G_A', [], ['a'])
+            ).toThrow(/still on the server/);
+
+            // Once `a` is hydrated, kern-group edit succeeds.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(aId), bytes: aState }
+            ]);
+            expect(() =>
+                bridge.recordChange(['first_kern_groups'], 'G_A', [], ['a'])
+            ).not.toThrow();
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-351: syncDrawingsFromJson, syncDrawingSnapshotsFromJson, syncGlyphsFromJson, syncGlyphFromJson, and applySyntheticChangeSet enforce sparse write closure', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: { 'a:v': 0 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 480,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'a_v',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 980,
+                            shapes: [{ reference: 'a' }, { reference: 'v' }],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-351-sparse-write-guards');
+        try {
+            bridge.initFromJson(fontJson);
+            const aId = fontJson.glyphs[0].id;
+            const vId = fontJson.glyphs[1].id;
+            const ligId = fontJson.glyphs[2].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            const ligState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(ligId))
+            );
+
+            // Enter sparse mode with `a` and `v` resident, `a_v` unloaded.
+            bridge.beginSparseWorkingSet([aId, vId]);
+            bridge.unloadCleanGlyphDocuments([aId, vId], {
+                ignorePeers: true
+            });
+            expect(bridge.isSparseGlyphUnloaded('a_v')).toBe(true);
+
+            // Mutate in-memory drawing width for JSON sync tests.
+            const aGlyph = bridge._fontJson.glyphs.find((g) => g.name === 'a');
+            const mutatedDrawing = { ...aGlyph.layers[0], width: 540 };
+            aGlyph.layers[0].width = 540;
+
+            expect(() =>
+                bridge.syncDrawingsFromJson(
+                    [{ glyphName: 'a', layerId: 'M1' }],
+                    'edit a',
+                    undefined,
+                    undefined,
+                    null,
+                    undefined,
+                    null,
+                    'canvas-outline',
+                    'outline'
+                )
+            ).toThrow(/still on the server/);
+
+            expect(() =>
+                bridge.syncDrawingSnapshotsFromJson(
+                    [
+                        {
+                            glyphName: 'a',
+                            layerId: 'M1',
+                            drawingJson: mutatedDrawing
+                        }
+                    ],
+                    'edit a',
+                    undefined,
+                    undefined,
+                    null,
+                    undefined,
+                    null,
+                    'canvas-outline',
+                    'outline'
+                )
+            ).toThrow(/still on the server/);
+
+            expect(() =>
+                bridge.syncGlyphsFromJson(
+                    ['a'],
+                    'edit a',
+                    undefined,
+                    undefined,
+                    'M1',
+                    null,
+                    undefined,
+                    null,
+                    'canvas-outline',
+                    'outline'
+                )
+            ).toThrow(/still on the server/);
+
+            expect(() =>
+                bridge.syncGlyphFromJson(
+                    'a',
+                    'edit a',
+                    undefined,
+                    undefined,
+                    null,
+                    null,
+                    undefined,
+                    null,
+                    'canvas-outline',
+                    'outline'
+                )
+            ).toThrow(/still on the server/);
+
+            expect(() =>
+                bridge.applySyntheticChangeSet(
+                    'python edit a',
+                    [
+                        {
+                            op: 'set',
+                            path: ['glyphs', 'a', 'layers', 'M1', 'width'],
+                            oldValue: 500,
+                            newValue: 540
+                        }
+                    ],
+                    {
+                        compileChangeSource: 'python',
+                        compileEditType: 'outline'
+                    }
+                )
+            ).toThrow(/still on the server/);
+
+            expect(() =>
+                bridge.applySyntheticChangeSet(
+                    'python kerning a:v',
+                    [
+                        {
+                            op: 'set',
+                            path: ['masters', 0, 'kerning', 'a:v'],
+                            oldValue: 0,
+                            newValue: -25
+                        }
+                    ],
+                    {
+                        compileChangeSource: 'python',
+                        compileEditType: 'kerning-value'
+                    }
+                )
+            ).toThrow(/still on the server/);
+
+            // Once `a_v` is hydrated, all of these succeed cleanly.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(ligId), bytes: ligState }
+            ]);
+            expect(() =>
+                bridge.syncGlyphFromJson(
+                    'a',
+                    'edit a',
+                    undefined,
+                    undefined,
+                    'M1',
+                    null,
+                    undefined,
+                    null,
+                    'canvas-outline',
+                    'outline'
+                )
+            ).not.toThrow();
+            expect(() =>
+                bridge.applySyntheticChangeSet(
+                    'python kerning a:v',
+                    [
+                        {
+                            op: 'set',
+                            path: ['masters', 0, 'kerning', 'a:v'],
+                            oldValue: 0,
+                            newValue: -25
+                        }
+                    ],
+                    {
+                        compileChangeSource: 'python',
+                        compileEditType: 'kerning-value'
+                    }
+                )
+            ).not.toThrow();
+        } finally {
             bridge.destroy();
         }
     });

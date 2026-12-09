@@ -2673,4 +2673,314 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             reportRefusedEditSpy.mockRestore();
         }
     });
+
+    test('commitHoveredAddPointPreview() rethrows refusal while outer transaction is active (PM-380)', async () => {
+        const font = makeFont('Add Point Nested Refusal Font');
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const bridge = createAbortBridge();
+        bridge.inTransaction = true;
+        const activePath = currentDrawing.paths[0];
+        const addPointSpy = jest
+            .spyOn(activePath, '_addPoint')
+            .mockReturnValue(1);
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.currentGlyphName = 'A';
+        editor.hoveredAddPointPreview = {
+            pathIndex: 0,
+            shapeIndex: 0,
+            segmentId: 0,
+            t: 0.5
+        };
+        editor.getActiveDrawingContext = jest.fn(() => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: []
+        }));
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentDrawingDataFromStack = jest.fn(() =>
+            currentDrawing.toJSON()
+        );
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        const refusalError = new Error('Nested add point sync refused');
+        editor.commitStructuralOutlineChange = jest.fn(() => {
+            throw refusalError;
+        });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            await expect(editor.commitHoveredAddPointPreview()).rejects.toBe(
+                refusalError
+            );
+            expect(bridge.beginTransaction).not.toHaveBeenCalled();
+            expect(bridge.abortTransaction).not.toHaveBeenCalled();
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(reportRefusedEditSpy).not.toHaveBeenCalled();
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).not.toHaveBeenCalled();
+        } finally {
+            addPointSpy.mockRestore();
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('runStructuralPathMutation() rethrows refusal while outer transaction is active (PM-380)', () => {
+        const font = makeFont('Structural Nested Refusal Font');
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const bridge = createAbortBridge();
+        bridge.inTransaction = true;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.currentGlyphName = 'A';
+        editor.getActiveDrawingContext = jest.fn(() => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: []
+        }));
+        editor.getPathIndexForShapeIndex = jest.fn(() => 0);
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentGlyphStructuralDrawingTargets = jest.fn(() => [
+            { glyphName: 'A', layerId: 'L1' }
+        ]);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor._finalizeSelectedPointAfterPathEdit = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        const refusalError = new Error('Nested structural sync refused');
+        editor.commitStructuralOutlineChange = jest.fn(() => {
+            throw refusalError;
+        });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            expect(() =>
+                editor.runStructuralPathMutation({
+                    contourIndex: 0,
+                    expectClosed: true,
+                    label: 'Open path',
+                    transactionOptions: { onlyIfNotInTransaction: true },
+                    mutate: () => ({ nodeIndex: 0 }),
+                    getSelectedPoint: () => ({ contourIndex: 0, nodeIndex: 0 })
+                })
+            ).toThrow(refusalError);
+            expect(bridge.beginTransaction).not.toHaveBeenCalled();
+            expect(bridge.abortTransaction).not.toHaveBeenCalled();
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(reportRefusedEditSpy).not.toHaveBeenCalled();
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).not.toHaveBeenCalled();
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('commitCutAtHoveredAddPointPreview() aborts outer transaction, resyncs, reports refusal once, and returns false when add-point refuses (PM-380)', async () => {
+        const font = makeFont('Cut Path Add Refusal Font');
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const bridge = createAbortBridge();
+        bridge.inTransaction = false;
+        bridge.beginTransaction.mockImplementation(() => {
+            bridge.inTransaction = true;
+        });
+        bridge.endTransaction.mockImplementation(() => {
+            bridge.inTransaction = false;
+        });
+        bridge.abortTransaction.mockImplementation(() => {
+            bridge.inTransaction = false;
+        });
+        const activePath = currentDrawing.paths[0];
+        const addPointSpy = jest
+            .spyOn(activePath, '_addPoint')
+            .mockReturnValue(1);
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.currentGlyphName = 'A';
+        editor.hoveredAddPointPreview = {
+            pathIndex: 0,
+            shapeIndex: 0,
+            segmentId: 0,
+            t: 0.5
+        };
+        editor.getActiveDrawingContext = jest.fn(() => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: []
+        }));
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentDrawingDataFromStack = jest.fn(() =>
+            currentDrawing.toJSON()
+        );
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        const refusalError = new Error('Cut path add-point refused');
+        editor.commitStructuralOutlineChange = jest.fn(() => {
+            throw refusalError;
+        });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            const result = await editor.commitCutAtHoveredAddPointPreview();
+
+            expect(result).toBe(false);
+            expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.performHitDetection).toHaveBeenCalledWith(null);
+            expect(reportRefusedEditSpy).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+        } finally {
+            addPointSpy.mockRestore();
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('commitCutAtHoveredAddPointPreview() aborts outer transaction when cutPathAtNode() refuses after add-point succeeds (PM-380)', async () => {
+        const font = makeFont('Cut Path Split Refusal Font');
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const bridge = createAbortBridge();
+        bridge.inTransaction = false;
+        bridge.beginTransaction.mockImplementation(() => {
+            bridge.inTransaction = true;
+        });
+        bridge.endTransaction.mockImplementation(() => {
+            bridge.inTransaction = false;
+        });
+        bridge.abortTransaction.mockImplementation(() => {
+            bridge.inTransaction = false;
+        });
+        const activePath = currentDrawing.paths[0];
+        const addPointSpy = jest
+            .spyOn(activePath, '_addPoint')
+            .mockReturnValue(1);
+        const openPathSpy = jest
+            .spyOn(activePath, '_openClosedPathAtNode')
+            .mockReturnValue(true);
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.currentGlyphName = 'A';
+        editor.hoveredAddPointPreview = {
+            pathIndex: 0,
+            shapeIndex: 0,
+            segmentId: 0,
+            t: 0.5
+        };
+        editor.getActiveDrawingContext = jest.fn(() => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: []
+        }));
+        editor.getPathIndexForShapeIndex = jest.fn(() => 0);
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentGlyphStructuralDrawingTargets = jest.fn(() => [
+            { glyphName: 'A', layerId: 'L1' }
+        ]);
+        editor.getCurrentDrawingDataFromStack = jest.fn(() =>
+            currentDrawing.toJSON()
+        );
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.clearNonPointSelection = jest.fn();
+        editor.syncCurrentContourDataFromModel = jest.fn();
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.dispatchStandaloneGlyphChanged = jest.fn();
+        editor._finalizeSelectedPointAfterPathEdit = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        const refusalError = new Error('Cut path open-path refused');
+        editor.commitStructuralOutlineChange = jest
+            .fn()
+            .mockImplementationOnce(() => {})
+            .mockImplementationOnce(() => {
+                throw refusalError;
+            });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            const result = await editor.commitCutAtHoveredAddPointPreview();
+
+            expect(result).toBe(false);
+            expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor._finalizeSelectedPointAfterPathEdit
+            ).not.toHaveBeenCalled();
+        } finally {
+            addPointSpy.mockRestore();
+            openPathSpy.mockRestore();
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
 });

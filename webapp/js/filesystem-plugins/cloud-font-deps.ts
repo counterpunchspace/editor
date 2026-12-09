@@ -692,6 +692,36 @@ function metricsWriteTargets(options: {
 }
 
 /**
+ * Downstream dependents reachable by one or more reverse edges
+ * (`reverse+(sourceIds)`), without pulling in upstream forward prerequisites.
+ */
+export function sparseReverseDependentIds(options: {
+    sourceIds: Iterable<string>;
+    edges: Record<string, Record<string, FontDepEdgeKind>>;
+    catalog?: HydrationCatalogEntry[];
+}): string[] {
+    const sources = [...new Set(options.sourceIds)].filter(Boolean);
+    if (!sources.length) {
+        return [];
+    }
+    const mergedEdges = mergeHydrationEdges(options.edges, options.catalog);
+    const reverseEdges = invertForwardEdges(mergedEdges);
+    const dependents = new Set<string>();
+    const queue = [...sources];
+    while (queue.length) {
+        const neighbors = reverseEdges[queue.pop()!];
+        if (!neighbors) continue;
+        for (const id of neighbors) {
+            if (!dependents.has(id)) {
+                dependents.add(id);
+                queue.push(id);
+            }
+        }
+    }
+    return [...dependents];
+}
+
+/**
  * Every glyph that must be resident before `sourceIds` are edited or
  * replayed: downstream dependents (`reverse*` over component and metrics-key
  * edges, so composites and metrics-key inheritors stay in sync) and all

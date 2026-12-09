@@ -156,6 +156,7 @@ import {
     parseMetricsKeyReferencedNames,
     patchSourceEdges,
     readFontDepsIndex,
+    sparseReverseDependentIds,
     sparseWriteClosureIds,
     writeCompleteFontDepsIfLoaded,
     writeFontDepsYMap,
@@ -2063,6 +2064,7 @@ export class PatchSyncEngine {
         version: number;
         edges: ReturnType<typeof readFontDepsIndex>['edges'];
         closures: Map<string, string[]>;
+        reverseDependents: Map<string, string[]>;
     } | null = null;
     /** Callback to trigger dirty marking on the font manager side */
     private _onDirty: (() => void) | null = null;
@@ -4844,6 +4846,22 @@ export class PatchSyncEngine {
         return false;
     }
 
+    private _getSparseWriteDepsCache() {
+        // The closure depends only on font-deps; residency is checked live.
+        // Cache both the parsed font-deps edge map and per-source closures for
+        // the current `_depsVersion` so multi-glyph cascades do not thrash a
+        // single-entry cache and re-read the entire Y.Doc deps map per glyph.
+        if (this._sparseWriteDepsCache?.version !== this._depsVersion) {
+            this._sparseWriteDepsCache = {
+                version: this._depsVersion,
+                edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges,
+                closures: new Map(),
+                reverseDependents: new Map()
+            };
+        }
+        return this._sparseWriteDepsCache;
+    }
+
     private _sparseWriteClosureGlyphIdsForSourceIds(
         sourceIds: Iterable<string>
     ): string[] {
@@ -4854,27 +4872,40 @@ export class PatchSyncEngine {
         if (!sortedSourceIds.length) {
             return [];
         }
-        // The closure depends only on font-deps; residency is checked live.
-        // Cache both the parsed font-deps edge map and per-source closures for
-        // the current `_depsVersion` so multi-glyph cascades do not thrash a
-        // single-entry cache and re-read the entire Y.Doc deps map per glyph.
-        if (this._sparseWriteDepsCache?.version !== this._depsVersion) {
-            this._sparseWriteDepsCache = {
-                version: this._depsVersion,
-                edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges,
-                closures: new Map()
-            };
-        }
+        const cache = this._getSparseWriteDepsCache();
         const sourceKey = sortedSourceIds.join('\0');
-        let closureIds = this._sparseWriteDepsCache.closures.get(sourceKey);
+        let closureIds = cache.closures.get(sourceKey);
         if (!closureIds) {
             closureIds = sparseWriteClosureIds({
                 sourceIds: sortedSourceIds,
-                edges: this._sparseWriteDepsCache.edges
+                edges: cache.edges
             });
-            this._sparseWriteDepsCache.closures.set(sourceKey, closureIds);
+            cache.closures.set(sourceKey, closureIds);
         }
         return closureIds;
+    }
+
+    private _sparseReverseDependentGlyphIdsForSourceIds(
+        sourceIds: Iterable<string>
+    ): string[] {
+        if (!this._sparseSession) {
+            return [];
+        }
+        const sortedSourceIds = [...new Set(sourceIds)].filter(Boolean).sort();
+        if (!sortedSourceIds.length) {
+            return [];
+        }
+        const cache = this._getSparseWriteDepsCache();
+        const sourceKey = sortedSourceIds.join('\0');
+        let dependentIds = cache.reverseDependents.get(sourceKey);
+        if (!dependentIds) {
+            dependentIds = sparseReverseDependentIds({
+                sourceIds: sortedSourceIds,
+                edges: cache.edges
+            });
+            cache.reverseDependents.set(sourceKey, dependentIds);
+        }
+        return dependentIds;
     }
 
     private _listSparseWriteBlockerGlyphIdsForSourceIds(
@@ -5096,20 +5127,20 @@ export class PatchSyncEngine {
                 if (!secondResolved.sourceIds.size) {
                     continue;
                 }
-                const firstClosure =
-                    this._sparseWriteClosureGlyphIdsForSourceIds(
+                const firstDependents =
+                    this._sparseReverseDependentGlyphIdsForSourceIds(
                         firstResolved.sourceIds
                     );
-                if (!firstClosure.length) {
+                if (!firstDependents.length) {
                     continue;
                 }
-                const secondClosureSet = new Set(
-                    this._sparseWriteClosureGlyphIdsForSourceIds(
+                const secondDependentSet = new Set(
+                    this._sparseReverseDependentGlyphIdsForSourceIds(
                         secondResolved.sourceIds
                     )
                 );
-                const affectedLigatureIds = firstClosure.filter((id) =>
-                    secondClosureSet.has(id)
+                const affectedLigatureIds = firstDependents.filter((id) =>
+                    secondDependentSet.has(id)
                 );
                 if (!affectedLigatureIds.length) {
                     continue;
@@ -5178,10 +5209,33 @@ export class PatchSyncEngine {
                     diffMembers(prevMap[key], nextMap[key]);
                 }
             }
+            const { sourceIds, liveCatalogIds } =
+                this._resolveSparseSourceGlyphIds(changedMembers);
+            if (!sourceIds.size) {
+                return { kind: 'kern-groups', blockerGlyphIds: [] };
+            }
+            const affectedDependentIds =
+                this._sparseReverseDependentGlyphIdsForSourceIds(sourceIds);
+            if (!affectedDependentIds.length) {
+                return { kind: 'kern-groups', blockerGlyphIds: [] };
+            }
+            const requiredIds = new Set<string>([
+                ...affectedDependentIds,
+                ...this._sparseWriteClosureGlyphIdsForSourceIds(
+                    affectedDependentIds
+                )
+            ]);
+            const missingIds = [...requiredIds].filter(
+                (id) => !this._hasHeldGlyphDoc(id)
+            );
+            if (!missingIds.length) {
+                return { kind: 'kern-groups', blockerGlyphIds: [] };
+            }
+            const live =
+                liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
             return {
                 kind: 'kern-groups',
-                blockerGlyphIds:
-                    this._listSparseWriteBlockerGlyphIds(changedMembers)
+                blockerGlyphIds: missingIds.filter((id) => live.has(id))
             };
         }
         return { kind: null, blockerGlyphIds: [] };
@@ -10861,44 +10915,51 @@ export class PatchSyncEngine {
             return;
         }
 
-        this._queueOrCommitOperations(
-            operations.map((operation) => {
-                const path =
-                    operation.op === 'set'
-                        ? this._stabilizeRecordedPath(operation.path)
-                        : operation.path;
-                const isObjectValue = isPlainRecord(operation.newValue);
-                const isGlyphRoot = this._isGlyphRootPath(path);
-                const isDrawingRoot =
-                    path.length === 4 &&
-                    path[0] === 'glyphs' &&
-                    path[2] === 'layers';
+        const preparedOperations = operations.map((operation) => {
+            const path =
+                operation.op === 'set'
+                    ? this._stabilizeRecordedPath(operation.path)
+                    : operation.path;
+            this._assertSparseWriteClosureResident(
+                path,
+                operation.oldValue,
+                operation.newValue
+            );
+            const isObjectValue = isPlainRecord(operation.newValue);
+            const isGlyphRoot = this._isGlyphRootPath(path);
+            const isDrawingRoot =
+                path.length === 4 &&
+                path[0] === 'glyphs' &&
+                path[2] === 'layers';
 
-                return {
-                    op: operation.op,
-                    path,
-                    oldValue: cloneHistoryValue(operation.oldValue),
-                    newValue: cloneHistoryValue(operation.newValue),
-                    editSource: operation.editSource ?? null,
-                    compileChangeSource:
-                        operation.compileChangeSource ??
-                        stamped.compileChangeSource,
-                    compileEditType:
-                        operation.compileEditType !== undefined
-                            ? operation.compileEditType
-                            : stamped.compileEditType,
-                    visualAnchorSide: operation.visualAnchorSide ?? null,
-                    workerReplayTargets: normalizeWorkerReplayTargets(
-                        operation.workerReplayTargets
-                    ),
-                    applyMode:
-                        isObjectValue && isGlyphRoot
-                            ? ('glyph-snapshot' as BatchApplyMode)
-                            : isObjectValue && isDrawingRoot
-                              ? ('drawing-snapshot' as BatchApplyMode)
-                              : 'default'
-                };
-            }),
+            return {
+                op: operation.op,
+                path,
+                oldValue: cloneHistoryValue(operation.oldValue),
+                newValue: cloneHistoryValue(operation.newValue),
+                editSource: operation.editSource ?? null,
+                compileChangeSource:
+                    operation.compileChangeSource ??
+                    stamped.compileChangeSource,
+                compileEditType:
+                    operation.compileEditType !== undefined
+                        ? operation.compileEditType
+                        : stamped.compileEditType,
+                visualAnchorSide: operation.visualAnchorSide ?? null,
+                workerReplayTargets: normalizeWorkerReplayTargets(
+                    operation.workerReplayTargets
+                ),
+                applyMode:
+                    isObjectValue && isGlyphRoot
+                        ? ('glyph-snapshot' as BatchApplyMode)
+                        : isObjectValue && isDrawingRoot
+                          ? ('drawing-snapshot' as BatchApplyMode)
+                          : ('default' as BatchApplyMode)
+            };
+        });
+
+        this._queueOrCommitOperations(
+            preparedOperations,
             label,
             false,
             false,
@@ -11610,6 +11671,19 @@ export class PatchSyncEngine {
     ): void {
         if (!resolvedTargets.length) {
             return;
+        }
+
+        if (this._sparseSession) {
+            const checkedGlyphs = new Set<string>();
+            for (const { glyphName } of resolvedTargets) {
+                if (!checkedGlyphs.has(glyphName)) {
+                    checkedGlyphs.add(glyphName);
+                    this._assertSparseWriteClosureResident([
+                        'glyphs',
+                        glyphName
+                    ]);
+                }
+            }
         }
 
         const operations: TransactionBufferedOperation[] = [];
@@ -12758,6 +12832,12 @@ export class PatchSyncEngine {
         );
         if (!uniqueGlyphNames.length) {
             return;
+        }
+
+        if (this._sparseSession) {
+            for (const glyphName of uniqueGlyphNames) {
+                this._assertSparseWriteClosureResident(['glyphs', glyphName]);
+            }
         }
 
         // Fast path: single glyph + known drawing → compare and sync only

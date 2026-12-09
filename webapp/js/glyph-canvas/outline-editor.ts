@@ -17284,6 +17284,9 @@ export class OutlineEditor {
                 { onlyIfNotInTransaction: true }
             );
         } catch (error) {
+            if (this.getSyncTransactionBridge()?.inTransaction) {
+                throw error;
+            }
             this.syncCurrentExactDrawingDataFromModel();
             this.performHitDetection(null);
             reportRefusedEdit(error);
@@ -17350,17 +17353,30 @@ export class OutlineEditor {
         if (!this.hoveredAddPointPreview) {
             return false;
         }
-        return this.withSyncTransactionAsync(
-            'Cut path',
-            async () => {
-                const insertedPoint = await this.commitHoveredAddPointPreview();
-                if (!insertedPoint) {
-                    return false;
-                }
-                return this.cutPathAtNode(insertedPoint);
-            },
-            { onlyIfNotInTransaction: true }
-        );
+        try {
+            return await this.withSyncTransactionAsync(
+                'Cut path',
+                async () => {
+                    const insertedPoint =
+                        await this.commitHoveredAddPointPreview();
+                    if (!insertedPoint) {
+                        return false;
+                    }
+                    return this.cutPathAtNode(insertedPoint);
+                },
+                { onlyIfNotInTransaction: true }
+            );
+        } catch (error) {
+            if (this.getSyncTransactionBridge()?.inTransaction) {
+                throw error;
+            }
+            this.syncCurrentExactDrawingDataFromModel();
+            this.performHitDetection(null);
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return false;
+        }
     }
 
     /**
@@ -19324,6 +19340,9 @@ export class OutlineEditor {
                 options.transactionOptions
             );
         } catch (error) {
+            if (this.getSyncTransactionBridge()?.inTransaction) {
+                throw error;
+            }
             this.syncCurrentExactDrawingDataFromModel();
             this.performHitDetection(null);
             reportRefusedEdit(error);
