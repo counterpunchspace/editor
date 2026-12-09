@@ -5304,4 +5304,406 @@ describe('sparse hydration integrity regressions', () => {
             bridge.destroy();
         }
     });
+
+    test('CT-336: _applyHistoryItem returns [] without running any post-replay helper on cyclic rename replay', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'swapA',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 400,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'swapB',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 600,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-336-apply-history-rename-guard');
+        try {
+            bridge.initFromJson(fontJson);
+
+            const renameItem = {
+                id: 'rename-swap-ct336',
+                label: 'Rename glyphs',
+                timestamp: Date.now(),
+                entries: [
+                    {
+                        op: 'set',
+                        path: 'glyphs.swapA.name',
+                        oldValue: 'swapA',
+                        newValue: 'swapB',
+                        glyphRenames: [
+                            { oldName: 'swapA', newName: 'swapB' },
+                            { oldName: 'swapB', newName: 'swapA' }
+                        ]
+                    }
+                ]
+            };
+
+            const replaySpy = jest
+                .spyOn(bridge, '_replayHistoryEntries')
+                .mockImplementation(() => {});
+            const recomposeStaleSpy = jest.spyOn(
+                bridge,
+                '_recomposeStaleAutomaticDrawingsAfterReplay'
+            );
+            const originMetricsSpy = jest.spyOn(
+                bridge,
+                '_recomputeOriginMetricsKeysAfterReplay'
+            );
+            const resettleDerivedSpy = jest.spyOn(
+                bridge,
+                '_resettleDerivedDrawingsAfterOriginReplay'
+            );
+            const reflowSpy = jest.spyOn(
+                bridge,
+                '_reflowDependentsAfterReplay'
+            );
+            const kerningLigaturesSpy = jest.spyOn(
+                bridge,
+                '_recomposeAutomaticLigaturesAfterKerningReplay'
+            );
+            const metricsKeysSpy = jest.spyOn(
+                bridge,
+                '_recomputeMetricsKeysAfterReplay'
+            );
+
+            // Case 1: prepared.itemRenames is populated.
+            const preparedWithRenames = {
+                resettleDerivedDrawings: true,
+                orderedEntries: renameItem.entries,
+                itemRenames: [
+                    { oldName: 'swapA', newName: 'swapB' },
+                    { oldName: 'swapB', newName: 'swapA' }
+                ],
+                plan: []
+            };
+            expect(
+                bridge._applyHistoryItem(
+                    renameItem,
+                    'undo',
+                    preparedWithRenames,
+                    []
+                )
+            ).toEqual([]);
+            expect(replaySpy).toHaveBeenCalledTimes(1);
+
+            // Case 2: prepared.itemRenames is empty, entries carry glyphRenames.
+            const preparedEmptyRenames = {
+                resettleDerivedDrawings: false,
+                orderedEntries: renameItem.entries,
+                itemRenames: [],
+                plan: []
+            };
+            expect(
+                bridge._applyHistoryItem(
+                    renameItem,
+                    'redo',
+                    preparedEmptyRenames,
+                    []
+                )
+            ).toEqual([]);
+            expect(replaySpy).toHaveBeenCalledTimes(2);
+
+            expect(recomposeStaleSpy).not.toHaveBeenCalled();
+            expect(originMetricsSpy).not.toHaveBeenCalled();
+            expect(resettleDerivedSpy).not.toHaveBeenCalled();
+            expect(reflowSpy).not.toHaveBeenCalled();
+            expect(kerningLigaturesSpy).not.toHaveBeenCalled();
+            expect(metricsKeysSpy).not.toHaveBeenCalled();
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-337: _recomputeMetricsKeysAfterReplay persists paired materialized background_layer_id drawings', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [{ id: 'layer-1', name: 'Regular', location: {} }],
+            glyphs: [
+                {
+                    name: 'A',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 500,
+                            background_layer_id: 'layer-1-bg',
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        },
+                        {
+                            id: 'layer-1-bg',
+                            master: {
+                                type: 'AssociatedWithMaster',
+                                master: 'layer-1'
+                            },
+                            is_background: true,
+                            width: 500,
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 10, y: 0, nodetype: 'Line' },
+                                        { x: 110, y: 0, nodetype: 'Line' },
+                                        { x: 110, y: 500, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-337-metrics-keys-bg');
+        const glyphA = fontJson.glyphs[0];
+        const glyphAId = glyphA.id;
+        const previousFontManager = window.fontManager;
+        try {
+            bridge.initFromJson(fontJson);
+
+            window.fontManager = {
+                currentFont: {
+                    fontModel: {
+                        findGlyph: (name) =>
+                            name === 'A'
+                                ? {
+                                      name: 'A',
+                                      drawings: [
+                                          {
+                                              id: 'layer-1',
+                                              is_background: false
+                                          }
+                                      ]
+                                  }
+                                : null,
+                        invalidateReverseComponentIndex: () => {},
+                        recomputeMetricsKeys: () => {
+                            // Simulate LSB metrics-key shift moving foreground
+                            // width and translating paired materialized bg.
+                            glyphA.layers[0].width = 540;
+                            glyphA.layers[1].shapes[0].nodes.forEach((n) => {
+                                n.x += 40;
+                            });
+                            return new Set(['A']);
+                        }
+                    }
+                }
+            };
+
+            bridge._historyReplaySession = {
+                kind: 'replaying',
+                baselines: new Set(),
+                dependentRollbacks: [],
+                dependentTargets: []
+            };
+            const item = {
+                id: 'metrics-key-ct337',
+                label: 'Set metric left',
+                timestamp: Date.now(),
+                entries: [
+                    {
+                        op: 'set',
+                        path: 'glyphs.A.format_specific.metric_left',
+                        oldValue: null,
+                        newValue: '=B'
+                    }
+                ]
+            };
+
+            const written = bridge._recomputeMetricsKeysAfterReplay(item);
+            expect(written).toEqual([
+                { glyphName: 'A', layerId: 'layer-1' },
+                { glyphName: 'A', layerId: 'layer-1-bg' }
+            ]);
+            expect(bridge._historyReplaySession.dependentTargets).toEqual([
+                { glyphName: 'A', layerId: 'layer-1' },
+                { glyphName: 'A', layerId: 'layer-1-bg' }
+            ]);
+
+            const { fromYDrawing } = require('../js/change-bridge-ydoc');
+            const glyphDoc = bridge._docForId(`glyph:${glyphAId}`);
+            const yLayers = glyphDoc.getMap('glyph').get('layers');
+            expect(yLayers.get('layer-1').get('width')).toBe(540);
+            const bgJson = fromYDrawing(yLayers.get('layer-1-bg'));
+            expect(bgJson.shapes[0].nodes[0].x).toBe(50);
+            expect(bgJson.shapes[0].nodes[1].x).toBe(150);
+        } finally {
+            bridge._historyReplaySession = { kind: 'idle' };
+            window.fontManager = previousFontManager;
+            bridge.destroy();
+        }
+    });
+
+    test('CT-337: _recomposeAutomaticLigaturesAfterKerningReplay persists paired materialized background_layer_id drawings', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'layer-1',
+                    name: 'Regular',
+                    location: {},
+                    kerning: { 'f,i': -20 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'f_i',
+                    layers: [
+                        {
+                            id: 'layer-1',
+                            master: {
+                                type: 'DefaultForMaster',
+                                master: 'layer-1'
+                            },
+                            width: 600,
+                            background_layer_id: 'layer-1-bg',
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        },
+                        {
+                            id: 'layer-1-bg',
+                            master: {
+                                type: 'AssociatedWithMaster',
+                                master: 'layer-1'
+                            },
+                            is_background: true,
+                            width: 600,
+                            shapes: [
+                                {
+                                    nodes: [
+                                        { x: 20, y: 0, nodetype: 'Line' },
+                                        { x: 120, y: 0, nodetype: 'Line' },
+                                        { x: 120, y: 500, nodetype: 'Line' }
+                                    ],
+                                    closed: true
+                                }
+                            ],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-337-kerning-ligature-bg');
+        const ligGlyph = fontJson.glyphs[0];
+        const ligGlyphId = ligGlyph.id;
+        const previousFontManager = window.fontManager;
+        try {
+            bridge.initFromJson(fontJson);
+
+            const ligGlyphModel = {
+                name: 'f_i',
+                drawings: [
+                    {
+                        id: 'layer-1',
+                        is_background: false,
+                        isAutomaticAlignedDrawing: () => true,
+                        components: [{ reference: 'f' }, { reference: 'i' }]
+                    }
+                ]
+            };
+            window.fontManager = {
+                currentFont: {
+                    fontModel: {
+                        glyphs: [ligGlyphModel],
+                        findGlyph: (name) =>
+                            name === 'f_i' ? ligGlyphModel : null,
+                        rebuildAutomaticCompositesForGlyphs: () => {
+                            ligGlyph.layers[0].width = 580;
+                            return new Set(['f_i']);
+                        },
+                        recomputeMetricsKeys: () => {
+                            // Simulate metrics-key LSB shift translating
+                            // paired materialized background drawing.
+                            ligGlyph.layers[1].shapes[0].nodes.forEach((n) => {
+                                n.x += 25;
+                            });
+                            return new Set(['f_i']);
+                        }
+                    }
+                }
+            };
+
+            bridge._historyReplaySession = {
+                kind: 'replaying',
+                baselines: new Set(),
+                dependentRollbacks: [],
+                dependentTargets: []
+            };
+            const item = {
+                id: 'kerning-ct337',
+                label: 'Edit kerning',
+                timestamp: Date.now(),
+                entries: [
+                    {
+                        op: 'set',
+                        path: 'masters.0.kerning.f,i',
+                        oldValue: 0,
+                        newValue: -20
+                    }
+                ]
+            };
+
+            const written =
+                bridge._recomposeAutomaticLigaturesAfterKerningReplay(item);
+            expect(written).toEqual([
+                { glyphName: 'f_i', layerId: 'layer-1' },
+                { glyphName: 'f_i', layerId: 'layer-1-bg' }
+            ]);
+            expect(bridge._historyReplaySession.dependentTargets).toEqual([
+                { glyphName: 'f_i', layerId: 'layer-1' },
+                { glyphName: 'f_i', layerId: 'layer-1-bg' }
+            ]);
+
+            const { fromYDrawing } = require('../js/change-bridge-ydoc');
+            const glyphDoc = bridge._docForId(`glyph:${ligGlyphId}`);
+            const yLayers = glyphDoc.getMap('glyph').get('layers');
+            expect(yLayers.get('layer-1').get('width')).toBe(580);
+            const bgJson = fromYDrawing(yLayers.get('layer-1-bg'));
+            expect(bgJson.shapes[0].nodes[0].x).toBe(45);
+            expect(bgJson.shapes[0].nodes[1].x).toBe(145);
+        } finally {
+            bridge._historyReplaySession = { kind: 'idle' };
+            window.fontManager = previousFontManager;
+            bridge.destroy();
+        }
+    });
 });

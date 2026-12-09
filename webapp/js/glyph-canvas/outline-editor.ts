@@ -1876,11 +1876,19 @@ export class OutlineEditor {
             label,
             options
         );
+        let failed = false;
         try {
             return fn(bridge);
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
             if (shouldStart) {
-                bridge.endTransaction();
+                if (failed && typeof bridge.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge.endTransaction();
+                }
             }
         }
     }
@@ -1894,11 +1902,19 @@ export class OutlineEditor {
             label,
             options
         );
+        let failed = false;
         try {
             return await fn(bridge);
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
             if (shouldStart) {
-                bridge.endTransaction();
+                if (failed && typeof bridge.abortTransaction === 'function') {
+                    bridge.abortTransaction();
+                } else {
+                    bridge.endTransaction();
+                }
             }
         }
     }
@@ -20603,6 +20619,13 @@ export class OutlineEditor {
     }
 
     private togglePointSmoothSelection(points: Point[]): void {
+        if (
+            this._activeDragCommitPromise ||
+            !this.checkOutlineWriteAllowed('Toggle smooth')
+        ) {
+            return;
+        }
+
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         if (!currentDrawingData || !currentDrawingData.shapes) {
             return;
@@ -20636,14 +20659,22 @@ export class OutlineEditor {
             return;
         }
 
-        const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
-            false,
-            {
-                rebuildAutomaticComposites: true
-            }
-        );
-        this.saveDrawingData('keyboard-outline');
-        this.syncKeyboardOutlineDrawingEdit('Toggle smooth', metricsUpdate);
+        try {
+            const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
+                false,
+                {
+                    rebuildAutomaticComposites: true
+                }
+            );
+            this.saveDrawingData('keyboard-outline');
+            this.syncKeyboardOutlineDrawingEdit('Toggle smooth', metricsUpdate);
+        } catch (error) {
+            reportRefusedEdit(error);
+            this.syncCurrentExactDrawingDataFromModel();
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return;
+        }
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
     }

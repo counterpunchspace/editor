@@ -1308,3 +1308,191 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         }
     });
 });
+
+describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePointSmoothSelection guards (CT-339)', () => {
+    const originalPatchSyncEngine = window.patchSyncEngine;
+
+    afterEach(() => {
+        window.patchSyncEngine = originalPatchSyncEngine;
+    });
+
+    function createSyncTransactionHarness() {
+        const bridge = {
+            isInTransaction: jest.fn(() => false),
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        return { editor, bridge };
+    }
+
+    test('withSyncTransaction() calls abortTransaction() instead of endTransaction() when fn throws, and endTransaction() on success (CT-338)', () => {
+        const { editor, bridge } = createSyncTransactionHarness();
+
+        const result = editor.withSyncTransaction('Success op', () => 'ok');
+        expect(result).toBe('ok');
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        bridge.beginTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        bridge.abortTransaction.mockClear();
+
+        const boom = new Error('sync edit failed');
+        expect(() =>
+            editor.withSyncTransaction('Failing op', () => {
+                throw boom;
+            })
+        ).toThrow(boom);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('withSyncTransactionAsync() calls abortTransaction() instead of endTransaction() when fn throws, and endTransaction() on success (CT-338)', async () => {
+        const { editor, bridge } = createSyncTransactionHarness();
+
+        const result = await editor.withSyncTransactionAsync(
+            'Async success op',
+            async () => 'async-ok'
+        );
+        expect(result).toBe('async-ok');
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        bridge.beginTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        bridge.abortTransaction.mockClear();
+
+        const boom = new Error('async sync edit failed');
+        await expect(
+            editor.withSyncTransactionAsync('Async failing op', async () => {
+                throw boom;
+            })
+        ).rejects.toThrow(boom);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    function createToggleSmoothHarness() {
+        const drawingData = {
+            width: 600,
+            shapes: [
+                {
+                    Path: {
+                        nodes: [
+                            { x: 0, y: 0, nodetype: 'Curve', smooth: false },
+                            { x: 50, y: 0, nodetype: 'OffCurve' },
+                            { x: 100, y: 50, nodetype: 'OffCurve' },
+                            {
+                                x: 100,
+                                y: 100,
+                                nodetype: 'Curve',
+                                smooth: false
+                            }
+                        ],
+                        closed: true
+                    }
+                }
+            ]
+        };
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor._activeDragCommitPromise = null;
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.getCurrentDrawingDataFromStack = jest.fn(() => drawingData);
+        editor.applyMetricsKeysToCurrentEditedDrawing = jest.fn(() => ({
+            affectedGlyphNames: new Set(['A'])
+        }));
+        editor.saveDrawingData = jest.fn();
+        editor.syncKeyboardOutlineDrawingEdit = jest.fn();
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        return { editor, drawingData };
+    }
+
+    test('togglePointSmoothSelection() bails out without mutating node.smooth when _activeDragCommitPromise is in flight or write is disallowed (CT-339)', () => {
+        // Case 1: _activeDragCommitPromise is in flight
+        const { editor: busyEditor, drawingData: busyData } =
+            createToggleSmoothHarness();
+        busyEditor._activeDragCommitPromise = Promise.resolve();
+
+        busyEditor.togglePointSmoothSelection([
+            { contourIndex: 0, nodeIndex: 0 }
+        ]);
+
+        expect(busyData.shapes[0].Path.nodes[0].smooth).toBe(false);
+        expect(busyEditor.checkOutlineWriteAllowed).not.toHaveBeenCalled();
+        expect(busyEditor.saveDrawingData).not.toHaveBeenCalled();
+        expect(
+            busyEditor.syncKeyboardOutlineDrawingEdit
+        ).not.toHaveBeenCalled();
+
+        // Case 2: checkOutlineWriteAllowed('Toggle smooth') returns false
+        const { editor: blockedEditor, drawingData: blockedData } =
+            createToggleSmoothHarness();
+        blockedEditor.checkOutlineWriteAllowed = jest.fn(() => false);
+
+        blockedEditor.togglePointSmoothSelection([
+            { contourIndex: 0, nodeIndex: 0 }
+        ]);
+
+        expect(blockedEditor.checkOutlineWriteAllowed).toHaveBeenCalledWith(
+            'Toggle smooth'
+        );
+        expect(blockedData.shapes[0].Path.nodes[0].smooth).toBe(false);
+        expect(blockedEditor.saveDrawingData).not.toHaveBeenCalled();
+        expect(
+            blockedEditor.syncKeyboardOutlineDrawingEdit
+        ).not.toHaveBeenCalled();
+    });
+
+    test('togglePointSmoothSelection() rolls back and calls reportRefusedEdit when syncKeyboardOutlineDrawingEdit throws (CT-339)', () => {
+        const { editor, drawingData } = createToggleSmoothHarness();
+        const refusalError = new Error('Station write refused');
+        editor.syncKeyboardOutlineDrawingEdit = jest.fn(() => {
+            throw refusalError;
+        });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+
+        try {
+            editor.togglePointSmoothSelection([
+                { contourIndex: 0, nodeIndex: 0 }
+            ]);
+
+            expect(editor.checkOutlineWriteAllowed).toHaveBeenCalledWith(
+                'Toggle smooth'
+            );
+            expect(drawingData.shapes[0].Path.nodes[0].smooth).toBe(true);
+            expect(editor.saveDrawingData).toHaveBeenCalledWith(
+                'keyboard-outline'
+            );
+            expect(editor.syncKeyboardOutlineDrawingEdit).toHaveBeenCalledTimes(
+                1
+            );
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor.syncCurrentExactDrawingDataFromModel
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+});

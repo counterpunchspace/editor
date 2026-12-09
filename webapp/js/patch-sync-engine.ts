@@ -18373,6 +18373,12 @@ export class PatchSyncEngine {
     ): WorkerReplayTarget[] {
         const { resettleDerivedDrawings } = prepared;
         this._replayHistoryEntries(prepared, direction, committed);
+        if (
+            prepared.itemRenames.length > 0 ||
+            this._collectGlyphRenamesFromEntries(item.entries).length > 0
+        ) {
+            return [];
+        }
         // Recompose stale automatic origin drawings and origin metrics keys
         // first so dependent composites and metrics-key followers settle
         // against the updated origin outline/width rather than the
@@ -18466,6 +18472,29 @@ export class PatchSyncEngine {
             ...metricsDeps
         ]);
         const written: WorkerReplayTarget[] = [];
+        const seen = new Set<string>();
+        const persistTarget = (target: WorkerReplayTarget): void => {
+            const key = `${target.glyphName}\0${target.layerId}`;
+            if (seen.has(key)) {
+                return;
+            }
+            seen.add(key);
+            if (
+                !this._applySettledDrawingFromFontJson(
+                    target.glyphName,
+                    target.layerId
+                )
+            ) {
+                return;
+            }
+            written.push(target);
+            if (
+                !historyItemWritesDrawing(item, target) &&
+                this._historyReplaySession.kind === 'replaying'
+            ) {
+                this._historyReplaySession.dependentTargets.push(target);
+            }
+        };
         for (const glyphName of touchedGlyphNames) {
             const glyph = fontModel.findGlyph?.(glyphName);
             for (const drawing of glyph?.drawings ?? []) {
@@ -18473,19 +18502,17 @@ export class PatchSyncEngine {
                 if (!drawingId) {
                     continue;
                 }
-                if (
-                    this._applySettledDrawingFromFontJson(glyphName, drawingId)
-                ) {
-                    const target = { glyphName, layerId: drawingId };
-                    written.push(target);
-                    if (
-                        !historyItemWritesDrawing(item, target) &&
-                        this._historyReplaySession.kind === 'replaying'
-                    ) {
-                        this._historyReplaySession.dependentTargets.push(
-                            target
-                        );
-                    }
+                persistTarget({ glyphName, layerId: drawingId });
+                const fgDrawing = this._getFontJsonDrawing(
+                    glyphName,
+                    drawingId
+                );
+                const bgId =
+                    typeof fgDrawing?.background_layer_id === 'string'
+                        ? fgDrawing.background_layer_id
+                        : null;
+                if (bgId && this._getFontJsonDrawing(glyphName, bgId)) {
+                    persistTarget({ glyphName, layerId: bgId });
                 }
             }
         }
@@ -18770,6 +18797,26 @@ export class PatchSyncEngine {
             ...recomputedGlyphNames
         ]);
         const written: WorkerReplayTarget[] = [];
+        const seen = new Set<string>();
+        const persistTarget = (target: WorkerReplayTarget): void => {
+            const key = `${target.glyphName}\0${target.layerId}`;
+            if (seen.has(key)) {
+                return;
+            }
+            seen.add(key);
+            if (
+                !this._applySettledDrawingFromFontJson(
+                    target.glyphName,
+                    target.layerId
+                )
+            ) {
+                return;
+            }
+            written.push(target);
+            if (this._historyReplaySession.kind === 'replaying') {
+                this._historyReplaySession.dependentTargets.push(target);
+            }
+        };
         for (const glyphName of touchedGlyphNames) {
             const glyph = fontModel.findGlyph?.(glyphName);
             const drawings = glyph?.drawings ?? [];
@@ -18778,16 +18825,17 @@ export class PatchSyncEngine {
                 if (!drawingId) {
                     continue;
                 }
-                if (
-                    this._applySettledDrawingFromFontJson(glyphName, drawingId)
-                ) {
-                    const target = { glyphName, layerId: drawingId };
-                    written.push(target);
-                    if (this._historyReplaySession.kind === 'replaying') {
-                        this._historyReplaySession.dependentTargets.push(
-                            target
-                        );
-                    }
+                persistTarget({ glyphName, layerId: drawingId });
+                const fgDrawing = this._getFontJsonDrawing(
+                    glyphName,
+                    drawingId
+                );
+                const bgId =
+                    typeof fgDrawing?.background_layer_id === 'string'
+                        ? fgDrawing.background_layer_id
+                        : null;
+                if (bgId && this._getFontJsonDrawing(glyphName, bgId)) {
+                    persistTarget({ glyphName, layerId: bgId });
                 }
             }
         }
