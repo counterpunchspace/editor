@@ -16877,11 +16877,40 @@ test.describe('cloud collaboration fuzz', () => {
                         const w = window as any;
                         const bridge = w.patchSyncEngine;
                         const font = w.currentFontModel;
-                        const sourceName = 'reh-ar';
                         const evictedName = 'idieresis';
                         if (!bridge || !font) {
                             return { skipped: true as const };
                         }
+                        const isUsableResidentSource = (
+                            name: string
+                        ): boolean => {
+                            if (
+                                !name ||
+                                name === evictedName ||
+                                !font.findGlyph?.(name)
+                            ) {
+                                return false;
+                            }
+                            const blockers =
+                                bridge.listSparseWriteBlockers?.([name]) ?? [];
+                            return blockers.length === 0;
+                        };
+                        const sourceName =
+                            [
+                                'reh-ar',
+                                'alef-ar',
+                                'beh-ar',
+                                'n',
+                                'm',
+                                'p',
+                                'o',
+                                'l',
+                                'a'
+                            ].find(isUsableResidentSource) ??
+                            (font.glyphs ?? [])
+                                .map((g: any) => String(g?.name ?? ''))
+                                .find(isUsableResidentSource) ??
+                            'reh-ar';
                         const readOrder = (): string[] =>
                             (
                                 bridge.fontMap
