@@ -810,7 +810,6 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             getDocumentResidencyToken: (docId) =>
                 docId === 'glyph:g-race' ? docToken : null
         };
-        rememberGlyphLogCursor(bridge, 'glyph:g-race', 1);
         const session = new CloudLiveSession({
             bridge,
             assetId: 'asset-race',
@@ -824,6 +823,20 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
         try {
             await session.syncLiveDocumentIds([]);
             catchUpSpy.mockClear();
+
+            // Case 0: fresh glyph (cursor 0) with first publish lastLogId 1 advances cursor to 1 without catch-up.
+            publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
+                opts.onAck?.({ lastLogId: 1, partCount: 1 });
+                return true;
+            });
+            bridge.emitLocalUpdate(
+                new Uint8Array([0, 1, 2]),
+                makeEnvelope('tx-0'),
+                'glyph:g-race'
+            );
+            await session.flushPendingHttpPublishes();
+            expect(glyphLogCursorFor(bridge, 'glyph:g-race')).toBe(1);
+            expect(catchUpSpy).not.toHaveBeenCalled();
 
             // Case 1: consecutive lastLogId (cursor 1 + 1 = 2) advances cursor without catch-up.
             publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
@@ -850,6 +863,7 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
                 makeEnvelope('tx-2'),
                 'glyph:g-race'
             );
+            await new Promise((r) => setTimeout(r, 0));
             await session.flushPendingHttpPublishes();
             expect(catchUpSpy).toHaveBeenCalledWith(
                 [{ documentId: 'glyph:g-race' }],

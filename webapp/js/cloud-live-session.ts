@@ -3722,7 +3722,7 @@ export class CloudLiveSession {
                         documentId
                     );
                     const expectedLogId = cursor + acked.partCount;
-                    if (cursor > 0 && acked.lastLogId === expectedLogId) {
+                    if (acked.lastLogId === expectedLogId) {
                         rememberGlyphLogCursor(
                             this._options.bridge,
                             documentId,
