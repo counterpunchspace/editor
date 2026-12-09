@@ -5301,13 +5301,13 @@ export class OutlineEditor {
 
         let result: T;
         try {
-            if (
-                committedChangeSource === 'keyboard-sidebearing' &&
-                typeof bridge?.beginTransaction === 'function'
-            ) {
+            if (typeof bridge?.beginTransaction === 'function') {
+                const compileMeta = this.getCommittedCompileMetadata(
+                    committedChangeSource
+                );
                 bridge.beginTransaction('Arrow key', null, {
-                    compileChangeSource: 'keyboard-outline',
-                    compileEditType: null
+                    compileChangeSource: compileMeta.changeSource,
+                    compileEditType: compileMeta.editType
                 });
                 hasTransaction = true;
             }
@@ -5373,6 +5373,14 @@ export class OutlineEditor {
                 async (markWrote) => {
                     if (isKeyboardSidebearing) {
                         await this.refreshFinalSidebearingWorkerStateBeforeCommit();
+                        if (
+                            this._keyboardPreviewCommitState.kind !==
+                                'committing' ||
+                            this._keyboardPreviewCommitState.inFlight !==
+                                commitPromise
+                        ) {
+                            return;
+                        }
                     }
 
                     const guard = this._keyboardPreviewCommitState.guard;
@@ -6034,6 +6042,10 @@ export class OutlineEditor {
         ) {
             return;
         }
+        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            currentDrawingData,
+            drawingModel
+        );
         withSuppressedModelRecording(() => {
             drawingModel.invalidateShapeCache?.();
             drawingModel.syncFromEditorDrawingData({

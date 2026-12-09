@@ -22992,6 +22992,80 @@ test.describe('cloud collaboration fuzz', () => {
                 const pauseWidthBefore = Number(
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width ?? 0
                 );
+                // FH-212b (PM-391): arm real pending keyboard previews on both
+                // linked L2 (right sidebearing +10) and main I (point 0:0 +10)
+                // right before _offlineEditLimit._pause() locks both windows to
+                // read-only, then verify both flushPendingKeyboardPreviewCommit
+                // (L2) and beforeGlyphModelRebuild on a remote M +2 width edit
+                // (I) catch ReadOnlyFontError cleanly without throwing,
+                // aborting the remote rebuild, or leaking preview state.
+                const [l2ArmedKind, iArmed] = await Promise.all([
+                    l2Page.evaluate(() => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        const canvas = w.glyphCanvas?.canvas;
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = {
+                            side: 'right',
+                            editable: true
+                        };
+                        canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return oe?.keyboardPreviewCommitState?.kind ?? null;
+                    }),
+                    iPage.evaluate(() => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        const canvas = w.glyphCanvas?.canvas;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        const node0 =
+                            drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                        const x0 = node0?.x == null ? null : Number(node0.x);
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = null;
+                        oe.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+                        canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return {
+                            x0,
+                            previewKind:
+                                oe?.keyboardPreviewCommitState?.kind ?? null
+                        };
+                    })
+                ]);
+                expect(
+                    l2ArmedKind,
+                    'offline pause (FH-212b / PM-391): L2 Shift+ArrowRight on right sidebearing armed pending keyboard preview'
+                ).toBe('pending');
+                expect(
+                    iArmed.x0,
+                    'offline pause (FH-212b / PM-391): captured beh-ar/M1 point 0:0 initial x0 on I'
+                ).not.toBeNull();
+                expect(
+                    iArmed.previewKind,
+                    'offline pause (FH-212b / PM-391): I Shift+ArrowRight on point 0:0 armed pending keyboard preview'
+                ).toBe('pending');
                 try {
                     await iPage.evaluate(() => {
                         const plugin = (window as any).cloudPlugin;
@@ -23054,6 +23128,97 @@ test.describe('cloud collaboration fuzz', () => {
                                 offlineLevel: 'paused',
                                 isReadOnly: true
                             }
+                        });
+                    const l2FlushState = await l2Page.evaluate(async () => {
+                        const w = window as any;
+                        const oe = w.glyphCanvas?.outlineEditor;
+                        await oe.flushPendingKeyboardPreviewCommit();
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('beh-ar')
+                            ?.findDrawingById?.('M1');
+                        return {
+                            keyboardPreviewCommitKind:
+                                oe?.keyboardPreviewCommitState?.kind ?? null,
+                            inTransaction:
+                                w.patchSyncEngine?.inTransaction === true,
+                            modelWidth:
+                                drawing?.width == null
+                                    ? null
+                                    : Number(drawing.width),
+                            drawingWidth:
+                                oe?.drawingData?.width == null
+                                    ? null
+                                    : Number(oe.drawingData.width)
+                        };
+                    });
+                    expect(
+                        l2FlushState,
+                        'offline pause (FH-212b / PM-391): L2 flushPendingKeyboardPreviewCommit() caught ReadOnlyFontError refusal without throwing and reverted beh-ar/M1 width'
+                    ).toEqual({
+                        keyboardPreviewCommitKind: 'idle',
+                        inTransaction: false,
+                        modelWidth: pauseWidthBefore,
+                        drawingWidth: pauseWidthBefore
+                    });
+                    await applyFuzzEdit(
+                        mainPage,
+                        { kind: 'width', glyph: 'beh-ar', master: 'M1', dw: 2 },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                iPage.evaluate(() => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.('beh-ar')
+                                        ?.findDrawingById?.('M1');
+                                    const modelNode =
+                                        drawing?.shapes?.[0]?.asPath?.()
+                                            ?.nodes?.[0];
+                                    const drawingNode =
+                                        oe?.drawingData?.shapes?.[0]
+                                            ?.nodes?.[0];
+                                    return {
+                                        keyboardPreviewCommitKind:
+                                            oe?.keyboardPreviewCommitState
+                                                ?.kind ?? null,
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        modelNodeX:
+                                            modelNode?.x == null
+                                                ? null
+                                                : Number(modelNode.x),
+                                        drawingNodeX:
+                                            drawingNode?.x == null
+                                                ? null
+                                                : Number(drawingNode.x),
+                                        modelWidth:
+                                            drawing?.width == null
+                                                ? null
+                                                : Number(drawing.width),
+                                        drawingWidth:
+                                            oe?.drawingData?.width == null
+                                                ? null
+                                                : Number(oe.drawingData.width)
+                                    };
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'offline pause (FH-212b / PM-391): I beforeGlyphModelRebuild caught ReadOnlyFontError refusal without aborting M +2 width rebuild'
+                            }
+                        )
+                        .toEqual({
+                            keyboardPreviewCommitKind: 'idle',
+                            inTransaction: false,
+                            modelNodeX: iArmed.x0,
+                            drawingNodeX: iArmed.x0,
+                            modelWidth: pauseWidthBefore + 2,
+                            drawingWidth: pauseWidthBefore + 2
                         });
                     await expect(
                         applyFuzzEdit(
@@ -23283,8 +23448,8 @@ test.describe('cloud collaboration fuzz', () => {
                 });
                 expect(
                     (snapshot.glyphs['beh-ar'] as any)?.M1?.width,
-                    'offline pause (FG-5/FG-1): L2 edit after recovery converged across all 5 windows'
-                ).toBe(pauseWidthBefore + 3);
+                    'offline pause (FG-5/FG-1 + FH-212b): M +2 remote edit and L2 +3 recovery edit converged across all 5 windows'
+                ).toBe(pauseWidthBefore + 5);
                 step++;
             }
 
@@ -29853,14 +30018,44 @@ test.describe('cloud collaboration fuzz', () => {
                         compWidth: compWidth0 + 7
                     });
 
-                    // M exits component-in-place editing via exitComponentEditing().
-                    const exitedState = await mainPage.evaluate(() => {
+                    // FH-212a (PM-390): while still inside component mode on
+                    // baseGlyph/M1, arm a real +10 right-sidebearing keyboard
+                    // preview and immediately call exitComponentEditing()
+                    // WITHOUT flushPendingKeyboardPreviewCommit(). Exiting must
+                    // synchronously commit the pending preview before popping
+                    // glyphStack, leaving keyboardPreviewCommitState idle and
+                    // converging both baseGlyph/M1 (+17) and recomposed
+                    // compositeGlyph/M1 (+17) across all 5 windows.
+                    const exitedState = await mainPage.evaluate(async () => {
                         const w = window as any;
                         const oe = w.glyphCanvas?.outlineEditor;
+                        const canvas = w.glyphCanvas?.canvas;
+                        oe.selectedPoints = [];
+                        oe.selectedAnchors = [];
+                        oe.selectedComponents = [];
+                        oe.selectedGuideHandle = null;
+                        oe.selectedSidebearingHandle = {
+                            side: 'right',
+                            editable: true
+                        };
+                        canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        const previewKindBeforeExit =
+                            oe._keyboardPreviewCommitState?.kind ?? null;
                         const exited = oe.exitComponentEditing();
                         const parsed = oe.parseGlyphStack?.() ?? [];
-                        return {
+                        const immediateState = {
+                            previewKindBeforeExit,
                             exited,
+                            keyboardPreviewCommitKind:
+                                oe.keyboardPreviewCommitState?.kind ?? null,
                             stackLen: parsed.length,
                             componentDepth: oe.getComponentDepth?.() ?? -1,
                             isEditingComponent:
@@ -29869,12 +30064,17 @@ test.describe('cloud collaboration fuzz', () => {
                             inTransaction:
                                 w.patchSyncEngine?.inTransaction === true
                         };
+                        w.patchSyncEngine?._cloudHold?.flushAll?.();
+                        await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        return immediateState;
                     });
                     expect(
                         exitedState,
-                        'component-in-place editing (FH-206 / FG-2): M exited component editing cleanly (glyphStack length 1, inTransaction false)'
+                        'component-in-place editing (FH-206 / FG-2 / FH-212a / PM-390): exitComponentEditing() auto-committed pending +10 sidebearing preview and exited cleanly'
                     ).toEqual({
+                        previewKindBeforeExit: 'pending',
                         exited: true,
+                        keyboardPreviewCommitKind: 'idle',
                         stackLen: 1,
                         componentDepth: 0,
                         isEditingComponent: false,
@@ -29883,13 +30083,24 @@ test.describe('cloud collaboration fuzz', () => {
                     });
 
                     snapshot = await checkAll(
-                        'after exiting component-in-place editing (FH-206 / FH-208d)',
-                        { convergeTimeout: 90000 }
+                        'after exiting component-in-place editing (FH-206 / FH-208d / FH-212a)',
+                        { convergeTimeout: 90000, expectChange: true }
                     );
                     expect(
-                        Number((snapshot.glyphs[baseGlyph] as any)?.M1?.width),
-                        `component-in-place editing (FH-206 / FG-2): all 5 windows converged ${baseGlyph}/M1 width to ${baseWidth0 + 7}`
-                    ).toBe(baseWidth0 + 7);
+                        {
+                            baseWidth: Number(
+                                (snapshot.glyphs[baseGlyph] as any)?.M1?.width
+                            ),
+                            compWidth: Number(
+                                (snapshot.glyphs[compositeGlyph] as any)?.M1
+                                    ?.width
+                            )
+                        },
+                        `component-in-place editing (FH-206 / FG-2 / FH-212a / PM-390): all 5 windows converged ${baseGlyph}/M1 (${baseWidth0 + 17}) and recomposed ${compositeGlyph}/M1 (${compWidth0 + 17})`
+                    ).toEqual({
+                        baseWidth: baseWidth0 + 17,
+                        compWidth: compWidth0 + 17
+                    });
                 } finally {
                     await mainPage
                         .evaluate(() => {

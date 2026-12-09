@@ -4228,7 +4228,12 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             });
             await Promise.all([commitTask, waiter]);
 
-            expect(events).toEqual(['write', 'finish', 'waiter:idle']);
+            expect(events).toEqual([
+                'write',
+                'endTransaction',
+                'finish',
+                'waiter:idle'
+            ]);
             expect(okEditor._keyboardPreviewCommitState.kind).toBe('idle');
 
             // 2) Refusal error: caught cleanly, rolls back sidebearing advances, resyncs, reports refusal, and returns to idle.
@@ -4361,6 +4366,307 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         } finally {
             window.patchSyncEngine = prevBridge;
             reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('PM-392: runKeyboardPreviewCommitTransaction() opens a bridge transaction for keyboard-outline and keyboard-anchor so refusals roll back model before resync', async () => {
+        const prevBridge = window.patchSyncEngine;
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+
+        try {
+            for (const changeSource of [
+                'keyboard-outline',
+                'keyboard-anchor'
+            ]) {
+                const order = [];
+                const refusalErr = new Error(
+                    `Refused ${changeSource} in read-only room`
+                );
+                refusalErr.name = 'ReadOnlyFontError';
+                refusalErr.reason = 'read-only';
+
+                const bridge = {
+                    inTransaction: false,
+                    beginTransaction: jest.fn(() => {
+                        bridge.inTransaction = true;
+                        order.push('beginTransaction');
+                    }),
+                    endTransaction: jest.fn(() => {
+                        bridge.inTransaction = false;
+                        order.push('endTransaction');
+                    }),
+                    abortTransaction: jest.fn(() => {
+                        bridge.inTransaction = false;
+                        order.push('abortTransaction');
+                    })
+                };
+                window.patchSyncEngine = bridge;
+
+                const editor = Object.create(OutlineEditor.prototype);
+                editor.currentGlyphName = 'A';
+                editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+                editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+                    activeDrawingId: 'L1',
+                    sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+                }));
+                editor._keyboardPreviewCommitState = {
+                    kind: 'pending',
+                    commit: { preMoveDesc: 'Move selection' },
+                    guard: null,
+                    sidebearingActive: false,
+                    refreshAfterCommit: false
+                };
+                editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                    () => changeSource
+                );
+                editor.saveDrawingData = jest.fn(async () => {
+                    order.push('saveDrawingData');
+                });
+                editor.writeKeyboardPreviewCommit = jest.fn(() => {
+                    order.push('writeKeyboardPreviewCommit');
+                    throw refusalErr;
+                });
+                editor.verifyPreviewEditCommitted = jest.fn();
+                editor.syncCurrentExactDrawingDataFromModel = jest.fn(() => {
+                    order.push('syncCurrentExactDrawingDataFromModel');
+                });
+                editor.glyphCanvas = {
+                    updatePropertyPanel: jest.fn(),
+                    render: jest.fn()
+                };
+
+                await expect(
+                    editor.commitPendingKeyboardPreviewCommit()
+                ).resolves.toBeUndefined();
+
+                expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+                expect(bridge.beginTransaction).toHaveBeenCalledWith(
+                    'Arrow key',
+                    null,
+                    {
+                        compileChangeSource: changeSource,
+                        compileEditType: null
+                    }
+                );
+                expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+                expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                    restoreModel: true,
+                    glyphNames: new Set(['A'])
+                });
+                expect(bridge.endTransaction).not.toHaveBeenCalled();
+                expect(order).toEqual([
+                    'beginTransaction',
+                    'saveDrawingData',
+                    'writeKeyboardPreviewCommit',
+                    'abortTransaction',
+                    'syncCurrentExactDrawingDataFromModel'
+                ]);
+                expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+                expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalErr);
+            }
+        } finally {
+            window.patchSyncEngine = prevBridge;
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+
+    test('PM-393: syncEditorDrawingIntoModelForRecomposition() reconciles pending remote drawing fields before syncing editor data into the model', () => {
+        const remoteShapes = [
+            {
+                nodes: [
+                    { x: 10, y: 20, nodetype: 'Line' },
+                    { x: 110, y: 20, nodetype: 'Line' },
+                    { x: 110, y: 220, nodetype: 'Line' }
+                ],
+                closed: true
+            }
+        ];
+        const remoteGuides = [{ pos: { x: 50, y: 0, angle: 90 }, name: 'g1' }];
+        const remoteAnchors = [{ name: 'bottom', x: 120, y: 0 }];
+
+        let syncedPayload = null;
+        const drawingModel = {
+            width: 750,
+            toJSON: () => ({
+                width: 750,
+                shapes: remoteShapes,
+                anchors: remoteAnchors,
+                guides: remoteGuides
+            }),
+            invalidateShapeCache: jest.fn(),
+            syncFromEditorDrawingData: jest.fn((payload) => {
+                syncedPayload = payload;
+            })
+        };
+
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({
+                fontModel: {
+                    findGlyph: (name) =>
+                        name === 'A'
+                            ? {
+                                  findDrawingById: (id) =>
+                                      id === 'L1' ? drawingModel : null
+                              }
+                            : null
+                }
+            });
+
+        try {
+            // 1) Anchor drag: preserves remote shapes, width, and guides while keeping dragged anchors.
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.pendingRemoteRefreshAfterDrag = true;
+            editor._dragType = 'anchor';
+            const draggedAnchors = [{ name: 'top', x: 300, y: 700 }];
+            const anchorDragDrawing = {
+                width: 500,
+                shapes: [
+                    { nodes: [{ x: 0, y: 0, nodetype: 'Line' }], closed: true }
+                ],
+                anchors: draggedAnchors,
+                guides: []
+            };
+
+            editor.syncEditorDrawingIntoModelForRecomposition(
+                'A',
+                'L1',
+                anchorDragDrawing
+            );
+
+            expect(
+                drawingModel.syncFromEditorDrawingData
+            ).toHaveBeenCalledTimes(1);
+            expect(syncedPayload.width).toBe(750);
+            expect(syncedPayload.shapes).toEqual(remoteShapes);
+            expect(syncedPayload.guides).toEqual(remoteGuides);
+            expect(syncedPayload.anchors).toEqual(draggedAnchors);
+
+            // 2) Sidebearing drag: preserves remote anchors and guides while keeping dragged width.
+            drawingModel.syncFromEditorDrawingData.mockClear();
+            syncedPayload = null;
+            editor._dragType = 'sidebearing';
+            const sidebearingDragDrawing = {
+                width: 620,
+                shapes: remoteShapes,
+                anchors: [{ name: 'stale', x: 1, y: 2 }],
+                guides: []
+            };
+
+            editor.syncEditorDrawingIntoModelForRecomposition(
+                'A',
+                'L1',
+                sidebearingDragDrawing
+            );
+
+            expect(
+                drawingModel.syncFromEditorDrawingData
+            ).toHaveBeenCalledTimes(1);
+            expect(syncedPayload.width).toBe(620);
+            expect(syncedPayload.anchors).toEqual(remoteAnchors);
+            expect(syncedPayload.guides).toEqual(remoteGuides);
+        } finally {
+            currentFontSpy.mockRestore();
+        }
+    });
+
+    test('PM-394: commitPendingKeyboardPreviewCommit() aborts open transaction and skips write if clearState() runs during await refreshFinalSidebearingWorkerStateBeforeCommit()', async () => {
+        const prevBridge = window.patchSyncEngine;
+        const bridge = {
+            inTransaction: false,
+            beginTransaction: jest.fn(() => {
+                bridge.inTransaction = true;
+            }),
+            endTransaction: jest.fn(() => {
+                bridge.inTransaction = false;
+            }),
+            abortTransaction: jest.fn(() => {
+                bridge.inTransaction = false;
+            })
+        };
+        window.patchSyncEngine = bridge;
+
+        try {
+            let resolveRefresh;
+            const refreshPromise = new Promise((resolve) => {
+                resolveRefresh = resolve;
+            });
+
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.currentGlyphName = 'A';
+            editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+            editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+                activeDrawingId: 'L1',
+                sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+            }));
+            Object.defineProperty(editor, 'keyboardPreviewEditFunnel', {
+                value: {
+                    cancelPendingCommit: jest.fn(),
+                    hasPendingWork: jest.fn(() => false),
+                    flushPendingCommit: jest.fn(async () => {}),
+                    clearQueued: jest.fn()
+                },
+                configurable: true
+            });
+            Object.defineProperty(editor, 'liveDragEditFunnel', {
+                value: { clearQueued: jest.fn() },
+                configurable: true
+            });
+            editor._hasOpenDragTransaction = false;
+            editor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'Adjust sidebearing' },
+                guard: { glyphName: 'A', drawingId: 'L1' },
+                sidebearingActive: true,
+                refreshAfterCommit: false
+            };
+            editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-sidebearing'
+            );
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+                () => refreshPromise
+            );
+            editor.previewEditConflicts = jest.fn(() => false);
+            editor.saveDrawingData = jest.fn(async () => {});
+            editor.writeKeyboardPreviewCommit = jest.fn();
+            editor.verifyPreviewEditCommitted = jest.fn();
+            editor.revertLiveSidebearingSessionAdvances = jest.fn(() => true);
+            editor.cancelPendingDragMetricsUpdate = jest.fn();
+            editor.resetLiveOutlineRefreshState = jest.fn();
+            editor.resetLiveAnchorRefreshState = jest.fn();
+            editor.resetLiveSidebearingRefreshState = jest.fn();
+            editor.resetInteractionState = jest.fn();
+            editor.resetMarqueeSelection = jest.fn();
+            editor.notifyEditToolsChanged = jest.fn();
+
+            const commitTask = editor.commitPendingKeyboardPreviewCommit();
+            expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+            expect(editor._keyboardPreviewCommitState.kind).toBe('committing');
+
+            // Simulate clearState() racing while the sidebearing worker refresh is in flight.
+            editor.clearState();
+            expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+
+            resolveRefresh();
+            await commitTask;
+
+            expect(editor.saveDrawingData).not.toHaveBeenCalled();
+            expect(editor.writeKeyboardPreviewCommit).not.toHaveBeenCalled();
+            expect(editor.previewEditConflicts).not.toHaveBeenCalled();
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(
+                editor.revertLiveSidebearingSessionAdvances
+            ).toHaveBeenCalledTimes(1);
+            expect(editor._keyboardPreviewCommitState.kind).toBe('idle');
+        } finally {
+            window.patchSyncEngine = prevBridge;
         }
     });
 });
