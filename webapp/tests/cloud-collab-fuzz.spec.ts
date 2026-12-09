@@ -29045,12 +29045,56 @@ test.describe('cloud collaboration fuzz', () => {
                     // FH-215a (PM-397): Repeat real-pointer drag on the same
                     // a/M1 node, commit a disjoint O2 width delta (+4) mid-drag,
                     // and abort via window blur instead of Escape.
-                    await mainPage.mouse.move(startX, startY);
                     await expect
                         .poll(
-                            () =>
-                                mainPage.evaluate(
-                                    ({ ci, ni }) => {
+                            async () => {
+                                const livePt = await mainPage.evaluate(
+                                    ({ origX, origY }) => {
+                                        const gc = (window as any).glyphCanvas;
+                                        if (
+                                            !gc?.canvas ||
+                                            typeof gc.toGlyphLocal !==
+                                                'function'
+                                        ) {
+                                            return null;
+                                        }
+                                        const p0 = gc.toGlyphLocal(0, 0);
+                                        const px = gc.toGlyphLocal(100, 0);
+                                        const py = gc.toGlyphLocal(0, 100);
+                                        const dx = px.glyphX - p0.glyphX;
+                                        const dy = py.glyphY - p0.glyphY;
+                                        if (!dx || !dy) return null;
+                                        const canvasX =
+                                            ((origX - p0.glyphX) / dx) * 100;
+                                        const canvasY =
+                                            ((origY - p0.glyphY) / dy) * 100;
+                                        const rect =
+                                            gc.canvas.getBoundingClientRect();
+                                        return {
+                                            clientX: rect.left + canvasX,
+                                            clientY: rect.top + canvasY
+                                        };
+                                    },
+                                    { origX: x0, origY: y0 }
+                                );
+                                if (livePt) {
+                                    startX = livePt.clientX;
+                                    startY = livePt.clientY;
+                                }
+                                await mainPage.mouse.move(
+                                    startX - 3,
+                                    startY - 3
+                                );
+                                await mainPage.mouse.move(startX, startY);
+                                return mainPage.evaluate(
+                                    async ({ ci, ni }) => {
+                                        await new Promise<void>((resolve) =>
+                                            requestAnimationFrame(() =>
+                                                requestAnimationFrame(() =>
+                                                    resolve()
+                                                )
+                                            )
+                                        );
                                         const hovered = (window as any)
                                             .glyphCanvas?.outlineEditor
                                             ?.hoveredPointIndex;
@@ -29060,10 +29104,11 @@ test.describe('cloud collaboration fuzz', () => {
                                         );
                                     },
                                     { ci: contourIndex, ni: nodeIndex }
-                                ),
+                                );
+                            },
                             {
                                 timeout: 10000,
-                                intervals: [20, 50, 100],
+                                intervals: [25, 50, 100, 200],
                                 message: `pointer drag blur abort (FH-215a / PM-397): real mouse hover re-acquired node on ${dragGlyph}/M1`
                             }
                         )
