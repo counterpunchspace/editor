@@ -6886,6 +6886,79 @@ export class OutlineEditor {
         return true;
     }
 
+    private revertLiveSidebearingSessionAdvances(): boolean {
+        const startAx = this._liveSidebearingSessionStartShapedAx;
+        if (!startAx) {
+            return false;
+        }
+
+        const textRunEditor = this.glyphCanvas?.textRunEditor;
+        const shapedGlyphs = textRunEditor?.shapedGlyphs;
+        if (!textRunEditor || !shapedGlyphs?.length) {
+            return false;
+        }
+
+        let metricsChanged = false;
+        const limit = Math.min(shapedGlyphs.length, startAx.length);
+        for (let glyphIndex = 0; glyphIndex < limit; glyphIndex++) {
+            const glyph = shapedGlyphs[glyphIndex];
+            const baselineAx = startAx[glyphIndex];
+            if (!Number.isFinite(baselineAx)) {
+                continue;
+            }
+            if (Math.abs((glyph.ax || 0) - baselineAx) <= 0.01) {
+                continue;
+            }
+            glyph.ax = baselineAx;
+            metricsChanged = true;
+        }
+
+        if (!metricsChanged) {
+            return false;
+        }
+
+        if (textRunEditor.intrinsicGlyphAdvances) {
+            textRunEditor.intrinsicGlyphAdvances.clear();
+            for (
+                let glyphIndex = 0;
+                glyphIndex < shapedGlyphs.length;
+                glyphIndex++
+            ) {
+                const glyph = shapedGlyphs[glyphIndex];
+                const glyphName =
+                    glyph.explicitGlyphName ||
+                    textRunEditor.glyphNameBuffer?.[glyphIndex];
+                if (
+                    !glyphName ||
+                    textRunEditor.intrinsicGlyphAdvances.has(glyphName)
+                ) {
+                    continue;
+                }
+                if (typeof glyph.ax === 'number' && Number.isFinite(glyph.ax)) {
+                    textRunEditor.intrinsicGlyphAdvances.set(
+                        glyphName,
+                        glyph.ax
+                    );
+                }
+            }
+        }
+
+        textRunEditor.buildClusterMap?.();
+        textRunEditor.updateCursorVisualPosition?.();
+        return true;
+    }
+
+    private clearLiveSidebearingSessionBaselines(): void {
+        this._lastLiveSidebearingAdvances = {};
+        this._liveSidebearingSessionStartWidths = {};
+        this._liveSidebearingSessionStartShapedAx = null;
+        this._pendingSidebearingBboxCenterAnchorScreen = null;
+        this._lastLiveSidebearingPreviewTargets = [];
+        this._lastLiveSidebearingRecomposeTargets = [];
+        this._lastLiveSidebearingWidthGlyphNames = new Set();
+        this._sidebearingAffectedGlyphNames = new Set();
+    }
+
     /**
      * Capture shaped ax + model widths once per live sidebearing session so
      * blob-swap reapply can reconstruct kerning-preserving advances.
@@ -18963,6 +19036,9 @@ export class OutlineEditor {
             return false;
         }
 
+        const previousSelectedDrawingId = this.selectedDrawingId;
+        const previousGlyphStack = this.glyphStack;
+
         withSuppressedModelRecording(() => {
             activePath = currentDrawingModel.addPath(false);
             activePath?._appendLine(snappedStart);
@@ -18998,7 +19074,26 @@ export class OutlineEditor {
             // a persisted sibling ID. Refresh the canvas snapshot as a whole
             // so later points and deletions stay on that sibling.
             this.syncCurrentExactDrawingDataFromModel();
-            this.syncMaterializedBackgroundDrawing(currentDrawingModel);
+            try {
+                this.syncMaterializedBackgroundDrawing(currentDrawingModel);
+            } catch (error) {
+                this.selectedDrawingId = previousSelectedDrawingId;
+                if (this.glyphStack !== previousGlyphStack) {
+                    this.glyphStack = previousGlyphStack;
+                    this.notifyGlyphStackChanged();
+                }
+                this.activePathDrawingSession = null;
+                this.pendingCommandPathEdit = null;
+                if (this.getSyncTransactionBridge()?.inTransaction) {
+                    throw error;
+                }
+                this.syncCurrentExactDrawingDataFromModel();
+                this.performHitDetection(null);
+                reportRefusedEdit(error);
+                this.glyphCanvas.updatePropertyPanel();
+                this.glyphCanvas.render();
+                return false;
+            }
         } else {
             this.syncCurrentContourDataFromModel(pathIndex, shapeIndex);
         }
@@ -20550,6 +20645,8 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed('Set sidebearing')) {
             return false;
         }
+        const previousPanX = this.glyphCanvas?.viewportManager?.panX;
+        const previousPanY = this.glyphCanvas?.viewportManager?.panY;
         const bridge = window.patchSyncEngine;
         const hasTransaction = typeof bridge?.beginTransaction === 'function';
         if (hasTransaction) {
@@ -20618,6 +20715,25 @@ export class OutlineEditor {
                 } else {
                     bridge.endTransaction();
                 }
+            }
+            if (failed) {
+                this.revertLiveSidebearingSessionAdvances();
+                if (
+                    typeof previousPanX === 'number' &&
+                    Number.isFinite(previousPanX) &&
+                    this.glyphCanvas?.viewportManager
+                ) {
+                    this.glyphCanvas.viewportManager.panX = previousPanX;
+                }
+                if (
+                    typeof previousPanY === 'number' &&
+                    Number.isFinite(previousPanY) &&
+                    this.glyphCanvas?.viewportManager
+                ) {
+                    this.glyphCanvas.viewportManager.panY = previousPanY;
+                }
+                this.clearLiveSidebearingSessionBaselines();
+                this.syncCurrentExactDrawingDataFromModel();
             }
         }
         return true;

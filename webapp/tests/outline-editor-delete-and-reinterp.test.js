@@ -3160,4 +3160,300 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
         );
         expect(editor.drawingData).toBeNull();
     });
+
+    test('startNewPathDrawingSession() rolls back virtual background materialization and reports refusal when syncMaterializedBackgroundDrawing throws (PM-381)', () => {
+        const refusalError = new Error('Sparse glyph not loaded');
+        const bridge = { inTransaction: false };
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.selectedDrawingId = 'virtual-bg-L1';
+        editor.glyphStack = 'A@virtual-bg-L1';
+        editor.activePathDrawingSession = null;
+        editor.pendingCommandPathEdit = null;
+        editor.isEditingComponent = jest.fn(() => false);
+        editor.updateEditorTitleBar = jest.fn();
+        editor.getCurrentDrawingDataFromStack = jest.fn(() => ({
+            id: 'virtual-bg-L1',
+            width: 500,
+            shapes: []
+        }));
+
+        const backgroundDrawing = {
+            id: 'virtual-bg-L1',
+            is_background: true,
+            paths: [],
+            shapes: [],
+            _getLinkedDrawings: () => [],
+            addPath: jest.fn(() => {
+                // Materializing a virtual background replaces its synthetic ID.
+                backgroundDrawing.id = 'BG1';
+                const path = { _appendLine: jest.fn() };
+                backgroundDrawing.paths.push(path);
+                backgroundDrawing.shapes.push({ Path: { nodes: [] } });
+                return path;
+            })
+        };
+
+        editor.getCurrentDrawingModel = jest.fn(() => backgroundDrawing);
+        editor.transformMouseToComponentSpace = jest.fn(() => ({
+            glyphX: 120,
+            glyphY: 240
+        }));
+        editor._snapPointForDrawing = jest.fn((pt) => pt);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        const syncSelectedIds = [];
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn(() => {
+            syncSelectedIds.push(editor.selectedDrawingId);
+        });
+        editor.syncMaterializedBackgroundDrawing = jest.fn(() => {
+            throw refusalError;
+        });
+        editor.performHitDetection = jest.fn();
+        editor.refreshAfterCommandPathEdit = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            const result = editor.startNewPathDrawingSession();
+
+            expect(result).toBe(false);
+            expect(editor.selectedDrawingId).toBe('virtual-bg-L1');
+            expect(editor.glyphStack).toBe('A@virtual-bg-L1');
+            expect(editor.activePathDrawingSession).toBeNull();
+            expect(editor.pendingCommandPathEdit).toBeNull();
+            expect(syncSelectedIds).toEqual(['BG1', 'virtual-bg-L1']);
+            expect(editor.performHitDetection).toHaveBeenCalledWith(null);
+            expect(reportRefusedEditSpy).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).toHaveBeenCalledTimes(1);
+            expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+            expect(editor.refreshAfterCommandPathEdit).not.toHaveBeenCalled();
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+            window.patchSyncEngine = previousPatchSyncEngine;
+        }
+    });
+
+    test('startNewPathDrawingSession() rethrows when an outer bridge transaction is active after syncMaterializedBackgroundDrawing throws (PM-381)', () => {
+        const refusalError = new Error('Sparse glyph not loaded');
+        const bridge = { inTransaction: true };
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.selectedDrawingId = 'virtual-bg-L1';
+        editor.glyphStack = 'A@virtual-bg-L1';
+        editor.activePathDrawingSession = null;
+        editor.pendingCommandPathEdit = null;
+        editor.isEditingComponent = jest.fn(() => false);
+        editor.updateEditorTitleBar = jest.fn();
+        editor.getCurrentDrawingDataFromStack = jest.fn(() => ({
+            id: 'virtual-bg-L1',
+            width: 500,
+            shapes: []
+        }));
+
+        const backgroundDrawing = {
+            id: 'virtual-bg-L1',
+            is_background: true,
+            paths: [],
+            shapes: [],
+            _getLinkedDrawings: () => [],
+            addPath: jest.fn(() => {
+                backgroundDrawing.id = 'BG1';
+                const path = { _appendLine: jest.fn() };
+                backgroundDrawing.paths.push(path);
+                backgroundDrawing.shapes.push({ Path: { nodes: [] } });
+                return path;
+            })
+        };
+
+        editor.getCurrentDrawingModel = jest.fn(() => backgroundDrawing);
+        editor.transformMouseToComponentSpace = jest.fn(() => ({
+            glyphX: 120,
+            glyphY: 240
+        }));
+        editor._snapPointForDrawing = jest.fn((pt) => pt);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.syncMaterializedBackgroundDrawing = jest.fn(() => {
+            throw refusalError;
+        });
+        editor.performHitDetection = jest.fn();
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            expect(() => editor.startNewPathDrawingSession()).toThrow(
+                refusalError
+            );
+            expect(editor.selectedDrawingId).toBe('virtual-bg-L1');
+            expect(editor.glyphStack).toBe('A@virtual-bg-L1');
+            expect(editor.activePathDrawingSession).toBeNull();
+            expect(editor.pendingCommandPathEdit).toBeNull();
+            expect(reportRefusedEditSpy).not.toHaveBeenCalled();
+            expect(
+                editor.glyphCanvas.updatePropertyPanel
+            ).not.toHaveBeenCalled();
+            expect(editor.glyphCanvas.render).not.toHaveBeenCalled();
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+            window.patchSyncEngine = previousPatchSyncEngine;
+        }
+    });
+
+    test('setSidebearingValue() restores drawingData, live text-run advances, viewport pan, and session baselines when sync throws (PM-382)', () => {
+        const callOrder = [];
+        const bridge = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn(() => {
+                callOrder.push('abortTransaction');
+            })
+        };
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        window.patchSyncEngine = bridge;
+
+        const shapedGlyphs = [
+            { explicitGlyphName: 'A', ax: 500 },
+            { explicitGlyphName: 'B', ax: 450 }
+        ];
+        const intrinsicGlyphAdvances = new Map([
+            ['A', 500],
+            ['B', 450]
+        ]);
+        const textRunEditor = {
+            shapedGlyphs,
+            glyphNameBuffer: ['A', 'B'],
+            intrinsicGlyphAdvances,
+            buildClusterMap: jest.fn(),
+            updateCursorVisualPosition: jest.fn()
+        };
+        const viewportManager = { panX: 120, panY: 40, scale: 1 };
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor._lastLiveSidebearingRecomposeTargets = [];
+        editor._lastLiveSidebearingPreviewTargets = [];
+        editor._lastLiveSidebearingAdvances = {};
+        editor._liveSidebearingSessionStartWidths = {};
+        editor._liveSidebearingSessionStartShapedAx = null;
+        editor.glyphCanvas = {
+            textRunEditor,
+            viewportManager,
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        editor.isEditingBackgroundDrawing = jest.fn(() => false);
+        editor.isAutomaticComposedDrawing = jest.fn(() => false);
+        editor.getCurrentDirectSidebearing = jest.fn(() => 50);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.getSelectionScopeDrawingModel = jest.fn(() => ({
+            clearEffectiveSidebearingKey: jest.fn()
+        }));
+        editor.applySidebearingDelta = jest.fn(() => {
+            // Simulate applySidebearingDelta capturing session baselines and
+            // shifting live text-run advances + viewport pan before sync throws.
+            editor._liveSidebearingSessionStartWidths = { A: 500, B: 450 };
+            editor._liveSidebearingSessionStartShapedAx = [500, 450];
+            editor._lastLiveSidebearingAdvances = { A: 530, B: 480 };
+            shapedGlyphs[0].ax = 530;
+            shapedGlyphs[1].ax = 480;
+            intrinsicGlyphAdvances.set('A', 530);
+            intrinsicGlyphAdvances.set('B', 480);
+            viewportManager.panX = 105;
+            return true;
+        });
+        editor.saveDrawingData = jest.fn();
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn(() => {
+            callOrder.push('syncCurrentExactDrawingDataFromModel');
+        });
+        const refusalError = new Error('Sparse closure write refused');
+        editor._syncCurrentGlyphToYDoc = jest.fn(() => {
+            throw refusalError;
+        });
+
+        try {
+            expect(() => editor.setSidebearingValue('left', 80)).toThrow(
+                refusalError
+            );
+
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(callOrder).toEqual([
+                'abortTransaction',
+                'syncCurrentExactDrawingDataFromModel'
+            ]);
+            expect(shapedGlyphs.map((g) => g.ax)).toEqual([500, 450]);
+            expect(intrinsicGlyphAdvances.get('A')).toBe(500);
+            expect(intrinsicGlyphAdvances.get('B')).toBe(450);
+            expect(textRunEditor.buildClusterMap).toHaveBeenCalledTimes(1);
+            expect(
+                textRunEditor.updateCursorVisualPosition
+            ).toHaveBeenCalledTimes(1);
+            expect(viewportManager.panX).toBe(120);
+            expect(viewportManager.panY).toBe(40);
+            expect(editor._liveSidebearingSessionStartShapedAx).toBeNull();
+            expect(editor._lastLiveSidebearingAdvances).toEqual({});
+            expect(editor._liveSidebearingSessionStartWidths).toEqual({});
+        } finally {
+            window.patchSyncEngine = previousPatchSyncEngine;
+        }
+    });
+
+    test('GlyphCanvas.commitPropertyPanelValue() reports refusal, updates property panel, and renders when setSidebearingValue throws (PM-382)', async () => {
+        const { GlyphCanvas } = require('../js/glyph-canvas');
+        const refusalError = new Error('Sparse closure write refused');
+        const canvas = Object.create(GlyphCanvas.prototype);
+        canvas.getCurrentEditingDrawingModel = jest.fn(() => ({
+            isAutomaticAlignedDrawing: () => false
+        }));
+        canvas.outlineEditor = {
+            setSidebearingValue: jest.fn(() => {
+                throw refusalError;
+            })
+        };
+        canvas.updatePropertyPanel = jest.fn();
+        canvas.render = jest.fn();
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+        try {
+            await canvas.commitPropertyPanelValue('left', '80');
+
+            expect(
+                canvas.outlineEditor.setSidebearingValue
+            ).toHaveBeenCalledWith('left', 80);
+            expect(reportRefusedEditSpy).toHaveBeenCalledTimes(1);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(canvas.updatePropertyPanel).toHaveBeenCalledTimes(1);
+            expect(canvas.render).toHaveBeenCalledTimes(1);
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
 });

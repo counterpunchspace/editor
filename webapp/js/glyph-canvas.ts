@@ -7834,6 +7834,7 @@ class GlyphCanvas {
             } catch (error) {
                 reportRefusedEdit(error);
                 this.updatePropertyPanel();
+                this.render();
                 return;
             }
             if (appliedNumeric) {
