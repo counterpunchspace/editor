@@ -165,6 +165,7 @@ import {
     planOutboundPartsOrThrow,
     refreshEditorAfterGlyphDocumentCatchUp,
     relayGlyphStateToLinkedWindows,
+    rememberGlyphLogCursor,
     rememberLoadedDocumentLogCursor,
     roomTokenExpiresAt,
     runCloudVisibleReconnectRebaseline,
@@ -2773,15 +2774,23 @@ export class CloudAdapter {
         return msg.hasMore === true;
     }
 
+    private _advanceAppliedLogId(logId: number): void {
+        this._appliedLogId = Math.max(this._appliedLogId ?? 0, logId);
+        if (this._documentId.startsWith('glyph:')) {
+            rememberGlyphLogCursor(
+                this._bridge,
+                this._documentId,
+                this._appliedLogId
+            );
+        }
+    }
+
     private _advanceAppliedLogIdFromPage(msg: Record<string, unknown>): void {
         if (
             typeof msg.throughLogId === 'number' &&
             Number.isInteger(msg.throughLogId)
         ) {
-            this._appliedLogId = Math.max(
-                this._appliedLogId ?? 0,
-                msg.throughLogId as number
-            );
+            this._advanceAppliedLogId(msg.throughLogId as number);
         }
     }
 
@@ -3415,10 +3424,7 @@ export class CloudAdapter {
                 Number.isInteger(options.throughLogId) &&
                 options.throughLogId > 0
             ) {
-                this._appliedLogId = Math.max(
-                    this._appliedLogId ?? 0,
-                    options.throughLogId
-                );
+                this._advanceAppliedLogId(options.throughLogId);
             }
         } else {
             let updatesToApply = mergedUpdates;
@@ -5404,7 +5410,7 @@ export class CloudAdapter {
                 return;
             }
             if (message.ownRow) {
-                this._appliedLogId = logId;
+                this._advanceAppliedLogId(logId);
                 continue;
             }
             const envelopes = message.collaborationMessages?.length
@@ -5426,7 +5432,7 @@ export class CloudAdapter {
                     return;
                 }
             }
-            this._appliedLogId = logId;
+            this._advanceAppliedLogId(logId);
             if (
                 this._isStopped() ||
                 this._pendingTerminalCloseDetail !== null ||
@@ -5482,7 +5488,7 @@ export class CloudAdapter {
             );
             return;
         }
-        this._appliedLogId = lastLogId;
+        this._advanceAppliedLogId(lastLogId);
     }
 
     // ── Helpers ───────────────────────────────────────────────────
