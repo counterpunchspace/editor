@@ -2777,11 +2777,18 @@ export class CloudAdapter {
     private _advanceAppliedLogId(logId: number): void {
         this._appliedLogId = Math.max(this._appliedLogId ?? 0, logId);
         if (this._documentId.startsWith('glyph:')) {
-            rememberGlyphLogCursor(
-                this._bridge,
-                this._documentId,
-                this._appliedLogId
-            );
+            const partedHeldFromLogId = this._partedInbound.earliestHeldLogId();
+            const appliedToDocLogId =
+                partedHeldFromLogId !== null
+                    ? Math.min(this._appliedLogId, partedHeldFromLogId - 1)
+                    : this._appliedLogId;
+            if (appliedToDocLogId > 0) {
+                rememberGlyphLogCursor(
+                    this._bridge,
+                    this._documentId,
+                    appliedToDocLogId
+                );
+            }
         }
     }
 

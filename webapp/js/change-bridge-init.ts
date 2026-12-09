@@ -1533,7 +1533,7 @@ async function refreshCanvasFromCommittedModelSync(
         // reset layerData to the pre-drag (Y.Doc) state, corrupting the drag
         // baseline and producing wrong undo history. Defer the refresh until
         // the drag ends (onMouseUp checks pendingRemoteRefreshAfterDrag).
-        if (oe?.draggingSomething) {
+        if (oe?.draggingSomething || oe?.isDragCommitInFlight) {
             if (oe) {
                 oe.pendingRemoteRefreshAfterDrag = true;
             }
@@ -1644,6 +1644,7 @@ function isBusyWithOwnEdit(): boolean {
     const oe = window.glyphCanvas?.outlineEditor;
     return (
         oe?.draggingSomething === true ||
+        oe?.isDragCommitInFlight === true ||
         oe?.hasPendingKeyboardPreviewCommit?.() === true
     );
 }

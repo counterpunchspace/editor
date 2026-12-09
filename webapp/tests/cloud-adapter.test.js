@@ -5962,6 +5962,81 @@ describe('large updates sent as several room transactions', () => {
         adapter.disconnect();
     });
 
+    it('CT-354: clamps glyphLogCursors below held multipart leading parts until applied', () => {
+        const {
+            glyphLogCursorFor,
+            rememberGlyphLogCursor
+        } = require('../js/cloud-adapter-support.ts');
+        const docToken = {};
+        const bridge = {
+            getDocumentResidencyToken: (docId) =>
+                docId === 'glyph:g-parted' ? docToken : null
+        };
+        const adapter = new CloudAdapter({
+            assetId: 'asset-123',
+            documentId: 'glyph:g-parted'
+        });
+        adapter._bridge = bridge;
+        const { parts } = partedPeerEdit(610);
+        adapter._applyRemoteUpdate = jest.fn(() => true);
+        adapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        adapter._appliedLogId = 9;
+        rememberGlyphLogCursor(bridge, 'glyph:g-parted', 9);
+
+        // Leading part at logId 10 is held, not applied to the Y.Doc:
+        // _appliedLogId tracks wire order (10) while glyphLogCursors stays at 9.
+        queuePart(adapter, parts[0], 10);
+        expect(adapter._applyRemoteUpdate).not.toHaveBeenCalled();
+        expect(adapter._appliedLogId).toBe(10);
+        expect(adapter._partedInbound.earliestHeldLogId()).toBe(10);
+        expect(glyphLogCursorFor(bridge, 'glyph:g-parted')).toBe(9);
+
+        // Socket drop before part 2 rewinds _appliedLogId and leaves glyphLogCursors unpoisoned.
+        adapter._abandonSocketState();
+        expect(adapter._appliedLogId).toBe(9);
+        expect(glyphLogCursorFor(bridge, 'glyph:g-parted')).toBe(9);
+
+        // Replaying all parts keeps glyphLogCursors clamped at 9 until the final part applies.
+        parts.forEach((part, index) => {
+            queuePart(adapter, part, 10 + index);
+            if (index < parts.length - 1) {
+                expect(adapter._applyRemoteUpdate).not.toHaveBeenCalled();
+                expect(glyphLogCursorFor(bridge, 'glyph:g-parted')).toBe(9);
+            }
+        });
+        const finalLogId = 10 + parts.length - 1;
+        expect(adapter._applyRemoteUpdate).toHaveBeenCalledTimes(1);
+        expect(adapter._partedInbound.earliestHeldLogId()).toBeNull();
+        expect(adapter._appliedLogId).toBe(finalLogId);
+        expect(glyphLogCursorFor(bridge, 'glyph:g-parted')).toBe(finalLogId);
+        adapter.disconnect();
+
+        // When the leading part is at logId 1, clamped cursor is 0 so nothing is recorded.
+        const zeroDocToken = {};
+        const zeroBridge = {
+            getDocumentResidencyToken: (docId) =>
+                docId === 'glyph:g-parted-zero' ? zeroDocToken : null
+        };
+        const zeroAdapter = new CloudAdapter({
+            assetId: 'asset-123',
+            documentId: 'glyph:g-parted-zero'
+        });
+        zeroAdapter._bridge = zeroBridge;
+        zeroAdapter._applyRemoteUpdate = jest.fn(() => true);
+        zeroAdapter._transitionInitialSync({
+            kind: 'synced',
+            serverStateApplied: true
+        });
+        zeroAdapter._appliedLogId = 0;
+        queuePart(zeroAdapter, parts[0], 1);
+        expect(zeroAdapter._appliedLogId).toBe(1);
+        expect(glyphLogCursorFor(zeroBridge, 'glyph:g-parted-zero')).toBe(0);
+        zeroAdapter.disconnect();
+    });
+
     it('a peer row between parts applies the held parts first, in log order', () => {
         const adapter = new CloudAdapter({ assetId: 'asset-123' });
         const { parts } = partedPeerEdit(62);

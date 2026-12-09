@@ -1701,6 +1701,9 @@ export class OutlineEditor {
     private _dragTransactionGeneration = 0;
     private _pointerReleaseGeneration = 0;
     private _activeDragCommitPromise: Promise<void> | null = null;
+    public get isDragCommitInFlight(): boolean {
+        return this._activeDragCommitPromise != null;
+    }
     currentGlyphName: string | null = null;
     private authoringRootGlyphName: string | null = null;
     private rootFeatureVariationSelection: {
@@ -1892,6 +1895,21 @@ export class OutlineEditor {
             }
         } catch {
             // Best-effort collection during transaction abort.
+        }
+        for (const name of this._sidebearingAffectedGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const target of this._lastLiveSidebearingRecomposeTargets ?? []) {
+            addGlyphName(target?.glyphName);
+        }
+        for (const name of this._lastLiveSidebearingWidthGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const name of this._anchorAffectedGlyphNames ?? []) {
+            addGlyphName(name);
+        }
+        for (const target of this._lastLiveAnchorRecomposeTargets ?? []) {
+            addGlyphName(target?.glyphName);
         }
         if (extraGlyphNames) {
             for (const name of extraGlyphNames) {
@@ -5813,7 +5831,7 @@ export class OutlineEditor {
         if (!this.active || !this.glyphModelRebuildTouchesEdit(event)) {
             return;
         }
-        if (this.draggingSomething) {
+        if (this.draggingSomething || this.isDragCommitInFlight) {
             // The drag's commit looks the model drawing up when it writes.
             this.pendingRemoteRefreshAfterDrag = true;
             return;
@@ -20734,9 +20752,9 @@ export class OutlineEditor {
                 ) {
                     this.glyphCanvas.viewportManager.panY = previousPanY;
                 }
-                this.clearLiveSidebearingSessionBaselines();
                 this.syncCurrentExactDrawingDataFromModel();
             }
+            this.clearLiveSidebearingSessionBaselines();
         }
         return true;
     }
@@ -22958,7 +22976,11 @@ export class OutlineEditor {
                 this._markRefreshAfterPreviewCommit();
                 return;
             }
-            if (!isCurrentFetch() || this.draggingSomething) {
+            if (
+                !isCurrentFetch() ||
+                this.draggingSomething ||
+                this.isDragCommitInFlight
+            ) {
                 return;
             }
 
@@ -23510,12 +23532,11 @@ export class OutlineEditor {
             (this._dragType === 'point' ||
                 this._dragType === 'component' ||
                 this._dragType === 'slide-point' ||
-                this._dragType === 'sidebearing') &&
-            Array.isArray(storedJson.anchors)
+                this._dragType === 'sidebearing')
         ) {
-            currentDrawingData.anchors = JSON.parse(
-                JSON.stringify(storedJson.anchors)
-            );
+            currentDrawingData.anchors = Array.isArray(storedJson.anchors)
+                ? JSON.parse(JSON.stringify(storedJson.anchors))
+                : [];
         }
         if (
             storedJson &&
@@ -23527,14 +23548,10 @@ export class OutlineEditor {
                 JSON.stringify(storedJson.shapes)
             );
         }
-        if (
-            storedJson &&
-            this._dragType !== 'guide' &&
-            Array.isArray(storedJson.guides)
-        ) {
-            currentDrawingData.guides = JSON.parse(
-                JSON.stringify(storedJson.guides)
-            );
+        if (storedJson && this._dragType !== 'guide') {
+            currentDrawingData.guides = Array.isArray(storedJson.guides)
+                ? JSON.parse(JSON.stringify(storedJson.guides))
+                : [];
         }
     }
 

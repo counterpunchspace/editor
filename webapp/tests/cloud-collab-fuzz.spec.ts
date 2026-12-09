@@ -9992,6 +9992,362 @@ test.describe('cloud collaboration fuzz', () => {
                 step++;
             }
 
+            // ── Phase 3b-ws-ct352 (FH-209): online non-socket glyph HTTP POST /live race while font-core WS is dropped/reconnecting (CT-352/b/c) ─
+            {
+                const peerAnchorName = 'fuzz.ct352_peer';
+                const targetGlyph = await ownerSecondPage.evaluate(() => {
+                    const w = window as any;
+                    const font = w.currentFontModel;
+                    const bridge = w.patchSyncEngine;
+                    const candidates = ['beh-ar', 'alef-ar', 'reh-ar', 'l'];
+                    for (const name of candidates) {
+                        const glyph = font?.findGlyph?.(name);
+                        const m1 = glyph?.findDrawingById?.('M1');
+                        const docId: string | null =
+                            bridge?.glyphDocumentIdForName?.(name) ?? null;
+                        if (
+                            !glyph ||
+                            !m1 ||
+                            !docId ||
+                            !docId.startsWith('glyph:')
+                        ) {
+                            continue;
+                        }
+                        if (
+                            bridge?.hasResidentGlyphDocument?.(docId) !== true
+                        ) {
+                            continue;
+                        }
+                        const isKeyed = Boolean(
+                            glyph.leftMetricsKey ||
+                            glyph.rightMetricsKey ||
+                            glyph.widthMetricsKey ||
+                            m1.leftMetricsKey ||
+                            m1.rightMetricsKey ||
+                            m1.widthMetricsKey
+                        );
+                        if (isKeyed) {
+                            continue;
+                        }
+                        const isComposite = (m1.shapes ?? []).some(
+                            (shape: any) =>
+                                shape?.type === 'Component' ||
+                                typeof shape?.reference === 'string'
+                        );
+                        if (isComposite) {
+                            continue;
+                        }
+                        if (
+                            typeof m1.width !== 'number' ||
+                            !Number.isFinite(m1.width)
+                        ) {
+                            continue;
+                        }
+                        return {
+                            name,
+                            docId,
+                            widthBefore: m1.width as number
+                        };
+                    }
+                    return null;
+                });
+                expect(
+                    targetGlyph,
+                    'FH-209 (CT-352/b/c): found resident unkeyed non-composite target glyph on O2'
+                ).not.toBeNull();
+                const target = targetGlyph!;
+
+                // Open target briefly on O2 then switch back to 'a' so target
+                // transitions from a synced glyph WS to a non-socket glyph
+                // (exercising CT-352c's WS -> glyphLogCursors sync), and keep
+                // M focused on 'l'.
+                await openFuzzGlyph(
+                    ownerSecondPage,
+                    target.name,
+                    FUZZ_STATIONS[0].id
+                );
+                await expect
+                    .poll(
+                        () =>
+                            ownerSecondPage.evaluate((docId) => {
+                                const session = (window as any).cloudPlugin
+                                    ?._liveSession;
+                                const st =
+                                    session?.getGlyphTransportState?.(docId);
+                                return (
+                                    st?.kind === 'socket' &&
+                                    st.adapter?.isTransportSynced?.() === true
+                                );
+                            }, target.docId),
+                        {
+                            timeout: 30000,
+                            intervals: [25, 50, 100, 200],
+                            message: `FH-209 (CT-352c): ${target.name} WS synced on O2 before switching back to a`
+                        }
+                    )
+                    .toBe(true);
+                await openFuzzGlyph(ownerSecondPage, 'a', FUZZ_STATIONS[0].id);
+                await openFuzzGlyph(mainPage, 'l', FUZZ_STATIONS[0].id);
+                await expect
+                    .poll(
+                        () =>
+                            ownerSecondPage.evaluate((docId) => {
+                                const w = window as any;
+                                const bridge = w.patchSyncEngine;
+                                const session = w.cloudPlugin?._liveSession;
+                                const liveIds: string[] =
+                                    session?.liveDocumentIds?.() ?? [];
+                                return {
+                                    resident:
+                                        bridge?.hasResidentGlyphDocument?.(
+                                            docId
+                                        ) === true,
+                                    isLive: liveIds.includes(docId)
+                                };
+                            }, target.docId),
+                        {
+                            timeout: 30000,
+                            intervals: [25, 50, 100, 200],
+                            message: `FH-209 (CT-352/b/c): ${target.name} is resident and non-socket on O2 after switching to a`
+                        }
+                    )
+                    .toEqual({ resident: true, isLive: false });
+                await Promise.all([
+                    waitForCloudLiveIdle(ownerSecondPage, 60000),
+                    waitForCloudLiveIdle(mainPage, 60000)
+                ]);
+
+                const fontCoreWsPath = await ownerSecondPage.evaluate(() => {
+                    const session = (window as any).cloudPlugin?._liveSession;
+                    const coreSt =
+                        session?.getGlyphTransportState?.('font-core');
+                    const adapter =
+                        coreSt &&
+                        (coreSt.kind === 'socket' ||
+                            coreSt.kind === 'draining' ||
+                            coreSt.kind === 'connecting')
+                            ? coreSt.adapter
+                            : null;
+                    const rawUrl: string | undefined = adapter?._ws?.url;
+                    if (!rawUrl) {
+                        return null;
+                    }
+                    try {
+                        return new URL(rawUrl).pathname;
+                    } catch {
+                        return null;
+                    }
+                });
+
+                record(
+                    `FH-209 (CT-352/b/c): holding O2 font-core WS while M adds ${peerAnchorName} on ${target.name}/M1 and O2 publishes width +7 over HTTP POST /live`
+                );
+
+                let holdFontCoreWs = true;
+                await ownerSecondPage.routeWebSocket(
+                    (url) =>
+                        holdFontCoreWs &&
+                        (fontCoreWsPath
+                            ? url.pathname === fontCoreWsPath
+                            : url.pathname.endsWith('/shards/font-core')),
+                    (ws) => {
+                        void ws.close();
+                    }
+                );
+
+                try {
+                    const closedFontCore = await ownerSecondPage.evaluate(
+                        () => {
+                            const session = (window as any).cloudPlugin
+                                ?._liveSession;
+                            const coreSt =
+                                session?.getGlyphTransportState?.('font-core');
+                            const adapter =
+                                coreSt &&
+                                (coreSt.kind === 'socket' ||
+                                    coreSt.kind === 'draining' ||
+                                    coreSt.kind === 'connecting')
+                                    ? coreSt.adapter
+                                    : null;
+                            if (
+                                adapter?._ws &&
+                                (adapter._ws.readyState === WebSocket.OPEN ||
+                                    adapter._ws.readyState ===
+                                        WebSocket.CONNECTING)
+                            ) {
+                                adapter._ws.close(4000, 'fuzz-ct352-hold');
+                                return 1;
+                            }
+                            return 0;
+                        }
+                    );
+                    expect(
+                        closedFontCore,
+                        'FH-209 (CT-352/b/c): closed O2 font-core WS cleanly'
+                    ).toBe(1);
+
+                    await expect
+                        .poll(
+                            () =>
+                                ownerSecondPage.evaluate(() => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    const coreSt =
+                                        session?.getGlyphTransportState?.(
+                                            'font-core'
+                                        );
+                                    const adapter =
+                                        coreSt &&
+                                        (coreSt.kind === 'socket' ||
+                                            coreSt.kind === 'draining' ||
+                                            coreSt.kind === 'connecting')
+                                            ? coreSt.adapter
+                                            : null;
+                                    return (
+                                        adapter?._ws?.readyState !==
+                                        WebSocket.OPEN
+                                    );
+                                }),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-209 (CT-352/b/c): O2 font-core WS is dropped/reconnecting before peer edit'
+                            }
+                        )
+                        .toBe(true);
+
+                    // M commits a disjoint edit to target (add anchor) and settles.
+                    await mainPage.evaluate(
+                        async ({ glyphName, anchorName }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const bridge = w.patchSyncEngine;
+                            const m1 = font
+                                ?.findGlyph?.(glyphName)
+                                ?.findDrawingById?.('M1');
+                            if (!bridge || !m1) {
+                                throw new Error(
+                                    `FH-209: missing ${glyphName}/M1 on M`
+                                );
+                            }
+                            bridge.beginTransaction(
+                                `FH-209 peer anchor ${anchorName}`,
+                                null,
+                                {
+                                    compileChangeSource: 'mouse-drag-anchor',
+                                    compileEditType: null
+                                }
+                            );
+                            try {
+                                m1.addAnchor(123, 456, anchorName);
+                            } finally {
+                                bridge.endTransaction();
+                            }
+                            bridge._cloudHold?.flushAll?.();
+                            await bridge.waitForPendingCloudCommits?.();
+                        },
+                        {
+                            glyphName: target.name,
+                            anchorName: peerAnchorName
+                        }
+                    );
+                    await waitForCloudLiveIdle(mainPage, 60000);
+
+                    // O2 commits a disjoint edit (width +7) on non-socket target
+                    // via HTTP POST /live, overwriting FontRoomDO's
+                    // glyphRevisionFeed[target] with O2's own revision.
+                    await applyFuzzEdit(
+                        ownerSecondPage,
+                        {
+                            kind: 'width',
+                            glyph: target.name,
+                            master: 'M1',
+                            dw: 7
+                        },
+                        { skipOpen: true }
+                    );
+
+                    // Verify O2 catches up target via ack.lastLogId jump and
+                    // receives M's anchor EVEN BEFORE releasing O2's font-core WS.
+                    await expect
+                        .poll(
+                            () =>
+                                ownerSecondPage.evaluate(
+                                    ({ glyphName, anchorName }) => {
+                                        const w = window as any;
+                                        const m1 = w.currentFontModel
+                                            ?.findGlyph?.(glyphName)
+                                            ?.findDrawingById?.('M1');
+                                        const anchors: Array<{
+                                            name: string;
+                                            x: number;
+                                            y: number;
+                                        }> = m1?.anchors ?? [];
+                                        const hasPeerAnchor = anchors.some(
+                                            (a) => a.name === anchorName
+                                        );
+                                        const session =
+                                            w.cloudPlugin?._liveSession;
+                                        const coreSt =
+                                            session?.getGlyphTransportState?.(
+                                                'font-core'
+                                            );
+                                        const coreAdapter =
+                                            coreSt &&
+                                            (coreSt.kind === 'socket' ||
+                                                coreSt.kind === 'draining' ||
+                                                coreSt.kind === 'connecting')
+                                                ? coreSt.adapter
+                                                : null;
+                                        return {
+                                            hasPeerAnchor,
+                                            width: m1?.width ?? null,
+                                            fontCoreOpen:
+                                                coreAdapter?._ws?.readyState ===
+                                                WebSocket.OPEN
+                                        };
+                                    },
+                                    {
+                                        glyphName: target.name,
+                                        anchorName: peerAnchorName
+                                    }
+                                ),
+                            {
+                                timeout: 30000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-209 (CT-352/b/c): O2 caught up ${target.name}/M1 via POST /live ack.lastLogId jump and received M's ${peerAnchorName} anchor while font-core WS was still dropped`
+                            }
+                        )
+                        .toEqual({
+                            hasPeerAnchor: true,
+                            width: target.widthBefore + 7,
+                            fontCoreOpen: false
+                        });
+                } finally {
+                    holdFontCoreWs = false;
+                }
+
+                await waitForCloudLiveIdle(ownerSecondPage, 90000);
+                snapshot = await checkAll(
+                    'after CT-352 online non-socket HTTP POST /live race (FH-209)',
+                    { convergeTimeout: 90000, expectChange: true }
+                );
+                expect(
+                    (snapshot.glyphs[target.name] as any)?.M1?.width,
+                    `FH-209 (CT-352/b/c): all 5 windows converged ${target.name}/M1 width (+7)`
+                ).toBe(target.widthBefore + 7);
+                const convergedPeerAnchor = (
+                    ((snapshot.glyphs[target.name] as any)?.M1?.anchors ??
+                        []) as Array<[string, number, number]>
+                ).find((a) => a[0] === peerAnchorName);
+                expect(
+                    convergedPeerAnchor,
+                    `FH-209 (CT-352/b/c): all 5 windows converged M's ${peerAnchorName} anchor on ${target.name}/M1`
+                ).toEqual([peerAnchorName, 123, 456]);
+                step++;
+            }
+
             // ── Phase 3b-rebaseline: WS rebaseline-required + 4008 close mid-burst ─
             // Exercises server-initiated `rebaseline-required` on font-core
             // (`_canSkipBootstrapOnReconnect = false`, R2 bootstrap + outbox

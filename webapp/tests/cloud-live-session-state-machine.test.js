@@ -874,4 +874,71 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             session.disconnect();
         }
     });
+
+    test('CT-355: keeps glyph in _httpPublishedGlyphIdsNeedingCatchUp when catchUpDocuments skips it', async () => {
+        const docToken = {};
+        const bridge = {
+            ...makeBridge(),
+            getDocumentResidencyToken: (docId) =>
+                docId === 'glyph:g-ct355' ? docToken : null
+        };
+        const session = new CloudLiveSession({
+            bridge,
+            assetId: 'asset-ct355',
+            token: 'tok-ct355',
+            roomUrl: 'https://rooms.example/room',
+            websiteBaseUrl: 'https://example.test'
+        });
+        const catchUpSpy = jest.spyOn(session, 'catchUpDocuments');
+        try {
+            await session.syncLiveDocumentIds([]);
+            catchUpSpy.mockClear();
+
+            // When catchUpDocuments skips the document (e.g. connecting live adapter) and returns [],
+            // the glyph must remain queued in _httpPublishedGlyphIdsNeedingCatchUp.
+            catchUpSpy.mockResolvedValueOnce([]);
+            publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
+                opts.onAck?.({ lastLogId: 3, partCount: 1 });
+                return true;
+            });
+            bridge.emitLocalUpdate(
+                new Uint8Array([1, 2, 3]),
+                makeEnvelope('tx-ct355-skip'),
+                'glyph:g-ct355'
+            );
+            await session.flushPendingHttpPublishes();
+            await new Promise((r) => setTimeout(r, 0));
+            expect(catchUpSpy).toHaveBeenCalledWith(
+                [{ documentId: 'glyph:g-ct355' }],
+                { includeLiveDocuments: false, matchCoreRevision: false }
+            );
+            expect(
+                session._httpPublishedGlyphIdsNeedingCatchUp.has(
+                    'glyph:g-ct355'
+                )
+            ).toBe(true);
+
+            // Once catchUpDocuments actually catches up the document, remove it from the set.
+            catchUpSpy.mockResolvedValueOnce(['glyph:g-ct355']);
+            publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
+                opts.onAck?.({ lastLogId: 5, partCount: 1 });
+                return true;
+            });
+            bridge.emitLocalUpdate(
+                new Uint8Array([4, 5, 6]),
+                makeEnvelope('tx-ct355-ok'),
+                'glyph:g-ct355'
+            );
+            await session.flushPendingHttpPublishes();
+            await new Promise((r) => setTimeout(r, 0));
+            expect(
+                session._httpPublishedGlyphIdsNeedingCatchUp.has(
+                    'glyph:g-ct355'
+                )
+            ).toBe(false);
+        } finally {
+            catchUpSpy.mockRestore();
+            session.disconnect();
+        }
+    });
 });

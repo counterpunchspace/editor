@@ -3487,4 +3487,207 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             window.windowSync = prevWindowSync;
         }
     });
+
+    test('PM-385: isDragCommitInFlight guards onGlyphModelRebuilt, fetchDrawingData, and refreshCanvasFromCommittedModelSync while async drag commit is in flight', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.pendingRemoteRefreshAfterDrag = false;
+        editor._activeDragCommitPromise = null;
+        editor._keyboardPreviewCommitState = { kind: 'idle' };
+        editor.glyphModelRebuildTouchesEdit = jest.fn(() => true);
+        editor._isKeyboardPreviewCommitBusy = jest.fn(() => false);
+        editor.requestEditedDrawingReload = jest.fn();
+
+        expect(editor.draggingSomething).toBe(false);
+        expect(editor.isDragCommitInFlight).toBe(false);
+
+        let resolveCommit;
+        editor._activeDragCommitPromise = new Promise((resolve) => {
+            resolveCommit = resolve;
+        });
+        expect(editor.isDragCommitInFlight).toBe(true);
+
+        // 1) onGlyphModelRebuilt defers refresh instead of reloading.
+        editor.onGlyphModelRebuilt({
+            cause: 'remote-apply',
+            glyphNames: ['A']
+        });
+        expect(editor.pendingRemoteRefreshAfterDrag).toBe(true);
+        expect(editor.requestEditedDrawingReload).not.toHaveBeenCalled();
+
+        // 2) fetchDrawingData drops stale Rust result after await when drag commit is in flight.
+        editor._drawingDataFetchGeneration = 0;
+        editor.selectedDrawingId = 'L1';
+        editor.ensureGlyphModelRebuildSubscription = jest.fn();
+        editor.clearQueuedInterpolationRequest = jest.fn();
+        editor.resolveExactDrawingTarget = jest.fn(() => ({
+            glyphName: 'A',
+            selectionGlyphName: 'A'
+        }));
+        editor.getExactDrawingDataForSelection = jest.fn(() => null);
+        editor.getRootDrawingModel = jest.fn(() => ({ is_background: false }));
+        editor.getUserspaceLocationForDrawing = jest.fn(() => ({ wght: 400 }));
+        editor.getRootFeatureVariationDrawingIds = jest.fn(() => null);
+        editor.hasPendingKeyboardPreviewCommit = jest.fn(() => false);
+        editor.applyExactSelectedDrawingData = jest.fn();
+        editor.applyRustDrawingData = jest.fn();
+        editor.finalizeFetchedDrawingData = jest.fn();
+
+        const interpSpy = jest
+            .spyOn(fontInterpolation, 'interpolateGlyph')
+            .mockResolvedValue({ shapes: [], width: 600 });
+        const resetSpy = jest
+            .spyOn(fontInterpolation, 'resetRequestTracking')
+            .mockImplementation(() => {});
+        const prevGlyphCanvas = window.glyphCanvas;
+        try {
+            await editor.fetchDrawingData(true, 'A');
+            expect(editor.applyRustDrawingData).not.toHaveBeenCalled();
+            expect(editor.finalizeFetchedDrawingData).not.toHaveBeenCalled();
+
+            // 3) queueCanvasRefreshFromCommittedModel defers refresh and marks pendingRemoteRefreshAfterDrag.
+            editor.pendingRemoteRefreshAfterDrag = false;
+            editor.parseGlyphStack = jest.fn(() => [{ glyphName: 'A' }]);
+            editor.reconcileSelectionAfterModelSync = jest.fn();
+            const fetchSpy = jest.spyOn(editor, 'fetchDrawingData');
+            window.glyphCanvas = { outlineEditor: editor };
+
+            await changeBridgeInit.queueCanvasRefreshFromCommittedModel(
+                'A',
+                'A'
+            );
+            expect(editor.pendingRemoteRefreshAfterDrag).toBe(true);
+            expect(
+                editor.reconcileSelectionAfterModelSync
+            ).not.toHaveBeenCalled();
+            expect(fetchSpy).not.toHaveBeenCalled();
+        } finally {
+            resolveCommit();
+            editor._activeDragCommitPromise = null;
+            interpSpy.mockRestore();
+            resetSpy.mockRestore();
+            window.glyphCanvas = prevGlyphCanvas;
+        }
+    });
+
+    test('PM-386: getActiveTransactionAbortGlyphNames includes all sidebearing and anchor dependent glyph sets and setSidebearingValue clears baselines on success', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor._sidebearingAffectedGlyphNames = new Set(['Aacute']);
+        editor._lastLiveSidebearingRecomposeTargets = [
+            { glyphName: 'Agrave', layerId: 'AGL1' }
+        ];
+        editor._lastLiveSidebearingWidthGlyphNames = new Set(['Adieresis']);
+        editor._anchorAffectedGlyphNames = new Set(['Acircumflex']);
+        editor._lastLiveAnchorRecomposeTargets = [
+            { glyphName: 'Atilde', layerId: 'ATL1' }
+        ];
+
+        const abortNames = editor.getActiveTransactionAbortGlyphNames();
+        expect(abortNames).toEqual(
+            new Set([
+                'A',
+                'Aacute',
+                'Agrave',
+                'Adieresis',
+                'Acircumflex',
+                'Atilde'
+            ])
+        );
+
+        // Verify setSidebearingValue clears live sidebearing session baselines even on success.
+        const previousPatchSyncEngine = window.patchSyncEngine;
+        const bridge = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const successEditor = Object.create(OutlineEditor.prototype);
+        successEditor.currentGlyphName = 'A';
+        successEditor._lastLiveSidebearingRecomposeTargets = [];
+        successEditor._lastLiveSidebearingPreviewTargets = [];
+        successEditor._lastLiveSidebearingAdvances = {};
+        successEditor._liveSidebearingSessionStartWidths = {};
+        successEditor._liveSidebearingSessionStartShapedAx = null;
+        successEditor.glyphCanvas = {
+            viewportManager: { panX: 100, panY: 20 },
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        successEditor.isEditingBackgroundDrawing = jest.fn(() => false);
+        successEditor.isAutomaticComposedDrawing = jest.fn(() => false);
+        successEditor.getCurrentDirectSidebearing = jest.fn(() => 50);
+        successEditor.checkOutlineWriteAllowed = jest.fn(() => true);
+        successEditor.getCurrentDrawingId = jest.fn(() => 'L1');
+        successEditor.getSelectionScopeDrawingModel = jest.fn(() => ({
+            clearEffectiveSidebearingKey: jest.fn()
+        }));
+        successEditor.applySidebearingDelta = jest.fn(() => {
+            successEditor._liveSidebearingSessionStartWidths = { A: 500 };
+            successEditor._liveSidebearingSessionStartShapedAx = [500];
+            successEditor._lastLiveSidebearingAdvances = { A: 530 };
+            return true;
+        });
+        successEditor.saveDrawingData = jest.fn();
+        successEditor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        successEditor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        successEditor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        successEditor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        successEditor._syncCurrentGlyphToYDoc = jest.fn();
+
+        try {
+            expect(successEditor.setSidebearingValue('left', 80)).toBe(true);
+            expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).not.toHaveBeenCalled();
+            expect(successEditor._liveSidebearingSessionStartWidths).toEqual(
+                {}
+            );
+            expect(
+                successEditor._liveSidebearingSessionStartShapedAx
+            ).toBeNull();
+            expect(successEditor._lastLiveSidebearingAdvances).toEqual({});
+        } finally {
+            window.patchSyncEngine = previousPatchSyncEngine;
+        }
+    });
+
+    test('PM-387: _reconcilePendingRemoteDrawingFieldsBeforeDragSave clears deleted last anchor and guide when storedJson omits them', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._dragType = 'point';
+
+        const currentDrawingData = {
+            width: 600,
+            shapes: [rect(10, 0, 310, 300)],
+            anchors: [{ name: 'top', x: 150, y: 700 }],
+            guides: [{ pos: [0, 500, 0], name: 'mid' }]
+        };
+        const activeStoredDrawing = {
+            width: 650,
+            toJSON: () => ({
+                width: 650,
+                shapes: [rect(0, 0, 300, 300)]
+                // anchors and guides omitted because collaborator deleted the last one
+            })
+        };
+
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            currentDrawingData,
+            activeStoredDrawing
+        );
+
+        expect(currentDrawingData.width).toBe(650);
+        expect(currentDrawingData.anchors).toEqual([]);
+        expect(currentDrawingData.guides).toEqual([]);
+    });
 });

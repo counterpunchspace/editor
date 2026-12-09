@@ -3736,10 +3736,12 @@ export class CloudLiveSession {
                             includeLiveDocuments: false,
                             matchCoreRevision: false
                         })
-                            .then(() => {
-                                this._httpPublishedGlyphIdsNeedingCatchUp.delete(
-                                    documentId
-                                );
+                            .then((succeeded) => {
+                                if (succeeded.includes(documentId)) {
+                                    this._httpPublishedGlyphIdsNeedingCatchUp.delete(
+                                        documentId
+                                    );
+                                }
                             })
                             .catch(() => undefined);
                     }
