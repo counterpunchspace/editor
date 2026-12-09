@@ -4562,6 +4562,68 @@ describe('CloudPlugin glyph catch-up from core revision map', () => {
         }
     });
 
+    test('CT-353: flushes queued batch catalog projection when the final batch packet has no catalog or deps changes', () => {
+        const plugin = new CloudPlugin();
+        const fontJson = {
+            glyphs: [
+                {
+                    id: 'id-a',
+                    name: 'a',
+                    codepoints: [97],
+                    layers: [{ id: 'M1', width: 500, shapes: [] }]
+                },
+                {
+                    id: 'id-b',
+                    name: 'b',
+                    codepoints: [98],
+                    layers: [{ id: 'M1', width: 500, shapes: [] }]
+                }
+            ]
+        };
+        plugin._currentFontJson = () => fontJson;
+        const projected = [];
+        const originalEngine = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            deferCatalogProjection: false,
+            getGlyphIdForName: (name) =>
+                name === 'a' ? 'id-a' : name === 'b' ? 'id-b' : null,
+            syncCloudOwnedProjection: (owned) => projected.push(owned)
+        };
+        try {
+            plugin._syncCatalogFromCommittedChange(
+                [{ op: 'set', path: 'glyphs.a:', newValue: {} }],
+                {
+                    origin: 'local',
+                    update: new Uint8Array(),
+                    documentId: 'glyph:id-a',
+                    uiBatch: { id: 1, index: 0, count: 2 }
+                }
+            );
+            expect(plugin.catalogProjectionState.kind).toBe('queued');
+            expect(projected).toHaveLength(0);
+
+            plugin._syncCatalogFromCommittedChange(
+                [
+                    {
+                        op: 'set',
+                        path: 'glyphs.b:layers.M1:width',
+                        newValue: 537
+                    }
+                ],
+                {
+                    origin: 'local',
+                    update: new Uint8Array(),
+                    documentId: 'glyph:id-b',
+                    uiBatch: { id: 1, index: 1, count: 2 }
+                }
+            );
+            expect(plugin.catalogProjectionState).toEqual({ kind: 'idle' });
+            expect(projected).toHaveLength(1);
+        } finally {
+            window.patchSyncEngine = originalEngine;
+        }
+    });
+
     test('registers deferred catalog owner even when the catalog-dirty packet is held for batch', () => {
         const plugin = new CloudPlugin();
         const fontJson = {

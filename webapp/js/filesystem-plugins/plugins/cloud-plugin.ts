@@ -3809,7 +3809,19 @@ export class CloudPlugin extends FilesystemPlugin {
         const depsGlyphs = new Set(
             depsGlyphNamesFromCommittedEntries(entries, parsedPaths)
         );
+        // Every packet of a multi-document commit carries the whole commit,
+        // and rebuilding the projection reads the whole font. Queue until the
+        // commit's last packet instead of rebuilding once per glyph shard.
+        const batch = context.uiBatch;
+        const holdForBatch = !!batch && batch.index < batch.count - 1;
+        const isFinalBatchPacket = !!batch && !holdForBatch;
         if (!catalogDirty && depsGlyphs.size === 0) {
+            // An earlier packet in this batch may have queued a catalog/deps
+            // projection with `holdForBatch: true`; flush it on the final
+            // packet even when the final packet itself needs no catalog update.
+            if (isFinalBatchPacket) {
+                this.flushDeferredCatalogProjection();
+            }
             return;
         }
         let deletedGlyphIds: string[] = [];
@@ -3817,6 +3829,9 @@ export class CloudPlugin extends FilesystemPlugin {
         if (hasGlyphRemove) {
             const fontJson = this._currentFontJson();
             if (!fontJson) {
+                if (isFinalBatchPacket) {
+                    this.flushDeferredCatalogProjection();
+                }
                 return;
             }
             initialFontJson = fontJson;
@@ -3828,10 +3843,6 @@ export class CloudPlugin extends FilesystemPlugin {
             );
         }
         const catalogGlyphs = [...catalogGlyphSet];
-        // Every packet of a multi-document commit carries the whole commit,
-        // and rebuilding the projection reads the whole font. Queue until the
-        // commit's last packet instead of rebuilding once per glyph shard.
-        const batch = context.uiBatch;
         this._enqueueCatalogProjection(
             {
                 catalogDirty,
@@ -3843,7 +3854,7 @@ export class CloudPlugin extends FilesystemPlugin {
                 depsGlyphs
             },
             {
-                holdForBatch: !!batch && batch.index < batch.count - 1,
+                holdForBatch,
                 initialFontJson
             }
         );
