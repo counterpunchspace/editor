@@ -137,7 +137,10 @@ interface CompileFilterPatchSyncBridge {
         }
     ) => void;
     endTransaction: () => void;
-    abortTransaction?: () => void;
+    abortTransaction?: (options?: {
+        restoreModel?: boolean;
+        glyphNames?: Iterable<string>;
+    }) => void;
 }
 
 interface CompileFilterRunResult {
@@ -182,7 +185,7 @@ async function withPatchSyncTransaction<T>(
     let aborted = false;
     const abortOrEnd = () => {
         if (typeof bridge?.abortTransaction === 'function') {
-            bridge.abortTransaction();
+            bridge.abortTransaction({ restoreModel: true });
         } else {
             bridge?.endTransaction();
         }

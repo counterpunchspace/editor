@@ -4814,13 +4814,48 @@ export class PatchSyncEngine {
         return this._sparseWorkingGlyphIds.has(glyphId);
     }
 
-    /**
-     * Catalog glyphs that an edit of `glyphNames` would rewrite (composites,
-     * metrics-key inheritors, transitively, from live font-deps) but that are
-     * not resident in this sparse session. Editing those sources must wait
-     * until these are hydrated: the cascade only reaches resident glyphs.
-     */
-    listSparseWriteBlockers(glyphNames: Iterable<string>): string[] {
+    private _listSparseWriteBlockerGlyphIdsForSourceIds(
+        sourceIds: Iterable<string>,
+        liveCatalogIds?: Set<string>
+    ): string[] {
+        if (!this._sparseSession) {
+            return [];
+        }
+        const sortedSourceIds = [...new Set(sourceIds)].filter(Boolean).sort();
+        if (!sortedSourceIds.length) {
+            return [];
+        }
+        // The closure depends only on font-deps; residency is checked live.
+        // Cache both the parsed font-deps edge map and per-source closures for
+        // the current `_depsVersion` so multi-glyph cascades do not thrash a
+        // single-entry cache and re-read the entire Y.Doc deps map per glyph.
+        if (this._sparseWriteDepsCache?.version !== this._depsVersion) {
+            this._sparseWriteDepsCache = {
+                version: this._depsVersion,
+                edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges,
+                closures: new Map()
+            };
+        }
+        const sourceKey = sortedSourceIds.join('\0');
+        let closureIds = this._sparseWriteDepsCache.closures.get(sourceKey);
+        if (!closureIds) {
+            closureIds = sparseWriteClosureIds({
+                sourceIds: sortedSourceIds,
+                edges: this._sparseWriteDepsCache.edges
+            });
+            this._sparseWriteDepsCache.closures.set(sourceKey, closureIds);
+        }
+        const missing = closureIds.filter((id) => !this._hasHeldGlyphDoc(id));
+        if (!missing.length) {
+            return [];
+        }
+        const live = liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
+        return missing.filter((id) => live.has(id));
+    }
+
+    private _listSparseWriteBlockerGlyphIds(
+        glyphNames: Iterable<string>
+    ): string[] {
         if (!this._sparseSession) {
             return [];
         }
@@ -4851,45 +4886,27 @@ export class PatchSyncEngine {
                 sourceIdSet.add(id);
             }
         }
-        const sourceIds = [...sourceIdSet].sort();
-        if (!sourceIds.length) {
-            return [];
-        }
-        // The closure depends only on font-deps; residency is checked live.
-        // Cache both the parsed font-deps edge map and per-source closures for
-        // the current `_depsVersion` so multi-glyph cascades do not thrash a
-        // single-entry cache and re-read the entire Y.Doc deps map per glyph.
-        if (this._sparseWriteDepsCache?.version !== this._depsVersion) {
-            this._sparseWriteDepsCache = {
-                version: this._depsVersion,
-                edges: readFontDepsIndex(this.depsDoc.getMap('deps')).edges,
-                closures: new Map()
-            };
-        }
-        const sourceKey = sourceIds.join('\0');
-        let closureIds = this._sparseWriteDepsCache.closures.get(sourceKey);
-        if (!closureIds) {
-            closureIds = sparseWriteClosureIds({
-                sourceIds,
-                edges: this._sparseWriteDepsCache.edges
-            });
-            this._sparseWriteDepsCache.closures.set(sourceKey, closureIds);
-        }
-        const missing = closureIds.filter((id) => !this._hasHeldGlyphDoc(id));
-        if (!missing.length) {
-            return [];
-        }
-        const live = liveCatalogIds ?? new Set(this.listLiveCatalogGlyphIds());
-        return missing
-            .filter((id) => live.has(id))
-            .map((id) => this._catalogGlyphName(id) || id);
+        return this._listSparseWriteBlockerGlyphIdsForSourceIds(
+            sourceIdSet,
+            liveCatalogIds ?? undefined
+        );
     }
 
     /**
-     * Catalog glyphs a metrics-key string names that are not resident here.
-     * Applying such a key would store it without resolving its value.
+     * Catalog glyphs that an edit of `glyphNames` would rewrite (composites,
+     * metrics-key inheritors, transitively, from live font-deps) but that are
+     * not resident in this sparse session. Editing those sources must wait
+     * until these are hydrated: the cascade only reaches resident glyphs.
      */
-    listNonResidentMetricsKeyReferences(rawKey: string): string[] {
+    listSparseWriteBlockers(glyphNames: Iterable<string>): string[] {
+        return this._listSparseWriteBlockerGlyphIds(glyphNames).map(
+            (id) => this._catalogGlyphName(id) || id
+        );
+    }
+
+    private _listNonResidentMetricsKeyReferences(
+        rawKey: string
+    ): Array<{ name: string; glyphId: string }> {
         if (!this._sparseSession) {
             return [];
         }
@@ -4903,8 +4920,26 @@ export class PatchSyncEngine {
         const namesByLength = [...idByName.keys()].sort(
             (left, right) => right.length - left.length
         );
-        return parseMetricsKeyReferencedNames(rawKey, namesByLength).filter(
-            (name) => !this._hasHeldGlyphDoc(idByName.get(name) || '')
+        const refs: Array<{ name: string; glyphId: string }> = [];
+        for (const name of parseMetricsKeyReferencedNames(
+            rawKey,
+            namesByLength
+        )) {
+            const glyphId = idByName.get(name);
+            if (glyphId && !this._hasHeldGlyphDoc(glyphId)) {
+                refs.push({ name, glyphId });
+            }
+        }
+        return refs;
+    }
+
+    /**
+     * Catalog glyphs a metrics-key string names that are not resident here.
+     * Applying such a key would store it without resolving its value.
+     */
+    listNonResidentMetricsKeyReferences(rawKey: string): string[] {
+        return this._listNonResidentMetricsKeyReferences(rawKey).map(
+            (ref) => ref.name
         );
     }
 
@@ -4938,24 +4973,20 @@ export class PatchSyncEngine {
         return [operand];
     }
 
-    /** Refuse a write whose dependent glyphs (composites/ligatures/metrics-key followers) are not resident. */
-    private _assertSparseWriteClosureResident(
+    /**
+     * Resolve non-resident live blocker glyph IDs for kerning (`masters.<idx>.kerning*`)
+     * and kerning-group (`first_kern_groups`, `second_kern_groups`) mutations.
+     */
+    private _listSparseKerningWriteBlockerGlyphIds(
         path: Array<string | number>,
         oldVal?: unknown,
         newVal?: unknown
-    ): void {
+    ): {
+        kind: 'kerning' | 'kern-groups' | null;
+        blockerGlyphIds: string[];
+    } {
         if (!this._sparseSession || path.length === 0) {
-            return;
-        }
-        if (path[0] === 'glyphs' && path[1]) {
-            const glyphName = String(path[1]);
-            const blockers = this.listSparseWriteBlockers([glyphName]);
-            if (blockers.length) {
-                throw new Error(
-                    `“${glyphName}” cannot be edited yet: glyphs that depend on it are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
-                );
-            }
-            return;
+            return { kind: null, blockerGlyphIds: [] };
         }
         if (
             path[0] === 'masters' &&
@@ -4995,26 +5026,21 @@ export class PatchSyncEngine {
                 if (!firstGlyphs.length || !secondGlyphs.length) {
                     continue;
                 }
-                const firstBlockers = this.listSparseWriteBlockers(firstGlyphs);
+                const firstBlockers =
+                    this._listSparseWriteBlockerGlyphIds(firstGlyphs);
                 if (!firstBlockers.length) {
                     continue;
                 }
                 const secondBlockerSet = new Set(
-                    this.listSparseWriteBlockers(secondGlyphs)
+                    this._listSparseWriteBlockerGlyphIds(secondGlyphs)
                 );
-                for (const name of firstBlockers) {
-                    if (secondBlockerSet.has(name)) {
-                        blockers.add(name);
+                for (const id of firstBlockers) {
+                    if (secondBlockerSet.has(id)) {
+                        blockers.add(id);
                     }
                 }
             }
-            if (blockers.size) {
-                const list = [...blockers];
-                throw new Error(
-                    `Kerning cannot be edited yet: ligature glyphs that depend on this pair are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
-                );
-            }
-            return;
+            return { kind: 'kerning', blockerGlyphIds: [...blockers] };
         }
         if (
             path[0] === 'first_kern_groups' ||
@@ -5057,12 +5083,51 @@ export class PatchSyncEngine {
                     diffMembers(prevMap[key], nextMap[key]);
                 }
             }
-            const blockers = this.listSparseWriteBlockers(changedMembers);
+            return {
+                kind: 'kern-groups',
+                blockerGlyphIds:
+                    this._listSparseWriteBlockerGlyphIds(changedMembers)
+            };
+        }
+        return { kind: null, blockerGlyphIds: [] };
+    }
+
+    /** Refuse a write whose dependent glyphs (composites/ligatures/metrics-key followers) are not resident. */
+    private _assertSparseWriteClosureResident(
+        path: Array<string | number>,
+        oldVal?: unknown,
+        newVal?: unknown
+    ): void {
+        if (!this._sparseSession || path.length === 0) {
+            return;
+        }
+        if (path[0] === 'glyphs' && path[1]) {
+            const glyphName = String(path[1]);
+            const blockers = this.listSparseWriteBlockers([glyphName]);
             if (blockers.length) {
                 throw new Error(
-                    `Kerning groups cannot be edited yet: glyphs that depend on them are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
+                    `“${glyphName}” cannot be edited yet: glyphs that depend on it are still on the server (${blockers.slice(0, 5).join(', ')}${blockers.length > 5 ? ', …' : ''}).`
                 );
             }
+            return;
+        }
+        const { kind, blockerGlyphIds } =
+            this._listSparseKerningWriteBlockerGlyphIds(path, oldVal, newVal);
+        if (!blockerGlyphIds.length) {
+            return;
+        }
+        const list = blockerGlyphIds.map(
+            (id) => this._catalogGlyphName(id) || id
+        );
+        if (kind === 'kerning') {
+            throw new Error(
+                `Kerning cannot be edited yet: ligature glyphs that depend on this pair are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
+            );
+        }
+        if (kind === 'kern-groups') {
+            throw new Error(
+                `Kerning groups cannot be edited yet: glyphs that depend on them are still on the server (${list.slice(0, 5).join(', ')}${list.length > 5 ? ', …' : ''}).`
+            );
         }
     }
 
@@ -15515,13 +15580,10 @@ export class PatchSyncEngine {
                     return station;
                 }
                 const entry = kerningByStation.get(id);
-                if (!entry) {
-                    return station;
-                }
                 return {
                     ...record,
-                    kerning: entry.l,
-                    kerning_rtl: entry.r
+                    kerning: entry?.l ?? {},
+                    kerning_rtl: entry?.r ?? {}
                 };
             });
             mastersOperation.oldValue = enrichedOldMasters;
@@ -18911,9 +18973,53 @@ export class PatchSyncEngine {
         const documentIds = [
             ...new Set([...entriesByDocument.keys(), ...reached])
         ];
-        const missing = documentIds.filter(
-            (documentId) => !this._hasDocForId(documentId)
+        const missingSet = new Set(
+            documentIds.filter((documentId) => !this._hasDocForId(documentId))
         );
+        if (this._sparseSession) {
+            const sourceGlyphIds: string[] = [];
+            for (const documentId of documentIds) {
+                const glyphId = glyphIdFromDocumentId(documentId);
+                if (glyphId) {
+                    sourceGlyphIds.push(glyphId);
+                }
+            }
+            for (const blockerId of this._listSparseWriteBlockerGlyphIdsForSourceIds(
+                sourceGlyphIds
+            )) {
+                missingSet.add(glyphDocumentId(blockerId));
+            }
+            for (const entry of replayEntries) {
+                if (entry.path) {
+                    const entryPath = this._toYDocPath(
+                        this._parseEntryPath(entry.path)
+                    );
+                    const { blockerGlyphIds } =
+                        this._listSparseKerningWriteBlockerGlyphIds(
+                            entryPath,
+                            this._getHistoryReplayValue(entry, 'undo'),
+                            this._getHistoryReplayValue(entry, 'redo')
+                        );
+                    for (const blockerId of blockerGlyphIds) {
+                        missingSet.add(glyphDocumentId(blockerId));
+                    }
+                }
+                if (isSidebearingKeyMetadataPath(entry.path)) {
+                    const replayValue = this._getHistoryReplayValue(
+                        entry,
+                        direction
+                    );
+                    if (typeof replayValue === 'string' && replayValue.trim()) {
+                        for (const ref of this._listNonResidentMetricsKeyReferences(
+                            replayValue
+                        )) {
+                            missingSet.add(glyphDocumentId(ref.glyphId));
+                        }
+                    }
+                }
+            }
+        }
+        const missing = [...missingSet];
         if (missing.length) {
             console.warn(
                 `Skipping ${direction}: history item ${item.id} writes ${missing.join(', ')}, which this window does not hold`

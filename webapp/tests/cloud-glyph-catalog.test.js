@@ -5706,4 +5706,427 @@ describe('sparse hydration integrity regressions', () => {
             bridge.destroy();
         }
     });
+
+    test('CT-343: sparse undo of a glyph edit is blocked when a dependent glyph is unloaded, and succeeds once hydrated', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    leftMetricsKey: '=o',
+                    format_specific: { metric_left: '=o' },
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'o_comp',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [{ reference: 'o' }],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-343-sparse-undo-glyph');
+        try {
+            bridge.initFromJson(fontJson);
+            const oId = fontJson.glyphs[0].id;
+            const pId = fontJson.glyphs[1].id;
+            const compId = fontJson.glyphs[2].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            // Make a local edit while all glyphs are resident.
+            bridge.recordChange(
+                ['glyphs', 'o', 'layers', 'M1'],
+                'width',
+                500,
+                560
+            );
+            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(560);
+
+            // Snapshot dependent docs, then enter sparse session and unload them.
+            const pState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(pId))
+            );
+            const compState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(compId))
+            );
+            bridge.beginSparseWorkingSet([oId]);
+            bridge.unloadCleanGlyphDocuments([oId], { ignorePeers: true });
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(pId))).toBe(
+                false
+            );
+            expect(
+                bridge.hasResidentGlyphDocument(glyphDocumentId(compId))
+            ).toBe(false);
+
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+
+            expect(bridge.undo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'undo'
+            });
+            expect(problems[0].documentIds).toEqual(
+                expect.arrayContaining([
+                    glyphDocumentId(pId),
+                    glyphDocumentId(compId)
+                ])
+            );
+            // Neither the document nor the history stack moved.
+            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(560);
+            expect(bridge.canUndo()).toBe(true);
+
+            // Hydrate both dependents and retry undo.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(pId), bytes: pState },
+                { documentId: glyphDocumentId(compId), bytes: compState }
+            ]);
+            expect(bridge.undo()).toBeTruthy();
+            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(500);
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-343: sparse undo of a kerning edit is blocked when a dependent automatic ligature is unloaded', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: { 'f:i': 0 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'f',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 350,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'i',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 250,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'f_i',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: [{ reference: 'f' }, { reference: 'i' }],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-343-sparse-undo-kerning');
+        try {
+            bridge.initFromJson(fontJson);
+            const fId = fontJson.glyphs[0].id;
+            const iId = fontJson.glyphs[1].id;
+            const ligId = fontJson.glyphs[2].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            bridge.recordChange(['masters', 0, 'kerning'], 'f:i', 0, -25);
+            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(-25);
+
+            const ligState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(ligId))
+            );
+            bridge.beginSparseWorkingSet([fId, iId]);
+            bridge.unloadCleanGlyphDocuments([fId, iId], {
+                ignorePeers: true
+            });
+            expect(
+                bridge.hasResidentGlyphDocument(glyphDocumentId(ligId))
+            ).toBe(false);
+
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+
+            expect(bridge.undo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'undo'
+            });
+            expect(problems[0].documentIds).toContain(glyphDocumentId(ligId));
+            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(-25);
+
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(ligId), bytes: ligState }
+            ]);
+            expect(bridge.undo()).toBeTruthy();
+            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(0);
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-343: sparse undo/redo of a leftMetricsKey metadata edit is blocked when prerequisite glyph is unloaded', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    format_specific: {},
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-343-sparse-metrics-key');
+        try {
+            bridge.initFromJson(fontJson);
+            const oId = fontJson.glyphs[0].id;
+            const pId = fontJson.glyphs[1].id;
+
+            // Record setting metric_left = '=o' on p, then clearing it.
+            bridge.recordChange(
+                ['glyphs', 'p', 'format_specific'],
+                'metric_left',
+                undefined,
+                '=o'
+            );
+            bridge.recordChange(
+                ['glyphs', 'p', 'format_specific'],
+                'metric_left',
+                '=o',
+                ''
+            );
+
+            // Snapshot o, then enter sparse mode and unload o.
+            const oState = Y.encodeStateAsUpdate(
+                bridge._docForId(glyphDocumentId(oId))
+            );
+            bridge.beginSparseWorkingSet([pId]);
+            bridge.unloadCleanGlyphDocuments([pId], { ignorePeers: true });
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(oId))).toBe(
+                false
+            );
+
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+
+            // Undo of clearing metric_left replays '=o' -> blocked on missing o.
+            expect(bridge.undo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'undo'
+            });
+            expect(problems[0].documentIds).toContain(glyphDocumentId(oId));
+
+            // Hydrate o, undo both edits cleanly so redo stack has '=o'.
+            bridge.applySnapshotBytes([
+                { documentId: glyphDocumentId(oId), bytes: oState }
+            ]);
+            expect(bridge.undo()).toBeTruthy();
+            expect(bridge.undo()).toBeTruthy();
+
+            // Unload o again; redo of setting metric_left = '=o' must also block.
+            bridge.unloadCleanGlyphDocuments([pId], { ignorePeers: true });
+            expect(bridge.hasResidentGlyphDocument(glyphDocumentId(oId))).toBe(
+                false
+            );
+
+            problems.length = 0;
+            expect(bridge.redo()).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'document-not-loaded',
+                historyAction: 'redo'
+            });
+            expect(problems[0].documentIds).toContain(glyphDocumentId(oId));
+        } finally {
+            bridge.destroy();
+        }
+    });
+
+    test('CT-343: full-residency mode (!_sparseSession) is unaffected by sparse write-closure replay guards', () => {
+        const fontJson = {
+            upm: 1000,
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'o',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                },
+                {
+                    name: 'p',
+                    leftMetricsKey: '=o',
+                    format_specific: { metric_left: '=o' },
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 500,
+                            shapes: [],
+                            anchors: [],
+                            guides: []
+                        }
+                    ]
+                }
+            ]
+        };
+        applyCloudOwnedData(fontJson);
+        const bridge = new PatchSyncEngine('ct-343-full-residency');
+        try {
+            bridge.initFromJson(fontJson);
+            const oId = fontJson.glyphs[0].id;
+            const deps = buildFontDepsIndex(fontJson);
+            bridge.depsDoc.transact(() => {
+                writeFontDepsYMap(bridge.depsDoc.getMap('deps'), deps);
+            });
+            bridge._depsVersion += 1;
+
+            bridge.recordChange(
+                ['glyphs', 'o', 'layers', 'M1'],
+                'width',
+                500,
+                560
+            );
+            // Even if a dependent shard is unloaded, full-residency mode
+            // (!_sparseSession) does not apply sparse write-closure guards.
+            expect(bridge.hasSparseWorkingSet()).toBe(false);
+            bridge.unloadCleanGlyphDocuments([oId], { ignorePeers: true });
+
+            const problems = [];
+            bridge.onHistoryReplayProblem((problem) => problems.push(problem));
+
+            expect(bridge.undo()).toBeTruthy();
+            expect(problems).toHaveLength(0);
+            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(500);
+        } finally {
+            bridge.destroy();
+        }
+    });
 });
