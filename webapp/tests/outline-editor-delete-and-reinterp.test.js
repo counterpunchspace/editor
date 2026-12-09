@@ -1329,8 +1329,14 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
         return { editor, bridge };
     }
 
-    test('withSyncTransaction() calls abortTransaction() instead of endTransaction() when fn throws, and endTransaction() on success (CT-338)', () => {
+    test('withSyncTransaction() calls abortTransaction({ restoreModel: true, glyphNames }) instead of endTransaction() when fn throws, and endTransaction() on success (CT-338 / CT-342a)', () => {
         const { editor, bridge } = createSyncTransactionHarness();
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A.alt' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A.src', layerId: 'L1' }]
+        }));
 
         const result = editor.withSyncTransaction('Success op', () => 'ok');
         expect(result).toBe('ok');
@@ -1350,11 +1356,21 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
         ).toThrow(boom);
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.alt', 'A.src'])
+        });
         expect(bridge.endTransaction).not.toHaveBeenCalled();
     });
 
-    test('withSyncTransactionAsync() calls abortTransaction() instead of endTransaction() when fn throws, and endTransaction() on success (CT-338)', async () => {
+    test('withSyncTransactionAsync() calls abortTransaction({ restoreModel: true, glyphNames }) instead of endTransaction() when fn throws, and endTransaction() on success (CT-338 / CT-342a)', async () => {
         const { editor, bridge } = createSyncTransactionHarness();
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A.alt' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A.src', layerId: 'L1' }]
+        }));
 
         const result = await editor.withSyncTransactionAsync(
             'Async success op',
@@ -1377,6 +1393,10 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
         ).rejects.toThrow(boom);
         expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
         expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.alt', 'A.src'])
+        });
         expect(bridge.endTransaction).not.toHaveBeenCalled();
     });
 
@@ -1494,5 +1514,473 @@ describe('OutlineEditor sync transaction abort on throw (CT-338) and togglePoint
         } finally {
             reportRefusedEditSpy.mockRestore();
         }
+    });
+
+    test('togglePointSmoothSelection() opens a transaction and calls abortTransaction({ restoreModel: true, glyphNames }) before syncCurrentExactDrawingDataFromModel() on throw, and endTransaction() on success (CT-340)', () => {
+        const bridge = {
+            inTransaction: false,
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+
+        const { editor } = createToggleSmoothHarness();
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+
+        // Success path opens and closes transaction cleanly.
+        editor.togglePointSmoothSelection([{ contourIndex: 0, nodeIndex: 0 }]);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.beginTransaction).toHaveBeenCalledWith(
+            'Toggle smooth',
+            null,
+            {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            }
+        );
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        // Failure path aborts with { restoreModel: true, glyphNames } BEFORE resync.
+        bridge.beginTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        bridge.abortTransaction.mockClear();
+        const callOrder = [];
+        bridge.abortTransaction.mockImplementation(() => {
+            callOrder.push('abortTransaction');
+        });
+        editor.syncCurrentExactDrawingDataFromModel.mockImplementation(() => {
+            callOrder.push('syncModel');
+        });
+        const refusalError = new Error('Station write refused');
+        editor.syncKeyboardOutlineDrawingEdit = jest.fn(() => {
+            throw refusalError;
+        });
+
+        const reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {
+                callOrder.push('reportRefusedEdit');
+            });
+
+        try {
+            editor.togglePointSmoothSelection([
+                { contourIndex: 0, nodeIndex: 0 }
+            ]);
+
+            expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.abortTransaction).toHaveBeenCalledWith({
+                restoreModel: true,
+                glyphNames: new Set(['A'])
+            });
+            expect(bridge.endTransaction).not.toHaveBeenCalled();
+            expect(callOrder).toEqual([
+                'abortTransaction',
+                'syncModel',
+                'reportRefusedEdit'
+            ]);
+            expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+            expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalled();
+            expect(editor.glyphCanvas.render).toHaveBeenCalled();
+        } finally {
+            reportRefusedEditSpy.mockRestore();
+        }
+    });
+});
+
+describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a)', () => {
+    const originalPatchSyncEngine = window.patchSyncEngine;
+    const originalFontModel = window.currentFontModel;
+    const originalFontCompilation = window.fontCompilation;
+    let reportRefusedEditSpy;
+
+    beforeEach(() => {
+        reportRefusedEditSpy = jest
+            .spyOn(editRefusalNotice, 'reportRefusedEdit')
+            .mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        reportRefusedEditSpy?.mockRestore();
+        window.patchSyncEngine = originalPatchSyncEngine;
+        window.currentFontModel = originalFontModel;
+        window.fontCompilation = originalFontCompilation;
+    });
+
+    function createAbortBridge() {
+        const bridge = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn(),
+            syncDrawingSnapshotsFromJson: jest.fn(),
+            assertLocalWriteAllowed: jest.fn()
+        };
+        window.patchSyncEngine = bridge;
+        return bridge;
+    }
+
+    test('runProtectedBridgeTransaction() aborts with { restoreModel: true, glyphNames } instead of endTransaction() on throw (CT-341)', () => {
+        const bridge = createAbortBridge();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A.src', layerId: 'L1' }]
+        }));
+
+        const refusalError = new Error('Protected edit refused');
+        const ok = editor.runProtectedBridgeTransaction('Protected op', () => {
+            throw refusalError;
+        });
+
+        expect(ok).toBe(false);
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.src'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+    });
+
+    test('deleteSelectedNodes() aborts with { restoreModel: true, glyphNames } before resync and handles refusal cleanly when commit throws (CT-341)', async () => {
+        const font = makeFont('Delete Abort Font');
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const linkedDrawing = glyph.findDrawingById('L0');
+        const bridge = createAbortBridge();
+
+        const callOrder = [];
+        bridge.abortTransaction.mockImplementation(() => {
+            callOrder.push('abortTransaction');
+        });
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor.selectedComponents = [];
+        editor.selectedAnchors = [];
+        editor.selectedGuideHandle = null;
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+        editor.getActiveDrawingContext = () => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: [linkedDrawing]
+        });
+        editor.getCurrentGlyphModel = () => glyph;
+        editor.getActiveDrawingSourceTargets = () => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        });
+        editor.getCurrentDrawingDataFromStack = () => currentDrawing.toJSON();
+        editor.getAnchorNamesForSelectionIndices = () => [];
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn(() => {
+            callOrder.push('syncModel');
+        });
+        editor.getBoundingBoxCenterScreenPosition = jest.fn(() => null);
+        editor.recomputeMetricsKeysForGlyph = jest.fn(
+            () => new Set(['A', 'Adieresis'])
+        );
+        const refusalError = new Error('Delete commit refused');
+        editor.commitStructuralOutlineChange = jest.fn(() => {
+            throw refusalError;
+        });
+        editor.refreshKeyedMetricsAfterStructuralEdit = jest.fn();
+        editor.clearNonPointSelection = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.dispatchStandaloneGlyphChanged = jest.fn();
+        editor.syncEditToolAvailability = jest.fn();
+
+        await expect(editor.deleteSelectedNodes()).resolves.toBeUndefined();
+
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'Adieresis'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+        expect(reportRefusedEditSpy).toHaveBeenCalledWith(refusalError);
+        expect(editor.glyphCanvas.updatePropertyPanel).toHaveBeenCalledTimes(1);
+        expect(editor.glyphCanvas.render).toHaveBeenCalledTimes(1);
+        // The catch block aborts before its resync call (an earlier pre-commit syncModel ran first).
+        expect(callOrder.slice(-2)).toEqual(['abortTransaction', 'syncModel']);
+    });
+
+    test('commitStructuralOutlineChange() aborts with { restoreModel: true, glyphNames } instead of endTransaction() on throw (CT-341)', () => {
+        const bridge = createAbortBridge();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.selectedDrawingId = 'L1';
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'A')
+        };
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentGlyphStructuralDrawingTargets = jest.fn(() => [
+            { glyphName: 'A', layerId: 'L1' }
+        ]);
+        editor.prepareCommittedStructuralOutlineChange = jest.fn(() => true);
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [{ glyphName: 'Aacute', layerId: 'L1' }],
+            allTargets: [{ glyphName: 'Aacute', layerId: 'L1' }]
+        }));
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        const boom = new Error('Structural sync failed');
+        editor._syncCurrentGlyphToYDoc = jest.fn(() => {
+            throw boom;
+        });
+
+        expect(() =>
+            editor.commitStructuralOutlineChange('Structural edit')
+        ).toThrow(boom);
+
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'Aacute'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('syncMaterializedBackgroundDrawing() aborts with { restoreModel: true, glyphNames } instead of endTransaction() on throw (CT-341)', () => {
+        const bridge = createAbortBridge();
+        const boom = new Error('Background sync failed');
+        bridge.syncDrawingSnapshotsFromJson.mockImplementation(() => {
+            throw boom;
+        });
+
+        const foregroundDrawing = { id: 'L1', toJSON: () => ({ id: 'L1' }) };
+        const backgroundDrawing = {
+            id: 'BG1',
+            background_drawing_id: 'L1',
+            toJSON: () => ({ id: 'BG1' })
+        };
+        const glyph = {
+            name: 'A',
+            findDrawingById: jest.fn((id) =>
+                id === 'L1' ? foregroundDrawing : null
+            )
+        };
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+
+        expect(() =>
+            editor.syncMaterializedBackgroundDrawing(backgroundDrawing)
+        ).toThrow(boom);
+
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('runKeyboardPreviewCommitTransaction() aborts with { restoreModel: true, glyphNames } on sync throw, async rejection, and !wrote, and ends on wrote success (CT-341)', async () => {
+        const bridge = createAbortBridge();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A.src', layerId: 'L1' }]
+        }));
+        editor.verifyPreviewEditCommitted = jest.fn();
+        editor.finishKeyboardPreviewCommit = jest.fn();
+
+        // Sync throw
+        const syncErr = new Error('sync preview failed');
+        expect(() =>
+            editor.runKeyboardPreviewCommitTransaction(
+                'keyboard-sidebearing',
+                'arrow',
+                () => {
+                    throw syncErr;
+                }
+            )
+        ).toThrow(syncErr);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.src'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+
+        // Async rejection
+        bridge.abortTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        const asyncErr = new Error('async preview failed');
+        await expect(
+            editor.runKeyboardPreviewCommitTransaction(
+                'keyboard-sidebearing',
+                'arrow',
+                async (markWrote) => {
+                    markWrote();
+                    throw asyncErr;
+                }
+            )
+        ).rejects.toThrow(asyncErr);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.src'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+
+        // No-op (!wrote)
+        bridge.abortTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        editor.runKeyboardPreviewCommitTransaction(
+            'keyboard-sidebearing',
+            'arrow',
+            () => {}
+        );
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.src'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+
+        // Success (wrote === true)
+        bridge.abortTransaction.mockClear();
+        bridge.endTransaction.mockClear();
+        editor.runKeyboardPreviewCommitTransaction(
+            'keyboard-sidebearing',
+            'arrow',
+            (markWrote) => {
+                markWrote();
+            }
+        );
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+    });
+
+    test('applySelectedPathBoolean() passes { restoreModel: true, glyphNames } to abortTransaction() when commit throws (CT-342a)', async () => {
+        const font = makeFont('Boolean Abort Font', [
+            rect(0, 0, 200, 200),
+            rect(100, 0, 300, 200)
+        ]);
+        const glyph = font.findGlyph('A');
+        const currentDrawing = glyph.findDrawingById('L1');
+        const bridge = createAbortBridge();
+        window.currentFontModel = font;
+        window.fontCompilation = {
+            requestBooleanOpPaths: jest.fn().mockResolvedValue([
+                [
+                    {
+                        closed: true,
+                        nodes: [
+                            { x: 0, y: 0, nodetype: 'Line' },
+                            { x: 300, y: 0, nodetype: 'Line' },
+                            { x: 300, y: 200, nodetype: 'Line' },
+                            { x: 0, y: 200, nodetype: 'Line' }
+                        ]
+                    }
+                ]
+            ])
+        };
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.pathBooleanInFlight = false;
+        editor.currentGlyphName = 'A';
+        editor.selectedPoints = [];
+        editor.getActiveDrawingContext = jest.fn(() => ({
+            glyph,
+            drawing: currentDrawing,
+            linkedDrawings: []
+        }));
+        editor.getCurrentGlyphModel = jest.fn(() => glyph);
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A', layerId: 'L1' }]
+        }));
+        editor.getCurrentDrawingDataFromStack = jest.fn(() =>
+            currentDrawing.toJSON()
+        );
+        editor.getSelectedPathShapeIndexes = jest.fn(() => [0, 1]);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        const boom = new Error('Boolean commit failed');
+        editor.commitStructuralOutlineChange = jest.fn(() => {
+            throw boom;
+        });
+
+        await expect(editor.applySelectedPathBoolean('union')).rejects.toThrow(
+            boom
+        );
+
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
+    });
+
+    test('setSidebearingValue() passes { restoreModel: true, glyphNames } to abortTransaction() when sync throws (CT-342a)', () => {
+        const bridge = createAbortBridge();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.currentGlyphName = 'A';
+        editor._lastLiveSidebearingRecomposeTargets = [];
+        editor._lastLiveSidebearingPreviewTargets = [];
+        editor.isEditingBackgroundDrawing = jest.fn(() => false);
+        editor.isAutomaticComposedDrawing = jest.fn(() => false);
+        editor.getCurrentDirectSidebearing = jest.fn(() => 50);
+        editor.checkOutlineWriteAllowed = jest.fn(() => true);
+        editor.getCurrentDrawingId = jest.fn(() => 'L1');
+        editor.getSelectionScopeDrawingModel = jest.fn(() => ({
+            clearEffectiveSidebearingKey: jest.fn()
+        }));
+        editor.applySidebearingDelta = jest.fn(() => true);
+        editor.saveDrawingData = jest.fn();
+        editor.getCurrentGlyphModel = jest.fn(() => ({ name: 'A' }));
+        editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+            activeDrawingId: 'L1',
+            sourceTargets: [{ glyphName: 'A.src', layerId: 'L1' }]
+        }));
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        const boom = new Error('Sidebearing sync failed');
+        editor._syncCurrentGlyphToYDoc = jest.fn(() => {
+            throw boom;
+        });
+
+        expect(() => editor.setSidebearingValue('left', 80)).toThrow(boom);
+
+        expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).toHaveBeenCalledWith({
+            restoreModel: true,
+            glyphNames: new Set(['A', 'A.src'])
+        });
+        expect(bridge.endTransaction).not.toHaveBeenCalled();
     });
 });

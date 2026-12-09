@@ -1867,6 +1867,40 @@ export class OutlineEditor {
         return { bridge, shouldStart };
     }
 
+    private getActiveTransactionAbortGlyphNames(
+        extraGlyphNames?: Iterable<string | null | undefined>
+    ): Set<string> {
+        const glyphNames = new Set<string>();
+        const addGlyphName = (name: string | null | undefined): void => {
+            if (typeof name === 'string' && name.length > 0) {
+                glyphNames.add(name);
+            }
+        };
+        addGlyphName(this.currentGlyphName);
+        try {
+            addGlyphName(this.getCurrentGlyphModel?.()?.name);
+        } catch {
+            // Best-effort collection during transaction abort.
+        }
+        try {
+            const activeTargets = this.getActiveDrawingSourceTargets?.();
+            const sourceTargets = Array.isArray(activeTargets)
+                ? activeTargets
+                : activeTargets?.sourceTargets;
+            for (const target of sourceTargets ?? []) {
+                addGlyphName(target?.glyphName);
+            }
+        } catch {
+            // Best-effort collection during transaction abort.
+        }
+        if (extraGlyphNames) {
+            for (const name of extraGlyphNames) {
+                addGlyphName(name);
+            }
+        }
+        return glyphNames;
+    }
+
     private withSyncTransaction<T>(
         label: string,
         fn: (bridge: any) => T,
@@ -1885,7 +1919,10 @@ export class OutlineEditor {
         } finally {
             if (shouldStart) {
                 if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction();
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames()
+                    });
                 } else {
                     bridge.endTransaction();
                 }
@@ -1911,7 +1948,10 @@ export class OutlineEditor {
         } finally {
             if (shouldStart) {
                 if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction();
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames()
+                    });
                 } else {
                     bridge.endTransaction();
                 }
@@ -2637,14 +2677,35 @@ export class OutlineEditor {
     ): boolean {
         const bridge = window.patchSyncEngine;
         try {
-            bridge?.beginTransaction(label, null, {
-                compileChangeSource: 'keyboard-outline',
-                compileEditType: null
-            });
+            const hasTransaction =
+                typeof bridge?.beginTransaction === 'function';
+            if (hasTransaction) {
+                bridge.beginTransaction(label, null, {
+                    compileChangeSource: 'keyboard-outline',
+                    compileEditType: null
+                });
+            }
+            let failed = false;
             try {
                 fn();
+            } catch (error) {
+                failed = true;
+                throw error;
             } finally {
-                bridge?.endTransaction();
+                if (hasTransaction) {
+                    if (
+                        failed &&
+                        typeof bridge?.abortTransaction === 'function'
+                    ) {
+                        bridge.abortTransaction({
+                            restoreModel: true,
+                            glyphNames:
+                                this.getActiveTransactionAbortGlyphNames()
+                        });
+                    } else {
+                        bridge?.endTransaction?.();
+                    }
+                }
             }
             return true;
         } catch (error) {
@@ -3035,7 +3096,13 @@ export class OutlineEditor {
                         transactionFailed &&
                         typeof bridge.abortTransaction === 'function'
                     ) {
-                        bridge.abortTransaction();
+                        bridge.abortTransaction({
+                            restoreModel: true,
+                            glyphNames:
+                                this.getActiveTransactionAbortGlyphNames([
+                                    currentGlyph.name
+                                ])
+                        });
                     } else {
                         bridge.endTransaction?.();
                     }
@@ -5137,14 +5204,26 @@ export class OutlineEditor {
         }
 
         let wrote = false;
-        const finish = () => {
+        const finish = (failed: boolean) => {
             if (hasTransaction) {
-                bridge.endTransaction();
+                if (
+                    (failed || !wrote) &&
+                    typeof bridge.abortTransaction === 'function'
+                ) {
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames()
+                    });
+                } else {
+                    bridge.endTransaction();
+                }
             }
-            if (wrote) {
+            if (wrote && !failed) {
                 this.verifyPreviewEditCommitted(reason);
             }
-            this.finishKeyboardPreviewCommit({ discardPending: !wrote });
+            this.finishKeyboardPreviewCommit({
+                discardPending: !wrote || failed
+            });
         };
 
         try {
@@ -5152,12 +5231,21 @@ export class OutlineEditor {
                 wrote = true;
             });
             if (result instanceof Promise) {
-                return result.finally(finish) as T;
+                return result.then(
+                    (value) => {
+                        finish(false);
+                        return value;
+                    },
+                    (error) => {
+                        finish(true);
+                        throw error;
+                    }
+                ) as T;
             }
-            finish();
+            finish(false);
             return result;
         } catch (error) {
-            finish();
+            finish(true);
             throw error;
         }
     }
@@ -7282,6 +7370,7 @@ export class OutlineEditor {
                 compileEditType: null
             });
         }
+        let failed = false;
         try {
             this._syncCurrentGlyphToYDoc(
                 label,
@@ -7294,9 +7383,23 @@ export class OutlineEditor {
                 },
                 this.getCommittedCompileMetadata(compileChangeSource)
             );
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
             if (startedTransaction) {
-                bridge.endTransaction();
+                if (failed && typeof bridge.abortTransaction === 'function') {
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames(
+                            finalChangedDrawingTargets.map(
+                                (target) => target.glyphName
+                            )
+                        )
+                    });
+                } else {
+                    bridge.endTransaction();
+                }
             }
         }
 
@@ -18813,6 +18916,7 @@ export class OutlineEditor {
             compileChangeSource: 'keyboard-outline',
             compileEditType: null
         });
+        let failed = false;
         try {
             bridge.syncDrawingSnapshotsFromJson(
                 [foregroundDrawing, drawing].map((drawingModel: any) => ({
@@ -18829,8 +18933,20 @@ export class OutlineEditor {
                 'keyboard-outline',
                 null
             );
+        } catch (error) {
+            failed = true;
+            throw error;
         } finally {
-            bridge.endTransaction();
+            if (failed && typeof bridge.abortTransaction === 'function') {
+                bridge.abortTransaction({
+                    restoreModel: true,
+                    glyphNames: this.getActiveTransactionAbortGlyphNames([
+                        glyph.name
+                    ])
+                });
+            } else {
+                bridge.endTransaction();
+            }
         }
     }
 
@@ -20339,7 +20455,10 @@ export class OutlineEditor {
         } finally {
             if (hasTransaction) {
                 if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction();
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames()
+                    });
                 } else {
                     bridge.endTransaction();
                 }
@@ -20659,18 +20778,44 @@ export class OutlineEditor {
             return;
         }
 
+        const bridge = window.patchSyncEngine;
+        const startedTransaction = Boolean(
+            typeof bridge?.beginTransaction === 'function' &&
+            !bridge.inTransaction
+        );
+        if (startedTransaction) {
+            bridge?.beginTransaction?.('Toggle smooth', null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+        }
+        let metricsUpdate: ReturnType<
+            OutlineEditor['applyMetricsKeysToCurrentEditedDrawing']
+        > | null = null;
         try {
-            const metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(
-                false,
-                {
-                    rebuildAutomaticComposites: true
-                }
-            );
+            metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(false, {
+                rebuildAutomaticComposites: true
+            });
             this.saveDrawingData('keyboard-outline');
             this.syncKeyboardOutlineDrawingEdit('Toggle smooth', metricsUpdate);
+            if (startedTransaction) {
+                bridge?.endTransaction?.();
+            }
         } catch (error) {
-            reportRefusedEdit(error);
+            if (startedTransaction) {
+                if (typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames: this.getActiveTransactionAbortGlyphNames(
+                            metricsUpdate?.affectedGlyphNames
+                        )
+                    });
+                } else {
+                    bridge?.endTransaction?.();
+                }
+            }
             this.syncCurrentExactDrawingDataFromModel();
+            reportRefusedEdit(error);
             this.glyphCanvas.updatePropertyPanel();
             this.glyphCanvas.render();
             return;
@@ -20822,10 +20967,17 @@ export class OutlineEditor {
         if (!this.checkOutlineWriteAllowed(deletionLabel)) {
             return;
         }
-        bridge?.beginTransaction(deletionLabel, null, {
-            compileChangeSource: 'keyboard-outline',
-            compileEditType: null
-        });
+        const hasTransaction = typeof bridge?.beginTransaction === 'function';
+        if (hasTransaction) {
+            bridge.beginTransaction(deletionLabel, null, {
+                compileChangeSource: 'keyboard-outline',
+                compileEditType: null
+            });
+        }
+        let affectedGlyphNames = new Set<string>(
+            [currentGlyphModel.name].filter(Boolean) as string[]
+        );
+        let failed = false;
         try {
             const selectedComponentIndexSet = new Set(
                 selectedComponentIndicesDescending
@@ -20952,9 +21104,6 @@ export class OutlineEditor {
             const deletedGuideStructure = selectedGuideHandle !== null;
             const deletedStructuralGeometry =
                 deletedPathGeometry || deletedComponentStructure;
-            let affectedGlyphNames = new Set<string>(
-                [currentGlyphModel.name].filter(Boolean) as string[]
-            );
             let bboxCenterAnchorScreen: { x: number; y: number } | null = null;
             // Commit copies editor drawingData back onto the active model drawing.
             // Anchor/guide-only deletes mutate the model first, so refresh
@@ -20995,8 +21144,30 @@ export class OutlineEditor {
                     bboxCenterAnchorScreen
                 );
             }
+        } catch (error) {
+            failed = true;
+            if (hasTransaction) {
+                if (typeof bridge?.abortTransaction === 'function') {
+                    bridge.abortTransaction({
+                        restoreModel: true,
+                        glyphNames:
+                            this.getActiveTransactionAbortGlyphNames(
+                                affectedGlyphNames
+                            )
+                    });
+                } else {
+                    bridge?.endTransaction?.();
+                }
+            }
+            this.syncCurrentExactDrawingDataFromModel();
+            reportRefusedEdit(error);
+            this.glyphCanvas.updatePropertyPanel();
+            this.glyphCanvas.render();
+            return;
         } finally {
-            bridge?.endTransaction();
+            if (hasTransaction && !failed) {
+                bridge?.endTransaction?.();
+            }
         }
 
         this.syncCurrentExactDrawingDataFromModel();

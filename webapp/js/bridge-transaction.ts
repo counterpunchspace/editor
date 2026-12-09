@@ -6,7 +6,12 @@ import type {
 export type BridgeTransactionHost = Pick<
     PatchSyncEngine,
     'beginTransaction' | 'endTransaction'
-> & { abortTransaction?(): void };
+> & {
+    abortTransaction?(options?: {
+        restoreModel?: boolean;
+        glyphNames?: Iterable<string>;
+    }): void;
+};
 
 export function runBridgeTransaction<T>(
     bridge: BridgeTransactionHost | null | undefined,
@@ -27,7 +32,7 @@ export function runBridgeTransaction<T>(
         throw error;
     } finally {
         if (failed && typeof bridge.abortTransaction === 'function') {
-            bridge.abortTransaction();
+            bridge.abortTransaction({ restoreModel: true });
         } else {
             bridge.endTransaction();
         }
