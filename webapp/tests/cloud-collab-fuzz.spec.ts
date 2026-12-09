@@ -29074,6 +29074,57 @@ test.describe('cloud collaboration fuzz', () => {
                     // FH-215a (PM-397): Repeat real-pointer drag on the same
                     // a/M1 node, commit a disjoint O2 width delta (+4) mid-drag,
                     // and abort via window blur instead of Escape.
+                    // Note: FH-204's Escape cancels the drag AND exits glyph
+                    // edit mode (`oe.active === false`), so re-open a/M1 first.
+                    await openFuzzGlyph(mainPage, dragGlyph, 'M1');
+                    await mainPage.evaluate(
+                        ({ ci, ni }) => {
+                            const w = window as any;
+                            const gc = w.glyphCanvas;
+                            const oe = gc?.outlineEditor;
+                            const vm = gc?.viewportManager;
+                            if (!gc?.canvas || !oe || !vm) return;
+                            if (oe.isPreviewMode) oe.isPreviewMode = false;
+                            if (
+                                oe.activeEditTool &&
+                                oe.activeEditTool !== 'select'
+                            ) {
+                                oe.activeEditTool = 'select';
+                            }
+                            oe.selectedPoints = [];
+                            oe.selectedAnchors = [];
+                            oe.selectedComponents = [];
+                            oe.selectedGuideHandle = null;
+                            oe.selectedSidebearingHandle = null;
+                            const node =
+                                oe.drawingData?.shapes?.[ci]?.nodes?.[ni];
+                            if (node) {
+                                const origin =
+                                    oe.getActiveGlyphRunOrigin?.() ?? {
+                                        x: 0,
+                                        y: 0
+                                    };
+                                const fontX = origin.x + Number(node.x);
+                                const fontY = (origin.y || 0) + Number(node.y);
+                                const frame = gc.getCanvasContentFrame?.() ?? {
+                                    left: 0,
+                                    top: 0,
+                                    width: gc.canvas.clientWidth,
+                                    height: gc.canvas.clientHeight
+                                };
+                                const sc = vm.fontToScreenCoordinates(
+                                    fontX,
+                                    fontY
+                                );
+                                vm.panX +=
+                                    frame.left + frame.width * 0.5 - sc.x;
+                                vm.panY +=
+                                    frame.top + frame.height * 0.5 - sc.y;
+                                gc.render();
+                            }
+                        },
+                        { ci: contourIndex, ni: nodeIndex }
+                    );
                     await expect
                         .poll(
                             async () => {
