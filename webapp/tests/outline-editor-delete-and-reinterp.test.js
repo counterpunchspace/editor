@@ -3024,4 +3024,46 @@ describe('OutlineEditor transaction abort and model restoration (CT-341, CT-342a
             { Path: { nodes: [[10, 20, 'Line']], closed: true } }
         ]);
     });
+
+    test('PM-384: refreshSelectedDrawingFromModel rebuilds from root glyph with nested component layerData when editing a component in place', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.selectedDrawingId = 'M1';
+        editor.glyphStack = 'adieresis/a';
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'adieresis' },
+            { glyphName: 'a', componentIndex: 0 }
+        ]);
+        editor.protectPendingPreviewBeforeReload = jest.fn(() => 'proceed');
+        editor.resolveExactDrawingTarget = jest.fn(() => ({
+            glyphName: 'adieresis',
+            selectionGlyphName: 'adieresis'
+        }));
+        const rootDrawing = {
+            id: 'M1',
+            width: 511,
+            shapes: [
+                {
+                    reference: 'a',
+                    transform: [1, 0, 0, 1, 0, 0],
+                    layerData: { id: 'M1', width: 511, shapes: [] }
+                }
+            ]
+        };
+        editor.getExactDrawingDataForSelection = jest.fn(() => rootDrawing);
+        editor.applyExactSelectedDrawingData = jest.fn((data) => {
+            editor.drawingData = data;
+        });
+
+        const ok = editor.refreshSelectedDrawingFromModel();
+
+        expect(ok).toBe(true);
+        expect(editor.getExactDrawingDataForSelection).toHaveBeenCalledWith(
+            'adieresis',
+            'M1'
+        );
+        expect(editor.getCurrentDrawingDataFromStack()).toEqual(
+            rootDrawing.shapes[0].layerData
+        );
+    });
 });

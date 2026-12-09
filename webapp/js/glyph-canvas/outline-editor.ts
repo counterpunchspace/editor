@@ -9654,7 +9654,7 @@ export class OutlineEditor {
      * Returns false when selection state cannot be reconstructed exactly.
      */
     refreshSelectedDrawingFromModel(): boolean {
-        const selectedDrawingId = this.getCurrentDrawingId();
+        const selectedDrawingId = this.selectedDrawingId;
         if (!this.active || !selectedDrawingId) {
             return false;
         }
@@ -9666,18 +9666,18 @@ export class OutlineEditor {
             return false;
         }
 
-        const parsedStack = this.parseGlyphStack();
-        const selectionGlyphName =
-            this.isEditingComponent() && parsedStack.length > 0
-                ? parsedStack[parsedStack.length - 1].glyphName
-                : this.getAuthoringRootGlyphName();
-        if (!selectionGlyphName) {
+        // Always rebuild from the root glyph (with nested component layerData),
+        // matching `fetchDrawingData`: replacing `this.drawingData` with a
+        // nested component’s flat drawing breaks `getCurrentDrawingDataFromStack`
+        // while `isEditingComponent()` is active (PM-384).
+        const target = this.resolveExactDrawingTarget();
+        if (!target) {
             return false;
         }
 
         try {
             const exactDrawingData = this.getExactDrawingDataForSelection(
-                selectionGlyphName,
+                target.selectionGlyphName,
                 selectedDrawingId
             );
             if (!exactDrawingData) {
