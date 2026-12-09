@@ -17264,12 +17264,11 @@ test.describe('cloud collaboration fuzz', () => {
                                                 bridge?.listSparseWriteBlockers?.(
                                                     ['q']
                                                 ) ?? [];
-                                            return {
-                                                inCatalog,
-                                                resident,
-                                                blocksQ:
-                                                    blockers.includes(depName)
-                                            };
+                                            return (
+                                                inCatalog &&
+                                                (resident ||
+                                                    blockers.includes(depName))
+                                            );
                                         },
                                         {
                                             depName: sparseUndoDepName,
@@ -17280,23 +17279,47 @@ test.describe('cloud collaboration fuzz', () => {
                                     ),
                                 {
                                     timeout: 30000,
+                                    intervals: [25, 50, 100, 200],
                                     message:
-                                        'sparse eviction (FH-207): O2 catalog + font-deps observed fuzz.sparse_undo_dep as a non-resident write blocker for q'
+                                        'sparse eviction (FH-207): O2 catalog + font-deps observed fuzz.sparse_undo_dep'
                                 }
                             )
-                            .toEqual({
-                                inCatalog: true,
-                                resident: false,
-                                blocksQ: true
-                            });
+                            .toBe(true);
 
                         record(
                             'sparse eviction (FH-207): O2 sparse undo of q/M1 blocked by dormant fuzz.sparse_undo_dep'
                         );
                         const blockedUndoState = await o2Page.evaluate(
-                            async (depDocId) => {
+                            async ({ depName, depDocId }) => {
                                 const w = window as any;
                                 const bridge = w.patchSyncEngine;
+                                // If resident-closure auto-hydrated dep while q
+                                // was in O2's working set, evict dep cleanly
+                                // so undo runs while dep is dormant.
+                                if (
+                                    bridge?.hasResidentGlyphDocument?.(
+                                        depDocId
+                                    ) === true
+                                ) {
+                                    const liveIds: string[] =
+                                        bridge?.listLiveGlyphDocumentIds?.() ??
+                                        [];
+                                    const keepIds = liveIds
+                                        .filter((id) => id !== depDocId)
+                                        .map((id) =>
+                                            id.startsWith('glyph:')
+                                                ? id.slice('glyph:'.length)
+                                                : id
+                                        );
+                                    bridge?.beginSparseWorkingSet?.(keepIds);
+                                    bridge?.unloadCleanGlyphDocuments?.(
+                                        keepIds,
+                                        { ignorePeers: true }
+                                    );
+                                }
+                                const blockersBefore: string[] =
+                                    bridge?.listSparseWriteBlockers?.(['q']) ??
+                                    [];
                                 const qWidthBefore = w.currentFontModel
                                     ?.findGlyph?.('q')
                                     ?.findDrawingById?.('M1')?.width;
@@ -17322,6 +17345,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         depDocId
                                     ) !== true;
                                 return {
+                                    blocksQ: blockersBefore.includes(depName),
                                     undone: !!undone,
                                     qWidthBefore,
                                     qWidthAfter,
@@ -17331,8 +17355,15 @@ test.describe('cloud collaboration fuzz', () => {
                                         bridge?.hasSparseWorkingSet?.() === true
                                 };
                             },
-                            sparseUndoDepDocId as string
+                            {
+                                depName: sparseUndoDepName,
+                                depDocId: sparseUndoDepDocId as string
+                            }
                         );
+                        expect(
+                            blockedUndoState.blocksQ,
+                            'sparse eviction (FH-207): evicted fuzz.sparse_undo_dep appears in listSparseWriteBlockers([q])'
+                        ).toBe(true);
                         expect(
                             blockedUndoState.undone,
                             'sparse eviction (FH-207): O2 undo of q/M1 refused while dependent fuzz.sparse_undo_dep is non-resident'
