@@ -1377,13 +1377,13 @@ function glyphDocumentInstance(
     return source?.getDocumentInstance?.(documentId) ?? null;
 }
 
-function glyphLogCursorFor(bridge: unknown, documentId: string): number {
+export function glyphLogCursorFor(bridge: unknown, documentId: string): number {
     const doc = glyphDocumentInstance(bridge, documentId);
     return doc ? (glyphLogCursors.get(doc) ?? 0) : 0;
 }
 
 /** Move the cursor; call only after every row through `logId` applied. */
-function rememberGlyphLogCursor(
+export function rememberGlyphLogCursor(
     bridge: unknown,
     documentId: string,
     logId: number
@@ -2042,6 +2042,8 @@ type PublishCloudDocumentUpdateOptions = {
     envelopeFitted?: boolean;
     signal?: AbortSignal;
     fetchTimeoutMs?: number;
+    /** Optional callback invoked with the room’s ack `lastLogId` and part count on durable HTTP publish. */
+    onAck?: (ack: { lastLogId: number | null; partCount: number }) => void;
 };
 
 const CLOUD_GLYPH_PUBLISH_FETCH_TIMEOUT_MS = 30_000;
@@ -2219,13 +2221,21 @@ export async function publishCloudDocumentUpdate(
     while (index < parts.length) {
         const part = parts[index];
         try {
+            const isFinalPart = index === parts.length - 1;
             const durable = await publishCloudDocumentPart({
                 ...options,
                 update: part.update,
                 collaborationMessage: part.collaborationMessage ?? null,
                 seq: seqs[index],
                 clientTransactionId:
-                    part.clientTransactionId || clientTransactionId
+                    part.clientTransactionId || clientTransactionId,
+                onAck: isFinalPart
+                    ? ({ lastLogId }) =>
+                          options.onAck?.({
+                              lastLogId,
+                              partCount: parts.length
+                          })
+                    : undefined
             });
             if (!durable) {
                 return false;
@@ -2339,7 +2349,7 @@ async function publishCloudDocumentPart(
     if (acceptedRefusal) {
         throw acceptedRefusal;
     }
-    return isExactDurableAck(
+    const durable = isExactDurableAck(
         payload
             ? {
                   type: 'ack',
@@ -2351,6 +2361,17 @@ async function publishCloudDocumentPart(
             seq: options.seq
         }
     );
+    if (durable && options.onAck) {
+        const rawLastLogId = payload?.lastLogId;
+        const lastLogId =
+            typeof rawLastLogId === 'number' &&
+            Number.isInteger(rawLastLogId) &&
+            rawLastLogId > 0
+                ? rawLastLogId
+                : null;
+        options.onAck({ lastLogId, partCount: 1 });
+    }
+    return durable;
 }
 
 /**

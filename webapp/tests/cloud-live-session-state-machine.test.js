@@ -798,4 +798,66 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             session.disconnect();
         }
     });
+
+    test('CT-352: HTTP glyph publish triggers catch-up when ack lastLogId jumps ahead of local cursor', async () => {
+        const {
+            glyphLogCursorFor,
+            rememberGlyphLogCursor
+        } = require('../js/cloud-adapter-support');
+        const docToken = {};
+        const bridge = {
+            ...makeBridge(),
+            getDocumentResidencyToken: (docId) =>
+                docId === 'glyph:g-race' ? docToken : null
+        };
+        rememberGlyphLogCursor(bridge, 'glyph:g-race', 1);
+        const session = new CloudLiveSession({
+            bridge,
+            assetId: 'asset-race',
+            token: 'tok-race',
+            roomUrl: 'https://rooms.example/room',
+            websiteBaseUrl: 'https://example.test'
+        });
+        const catchUpSpy = jest
+            .spyOn(session, 'catchUpDocuments')
+            .mockResolvedValue(undefined);
+        try {
+            await session.syncLiveDocumentIds([]);
+            catchUpSpy.mockClear();
+
+            // Case 1: consecutive lastLogId (cursor 1 + 1 = 2) advances cursor without catch-up.
+            publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
+                opts.onAck?.({ lastLogId: 2, partCount: 1 });
+                return true;
+            });
+            bridge.emitLocalUpdate(
+                new Uint8Array([1, 2, 3]),
+                makeEnvelope('tx-1'),
+                'glyph:g-race'
+            );
+            await session.flushPendingHttpPublishes();
+            expect(glyphLogCursorFor(bridge, 'glyph:g-race')).toBe(2);
+            expect(catchUpSpy).not.toHaveBeenCalled();
+
+            // Case 2: gap in lastLogId (cursor 2, ack lastLogId 4 > 3) proves a concurrent
+            // collaborator row landed before our publish and triggers HTTP catch-up.
+            publishCloudDocumentUpdate.mockImplementationOnce(async (opts) => {
+                opts.onAck?.({ lastLogId: 4, partCount: 1 });
+                return true;
+            });
+            bridge.emitLocalUpdate(
+                new Uint8Array([4, 5, 6]),
+                makeEnvelope('tx-2'),
+                'glyph:g-race'
+            );
+            await session.flushPendingHttpPublishes();
+            expect(catchUpSpy).toHaveBeenCalledWith(
+                [{ documentId: 'glyph:g-race' }],
+                { includeLiveDocuments: false, matchCoreRevision: false }
+            );
+        } finally {
+            catchUpSpy.mockRestore();
+            session.disconnect();
+        }
+    });
 });

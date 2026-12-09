@@ -39,6 +39,10 @@ import {
     unsentEditsKeptMessage
 } from './cloud-adapter';
 import {
+    glyphLogCursorFor,
+    rememberGlyphLogCursor
+} from './cloud-adapter-support';
+import {
     CloudDurableWal,
     CloudWalPersistError,
     walUpdateByteLength,
@@ -558,6 +562,7 @@ export class CloudLiveSession {
     private _reportedKeptEdits: number | null = null;
     private _httpPublishActive = 0;
     private readonly _httpPublishInFlight = new Set<Promise<void>>();
+    private readonly _httpPublishedGlyphIdsNeedingCatchUp = new Set<string>();
     private readonly _httpEnqueueInFlight = new Set<Promise<void>>();
     private readonly _httpFlushWaiters = new Set<() => void>();
     private readonly _transportSyncWaiters = new Set<() => void>();
@@ -2248,6 +2253,7 @@ export class CloudLiveSession {
         this._httpReceivingCount = 0;
         this._httpPublishActive = 0;
         this._httpPublishInFlight.clear();
+        this._httpPublishedGlyphIdsNeedingCatchUp.clear();
         this._httpEnqueueInFlight.clear();
         this._notifyHttpFlushWaiters();
         this._notifyTransportSyncWaiters();
@@ -3627,6 +3633,8 @@ export class CloudLiveSession {
         }
         const seq = head.seq;
         const usedToken = this._token;
+        let ackInfo: { lastLogId: number | null; partCount: number } | null =
+            null;
         try {
             const durable = await publishCloudDocumentUpdate({
                 token: usedToken,
@@ -3641,7 +3649,10 @@ export class CloudLiveSession {
                 clientId: this.httpWriterIdFor(documentId),
                 clientTransactionId: head.clientTransactionId,
                 envelopeFitted: head.envelopeFitted,
-                signal: this._abortSignal
+                signal: this._abortSignal,
+                onAck: (info) => {
+                    ackInfo = info;
+                }
             });
             if (!durable) {
                 const error = new Error(
@@ -3691,6 +3702,48 @@ export class CloudLiveSession {
             outbox.phase.lastRefreshedToken = null;
             if (!this._isDisconnected()) {
                 this._emitPendingSyncCount();
+                // An HTTP publish to a non-socket glyph overwrites the room’s
+                // latest glyphRevisionFeed entry with our own revision. If the
+                // room’s ack lastLogId jumped ahead of our cursor + partCount,
+                // a collaborator committed an unseen row before ours and we
+                // would otherwise skip it as “own” — pull it immediately.
+                const acked = ackInfo as {
+                    lastLogId: number | null;
+                    partCount: number;
+                } | null;
+                if (
+                    documentId.startsWith('glyph:') &&
+                    acked?.lastLogId != null &&
+                    this._liveAdapter(documentId)?.isTransportSynced?.() !==
+                        true
+                ) {
+                    const cursor = glyphLogCursorFor(
+                        this._options.bridge,
+                        documentId
+                    );
+                    const expectedLogId = cursor + acked.partCount;
+                    if (cursor > 0 && acked.lastLogId === expectedLogId) {
+                        rememberGlyphLogCursor(
+                            this._options.bridge,
+                            documentId,
+                            acked.lastLogId
+                        );
+                    } else if (acked.lastLogId > expectedLogId) {
+                        this._httpPublishedGlyphIdsNeedingCatchUp.add(
+                            documentId
+                        );
+                        void this.catchUpDocuments([{ documentId }], {
+                            includeLiveDocuments: false,
+                            matchCoreRevision: false
+                        })
+                            .then(() => {
+                                this._httpPublishedGlyphIdsNeedingCatchUp.delete(
+                                    documentId
+                                );
+                            })
+                            .catch(() => undefined);
+                    }
+                }
             }
         } catch (error) {
             if (this._isDisconnected()) {
@@ -5460,8 +5513,26 @@ export class CloudLiveSession {
                 residentOnly: true
             }
         ).map(glyphDocumentId);
+        const httpPendingGlyphs: string[] = [
+            ...this._httpPublishedGlyphIdsNeedingCatchUp
+        ];
+        for (const [docId, state] of this._transportStates.entries()) {
+            if (
+                docId.startsWith('glyph:') &&
+                (this._outboxOfState(state)?.packets.length ?? 0) > 0
+            ) {
+                httpPendingGlyphs.push(docId);
+            }
+        }
+        if (this._wal.isLoaded) {
+            for (const record of this._wal.replayableRecords()) {
+                if (record.documentId.startsWith('glyph:')) {
+                    httpPendingGlyphs.push(record.documentId);
+                }
+            }
+        }
         const glyphTargets = [
-            ...new Set([...liveGlyphs, ...staleResident])
+            ...new Set([...liveGlyphs, ...staleResident, ...httpPendingGlyphs])
         ].map((documentId) => ({
             documentId
         }));
@@ -5474,6 +5545,11 @@ export class CloudLiveSession {
                     includeLiveDocuments: true,
                     matchCoreRevision: false
                 });
+                for (const target of glyphTargets) {
+                    this._httpPublishedGlyphIdsNeedingCatchUp.delete(
+                        target.documentId
+                    );
+                }
             }
             if (
                 this._liveAdapter(
