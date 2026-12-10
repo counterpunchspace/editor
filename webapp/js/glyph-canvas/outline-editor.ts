@@ -6060,6 +6060,15 @@ export class OutlineEditor {
             currentDrawingData,
             drawingModel
         );
+        if (
+            this._dragType !== 'guide' &&
+            typeof drawingModel.toJSON === 'function'
+        ) {
+            const storedJson = drawingModel.toJSON() as Babelfont.Layer;
+            currentDrawingData.guides = Array.isArray(storedJson?.guides)
+                ? JSON.parse(JSON.stringify(storedJson.guides))
+                : [];
+        }
         withSuppressedModelRecording(() => {
             drawingModel.invalidateShapeCache?.();
             drawingModel.syncFromEditorDrawingData({
