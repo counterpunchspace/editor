@@ -5937,4 +5937,151 @@ describe('CloudPlugin Phase B hardening', () => {
             window.fontManager = prevFontManager;
         }
     });
+
+    test('CT-356: saveAs failure during seed keeps previously open cloud session intact', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+        const existingSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0
+        };
+        const existingLimits = { maxCollaborators: 5 };
+        const existingReadOnlyEngine = { setReadOnly: jest.fn() };
+        plugin._activeAssetId = 'existing-asset';
+        plugin._liveSession = existingSession;
+        plugin._assetLimits = existingLimits;
+        plugin._readOnlyEngine = existingReadOnlyEngine;
+
+        const disconnectSpy = jest.spyOn(plugin, '_disconnectCurrent');
+        jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+            id: 'user-1',
+            email: 'user@example.com'
+        });
+        jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(null);
+        jest.spyOn(plugin, '_fetchRoomToken').mockResolvedValue({
+            token: 'tok-new',
+            roomUrl: 'https://rooms.example/room-new'
+        });
+        const abortSpy = jest
+            .spyOn(plugin, '_abortPendingAsset')
+            .mockResolvedValue(undefined);
+        const {
+            CloudAdapter: MockCloudAdapter
+        } = require('../js/cloud-adapter');
+        MockCloudAdapter.mockImplementationOnce(() => ({
+            seedDocumentSet: jest
+                .fn()
+                .mockRejectedValue(new Error('seed cancelled')),
+            disconnect: jest.fn()
+        }));
+
+        const prevFetch = global.fetch;
+        const prevBridge = window.patchSyncEngine;
+        const prevModel = window.currentFontModel;
+        const prevFontManager = window.fontManager;
+        global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 201,
+            json: async () => ({
+                asset: { id: 'new-asset', name: 'New Font', role: 'owner' }
+            })
+        }));
+
+        window.patchSyncEngine = {
+            getFontJsonSnapshot: () => defaultCloudFontJson,
+            encodeDocumentSet: jest.fn(() => [
+                { documentId: 'font-core', bytes: new Uint8Array(2) }
+            ]),
+            getGlyphCount: jest.fn(() => 1)
+        };
+        window.currentFontModel = {
+            glyphs: [{ name: 'A', drawings: [{ id: 'L0', shapes: [] }] }]
+        };
+        window.fontManager = {
+            currentFont: {
+                name: 'Existing',
+                path: 'existing-asset',
+                babelfontJson: JSON.stringify(defaultCloudFontJson),
+                babelfontData: defaultCloudFontJson,
+                fontModel: window.currentFontModel,
+                syncJsonFromModel: jest.fn()
+            }
+        };
+
+        try {
+            await expect(plugin.saveAs('New Font')).rejects.toThrow(
+                'seed cancelled'
+            );
+
+            expect(disconnectSpy).not.toHaveBeenCalled();
+            expect(existingSession.destroy).not.toHaveBeenCalled();
+            expect(plugin._liveSession).toBe(existingSession);
+            expect(plugin._activeAssetId).toBe('existing-asset');
+            expect(plugin._assetLimits).toBe(existingLimits);
+            expect(plugin._readOnlyEngine).toBe(existingReadOnlyEngine);
+            expect(existingReadOnlyEngine.setReadOnly).not.toHaveBeenCalled();
+            expect(abortSpy).toHaveBeenCalledWith('new-asset');
+        } finally {
+            global.fetch = prevFetch;
+            window.patchSyncEngine = prevBridge;
+            window.currentFontModel = prevModel;
+            window.fontManager = prevFontManager;
+        }
+    });
+
+    test('CT-356: openAsset failure before cutover keeps previous session intact and schedules retry on network failure', async () => {
+        const plugin = new CloudPlugin();
+        const existingSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0
+        };
+        const existingLimits = { maxCollaborators: 5 };
+        const existingReadOnlyEngine = { setReadOnly: jest.fn() };
+        plugin._activeAssetId = 'existing-asset';
+        plugin._liveSession = existingSession;
+        plugin._assetLimits = existingLimits;
+        plugin._readOnlyEngine = existingReadOnlyEngine;
+
+        const disconnectSpy = jest.spyOn(plugin, '_disconnectCurrent');
+        const retrySpy = jest
+            .spyOn(plugin, '_scheduleOpenRetry')
+            .mockImplementation(() => {});
+        jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+            id: 'user-1',
+            email: 'user@example.com'
+        });
+        jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(null);
+        jest.spyOn(plugin, '_fetchRoomToken').mockRejectedValueOnce(
+            new TypeError('Failed to fetch')
+        );
+
+        await expect(plugin.openAsset('new-asset')).rejects.toThrow(
+            'Failed to fetch'
+        );
+
+        expect(disconnectSpy).not.toHaveBeenCalled();
+        expect(existingSession.destroy).not.toHaveBeenCalled();
+        expect(plugin._liveSession).toBe(existingSession);
+        expect(plugin._activeAssetId).toBe('existing-asset');
+        expect(plugin._assetLimits).toBe(existingLimits);
+        expect(plugin._readOnlyEngine).toBe(existingReadOnlyEngine);
+        expect(existingReadOnlyEngine.setReadOnly).not.toHaveBeenCalled();
+        expect(retrySpy).toHaveBeenCalledWith('new-asset');
+    });
+
+    test('CT-357: authStateChanged with isAuthenticated false calls markSignedOut on live session', () => {
+        const plugin = new CloudPlugin();
+        const markSignedOut = jest.fn();
+        plugin._liveSession = { markSignedOut };
+
+        window.dispatchEvent(
+            new CustomEvent('authStateChanged', {
+                detail: { isAuthenticated: false }
+            })
+        );
+
+        expect(markSignedOut).toHaveBeenCalledTimes(1);
+    });
 });

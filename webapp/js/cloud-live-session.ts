@@ -26,6 +26,7 @@ import {
     catchUpCloudDocument,
     CLOUD_GLYPH_CATCH_UP_CONCURRENCY,
     CLOUD_GLYPH_PUBLISH_CONCURRENCY,
+    CLOUD_SIGNED_OUT_MESSAGE,
     isForbiddenCloudCredentialError,
     isSignedOutCloudCredentialError,
     subscriptionLapsedCredentialDetail,
@@ -1621,6 +1622,7 @@ export class CloudLiveSession {
     }
 
     private _haltSessionOnAuthStop(): void {
+        this._reportedConnected = false;
         this._clearHttpOutboxRetryTimers();
         this._clearReadyBarrierRetryTimer();
         for (const [documentId, state] of [...this._transportStates]) {
@@ -1641,6 +1643,32 @@ export class CloudLiveSession {
         this._haltSessionOnAuthStop();
         for (const adapter of this._allAdapters()) {
             adapter.markAccessRevoked?.(detail);
+        }
+    }
+
+    /** The website session ended. Stop sync and wait for sign-in. */
+    markSignedOut(): void {
+        if (
+            this._sessionLifecycle.kind === 'disconnected' ||
+            this._sessionLifecycle.kind === 'access-revoked'
+        ) {
+            return;
+        }
+        this._transitionSessionLifecycle({
+            kind: 'signed-out',
+            retryAttempts: 0,
+            retryTimer: null
+        });
+        this._haltSessionOnAuthStop();
+        const adapters = this._allAdapters();
+        for (const adapter of adapters) {
+            adapter.markSignedOut?.();
+        }
+        if (!this.coreAdapter) {
+            this._options.onConnectionStatus?.(
+                'error',
+                CLOUD_SIGNED_OUT_MESSAGE
+            );
         }
     }
 
@@ -3231,20 +3259,7 @@ export class CloudLiveSession {
             }
             console.warn('CloudLiveSession: credential refresh failed:', error);
             if (isSignedOutCloudCredentialError(error)) {
-                if (
-                    this._sessionLifecycle.kind !== 'disconnected' &&
-                    this._sessionLifecycle.kind !== 'access-revoked'
-                ) {
-                    this._transitionSessionLifecycle({
-                        kind: 'signed-out',
-                        retryAttempts: 0,
-                        retryTimer: null
-                    });
-                }
-                this._haltSessionOnAuthStop();
-                for (const adapter of this._allAdapters()) {
-                    adapter.markSignedOut?.();
-                }
+                this.markSignedOut();
                 throw error;
             }
             if (isForbiddenCloudCredentialError(error)) {

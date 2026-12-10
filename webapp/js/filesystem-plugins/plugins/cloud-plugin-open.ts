@@ -470,10 +470,6 @@ export const cloudPluginOpenMethods = {
             void window.fontManager?.updateFontDisplay?.();
         });
 
-        this._disconnectCurrent({ preserveOpeningState: true });
-        syncGenerationRef();
-        void this._fetchAssetLimits(assetId);
-
         let { token, roomUrl } = await this._fetchRoomToken(assetId);
         if (isSuperseded()) {
             return;
@@ -487,6 +483,7 @@ export const cloudPluginOpenMethods = {
         let hydratedFontJson: Record<string, unknown> | null = null;
         let sparseWorkingGlyphIds: string[] = [];
         let usedSparseHydration = options?.sparseHydration === true;
+        let hydratedSparsePreviewOnly = false;
         let hydratedUrlText: string | null = null;
         // The log id each loaded room state holds every row through (null
         // when its load path named none), recorded as the document's
@@ -686,7 +683,7 @@ export const cloudPluginOpenMethods = {
                                 glyphBytes = hydrateResult.glyphBytes;
                                 sparseWorkingGlyphIds =
                                     hydrateResult.workingIds;
-                                this._sparsePreviewOnly =
+                                hydratedSparsePreviewOnly =
                                     hydrateResult.previewOnly === true;
                                 if (urlText) {
                                     hydratedUrlText = urlText;
@@ -753,6 +750,13 @@ export const cloudPluginOpenMethods = {
         }
         if (openedShards.length > 0 && hydratedFontJson) {
             validateCloudExportForFontOpen(hydratedFontJson);
+
+            this._disconnectCurrent({ preserveOpeningState: true });
+            syncGenerationRef();
+            void this._fetchAssetLimits(assetId);
+            if (hydratedSparsePreviewOnly) {
+                this._sparsePreviewOnly = true;
+            }
 
             const babelfontJson = JSON.stringify(hydratedFontJson);
             const bootstrapWin = window as CloudBootstrapWindow;

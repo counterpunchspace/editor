@@ -24662,4 +24662,48 @@ describe('Linked component structural edits', () => {
             expect(canvas.outlineEditor.selectedComponents).toEqual([]);
         }
     );
+
+    test('PM-410: property panel edits flush pending keyboard preview commits before mutating the model', async () => {
+        const font = fontManager.currentFont.fontModel;
+        const [activeDrawing] = font.findGlyph('A').drawings;
+        const activeComponent = activeDrawing.components[1];
+        canvas.outlineEditor.selectedComponents = [1];
+
+        const order = [];
+        canvas.outlineEditor.hasPendingKeyboardPreviewCommit = jest.fn(
+            () => true
+        );
+        canvas.outlineEditor.flushPendingKeyboardPreviewCommit = jest.fn(
+            async () => {
+                order.push('flush');
+            }
+        );
+        const origCommit = canvas.commitAndFinalizeDrawingMutation.bind(canvas);
+        jest.spyOn(
+            canvas,
+            'commitAndFinalizeDrawingMutation'
+        ).mockImplementation(async (opts) => {
+            order.push('mutate');
+            return origCommit(opts);
+        });
+
+        await canvas.commitComponentReferenceChange(
+            activeDrawing,
+            activeComponent,
+            'sourceC'
+        );
+
+        expect(
+            canvas.outlineEditor.flushPendingKeyboardPreviewCommit
+        ).toHaveBeenCalledTimes(1);
+        expect(order).toEqual(['flush', 'mutate']);
+
+        order.length = 0;
+        canvas.outlineEditor.flushPendingKeyboardPreviewCommit.mockClear();
+        await canvas.commitComponentAutoAlignmentPropertyPanelValue(false);
+        expect(
+            canvas.outlineEditor.flushPendingKeyboardPreviewCommit
+        ).toHaveBeenCalledTimes(1);
+        expect(order).toEqual(['flush', 'mutate']);
+    });
 });

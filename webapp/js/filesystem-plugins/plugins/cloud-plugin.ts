@@ -708,6 +708,8 @@ export class CloudPlugin extends FilesystemPlugin {
             if (detail?.isAuthenticated) {
                 // A session that expired mid-edit stopped the sync; resume it.
                 this._liveSession?.resumeAfterSignIn();
+            } else if (detail?.isAuthenticated === false) {
+                this._liveSession?.markSignedOut?.();
             }
         });
     }

@@ -941,4 +941,39 @@ describe('CloudLiveSession GlyphTransportState state machine', () => {
             session.disconnect();
         }
     });
+
+    test('CT-357: markSignedOut transitions to signed-out, halts adapters, and allows resumeAfterSignIn', async () => {
+        const bridge = makeBridge();
+        const refreshCredentials = jest.fn().mockResolvedValue({
+            token: 'fresh-tok',
+            roomUrl: 'https://rooms.example/room'
+        });
+        const onConnectionStatus = jest.fn();
+        const session = new CloudLiveSession({
+            bridge,
+            assetId: 'asset-ct357',
+            token: 'tok-ct357',
+            roomUrl: 'https://rooms.example/room',
+            websiteBaseUrl: 'https://example.test',
+            refreshCredentials,
+            onConnectionStatus
+        });
+        try {
+            await session.syncLiveDocumentIds([]);
+            const coreAdapter = session.coreAdapter;
+            expect(coreAdapter).toBeTruthy();
+            coreAdapter.markSignedOut = jest.fn();
+
+            session.markSignedOut();
+
+            expect(session.sessionLifecycleState.kind).toBe('signed-out');
+            expect(coreAdapter.markSignedOut).toHaveBeenCalledTimes(1);
+
+            await session.resumeAfterSignIn();
+            expect(refreshCredentials).toHaveBeenCalledTimes(1);
+            expect(session.sessionLifecycleState.kind).toBe('active');
+        } finally {
+            session.disconnect();
+        }
+    });
 });

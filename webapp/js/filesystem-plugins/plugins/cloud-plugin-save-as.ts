@@ -84,7 +84,6 @@ export const cloudPluginSaveAsMethods = {
         let seedReceipts: CloudSeededShardAttestation[] = [];
         try {
             ({ token, roomUrl } = await this._fetchRoomToken(assetId));
-            this._disconnectCurrent();
             seed = await recaptureCloudSaveSeedIfBridgeChanged(seed);
             seeder = new CloudAdapter({
                 assetId,
@@ -126,6 +125,7 @@ export const cloudPluginSaveAsMethods = {
         let attachMs = 0;
         let finalizeMs = 0;
         try {
+            this._disconnectCurrent();
             if (seedReceipts.length) {
                 rememberLoadedDocumentLogCursors(
                     seed.bridge,

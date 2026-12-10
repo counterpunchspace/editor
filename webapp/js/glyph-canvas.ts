@@ -5607,6 +5607,9 @@ class GlyphCanvas {
             target: DrawingListContextTarget,
             action: string | null
         ): Promise<void> => {
+            if (this.hasPendingKeyboardPreviewCommitToFlush()) {
+                await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+            }
             if (action === 'delete-drawing' && target.layerId) {
                 await this.outlineEditor.deleteDrawingById(target.layerId, {
                     glyphName: target.glyphName,
@@ -6782,6 +6785,14 @@ class GlyphCanvas {
         });
     }
 
+    private hasPendingKeyboardPreviewCommitToFlush(): boolean {
+        return Boolean(
+            this.outlineEditor?.hasPendingKeyboardPreviewCommit?.() ||
+            (this.outlineEditor?.keyboardPreviewCommitState?.kind ?? 'idle') !==
+                'idle'
+        );
+    }
+
     /**
      * Replace a component reference in the normal component update transaction.
      */
@@ -6790,6 +6801,13 @@ class GlyphCanvas {
         component: Component,
         reference: string
     ): Promise<void> {
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         if (!reference || component.reference === reference) {
             this.updatePropertyPanel();
             return;
@@ -7298,6 +7316,16 @@ class GlyphCanvas {
         label: string,
         mutate: () => void
     ): Promise<void> {
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
+        if (this.outlineEditor.draggingSomething) {
+            return;
+        }
         const tx = this.runDrawingPropertyPanelTransaction(
             label,
             'keyboard-guide',
@@ -7442,6 +7470,16 @@ class GlyphCanvas {
         if (this.outlineEditor.draggingSomething) {
             return;
         }
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
+        if (this.outlineEditor.draggingSomething) {
+            return;
+        }
 
         const drawing = this.getCurrentEditingDrawingModel();
         if (!drawing) {
@@ -7535,6 +7573,16 @@ class GlyphCanvas {
             drawingId: string | null
         ) => Promise<void>
     ): Promise<void> {
+        if (this.outlineEditor.draggingSomething) {
+            return;
+        }
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         if (this.outlineEditor.draggingSomething) {
             return;
         }
@@ -7669,6 +7717,13 @@ class GlyphCanvas {
     private async commitComponentAutoAlignmentPropertyPanelValue(
         checked: boolean
     ): Promise<void> {
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         const currentDrawing = this.getCurrentEditingDrawingModel();
         if (!currentDrawing) {
             return;
@@ -7716,6 +7771,13 @@ class GlyphCanvas {
     private async commitComponentAnchorPropertyPanelValue(
         value: string
     ): Promise<void> {
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         const currentDrawing = this.getCurrentEditingDrawingModel();
         if (!currentDrawing) {
             return;
@@ -7786,6 +7848,13 @@ class GlyphCanvas {
         value: string
     ): Promise<void> {
         const fontBefore = window.currentFontModel;
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         const trimmedValue = value.trim();
 
         if (trimmedValue && !isPlainNumericInputValue(trimmedValue)) {

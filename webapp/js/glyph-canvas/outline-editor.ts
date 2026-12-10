@@ -12302,9 +12302,10 @@ export class OutlineEditor {
                 );
 
                 if (!isInSelection) {
-                    // Regular click on unselected anchor: select only this anchor, clear points
+                    // Regular click on unselected anchor: select only this anchor, clear points and components
                     this.selectedAnchors = [this.hoveredAnchorIndex];
                     this.selectedPoints = []; // Clear point selection
+                    this.selectedComponents = [];
                 }
                 // If already in selection, keep all selected anchors and points
 
@@ -12392,9 +12393,10 @@ export class OutlineEditor {
             } else {
                 // Check if clicked point is already in selection
                 if (!isInSelection || canStartShiftOffCurveDrag) {
-                    // Regular click on unselected point: select only this point, clear anchors
+                    // Regular click on unselected point: select only this point, clear anchors and components
                     this.selectedPoints = [{ ...hoveredPoint }];
                     this.selectedAnchors = []; // Clear anchor selection
+                    this.selectedComponents = [];
                 }
                 // If already in selection, keep all selected points and anchors
 
@@ -23758,8 +23760,8 @@ export class OutlineEditor {
         }
         if (
             storedJson &&
-            (this._dragType === 'point' ||
-                this._dragType === 'component' ||
+            (((this._dragType === 'point' || this._dragType === 'component') &&
+                (this.selectedAnchors?.length ?? 0) === 0) ||
                 this._dragType === 'slide-point' ||
                 (this._dragType === 'sidebearing' &&
                     this.selectedSidebearingHandle?.side !== 'left') ||
@@ -23773,7 +23775,9 @@ export class OutlineEditor {
         }
         if (
             storedJson &&
-            (this._dragType === 'anchor' ||
+            ((this._dragType === 'anchor' &&
+                (this.selectedPoints?.length ?? 0) === 0 &&
+                (this.selectedComponents?.length ?? 0) === 0) ||
                 this._dragType === 'transient-anchor' ||
                 (this._dragType === 'sidebearing' &&
                     this.selectedSidebearingHandle?.side === 'right') ||

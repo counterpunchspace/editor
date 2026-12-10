@@ -5706,12 +5706,10 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     let mut font = font;
     sanitize_dangling_axis_references(&mut font);
     bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
-    if options.drop_incompatible_paths {
-        if font_has_fip001_boolean(&font) {
-            Fip001Boolean
-                .apply(&mut font)
-                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
-        }
+    if font_has_fip001_boolean(&font) {
+        Fip001Boolean
+            .apply(&mut font)
+            .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
     }
     drop_incompatible_paths_and_components(&mut font, &options)?;
 
@@ -12683,12 +12681,10 @@ fn compile_cached_font_inner(
     }
     drop(_subset_span);
 
-    if compilation_options.drop_incompatible_paths {
-        if font_has_fip001_boolean(&font_clone) {
-            Fip001Boolean
-                .apply(&mut font_clone)
-                .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
-        }
+    if font_has_fip001_boolean(&font_clone) {
+        Fip001Boolean
+            .apply(&mut font_clone)
+            .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
     }
     drop_incompatible_paths_and_components(&mut font_clone, &compilation_options)?;
 
@@ -30451,5 +30447,103 @@ mod tests {
                 .advance(read_fonts::types::GlyphId::from(a_gid)),
             Some(590)
         );
+    }
+
+    #[test]
+    fn cw262_strict_compile_applies_fip001_boolean_when_drop_incompatible_paths_false() {
+        reset_ydoc_set();
+        let (mut font, _, _) = cw256_one_axis_font();
+        let make_rect = |x0: f64, y0: f64, x1: f64, y1: f64, subtract: bool| -> babelfont::Shape {
+            let mut path = babelfont::Path {
+                nodes: vec![
+                    babelfont::Node {
+                        x: x0,
+                        y: y0,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x1,
+                        y: y0,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x1,
+                        y: y1,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                    babelfont::Node {
+                        x: x0,
+                        y: y1,
+                        nodetype: babelfont::NodeType::Line,
+                        ..Default::default()
+                    },
+                ],
+                closed: true,
+                ..Default::default()
+            };
+            if subtract {
+                path.format_specific.insert(
+                    "fip001-boolean".to_string(),
+                    serde_json::Value::String("subtraction".to_string()),
+                );
+            }
+            babelfont::Shape::Path(path)
+        };
+
+        // Two distinct base component glyphs with compatible outer squares so
+        // pre-boolean component references differ across stations (`BaseA` vs
+        // `BaseB`) while the post-boolean outlines are interpolation-compatible.
+        for name in ["BaseA", "BaseB"] {
+            let mut base = babelfont::Glyph::new(name);
+            base.exported = false;
+            let mut l0 = babelfont::Layer::new(500.0);
+            l0.id = Some("m0".to_string());
+            l0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+            l0.shapes.push(make_rect(0.0, 0.0, 400.0, 400.0, false));
+            let mut l1 = babelfont::Layer::new(700.0);
+            l1.id = Some("m1".to_string());
+            l1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            l1.shapes.push(make_rect(0.0, 0.0, 600.0, 600.0, false));
+            base.layers = vec![l0, l1];
+            font.glyphs.push(base);
+        }
+
+        let mut glyph_b = babelfont::Glyph::new("B");
+        glyph_b.exported = true;
+        glyph_b.codepoints = vec![0x42];
+        let mut b0 = babelfont::Layer::new(500.0);
+        b0.id = Some("m0".to_string());
+        b0.master = babelfont::LayerType::DefaultForMaster("m0".to_string());
+        b0.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::from("BaseA"),
+            ..Default::default()
+        }));
+        b0.shapes.push(make_rect(100.0, 100.0, 200.0, 200.0, true));
+        let mut b1 = babelfont::Layer::new(700.0);
+        b1.id = Some("m1".to_string());
+        b1.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        b1.shapes.push(babelfont::Shape::Component(babelfont::Component {
+            reference: SmolStr::from("BaseB"),
+            ..Default::default()
+        }));
+        b1.shapes.push(make_rect(150.0, 150.0, 300.0, 300.0, true));
+        glyph_b.layers = vec![b0, b1];
+        font.glyphs.push(glyph_b);
+
+        install_native_font_cache(font);
+        let strict_opts = CompilationOptions {
+            drop_incompatible_paths: false,
+            dont_use_production_names: true,
+            ..Default::default()
+        };
+        let compiled = compile_cached_font_inner(strict_opts, false, None)
+            .expect("CW-262: strict compile (drop_incompatible_paths: false) must flatten FIP001 boolean glyphs");
+        assert!(!compiled.is_empty());
+        let parsed = read_fonts::FontRef::new(&compiled).expect("compiled TTF should parse");
+        assert!(parsed.table_data(read_fonts::types::Tag::new(b"glyf")).is_some());
+        reset_ydoc_set();
     }
 }

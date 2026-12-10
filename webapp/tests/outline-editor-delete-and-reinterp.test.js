@@ -5741,4 +5741,153 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         expect(translateBg).not.toHaveBeenCalled();
         expect(editor._pendingSidebearingBackgroundDeltaX).toBe(12);
     });
+
+    test('PM-411: _reconcilePendingRemoteDrawingFieldsBeforeDragSave preserves dragged anchors/shapes in mixed selections', () => {
+        const makeStored = () => ({
+            width: 500,
+            toJSON: () => ({
+                width: 500,
+                anchors: [{ name: 'top', x: 10, y: 20 }],
+                shapes: [{ closed: true, nodes: [{ x: 1, y: 2 }] }]
+            })
+        });
+
+        // Mixed point + anchor drag: must NOT clobber dragged anchors.
+        const editor1 = Object.create(OutlineEditor.prototype);
+        editor1.pendingRemoteRefreshAfterDrag = true;
+        editor1._dragType = 'point';
+        editor1.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor1.selectedAnchors = [0];
+        editor1.selectedComponents = [];
+        const data1 = {
+            width: 400,
+            anchors: [{ name: 'top', x: 99, y: 88 }],
+            shapes: [{ closed: true, nodes: [{ x: 50, y: 60 }] }]
+        };
+        editor1._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            data1,
+            makeStored()
+        );
+        expect(data1.anchors[0]).toEqual({ name: 'top', x: 99, y: 88 });
+        expect(data1.width).toBe(500);
+
+        // Mixed component + anchor drag: must NOT clobber dragged anchors.
+        editor1._dragType = 'component';
+        editor1.selectedPoints = [];
+        editor1.selectedComponents = [0];
+        editor1.selectedAnchors = [0];
+        editor1._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            data1,
+            makeStored()
+        );
+        expect(data1.anchors[0]).toEqual({ name: 'top', x: 99, y: 88 });
+
+        // Mixed anchor + point drag: must NOT clobber dragged shapes.
+        const editor2 = Object.create(OutlineEditor.prototype);
+        editor2.pendingRemoteRefreshAfterDrag = true;
+        editor2._dragType = 'anchor';
+        editor2.selectedAnchors = [0];
+        editor2.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor2.selectedComponents = [];
+        const data2 = {
+            width: 400,
+            anchors: [{ name: 'top', x: 99, y: 88 }],
+            shapes: [{ closed: true, nodes: [{ x: 50, y: 60 }] }]
+        };
+        editor2._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            data2,
+            makeStored()
+        );
+        expect(data2.shapes[0].nodes[0]).toEqual({ x: 50, y: 60 });
+
+        // Pure anchor drag (no selected points or components): DOES reconcile remote shapes.
+        editor2.selectedPoints = [];
+        editor2._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            data2,
+            makeStored()
+        );
+        expect(data2.shapes[0].nodes[0]).toEqual({ x: 1, y: 2 });
+    });
+
+    test('PM-412: plain-clicking an unselected anchor or point clears selectedComponents', async () => {
+        const makeEditor = () => {
+            const drawingData = {
+                shapes: [
+                    {
+                        closed: true,
+                        nodes: [{ x: 0, y: 0, nodetype: 'Line' }]
+                    }
+                ],
+                anchors: [{ name: 'top', x: 10, y: 20 }]
+            };
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor.selectedDrawingId = 'M1';
+            editor.drawingData = drawingData;
+            editor.isPreviewMode = false;
+            editor.hoveredGlyphIndex = -1;
+            editor.hoveredResizeHandle = null;
+            editor.selectedComponents = [0, 1];
+            editor.selectedPoints = [];
+            editor.selectedAnchors = [];
+            editor.selectedGuideHandle = null;
+            editor.selectedSidebearingHandle = null;
+            editor.selectedTransientAnchor = null;
+            editor.hoveredAnchorIndex = null;
+            editor.hoveredPointIndex = null;
+            editor.hoveredGuideHandle = null;
+            editor.hoveredSidebearingHandle = null;
+            editor.hoveredTransientAnchor = null;
+            editor.hoveredComponentIndex = null;
+            editor.activeEditTool = 'select';
+            editor.hasPendingKeyboardPreviewCommit = () => false;
+            editor.handleAltCurveConversionGesture = () => false;
+            editor.handleCutToolGesture = () => false;
+            editor.handleCommandPathGesture = () => false;
+            editor.isCommandAltPointer = () => false;
+            editor.isPlainCommandPointer = () => false;
+            editor.resetLiveAnchorRefreshState = jest.fn();
+            editor.beginPointerDragTransaction = jest.fn();
+            editor._buildAnchorDesc = () => 'anchor';
+            editor._buildNodeDesc = () => 'node';
+            editor.getOpenPathEndpointRef = () => null;
+            editor._areOpenPathEndpointsCoincident = () => false;
+            editor._captureSmoothOnCurveAltDragConstraint = jest.fn();
+            editor._captureOffCurveAltDragConstraint = jest.fn();
+            editor.getCurrentDrawingDataFromStack = () => drawingData;
+            editor.glyphCanvas = {
+                viewportManager: { screenToWorld: () => ({ x: 0, y: 0 }) },
+                toGlyphLocal: () => ({ glyphX: 0, glyphY: 0 }),
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+            return editor;
+        };
+
+        const clickEvent = {
+            button: 0,
+            shiftKey: false,
+            altKey: false,
+            metaKey: false,
+            ctrlKey: false,
+            clientX: 0,
+            clientY: 0,
+            preventDefault: jest.fn(),
+            stopPropagation: jest.fn()
+        };
+
+        const anchorEditor = makeEditor();
+        anchorEditor.hoveredAnchorIndex = 0;
+        await anchorEditor.onSingleClick(clickEvent);
+        expect(anchorEditor.selectedAnchors).toEqual([0]);
+        expect(anchorEditor.selectedComponents).toEqual([]);
+
+        const pointEditor = makeEditor();
+        pointEditor.hoveredPointIndex = { contourIndex: 0, nodeIndex: 0 };
+        await pointEditor.onSingleClick(clickEvent);
+        expect(pointEditor.selectedPoints).toEqual([
+            { contourIndex: 0, nodeIndex: 0 }
+        ]);
+        expect(pointEditor.selectedComponents).toEqual([]);
+    });
 });
