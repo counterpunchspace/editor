@@ -554,6 +554,74 @@ describe('Cycle 45 sync audit fixes', () => {
                 window.glyphCanvas = origGlyphCanvas;
             }
         });
+
+        test('PM-419: cancelActivePointerDrag clears _transientDrag, resets marquee, and triggers property panel + canvas redraw even when bridge.undo returns null', async () => {
+            const {
+                OutlineEditor
+            } = require('../js/glyph-canvas/outline-editor');
+            const origEngine = window.patchSyncEngine;
+            const origGlyphCanvas = window.glyphCanvas;
+
+            try {
+                const updatePropertyPanel = jest.fn();
+                const render = jest.fn();
+                const editor = Object.create(OutlineEditor.prototype);
+                editor.active = true;
+                editor._interactionState = {
+                    kind: 'dragging-transient-anchor'
+                };
+                editor._transientDrag = { name: 'top', x: 100, y: 200 };
+                editor.isMarqueeSelecting = true;
+                editor.marqueeSelectionStart = { x: 10, y: 20 };
+                editor.marqueeSelectionCurrent = { x: 80, y: 90 };
+                editor._hasOpenDragTransaction = true;
+                editor._activeDragCommitPromise = null;
+                editor.abortActiveDragTransaction = jest.fn(() => {
+                    editor._hasOpenDragTransaction = false;
+                });
+                editor.resetDragGestureState = jest.fn();
+                editor.cancelPendingDragMetricsUpdate = jest.fn();
+                editor.resetLiveOutlineRefreshState = jest.fn();
+                editor.resetLiveAnchorRefreshState = jest.fn();
+                editor.revertLiveSidebearingSessionAdvances = jest.fn();
+                editor.resetLiveSidebearingRefreshState = jest.fn();
+                editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+                editor.flushPendingRemoteRefreshAfterDrag = jest.fn();
+                editor.flushPendingKeyboardPreviewCommit = jest.fn(
+                    async () => {}
+                );
+                const resetMarqueeSpy = jest.spyOn(
+                    editor,
+                    'resetMarqueeSelection'
+                );
+
+                const glyphCanvasStub = {
+                    flushLiveKerningPreview: jest.fn(),
+                    updatePropertyPanel,
+                    render,
+                    outlineEditor: editor
+                };
+                editor.glyphCanvas = glyphCanvasStub;
+                window.glyphCanvas = glyphCanvasStub;
+                window.patchSyncEngine = {
+                    canUndo: jest.fn(() => true),
+                    undo: jest.fn(() => null)
+                };
+
+                await runBridgeUndoRedo('undo', 'A', 'A', 'L-A');
+
+                expect(editor._transientDrag).toBeNull();
+                expect(resetMarqueeSpy).toHaveBeenCalledTimes(1);
+                expect(editor.isMarqueeSelecting).toBe(false);
+                expect(editor.marqueeSelectionStart).toBeNull();
+                expect(editor.marqueeSelectionCurrent).toBeNull();
+                expect(updatePropertyPanel).toHaveBeenCalledTimes(1);
+                expect(render).toHaveBeenCalledTimes(1);
+            } finally {
+                window.patchSyncEngine = origEngine;
+                window.glyphCanvas = origGlyphCanvas;
+            }
+        });
     });
 
     describe('SY-5: WindowSync LivePreviewSenderState & FontManager CloudPersistFailureState', () => {

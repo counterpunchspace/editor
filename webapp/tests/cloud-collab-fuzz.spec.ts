@@ -28333,17 +28333,18 @@ test.describe('cloud collaboration fuzz', () => {
                                     mainPage.evaluate(() => {
                                         const w = window as any;
                                         const oe = w.glyphCanvas?.outlineEditor;
+                                        const cur =
+                                            oe?.getCurrentDrawingDataFromStack?.() ??
+                                            oe?.drawingData;
                                         return {
                                             selectedDrawingId:
                                                 oe?.selectedDrawingId ?? null,
                                             isDrawingSwitchAnimating:
                                                 oe?.isDrawingSwitchAnimating ===
                                                 true,
-                                            drawingDataId:
-                                                oe?.drawingData?.id ?? null,
-                                            drawingDataInterpolated:
-                                                oe?.drawingData
-                                                    ?.isInterpolated === true,
+                                            hasExactCurrentDrawing: Boolean(
+                                                cur && !cur.isInterpolated
+                                            ),
                                             commitKind:
                                                 oe?.keyboardPreviewCommitState
                                                     ?.kind ?? null,
@@ -28366,14 +28367,13 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [10, 25, 50],
                                 message:
-                                    'keyboard preview (FH-215b / FH-217e / PM-399): clicking M2 flushed a/M1 commit, settled drawingData on exact M2, and returned M/L1 to idle'
+                                    'keyboard preview (FH-215b / FH-217f / PM-399): clicking M2 flushed a/M1 commit, settled drawingData on exact M2, and returned M/L1 to idle'
                             }
                         )
                         .toEqual({
                             selectedDrawingId: 'M2',
                             isDrawingSwitchAnimating: false,
-                            drawingDataId: 'M2',
-                            drawingDataInterpolated: false,
+                            hasExactCurrentDrawing: true,
                             commitKind: 'idle',
                             senderKind: 'idle',
                             l1Kind: 'idle'

@@ -6433,10 +6433,11 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         editor.selectedAnchors = [];
         editor.selectedComponents = [];
 
-        // Case 1: remote updated name, location, color, master, height, vertWidth, layer_index, is_background
+        // Case 1: remote updated name, location, color, master, height, vertWidth, layer_index, is_background, smart_component_location
         const remoteLocation = { wght: 650 };
         const remoteColor = { r: 0.25, g: 0.5, b: 0.75, a: 1 };
         const remoteMaster = { AssociatedWithMaster: 'M2' };
+        const remoteSmartCompLoc = { width: 200 };
         const drawing = {
             width: 500,
             shapes: [],
@@ -6450,7 +6451,8 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
             height: 1000,
             vertWidth: 900,
             layer_index: 0,
-            is_background: false
+            is_background: false,
+            smart_component_location: { width: 100 }
         };
         editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(drawing, {
             width: 500,
@@ -6466,7 +6468,8 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
                 height: 1100,
                 vertWidth: 950,
                 layer_index: 2,
-                is_background: true
+                is_background: true,
+                smart_component_location: remoteSmartCompLoc
             })
         });
         expect(drawing.name).toBe('Renamed Remote');
@@ -6481,8 +6484,10 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         expect(drawing.vertWidth).toBe(950);
         expect(drawing.layer_index).toBe(2);
         expect(drawing.is_background).toBe(true);
+        expect(drawing.smart_component_location).toEqual(remoteSmartCompLoc);
+        expect(drawing.smart_component_location).not.toBe(remoteSmartCompLoc);
 
-        // Case 2: remote cleared color and location -> deleted from drawingData
+        // Case 2: remote cleared color, location, smart_component_location, etc. -> deleted from drawingData
         editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(drawing, {
             width: 500,
             toJSON: () => ({
@@ -6500,5 +6505,6 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         expect('vertWidth' in drawing).toBe(false);
         expect('layer_index' in drawing).toBe(false);
         expect('is_background' in drawing).toBe(false);
+        expect('smart_component_location' in drawing).toBe(false);
     });
 });

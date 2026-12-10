@@ -15041,8 +15041,10 @@ export class OutlineEditor {
             (this._dragTransactionGeneration ?? 0) + 1;
         this.abortActiveDragTransaction();
         this.resetInteractionState();
+        this.resetMarqueeSelection();
         this.resetDragGestureState();
         this._dragType = null;
+        this._transientDrag = null;
         this._hasMoved = false;
         this._preDragDesc = null;
         this.selectionResizeSnapshot = null;
@@ -15067,6 +15069,8 @@ export class OutlineEditor {
         fontManager.clearLiveDragPreview?.();
         this.syncCurrentExactDrawingDataFromModel();
         this.flushPendingRemoteRefreshAfterDrag();
+        this.glyphCanvas?.updatePropertyPanel?.();
+        this.glyphCanvas?.render?.();
     }
 
     private flushPendingRemoteRefreshAfterDrag(): void {
@@ -23919,7 +23923,8 @@ export class OutlineEditor {
                 'height',
                 'vertWidth',
                 'layer_index',
-                'is_background'
+                'is_background',
+                'smart_component_location'
             ] as const;
             const target = currentDrawingData as unknown as Record<
                 string,

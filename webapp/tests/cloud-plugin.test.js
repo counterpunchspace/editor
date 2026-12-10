@@ -6678,4 +6678,208 @@ describe('CloudPlugin Phase B hardening', () => {
             window.fontManager = prevFontManager;
         }
     });
+
+    test('CT-362: Layout 1 -> Layout 2 saveAs with concurrent kerning/features edit during Pass 1 clears _outbox via _noteWholeStateDelivered after reconciliation', async () => {
+        const { PatchSyncEngine, FONT_CORE_DOCUMENT_ID } = jest.requireActual(
+            '../js/patch-sync-engine'
+        );
+        const { FONT_FEATURES_DOCUMENT_ID, kerningRoomIds } =
+            jest.requireActual('../js/filesystem-plugins/cloud-room-layout');
+        const { setYPath } = jest.requireActual('../js/change-bridge-ydoc');
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+
+        const layout1FontJson = {
+            upm: 1000,
+            names: { family_name: { dflt: 'Legacy Font' } },
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: { 'A:V': -50 }
+                }
+            ],
+            features: {
+                features: [['kern', 'feature kern { pos A V -50; } kern;']]
+            },
+            glyphs: [
+                {
+                    id: 'g-A',
+                    name: 'A',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'L1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        };
+
+        const bridge = new PatchSyncEngine('win-l1-concurrent');
+        bridge.initFromJson(JSON.parse(JSON.stringify(layout1FontJson)));
+        expect(bridge.roomLayout).toBeNull();
+
+        const existingSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0
+        };
+        const relayedUpdates = [];
+        const newLiveSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0,
+            relayForwardedUpdate: jest.fn(
+                async (update, envelope, documentId) => {
+                    relayedUpdates.push({ update, envelope, documentId });
+                    return true;
+                }
+            )
+        };
+
+        plugin._activeAssetId = 'legacy-font-a';
+        plugin._liveSession = existingSession;
+
+        jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+            id: 'user-1',
+            email: 'user@example.com'
+        });
+        jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(null);
+        jest.spyOn(plugin, '_fetchRoomToken').mockResolvedValue({
+            token: 'tok-new',
+            roomUrl: 'https://rooms.example/room-b'
+        });
+        jest.spyOn(plugin, 'canAddGlyphs').mockResolvedValue({ allowed: true });
+        jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
+            async () => {
+                plugin._liveSession = newLiveSession;
+            }
+        );
+        jest.spyOn(plugin, '_finalizePendingAsset').mockResolvedValue(
+            undefined
+        );
+        jest.spyOn(plugin, '_cacheAssetRole').mockImplementation(() => {});
+        jest.spyOn(plugin, '_fetchAssetLimits').mockResolvedValue(null);
+        jest.spyOn(
+            plugin,
+            '_finalizeCurrentFontAsSavedCloudAsset'
+        ).mockImplementation(() => {});
+
+        const {
+            CloudAdapter: MockCloudAdapter
+        } = require('../js/cloud-adapter');
+        MockCloudAdapter.mockImplementationOnce(() => ({
+            seedDocumentSet: jest.fn(async (_token, _roomUrl, shards) => {
+                // Simulate concurrent Layout 1 kerning + features edits arriving during Pass 1
+                // while Pass 1 shards are being uploaded.
+                bridge.yDoc.transact(() => {
+                    setYPath(
+                        bridge.fontMap,
+                        ['masters', 0, 'kerning', 'A:V'],
+                        -80
+                    );
+                    setYPath(
+                        bridge.fontMap,
+                        ['features', 'features'],
+                        [['kern', 'feature kern { pos A V -80; } kern;']]
+                    );
+                });
+                layout1FontJson.masters[0].kerning['A:V'] = -80;
+                layout1FontJson.features.features = [
+                    ['kern', 'feature kern { pos A V -80; } kern;']
+                ];
+                return {
+                    coreCheckpointLogId: 1,
+                    attestations: shards.map((s, idx) => ({
+                        shardId: s.documentId,
+                        checkpointLogId: idx + 1,
+                        byteLength: s.bytes.byteLength
+                    }))
+                };
+            }),
+            disconnect: jest.fn()
+        }));
+
+        const prevFetch = global.fetch;
+        const prevBridge = window.patchSyncEngine;
+        const prevModel = window.currentFontModel;
+        const prevFontManager = window.fontManager;
+        global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 201,
+            json: async () => ({
+                asset: { id: 'new-font-b', name: 'Copy', role: 'owner' }
+            })
+        }));
+        window.patchSyncEngine = bridge;
+        window.currentFontModel = {
+            glyphs: [{ name: 'A', drawings: [{ id: 'L1', shapes: [] }] }],
+            toJSON: () => JSON.parse(JSON.stringify(layout1FontJson))
+        };
+        window.fontManager = {
+            currentFont: {
+                name: 'Legacy Font',
+                path: 'legacy-font-a',
+                changeVersion: 1,
+                babelfontJson: JSON.stringify(layout1FontJson),
+                babelfontData: layout1FontJson,
+                fontModel: window.currentFontModel,
+                syncJsonFromModel: jest.fn()
+            }
+        };
+
+        try {
+            const newId = await plugin.saveAs('Copy');
+            expect(newId).toBe('new-font-b');
+            expect(bridge.roomLayout).not.toBeNull();
+            expect(bridge.roomLayout.version).toBe(2);
+
+            // CT-362: ManualEmit reconciliation updates in adoptPreparedSeedShards()
+            // must not leave stranded bytes in _outbox after Save As completes.
+            expect(bridge.hasUnsentLocalUpdates(FONT_CORE_DOCUMENT_ID)).toBe(
+                false
+            );
+            expect(
+                bridge.hasUnsentLocalUpdates(FONT_FEATURES_DOCUMENT_ID)
+            ).toBe(false);
+            for (const docId of kerningRoomIds(bridge.roomLayout)) {
+                expect(bridge.hasUnsentLocalUpdates(docId)).toBe(false);
+            }
+
+            // Verify the concurrent edits were carried into the Layout 2 state
+            // and relayed over WebSocket.
+            expect(
+                relayedUpdates.some(
+                    (u) => u.documentId === FONT_FEATURES_DOCUMENT_ID
+                )
+            ).toBe(true);
+            expect(
+                relayedUpdates.some((u) => u.documentId.startsWith('kerning:'))
+            ).toBe(true);
+
+            const peer = new PatchSyncEngine('peer-ct362');
+            try {
+                peer.applyDocumentSetState(bridge.encodeDocumentSet());
+                const snap = peer.getFontJsonSnapshot();
+                expect(snap.masters[0].kerning['A:V']).toBe(-80);
+                expect(snap.features.features).toEqual([
+                    ['kern', 'feature kern { pos A V -80; } kern;']
+                ]);
+            } finally {
+                peer.destroy();
+            }
+        } finally {
+            bridge.destroy();
+            global.fetch = prevFetch;
+            window.patchSyncEngine = prevBridge;
+            window.currentFontModel = prevModel;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

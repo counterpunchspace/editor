@@ -4046,16 +4046,6 @@ export class PatchSyncEngine {
         }
 
         const layout = this.roomLayout;
-        if (layout) {
-            for (const documentId of layoutDocumentIds(layout)) {
-                this._ensureLayoutDoc(documentId);
-                this._noteWholeStateDelivered(documentId);
-                this._stateLoadedDocumentIds.add(documentId);
-            }
-            this._noteWholeStateDelivered(FONT_CORE_DOCUMENT_ID);
-            this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
-            this._layoutCoreOutbox = null;
-        }
 
         if (wasLayout1 && layout) {
             // Remove any Layout 1 keys resurrected by concurrent edits during Pass 1.
@@ -4192,6 +4182,17 @@ export class PatchSyncEngine {
                 FONT_FEATURES_DOCUMENT_ID,
                 ...kerningRoomIds(layout)
             ]);
+        }
+
+        if (layout) {
+            for (const documentId of layoutDocumentIds(layout)) {
+                this._ensureLayoutDoc(documentId);
+                this._noteWholeStateDelivered(documentId);
+                this._stateLoadedDocumentIds.add(documentId);
+            }
+            this._noteWholeStateDelivered(FONT_CORE_DOCUMENT_ID);
+            this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
+            this._layoutCoreOutbox = null;
         }
 
         this.syncCloudOwnedProjection(options.owned);
