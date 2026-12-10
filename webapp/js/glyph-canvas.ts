@@ -6807,6 +6807,7 @@ class GlyphCanvas {
 
     private hasPendingKeyboardPreviewCommitToFlush(): boolean {
         return Boolean(
+            this.outlineEditor?.isDragCommitInFlight ||
             this.outlineEditor?.hasPendingKeyboardPreviewCommit?.() ||
             (this.outlineEditor?.keyboardPreviewCommitState?.kind ?? 'idle') !==
                 'idle'

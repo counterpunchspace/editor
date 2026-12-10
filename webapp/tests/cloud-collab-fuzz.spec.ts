@@ -32444,10 +32444,10 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                             w.patchSyncEngine.beginTransaction(
                                 'FH-219 mid-drag metadata',
+                                null,
                                 {
-                                    editType: 'glyph',
-                                    changedGlyphNames: [name],
-                                    changedLayerIds: ['M1']
+                                    compileChangeSource: 'fuzz',
+                                    compileEditType: null
                                 }
                             );
                             try {

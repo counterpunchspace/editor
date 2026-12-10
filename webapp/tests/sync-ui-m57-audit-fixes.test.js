@@ -275,7 +275,7 @@ describe('Cycle 57 Sync, Model & UI Audit Fixes', () => {
                 'utf8'
             );
             const fnStart = source.indexOf(
-                'private copySelectedShapesToPairedDrawing(): boolean'
+                'private async copySelectedShapesToPairedDrawing(): Promise<boolean>'
             );
             expect(fnStart).toBeGreaterThan(-1);
             const fnEnd = source.indexOf(
@@ -284,8 +284,7 @@ describe('Cycle 57 Sync, Model & UI Audit Fixes', () => {
             );
             const body = source.slice(fnStart, fnEnd);
             expect(body).toContain('this.getSelectedShapeIndexes()');
-            expect(body).toContain('bridge?.beginTransaction(');
-            expect(body).toContain('bridge?.endTransaction()');
+            expect(body).toContain('this.runProtectedBridgeTransaction(');
         });
     });
 

@@ -1702,6 +1702,10 @@ export class OutlineEditor {
     private _dragTransactionGeneration = 0;
     private _pointerReleaseGeneration = 0;
     private _activeDragCommitPromise: Promise<void> | null = null;
+    private _deferredSliderChangeAfterDragCommit: {
+        axisTag: string;
+        value: number;
+    } | null = null;
     public get isDragCommitInFlight(): boolean {
         return this._activeDragCommitPromise != null;
     }
@@ -2983,6 +2987,7 @@ export class OutlineEditor {
             return false;
         }
         if (
+            this.isDragCommitInFlight ||
             this.hasPendingKeyboardPreviewCommit() ||
             (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
         ) {
@@ -3720,6 +3725,7 @@ export class OutlineEditor {
         }
 
         if (
+            this.isDragCommitInFlight ||
             this.hasPendingKeyboardPreviewCommit() ||
             (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
         ) {
@@ -4624,7 +4630,8 @@ export class OutlineEditor {
     private flushPendingDragMetricsUpdate(
         changeSource: string,
         forceMetricsRecompute: boolean = false,
-        persistDrawingData: boolean = false
+        persistDrawingData: boolean = false,
+        fallbackDrawingId?: string | null
     ): Promise<void> | void {
         this._pendingDragMetricsUpdate = false;
         this._lastDragSaveTime = performance.now();
@@ -4663,7 +4670,7 @@ export class OutlineEditor {
         }
 
         if (persistDrawingData) {
-            return this.saveDrawingData(changeSource);
+            return this.saveDrawingData(changeSource, fallbackDrawingId);
         }
 
         if (metricsUpdate) {
@@ -5978,6 +5985,9 @@ export class OutlineEditor {
     }
 
     public async flushPendingKeyboardPreviewCommit(): Promise<void> {
+        if (this._activeDragCommitPromise) {
+            await this._activeDragCommitPromise;
+        }
         const inFlight = this._keyboardPreviewInFlightPromise();
         if (inFlight) {
             await inFlight;
@@ -11910,6 +11920,13 @@ export class OutlineEditor {
 
     onSliderMouseDown() {
         if (!this.active) return;
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            return;
+        }
         if (this._keyboardPreviewCommitState?.kind === 'pending') {
             this.commitPendingKeyboardPreviewNow('axis-slider');
         } else if (this.hasPendingKeyboardPreviewCommit()) {
@@ -11941,7 +11958,12 @@ export class OutlineEditor {
             isInterpolating: this.isInterpolating,
             selectedDrawingId: this.selectedDrawingId
         });
-        if (this.active && this.hasPendingKeyboardPreviewCommit()) {
+        this._deferredSliderChangeAfterDragCommit = null;
+        if (
+            this.active &&
+            (this.isDragCommitInFlight ||
+                this.hasPendingKeyboardPreviewCommit())
+        ) {
             await this.flushPendingKeyboardPreviewCommit();
         }
         if (this.active && this.isPreviewMode) {
@@ -12021,6 +12043,42 @@ export class OutlineEditor {
     // Real-time interpolation during slider movement
     // Skip interpolation if in preview mode (HarfBuzz handles interpolation)
     onSliderChange(axisTag: string, value: number) {
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            const pendingCommit = this._activeDragCommitPromise;
+            if (pendingCommit) {
+                const alreadyScheduled = Boolean(
+                    this._deferredSliderChangeAfterDragCommit
+                );
+                this._deferredSliderChangeAfterDragCommit = {
+                    axisTag,
+                    value
+                };
+                if (!alreadyScheduled) {
+                    void pendingCommit.finally(() => {
+                        const deferred =
+                            this._deferredSliderChangeAfterDragCommit;
+                        this._deferredSliderChangeAfterDragCommit = null;
+                        if (
+                            deferred &&
+                            this.active &&
+                            !this.isDragCommitInFlight &&
+                            !this.draggingSomething &&
+                            !this._hasOpenDragTransaction
+                        ) {
+                            this.onSliderChange(
+                                deferred.axisTag,
+                                deferred.value
+                            );
+                        }
+                    });
+                }
+            }
+            return;
+        }
         console.log('[OutlineEditor] onSliderChange called', {
             axisTag,
             value,
@@ -15555,6 +15613,8 @@ export class OutlineEditor {
         const dragConnectionSourcePoint = this._dragConnectionSourcePoint;
         const dragStartPointPosition = this._dragStartPointPosition;
         const dragGen = this._dragTransactionGeneration ?? 0;
+        const dragDrawingId =
+            this.getCurrentDrawingId() ?? this.selectedDrawingId;
         let dragTransactionEnded = false;
         const endDragTransaction = () => {
             if (
@@ -15756,7 +15816,8 @@ export class OutlineEditor {
                                 this.flushPendingDragMetricsUpdate(
                                     dragChangeSource,
                                     true,
-                                    true
+                                    true,
+                                    dragDrawingId
                                 );
                             if (
                                 flushResult &&
@@ -15772,8 +15833,10 @@ export class OutlineEditor {
                             }
                         } else {
                             this._lastDragSaveTime = performance.now();
-                            const saveResult =
-                                this.saveDrawingData(dragChangeSource);
+                            const saveResult = this.saveDrawingData(
+                                dragChangeSource,
+                                dragDrawingId
+                            );
                             if (
                                 saveResult &&
                                 typeof saveResult.then === 'function'
@@ -15919,7 +15982,8 @@ export class OutlineEditor {
                                 );
                                 const anchorCascadeDrawingId =
                                     this.getCurrentDrawingId() ??
-                                    this.selectedDrawingId;
+                                    this.selectedDrawingId ??
+                                    dragDrawingId;
                                 const currentFont = fontManager.currentFont;
                                 if (
                                     this._anchorAffectedGlyphNames.size > 0 &&
@@ -15956,7 +16020,8 @@ export class OutlineEditor {
                                     : this.glyphCanvas.getCurrentGlyphName();
                             const activeDrawingId =
                                 this.getCurrentDrawingId() ??
-                                this.selectedDrawingId;
+                                this.selectedDrawingId ??
+                                dragDrawingId;
                             const sourceTarget =
                                 activeDrawingId && activeGlyphName
                                     ? [
@@ -16033,7 +16098,8 @@ export class OutlineEditor {
                                     changedDrawingTargets,
                                     workerReplayTargets,
                                     sourceDrawingIsRecomposed:
-                                        !!pendingSidebearingSync
+                                        !!pendingSidebearingSync,
+                                    fallbackDrawingId: dragDrawingId
                                 },
                                 this.getCommittedCompileMetadata(
                                     dragChangeSource
@@ -18511,6 +18577,7 @@ export class OutlineEditor {
         const savedTarget = this.canvasContextMenuTarget;
         let restoredTarget = false;
         if (
+            this.isDragCommitInFlight ||
             this.hasPendingKeyboardPreviewCommit() ||
             (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
         ) {
@@ -23438,6 +23505,7 @@ export class OutlineEditor {
             authoritativeOptionalDrawingFields?: Array<
                 'anchors' | 'guides' | 'format_specific'
             >;
+            fallbackDrawingId?: string | null;
         },
         compileMetadata?: {
             editSource: string;
@@ -23448,7 +23516,10 @@ export class OutlineEditor {
         if (!window.patchSyncEngine) return;
         const parsed = this.parseGlyphStack();
         const activeDrawingId =
-            this.getCurrentDrawingId() ?? this.selectedDrawingId;
+            this.getCurrentDrawingId() ??
+            this.selectedDrawingId ??
+            drawingSyncTargets?.fallbackDrawingId ??
+            null;
         const editedGlyphName =
             parsed.length > 0
                 ? parsed[parsed.length - 1].glyphName
@@ -24038,7 +24109,10 @@ export class OutlineEditor {
         }
     }
 
-    async saveDrawingData(changeSource: string = 'unknown'): Promise<void> {
+    async saveDrawingData(
+        changeSource: string = 'unknown',
+        fallbackDrawingId?: string | null
+    ): Promise<void> {
         // Save drawing data back to Python using from_dict()
         if (!this.drawingData) {
             return;
@@ -24052,7 +24126,9 @@ export class OutlineEditor {
             return;
         }
 
-        if (!this.selectedDrawingId) {
+        const resolvedSelectedDrawingId =
+            this.selectedDrawingId ?? fallbackDrawingId ?? null;
+        if (!resolvedSelectedDrawingId) {
             console.warn('No drawing selected - cannot save');
             return;
         }
@@ -24066,7 +24142,7 @@ export class OutlineEditor {
             const isNestedEditing = this.isEditingComponent();
 
             const activeDrawingId =
-                this.getCurrentDrawingId() || this.selectedDrawingId;
+                this.getCurrentDrawingId() || resolvedSelectedDrawingId;
             if (!activeDrawingId) {
                 console.warn('No active drawing resolved - cannot save');
                 return;

@@ -472,7 +472,7 @@ describe('Cycle 66 SY-4: OutlineEditor 4 unguarded mutators checkOutlineWriteAll
         jest.restoreAllMocks();
     });
 
-    test('copySelectedShapesToPairedDrawing refuses on read-only before mutating targetDrawing', () => {
+    test('copySelectedShapesToPairedDrawing refuses on read-only before mutating targetDrawing', async () => {
         const { err, beginTransaction } = installReadOnlyBridge();
         const addPath = jest.fn(() => {
             throw err;
@@ -497,7 +497,7 @@ describe('Cycle 66 SY-4: OutlineEditor 4 unguarded mutators checkOutlineWriteAll
         editor.getSelectedShapeIndexes = () => [0];
         editor.glyphCanvas = { render: jest.fn() };
 
-        expect(editor.copySelectedShapesToPairedDrawing()).toBe(false);
+        expect(await editor.copySelectedShapesToPairedDrawing()).toBe(false);
         expect(beginTransaction).not.toHaveBeenCalled();
         expect(addPath).not.toHaveBeenCalled();
         expect(reportSpy).toHaveBeenCalledWith(err);
