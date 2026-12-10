@@ -8508,4 +8508,84 @@ describe('Worker Yjs sync, reseed, and recovery session/epoch guards', () => {
             fullScheduleSpy.mockRestore();
         }
     });
+
+    test('CW-264: in-flight submitDrawingUpdatesToWorkerPreview cannot resurrect _stagedNonFusedPreviewOverlay after clearLiveDragPreview or stageLiveKerningPreview', async () => {
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({
+                babelfontData: { upm: 1000, masters: [], glyphs: [] }
+            });
+
+        const prevInitialized = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+        const supportsFusedSpy = jest
+            .spyOn(fontCompilation, 'supportsFusedPreviewCompile')
+            .mockReturnValue(true);
+        const sendMessageSpy = jest
+            .spyOn(fontCompilation, 'sendMessage')
+            .mockResolvedValue({});
+
+        let resolveFirstSend;
+        let resolveSecondSend;
+        const sendOverlaySpy = jest
+            .spyOn(fontManager, 'sendWorkerPreviewDrawingOverlay')
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        resolveFirstSend = resolve;
+                    })
+            )
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        resolveSecondSend = resolve;
+                    })
+            );
+
+        try {
+            // Case 1: clearLiveDragPreview() during in-flight non-fused preview
+            const firstPromise =
+                fontManager.submitDrawingUpdatesToWorkerPreview([
+                    {
+                        glyphName: 'a',
+                        layerId: 'M1',
+                        layerData: { id: 'M1', width: 500, shapes: [] }
+                    }
+                ]);
+            fontManager.clearLiveDragPreview({ notifyPeers: false });
+            resolveFirstSend(true);
+            await expect(firstPromise).resolves.toBe(true);
+            expect(fontManager._stagedNonFusedPreviewOverlay).toBeNull();
+
+            // Case 2: stageLiveKerningPreview() during in-flight non-fused preview
+            const secondPromise =
+                fontManager.submitDrawingUpdatesToWorkerPreview([
+                    {
+                        glyphName: 'a',
+                        layerId: 'M1',
+                        layerData: { id: 'M1', width: 510, shapes: [] }
+                    }
+                ]);
+            expect(
+                fontManager.stageLiveKerningPreview([
+                    {
+                        masterId: 'M1',
+                        isRtl: false,
+                        firstKey: 'A',
+                        secondKey: 'V',
+                        value: -40
+                    }
+                ])
+            ).toBe(true);
+            resolveSecondSend(true);
+            await expect(secondPromise).resolves.toBe(true);
+            expect(fontManager._stagedNonFusedPreviewOverlay).toBeNull();
+        } finally {
+            currentFontSpy.mockRestore();
+            fontCompilation.isInitialized = prevInitialized;
+            supportsFusedSpy.mockRestore();
+            sendMessageSpy.mockRestore();
+            sendOverlaySpy.mockRestore();
+        }
+    });
 });

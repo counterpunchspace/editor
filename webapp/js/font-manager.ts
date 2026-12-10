@@ -1618,6 +1618,7 @@ class FontManager {
     private stickyTypingSubsetGlyphs: Set<string> = new Set();
     private _fusedPreviewOverlay: FusedPreviewOverlay | null = null;
     private _stagedNonFusedPreviewOverlay: FusedPreviewOverlay | null = null;
+    private _nonFusedPreviewGeneration = 0;
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
@@ -2822,7 +2823,7 @@ class FontManager {
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
         this._fusedPreviewOverlay = null;
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
         this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
@@ -5462,7 +5463,7 @@ class FontManager {
 
                 if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
                     this._fusedPreviewOverlay = null;
-                    this._stagedNonFusedPreviewOverlay = null;
+                    this.clearStagedNonFusedPreviewOverlay();
                 }
                 let fusedPreviewOverlay: FusedPreviewOverlay | null =
                     dataFreshnessModeAtRequest === 'live-drag-worker-preview'
@@ -6910,7 +6911,7 @@ class FontManager {
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         this._fusedPreviewOverlay = null;
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
@@ -6928,7 +6929,7 @@ class FontManager {
                     return false;
                 }
                 this._fusedPreviewOverlay = null;
-                this._stagedNonFusedPreviewOverlay = null;
+                this.clearStagedNonFusedPreviewOverlay();
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -7151,7 +7152,7 @@ class FontManager {
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
         // document mutation.
         this._fusedPreviewOverlay = null;
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
@@ -7430,6 +7431,7 @@ class FontManager {
                 layerData: this.normalizeDrawingForRust(update.layerData)
             }));
 
+            const generation = ++this._nonFusedPreviewGeneration;
             const applied = await this.sendWorkerPreviewDrawingOverlay(
                 normalizedUpdates,
                 Array.from(
@@ -7442,7 +7444,7 @@ class FontManager {
                     layerId: drawingId
                 }))
             );
-            if (applied) {
+            if (applied && this._nonFusedPreviewGeneration === generation) {
                 this._stagedNonFusedPreviewOverlay = mergeFusedPreviewOverlay(
                     null,
                     {
@@ -7945,7 +7947,7 @@ class FontManager {
                         )
                     })
                 );
-                this._stagedNonFusedPreviewOverlay = null;
+                this.clearStagedNonFusedPreviewOverlay();
                 this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
                     this._fusedPreviewOverlay,
                     {
@@ -8138,6 +8140,7 @@ class FontManager {
         ) {
             return false;
         }
+        this.clearStagedNonFusedPreviewOverlay();
         this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
             this._fusedPreviewOverlay,
             {
@@ -8149,6 +8152,11 @@ class FontManager {
         return true;
     }
 
+    private clearStagedNonFusedPreviewOverlay(): void {
+        this._stagedNonFusedPreviewOverlay = null;
+        this._nonFusedPreviewGeneration += 1;
+    }
+
     /**
      * Drop any staged JS-side fused preview overlay without touching the
      * worker (used when authoritative document replaces/reseeds already clear
@@ -8156,11 +8164,11 @@ class FontManager {
      */
     clearPendingFusedPreviewOverlay(): void {
         this._fusedPreviewOverlay = null;
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
     }
 
     private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
         if (!fontCompilation?.isInitialized) {
             return Promise.resolve();
         }
@@ -8182,7 +8190,7 @@ class FontManager {
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
-        this._stagedNonFusedPreviewOverlay = null;
+        this.clearStagedNonFusedPreviewOverlay();
         if (options?.notifyPeers !== false) {
             window.windowSync?.endLivePreview?.();
         }

@@ -1,4 +1,5 @@
 /** CloudPlugin saveAs pipeline. */
+import * as Y from 'yjs';
 import {
     CloudAdapter,
     type CloudSeededShardAttestation
@@ -9,6 +10,10 @@ import {
     ROOM_TOKEN_REUSE_MIN_TTL_MS,
     type CloudAssetRole
 } from '../../cloud-adapter-support';
+import {
+    createCollaborationMessageEnvelope,
+    type CollaborationMessageEnvelope
+} from '../../collaboration-message';
 import type { PatchSyncEngine } from '../../patch-sync-engine';
 import type { EncodedShard } from '../cloud-document-set';
 import { seedDocumentSetWithProgress } from '../cancellable-shard-transfer';
@@ -25,8 +30,22 @@ import { Logger } from '../../logger';
 
 const console = new Logger('CloudPlugin');
 
+interface CloudPluginSaveAsLiveSession {
+    relayForwardedUpdate?(
+        update: Uint8Array,
+        collaborationMessage?: CollaborationMessageEnvelope | null,
+        documentId?: string
+    ): Promise<boolean>;
+    sendForwardedUpdate?(
+        update: Uint8Array,
+        collaborationMessage?: CollaborationMessageEnvelope | null,
+        documentId?: string
+    ): void;
+}
+
 interface CloudPluginSaveAsHost extends CloudPendingAssetHost {
     _activeAssetId: string | null;
+    _liveSession: CloudPluginSaveAsLiveSession | null;
     _ensureCloudSizePolicy(): Promise<{ maxCloudAssetBytes: number } | null>;
     _warnBeforeNearLimitCloudSave(seed: CloudSaveSeedCapture): void;
     _fetchRoomToken(
@@ -54,6 +73,46 @@ interface CloudPluginSaveAsHost extends CloudPendingAssetHost {
     _cacheAssetRole(assetId: string, role?: CloudAssetRole | null): void;
     _fetchAssetLimits(assetId: string): Promise<unknown>;
     _finalizeCurrentFontAsSavedCloudAsset(assetId: string): void;
+}
+
+function computeSaveAsShardDelta(
+    previousBytes: Uint8Array,
+    latestBytes: Uint8Array
+): Uint8Array | null {
+    try {
+        const stateVector = Y.encodeStateVectorFromUpdate(previousBytes);
+        const diff = Y.diffUpdate(latestBytes, stateVector);
+        return diff.byteLength > 2 ? diff : null;
+    } catch {
+        return latestBytes.byteLength > 0 ? latestBytes : null;
+    }
+}
+
+function createSaveAsDeltaEnvelope(
+    assetId: string,
+    documentId: string
+): CollaborationMessageEnvelope {
+    return createCollaborationMessageEnvelope({
+        transactionId: `save-as-delta:${assetId}:${documentId}:${Date.now()}`,
+        localSequence: 0,
+        roomSequence: null,
+        baseRevision: null,
+        changes: [],
+        metadata: {
+            editType: 'font',
+            changedGlyphNames: [],
+            changedLayerIds: [],
+            workerReplayTargets: [],
+            historyItemId: `save-as-delta:${assetId}:${documentId}`,
+            historyAction: 'change',
+            undoScope: 'font'
+        },
+        source: 'cloud-plugin.save-as',
+        label: null,
+        summary: 'Save As post-seed delta',
+        windowId: null,
+        timestamp: Date.now()
+    });
 }
 
 export const cloudPluginSaveAsMethods = {
@@ -137,17 +196,33 @@ export const cloudPluginSaveAsMethods = {
 
             // Cloud Font A's session stayed live during upload so a cancelled
             // or failed Save As leaves it intact (CT-356). Now that it is
-            // disconnected, check whether seed.bridge mutated while uploading
-            // and push any changed shards before attaching with bootstrapMode
-            // 'skip' so Cloud Font B matches seed.bridge byte-for-byte (CT-358).
+            // disconnected, check whether seed.bridge mutated while uploading:
+            // - Brand-new shards (not in Pass 1) have no baseline yet and can
+            //   be seeded cleanly via /state.
+            // - Already-seeded shards MUST NOT re-upload /state (the collab DO
+            //   rejects a second baseline with 409 seed_digest_conflict, CT-360);
+            //   instead, push their post-Pass-1 Yjs delta over the newly
+            //   attached live session.
+            const previousShardBytesById = new Map<string, Uint8Array>(
+                seed.shards.map((shard) => [shard.documentId, shard.bytes])
+            );
             const postDisconnect =
                 await recaptureCloudSaveSeedAfterDisconnect(seed);
-            if (postDisconnect.changedShards.length > 0 && seeder) {
+            const newShards: EncodedShard[] = [];
+            const mutatedShards: EncodedShard[] = [];
+            for (const shard of postDisconnect.changedShards) {
+                if (previousShardBytesById.has(shard.documentId)) {
+                    mutatedShards.push(shard);
+                } else {
+                    newShards.push(shard);
+                }
+            }
+            if (newShards.length > 0 && seeder) {
                 const deltaSeeded = await seedDocumentSetWithProgress({
                     seeder,
                     token: attachCredentials.token,
                     roomUrl: attachCredentials.roomUrl,
-                    shards: postDisconnect.changedShards,
+                    shards: newShards,
                     glyphCount: postDisconnect.seed.glyphCount
                 });
                 const deltaCoreCheckpoint =
@@ -225,6 +300,42 @@ export const cloudPluginSaveAsMethods = {
                 )
             });
             attachMs = performance.now() - attachStartedAt;
+            if (mutatedShards.length > 0 && this._liveSession) {
+                for (const shard of mutatedShards) {
+                    const prevBytes = previousShardBytesById.get(
+                        shard.documentId
+                    );
+                    const delta = prevBytes
+                        ? computeSaveAsShardDelta(prevBytes, shard.bytes)
+                        : null;
+                    if (!delta) {
+                        continue;
+                    }
+                    const envelope = createSaveAsDeltaEnvelope(
+                        assetId,
+                        shard.documentId
+                    );
+                    if (
+                        typeof this._liveSession.relayForwardedUpdate ===
+                        'function'
+                    ) {
+                        await this._liveSession.relayForwardedUpdate(
+                            delta,
+                            envelope,
+                            shard.documentId
+                        );
+                    } else if (
+                        typeof this._liveSession.sendForwardedUpdate ===
+                        'function'
+                    ) {
+                        this._liveSession.sendForwardedUpdate(
+                            delta,
+                            envelope,
+                            shard.documentId
+                        );
+                    }
+                }
+            }
             const finalizeStartedAt = performance.now();
             await this._finalizePendingAsset(assetId, {
                 shards: seed.shards,

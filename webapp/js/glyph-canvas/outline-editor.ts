@@ -2887,6 +2887,9 @@ export class OutlineEditor {
     }
 
     setSelectedPathsSubtraction(enabled: boolean): boolean {
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('path-subtraction');
+        }
         const ctx = this.getActiveDrawingContext();
         const drawingData = this.getCurrentDrawingDataFromStack();
         if (!ctx || drawingData?.isInterpolated) return false;
@@ -2954,6 +2957,15 @@ export class OutlineEditor {
      */
     async applySelectedPathBoolean(op: PathBooleanOp): Promise<boolean> {
         if (this.pathBooleanInFlight || !this.active) {
+            return false;
+        }
+        if (
+            this.hasPendingKeyboardPreviewCommit() ||
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+        ) {
+            await this.flushPendingKeyboardPreviewCommit();
+        }
+        if (!this.active) {
             return false;
         }
         const ctx = this.getActiveDrawingContext();
@@ -3265,6 +3277,9 @@ export class OutlineEditor {
      * an event (Edit menu), only the async write runs.
      */
     copySelectionToClipboard(event?: ClipboardEvent | null): boolean {
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('clipboard');
+        }
         const prepared = this.prepareSelectionClipboardWrite();
         if (
             !prepared ||
@@ -3291,6 +3306,9 @@ export class OutlineEditor {
     async cutSelectionToClipboard(
         event?: ClipboardEvent | null
     ): Promise<boolean> {
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('clipboard');
+        }
         const prepared = this.prepareSelectionClipboardWrite();
         if (
             !prepared ||
@@ -3541,16 +3559,18 @@ export class OutlineEditor {
         if (!this.active) {
             return false;
         }
+        if (parsed.kind === 'glyphs') {
+            return false;
+        }
+        if (this._keyboardPreviewCommitState?.kind === 'pending') {
+            this.commitPendingKeyboardPreviewNow('clipboard');
+        }
 
         const ctx = this.getActiveDrawingContext();
         if (!ctx || !ctx.glyph.name) {
             return false;
         }
         const { drawing: activeDrawing, linkedDrawings } = ctx;
-
-        if (parsed.kind === 'glyphs') {
-            return false;
-        }
 
         event?.preventDefault();
         event?.stopPropagation();
@@ -3673,6 +3693,16 @@ export class OutlineEditor {
             window.alert?.(
                 'Focus the editing view to replace selected paths in place.'
             );
+            return false;
+        }
+
+        if (
+            this.hasPendingKeyboardPreviewCommit() ||
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+        ) {
+            await this.flushPendingKeyboardPreviewCommit();
+        }
+        if (!this.active) {
             return false;
         }
 
@@ -23869,6 +23899,19 @@ export class OutlineEditor {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];
+        }
+        if (storedJson && this._dragType !== 'sidebearing') {
+            if (
+                storedJson.format_specific &&
+                typeof storedJson.format_specific === 'object' &&
+                Object.keys(storedJson.format_specific).length > 0
+            ) {
+                currentDrawingData.format_specific = JSON.parse(
+                    JSON.stringify(storedJson.format_specific)
+                );
+            } else {
+                delete currentDrawingData.format_specific;
+            }
         }
     }
 

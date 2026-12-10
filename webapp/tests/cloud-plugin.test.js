@@ -6107,13 +6107,25 @@ describe('CloudPlugin Phase B hardening', () => {
         expect(resumeAfterSignIn).toHaveBeenCalledTimes(1);
     });
 
-    test('CT-358: saveAs re-seeds shards mutated by live session during upload before attaching', async () => {
+    test('CT-360: saveAs relays Yjs deltas for already-seeded mutated shards instead of re-seeding /state, and seeds only brand-new shards', async () => {
         const plugin = new CloudPlugin();
         Object.defineProperty(plugin, '_websiteBaseUrl', {
             get: () => 'https://site.test'
         });
 
         const events = [];
+        const relayedUpdates = [];
+        const newLiveSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0,
+            relayForwardedUpdate: jest.fn(
+                async (update, envelope, documentId) => {
+                    events.push(`relay:${documentId}`);
+                    relayedUpdates.push({ update, envelope, documentId });
+                    return true;
+                }
+            )
+        };
         const existingSession = {
             destroy: jest.fn(() => {
                 events.push('disconnect-existing');
@@ -6136,6 +6148,7 @@ describe('CloudPlugin Phase B hardening', () => {
             .spyOn(plugin, '_attachLiveSession')
             .mockImplementation(async () => {
                 events.push('attach');
+                plugin._liveSession = newLiveSession;
             });
         const finalizeSpy = jest
             .spyOn(plugin, '_finalizePendingAsset')
@@ -6150,30 +6163,40 @@ describe('CloudPlugin Phase B hardening', () => {
         const Y = require('yjs');
         const coreDoc = new Y.Doc();
         coreDoc.getMap('font').set('name', 'Existing');
-        const coreBytes = Y.encodeStateAsUpdate(coreDoc);
+        const initialCoreBytes = Y.encodeStateAsUpdate(coreDoc);
+        let coreBytes = initialCoreBytes;
 
         const glyphDoc = new Y.Doc();
         glyphDoc.getMap('glyph').set('width', 500);
-        let glyphBytes = Y.encodeStateAsUpdate(glyphDoc);
+        const initialGlyphBytes = Y.encodeStateAsUpdate(glyphDoc);
+        let glyphBytes = initialGlyphBytes;
+
+        let newGlyphBytes = null;
 
         const seedDocumentSet = jest.fn(async (_token, _roomUrl, shards) => {
             events.push(`seed:${shards.map((s) => s.documentId).join(',')}`);
             if (seedDocumentSet.mock.calls.length === 1) {
-                // Simulate a collaborator edit mutating glyph:A while T0 is uploading.
+                // Simulate collaborator edits mutating asset-level font-core,
+                // already-seeded glyph:A, and adding brand-new glyph:B during Pass 1.
+                coreDoc.getMap('font').set('name', 'Existing Renamed');
+                coreBytes = Y.encodeStateAsUpdate(coreDoc);
                 glyphDoc.getMap('glyph').set('width', 525);
                 glyphBytes = Y.encodeStateAsUpdate(glyphDoc);
+                const newGlyphDoc = new Y.Doc();
+                newGlyphDoc.getMap('glyph').set('width', 600);
+                newGlyphBytes = Y.encodeStateAsUpdate(newGlyphDoc);
                 return {
                     coreCheckpointLogId: 10,
                     attestations: [
                         {
                             shardId: 'font-core',
                             checkpointLogId: 10,
-                            byteLength: coreBytes.byteLength
+                            byteLength: initialCoreBytes.byteLength
                         },
                         {
                             shardId: 'glyph:A',
                             checkpointLogId: 11,
-                            byteLength: shards[1].bytes.byteLength
+                            byteLength: initialGlyphBytes.byteLength
                         }
                     ]
                 };
@@ -6182,9 +6205,9 @@ describe('CloudPlugin Phase B hardening', () => {
                 coreCheckpointLogId: null,
                 attestations: [
                     {
-                        shardId: 'glyph:A',
-                        checkpointLogId: 22,
-                        byteLength: glyphBytes.byteLength
+                        shardId: 'glyph:B',
+                        checkpointLogId: 12,
+                        byteLength: newGlyphBytes.byteLength
                     }
                 ]
             };
@@ -6214,9 +6237,12 @@ describe('CloudPlugin Phase B hardening', () => {
             getFontJsonSnapshot: () => defaultCloudFontJson,
             encodeDocumentSet: jest.fn(() => [
                 { documentId: 'font-core', bytes: coreBytes.slice() },
-                { documentId: 'glyph:A', bytes: glyphBytes.slice() }
+                { documentId: 'glyph:A', bytes: glyphBytes.slice() },
+                ...(newGlyphBytes
+                    ? [{ documentId: 'glyph:B', bytes: newGlyphBytes.slice() }]
+                    : [])
             ]),
-            getGlyphCount: jest.fn(() => 1)
+            getGlyphCount: jest.fn(() => (newGlyphBytes ? 2 : 1))
         };
         window.currentFontModel = {
             glyphs: [{ name: 'A', drawings: [{ id: 'L0', shapes: [] }] }]
@@ -6238,8 +6264,10 @@ describe('CloudPlugin Phase B hardening', () => {
             expect(events).toEqual([
                 'seed:font-core,glyph:A',
                 'disconnect-existing',
-                'seed:glyph:A',
-                'attach'
+                'seed:glyph:B',
+                'attach',
+                'relay:font-core',
+                'relay:glyph:A'
             ]);
             expect(seedDocumentSet).toHaveBeenCalledTimes(2);
             expect(seederDisconnect).toHaveBeenCalledTimes(1);
@@ -6250,23 +6278,49 @@ describe('CloudPlugin Phase B hardening', () => {
                     checkpointLogId: 10
                 })
             );
+
+            // Verify relayed deltas bring T0 server docs to T1 cleanly.
+            const serverCore = new Y.Doc();
+            Y.applyUpdate(serverCore, initialCoreBytes);
+            Y.applyUpdate(
+                serverCore,
+                relayedUpdates.find((u) => u.documentId === 'font-core').update
+            );
+            expect(serverCore.getMap('font').get('name')).toBe(
+                'Existing Renamed'
+            );
+
+            const serverGlyphA = new Y.Doc();
+            Y.applyUpdate(serverGlyphA, initialGlyphBytes);
+            Y.applyUpdate(
+                serverGlyphA,
+                relayedUpdates.find((u) => u.documentId === 'glyph:A').update
+            );
+            expect(serverGlyphA.getMap('glyph').get('width')).toBe(525);
+
             expect(finalizeSpy).toHaveBeenCalledWith(
                 'new-asset',
                 expect.objectContaining({
                     shards: [
                         { documentId: 'font-core', bytes: coreBytes },
-                        { documentId: 'glyph:A', bytes: glyphBytes }
+                        { documentId: 'glyph:A', bytes: glyphBytes },
+                        { documentId: 'glyph:B', bytes: newGlyphBytes }
                     ],
                     receipts: [
                         {
                             shardId: 'font-core',
                             checkpointLogId: 10,
-                            byteLength: coreBytes.byteLength
+                            byteLength: initialCoreBytes.byteLength
                         },
                         {
                             shardId: 'glyph:A',
-                            checkpointLogId: 22,
-                            byteLength: glyphBytes.byteLength
+                            checkpointLogId: 11,
+                            byteLength: initialGlyphBytes.byteLength
+                        },
+                        {
+                            shardId: 'glyph:B',
+                            checkpointLogId: 12,
+                            byteLength: newGlyphBytes.byteLength
                         }
                     ]
                 })

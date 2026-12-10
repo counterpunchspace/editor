@@ -6211,4 +6211,217 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
             'guide-body'
         ]);
     });
+
+    test('PM-415: path-subtraction, path-boolean, and clipboard actions flush pending keyboard preview before reading drawing', async () => {
+        const order = [];
+
+        // 1. setSelectedPathsSubtraction (sync)
+        const subEditor = Object.create(OutlineEditor.prototype);
+        subEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        subEditor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit-sub:${reason}`);
+            subEditor._keyboardPreviewCommitState = { kind: 'idle' };
+            return true;
+        });
+        subEditor.getActiveDrawingContext = jest.fn(() => {
+            order.push('sub-body');
+            return null;
+        });
+        subEditor.getCurrentDrawingDataFromStack = () => null;
+        subEditor.setSelectedPathsSubtraction(true);
+
+        // 2. applySelectedPathBoolean (async)
+        const boolEditor = Object.create(OutlineEditor.prototype);
+        boolEditor.active = true;
+        boolEditor.pathBooleanInFlight = false;
+        boolEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        boolEditor.hasPendingKeyboardPreviewCommit = () => true;
+        boolEditor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-bool');
+            boolEditor._keyboardPreviewCommitState = { kind: 'idle' };
+        });
+        boolEditor.getActiveDrawingContext = jest.fn(() => {
+            order.push('bool-body');
+            return null;
+        });
+        boolEditor.getCurrentDrawingDataFromStack = () => null;
+        await boolEditor.applySelectedPathBoolean('union');
+
+        // 3. copySelectionToClipboard (sync)
+        const copyEditor = Object.create(OutlineEditor.prototype);
+        copyEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        copyEditor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit-copy:${reason}`);
+            copyEditor._keyboardPreviewCommitState = { kind: 'idle' };
+            return true;
+        });
+        copyEditor.prepareSelectionClipboardWrite = jest.fn(() => {
+            order.push('copy-body');
+            return null;
+        });
+        copyEditor.copySelectionToClipboard(null);
+
+        // 4. cutSelectionToClipboard (sync pre-await commit)
+        const cutEditor = Object.create(OutlineEditor.prototype);
+        cutEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        cutEditor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit-cut:${reason}`);
+            cutEditor._keyboardPreviewCommitState = { kind: 'idle' };
+            return true;
+        });
+        cutEditor.prepareSelectionClipboardWrite = jest.fn(() => {
+            order.push('cut-body');
+            return null;
+        });
+        await cutEditor.cutSelectionToClipboard(null);
+
+        // 5. pasteFromParsedClipboard (sync)
+        const pasteEditor = Object.create(OutlineEditor.prototype);
+        pasteEditor.active = true;
+        pasteEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        pasteEditor.commitPendingKeyboardPreviewNow = jest.fn((reason) => {
+            order.push(`commit-paste:${reason}`);
+            pasteEditor._keyboardPreviewCommitState = { kind: 'idle' };
+            return true;
+        });
+        pasteEditor.getActiveDrawingContext = jest.fn(() => {
+            order.push('paste-body');
+            return null;
+        });
+        pasteEditor.pasteFromParsedClipboard({
+            kind: 'selection',
+            fragment: { paths: [], components: [], anchors: [], guides: [] }
+        });
+
+        // 6. replaceSelectedPathsInPlace (async)
+        const replaceEditor = Object.create(OutlineEditor.prototype);
+        replaceEditor.active = true;
+        replaceEditor.replaceSelectedPathsInFlight = false;
+        replaceEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        replaceEditor.hasPendingKeyboardPreviewCommit = () => true;
+        replaceEditor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-replace');
+            replaceEditor._keyboardPreviewCommitState = { kind: 'idle' };
+        });
+        replaceEditor.getActiveDrawingContext = jest.fn(() => {
+            order.push('replace-body');
+            return null;
+        });
+        const prevEditorView = document.getElementById('view-editor');
+        let createdView = null;
+        if (!prevEditorView) {
+            createdView = document.createElement('div');
+            createdView.id = 'view-editor';
+            createdView.classList.add('focused');
+            document.body.appendChild(createdView);
+        } else {
+            prevEditorView.classList.add('focused');
+        }
+        try {
+            await replaceEditor.replaceSelectedPathsInPlace();
+        } finally {
+            createdView?.remove();
+        }
+
+        expect(order).toEqual([
+            'commit-sub:path-subtraction',
+            'sub-body',
+            'flush-bool',
+            'bool-body',
+            'commit-copy:clipboard',
+            'copy-body',
+            'commit-cut:clipboard',
+            'cut-body',
+            'commit-paste:clipboard',
+            'paste-body',
+            'flush-replace',
+            'replace-body'
+        ]);
+    });
+
+    test('PM-416: _reconcilePendingRemoteDrawingFieldsBeforeDragSave reconciles format_specific for non-sidebearing drags', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+
+        // Case 1: remote updated format_specific during point drag -> deep-cloned
+        editor._dragType = 'point';
+        const remoteFormatSpecific = {
+            'com.counterpunch.lsb_expression': 'H',
+            'nested': { flag: true }
+        };
+        const pointDrawing = {
+            width: 500,
+            shapes: [],
+            anchors: [],
+            guides: [],
+            format_specific: { 'com.counterpunch.lsb_expression': 'stale' }
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            pointDrawing,
+            {
+                width: 500,
+                toJSON: () => ({
+                    width: 500,
+                    shapes: [],
+                    anchors: [],
+                    guides: [],
+                    format_specific: remoteFormatSpecific
+                })
+            }
+        );
+        expect(pointDrawing.format_specific).toEqual(remoteFormatSpecific);
+        expect(pointDrawing.format_specific).not.toBe(remoteFormatSpecific);
+        expect(pointDrawing.format_specific.nested).not.toBe(
+            remoteFormatSpecific.nested
+        );
+
+        // Case 2: remote cleared format_specific during point drag -> deleted
+        const clearedDrawing = {
+            width: 500,
+            shapes: [],
+            anchors: [],
+            guides: [],
+            format_specific: { 'com.counterpunch.lsb_expression': 'stale' }
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            clearedDrawing,
+            {
+                width: 500,
+                toJSON: () => ({
+                    width: 500,
+                    shapes: [],
+                    anchors: [],
+                    guides: []
+                })
+            }
+        );
+        expect('format_specific' in clearedDrawing).toBe(false);
+
+        // Case 3: sidebearing drag preserves local format_specific
+        editor._dragType = 'sidebearing';
+        editor.selectedSidebearingHandle = { side: 'right', editable: true };
+        const sbDrawing = {
+            width: 520,
+            shapes: [],
+            anchors: [],
+            guides: [],
+            format_specific: { 'com.counterpunch.rsb_expression': 'local' }
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(sbDrawing, {
+            width: 500,
+            toJSON: () => ({
+                width: 500,
+                shapes: [],
+                anchors: [],
+                guides: [],
+                format_specific: { 'com.counterpunch.rsb_expression': 'remote' }
+            })
+        });
+        expect(sbDrawing.format_specific).toEqual({
+            'com.counterpunch.rsb_expression': 'local'
+        });
+    });
 });

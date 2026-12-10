@@ -28368,10 +28368,12 @@ test.describe('cloud collaboration fuzz', () => {
                             l1Kind: 'idle'
                         });
 
-                    // FH-217b (PM-410): Property-panel RSB input commit while a
-                    // keyboard preview burst is pending on a/M2 must flush the
-                    // pending +10 point move before applying the RSB edit, so
-                    // both survive in the single existing checkAll() below.
+                    // FH-217d (PM-410): Property-panel RSB input commit while a
+                    // keyboard sidebearing preview burst is pending on a/M2
+                    // must flush the pending +10 LSB move before applying the
+                    // RSB edit, using #view-editor's own visible RSB input
+                    // (selecting a sidebearing handle keeps #view-editor on the
+                    // Glyph property panel where side-right is rendered).
                     const aM2Pre = await mainPage.evaluate(() => {
                         const w = window as any;
                         const drawing = w.currentFontModel
@@ -28380,28 +28382,34 @@ test.describe('cloud collaboration fuzz', () => {
                         const node =
                             drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
                         if (!drawing || !node) {
-                            throw new Error('FH-217b: missing a/M2 point 0:0');
+                            throw new Error('FH-217d: missing a/M2 point 0:0');
                         }
                         return {
                             x0: Number(node.x),
                             width0: Number(drawing.width),
-                            rsb0: Number(drawing.rsb)
+                            rsb0: Number(drawing.rsb),
+                            guides0: Array.isArray(drawing.guides)
+                                ? drawing.guides.length
+                                : 0
                         };
                     });
                     const rsbFlushBurst = await mainPage.evaluate(() => {
                         const w = window as any;
                         const editor = w.glyphCanvas.outlineEditor;
-                        editor.selectedPoints = [
-                            { contourIndex: 0, nodeIndex: 0 }
-                        ];
+                        editor.selectedPoints = [];
                         editor.selectedAnchors = [];
                         editor.selectedComponents = [];
                         editor.selectedGuideHandle = null;
-                        editor.selectedSidebearingHandle = null;
+                        const visibleHandles =
+                            editor.getVisibleSidebearingHandles?.() ?? [];
+                        editor.selectedSidebearingHandle = visibleHandles.find(
+                            (h: any) => h.side === 'left' && h.editable
+                        ) ?? { side: 'left', editable: true };
+                        w.glyphCanvas.updatePropertyPanel?.();
                         w.glyphCanvas.canvas.dispatchEvent(
                             new KeyboardEvent('keydown', {
-                                key: 'ArrowRight',
-                                code: 'ArrowRight',
+                                key: 'ArrowLeft',
+                                code: 'ArrowLeft',
                                 shiftKey: true,
                                 bubbles: true,
                                 cancelable: true
@@ -28414,17 +28422,17 @@ test.describe('cloud collaboration fuzz', () => {
                     });
                     expect(
                         rsbFlushBurst.commitKind,
-                        'keyboard preview (FH-217b / PM-410): M entered keyboardPreviewCommitState pending on a/M2'
+                        'keyboard preview (FH-217d / PM-410): M entered keyboardPreviewCommitState pending on a/M2 LSB'
                     ).toBe('pending');
 
                     const targetM2Rsb = Math.round(aM2Pre.rsb0) + 15;
                     await mainPage.evaluate((nextRsb) => {
                         const input = document.querySelector(
-                            'input.glyph-property-input[data-property-field="side-right"]'
+                            '#view-editor input.glyph-property-input[data-property-field="side-right"]'
                         ) as HTMLInputElement | null;
                         if (!input) {
                             throw new Error(
-                                'FH-217b: RSB property-panel input [data-property-field="side-right"] not found'
+                                'FH-217d: #view-editor RSB property-panel input [data-property-field="side-right"] not found'
                             );
                         }
                         input.value = String(nextRsb);
@@ -28500,7 +28508,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [10, 25, 50],
                                 message:
-                                    'keyboard preview (FH-217b / PM-410): RSB property-panel change flushed a/M2 +10 move, applied RSB edit, and returned M/L1 to idle'
+                                    'keyboard preview (FH-217d / PM-410): #view-editor RSB change flushed a/M2 +10 LSB move, applied RSB edit, and returned M/L1 to idle'
                             }
                         )
                         .toEqual({
@@ -28513,8 +28521,222 @@ test.describe('cloud collaboration fuzz', () => {
                         });
                     expect(
                         aM2PostWidth,
-                        'FH-217b: captured post-RSB width on a/M2'
+                        'FH-217d: captured post-RSB width on a/M2'
                     ).not.toBeNull();
+
+                    // FH-218 (PM-414 + PM-413): addGuideAtPosition and
+                    // Backspace deleteSelectedNodes while a keyboard preview
+                    // burst is pending on a/M2 must each flush the pending +10
+                    // point nudge before mutating guides.
+                    const addGuideBurst = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas.outlineEditor;
+                        editor.selectedPoints = [
+                            { contourIndex: 0, nodeIndex: 0 }
+                        ];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        editor.selectedGuideHandle = null;
+                        editor.selectedSidebearingHandle = null;
+                        w.glyphCanvas.canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return {
+                            commitKind:
+                                editor.keyboardPreviewCommitState?.kind ?? null
+                        };
+                    });
+                    expect(
+                        addGuideBurst.commitKind,
+                        'keyboard preview (FH-218 / PM-414): M entered pending before addGuideAtPosition'
+                    ).toBe('pending');
+
+                    await mainPage.evaluate(async () => {
+                        await (window as any).glyphCanvas.addGuideAtPosition({
+                            x: 200,
+                            y: 300
+                        });
+                    });
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Kind] = await Promise.all([
+                                    mainPage.evaluate(
+                                        ({ expectedX, expectedGuides }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.('a')
+                                                ?.findDrawingById?.('M2');
+                                            const node =
+                                                drawing?.shapes?.[0]?.asPath?.()
+                                                    ?.nodes?.[0];
+                                            return {
+                                                commitKind:
+                                                    oe
+                                                        ?.keyboardPreviewCommitState
+                                                        ?.kind ?? null,
+                                                senderKind:
+                                                    w.windowSync
+                                                        ?.livePreviewSenderState
+                                                        ?.kind ?? null,
+                                                xMatches:
+                                                    node != null &&
+                                                    Number(node.x) ===
+                                                        expectedX,
+                                                guidesMatch:
+                                                    (drawing?.guides?.length ??
+                                                        0) === expectedGuides
+                                            };
+                                        },
+                                        {
+                                            expectedX: aM2Pre.x0 + 20,
+                                            expectedGuides: aM2Pre.guides0 + 1
+                                        }
+                                    ),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                return {
+                                    ...mState,
+                                    l1Kind
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FH-218 / PM-414): addGuideAtPosition flushed a/M2 +10 nudge and added drawing guide'
+                            }
+                        )
+                        .toEqual({
+                            commitKind: 'idle',
+                            senderKind: 'idle',
+                            l1Kind: 'idle',
+                            xMatches: true,
+                            guidesMatch: true
+                        });
+
+                    const delGuideBurst = await mainPage.evaluate(
+                        (guideIndex) => {
+                            const w = window as any;
+                            const editor = w.glyphCanvas.outlineEditor;
+                            editor.selectedPoints = [
+                                { contourIndex: 0, nodeIndex: 0 }
+                            ];
+                            editor.selectedAnchors = [];
+                            editor.selectedComponents = [];
+                            editor.selectedGuideHandle = null;
+                            editor.selectedSidebearingHandle = null;
+                            w.glyphCanvas.canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', {
+                                    key: 'ArrowRight',
+                                    code: 'ArrowRight',
+                                    shiftKey: true,
+                                    bubbles: true,
+                                    cancelable: true
+                                })
+                            );
+                            const commitKind =
+                                editor.keyboardPreviewCommitState?.kind ?? null;
+                            editor.selectedPoints = [];
+                            editor.selectedGuideHandle = {
+                                scope: 'drawing',
+                                index: guideIndex
+                            };
+                            w.glyphCanvas.canvas.dispatchEvent(
+                                new KeyboardEvent('keydown', {
+                                    key: 'Backspace',
+                                    code: 'Backspace',
+                                    bubbles: true,
+                                    cancelable: true
+                                })
+                            );
+                            return { commitKind };
+                        },
+                        aM2Pre.guides0
+                    );
+                    expect(
+                        delGuideBurst.commitKind,
+                        'keyboard preview (FH-218 / PM-413): M entered pending before Backspace guide delete'
+                    ).toBe('pending');
+
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Kind] = await Promise.all([
+                                    mainPage.evaluate(
+                                        ({ expectedX, expectedGuides }) => {
+                                            const w = window as any;
+                                            const oe =
+                                                w.glyphCanvas?.outlineEditor;
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.('a')
+                                                ?.findDrawingById?.('M2');
+                                            const node =
+                                                drawing?.shapes?.[0]?.asPath?.()
+                                                    ?.nodes?.[0];
+                                            return {
+                                                commitKind:
+                                                    oe
+                                                        ?.keyboardPreviewCommitState
+                                                        ?.kind ?? null,
+                                                senderKind:
+                                                    w.windowSync
+                                                        ?.livePreviewSenderState
+                                                        ?.kind ?? null,
+                                                xMatches:
+                                                    node != null &&
+                                                    Number(node.x) ===
+                                                        expectedX,
+                                                guidesMatch:
+                                                    (drawing?.guides?.length ??
+                                                        0) === expectedGuides
+                                            };
+                                        },
+                                        {
+                                            expectedX: aM2Pre.x0 + 30,
+                                            expectedGuides: aM2Pre.guides0
+                                        }
+                                    ),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                return {
+                                    ...mState,
+                                    l1Kind
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FH-218 / PM-413): Backspace flushed a/M2 +10 nudge and deleted drawing guide'
+                            }
+                        )
+                        .toEqual({
+                            commitKind: 'idle',
+                            senderKind: 'idle',
+                            l1Kind: 'idle',
+                            xMatches: true,
+                            guidesMatch: true
+                        });
 
                     await mainPage.evaluate(async () => {
                         const w = window as any;
@@ -28548,12 +28770,16 @@ test.describe('cloud collaboration fuzz', () => {
                             ),
                             width: Number(
                                 (snapshot.glyphs['a'] as any)?.M2?.width
-                            )
+                            ),
+                            guidesCount: (
+                                (snapshot.glyphs['a'] as any)?.M2?.guides ?? []
+                            ).length
                         },
-                        `keyboard preview (FH-217b / PM-410): all 5 windows converged to x=${aM2Pre.x0 + 10} and width=${aM2PostWidth} on a/M2`
+                        `keyboard preview (FH-217d + FH-218): all 5 windows converged to x=${aM2Pre.x0 + 30}, width=${aM2PostWidth}, guidesCount=${aM2Pre.guides0} on a/M2`
                     ).toEqual({
-                        x: aM2Pre.x0 + 10,
-                        width: aM2PostWidth
+                        x: aM2Pre.x0 + 30,
+                        width: aM2PostWidth,
+                        guidesCount: aM2Pre.guides0
                     });
 
                     const kbdUndone = await mainPage.evaluate(async (name) => {
