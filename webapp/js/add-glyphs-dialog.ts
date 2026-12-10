@@ -1825,10 +1825,35 @@ export class AddGlyphsDialog {
                     return;
                 }
             }
+            const compositeComponents = plan.composites.flatMap(
+                (composite) => composite.components
+            );
+            const componentKerningGroupMembers: string[] = [];
+            if (compositeComponents.length > 0) {
+                const componentSet = new Set(compositeComponents);
+                for (const groups of [
+                    font.first_kern_groups,
+                    font.second_kern_groups
+                ]) {
+                    if (!groups || typeof groups !== 'object') {
+                        continue;
+                    }
+                    for (const members of Object.values(groups)) {
+                        if (
+                            Array.isArray(members) &&
+                            members.some((name) => componentSet.has(name))
+                        ) {
+                            componentKerningGroupMembers.push(...members);
+                        }
+                    }
+                }
+            }
             const existingTargets = [
                 ...new Set([
                     ...plan.clearShells,
                     ...plan.composites.map((composite) => composite.name),
+                    ...compositeComponents,
+                    ...componentKerningGroupMembers,
                     ...(plan.deletes ?? [])
                 ])
             ].filter((name) =>

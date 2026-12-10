@@ -595,10 +595,32 @@ class FeatureGeneratorEngine {
         try {
             const result = runHostPython(`
 import json, builtins, js
+from types import SimpleNamespace
 ${ENSURE_FEATURE_GENERATORS}
 batch = json.loads(${JSON.stringify(JSON.stringify(batch))})
 context = json.loads(${JSON.stringify(JSON.stringify(context))})
-font = js.window.currentFontModel
+raw_font = js.window.currentFontModel
+class _SparseFeatureFontProxy:
+    def __init__(self, target):
+        self._target = target
+        self._glyphs_cache = None
+    @property
+    def glyphs(self):
+        if self._glyphs_cache is None:
+            combined = list(getattr(self._target, 'glyphs', None) or [])
+            list_sparse = getattr(self._target, '_listSparseCatalogGlyphs', None)
+            if callable(list_sparse):
+                for entry in list(list_sparse() or []):
+                    combined.append(SimpleNamespace(
+                        name=str(getattr(entry, 'name', '') or ''),
+                        codepoints=[int(cp) for cp in list(getattr(entry, 'codepoints', None) or [])],
+                        drawings=[],
+                    ))
+            self._glyphs_cache = combined
+        return self._glyphs_cache
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+font = _SparseFeatureFontProxy(raw_font) if raw_font is not None else None
 generator = builtins._cp_feature_generators.get(${JSON.stringify(generator.generatorId)})
 if generator is None:
     raise RuntimeError('generator missing')

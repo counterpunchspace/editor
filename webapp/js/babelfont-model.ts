@@ -15668,6 +15668,51 @@ export class Font extends ModelBase {
     }
 
     /**
+     * Lightweight `{ name, codepoints }` descriptors for unhydrated sparse
+     * catalog glyphs so read-only feature generators see the full font
+     * inventory without hydrating every glyph shard.
+     */
+    _listSparseCatalogGlyphs(): Array<{ name: string; codepoints: number[] }> {
+        const data = this._data as Unsafe;
+        const catalog = data?.glyphCatalog;
+        if (!catalog || typeof catalog !== 'object') {
+            return [];
+        }
+        const residentNames = new Set<string>();
+        for (const glyph of data.glyphs || []) {
+            if (typeof glyph?.name === 'string' && glyph.name.length > 0) {
+                residentNames.add(glyph.name);
+            }
+        }
+        const knownNames = this._allKnownGlyphNames();
+        const result: Array<{ name: string; codepoints: number[] }> = [];
+        const seen = new Set<string>();
+        for (const entry of Object.values(catalog as Record<string, Unsafe>)) {
+            if (
+                !entry ||
+                typeof entry !== 'object' ||
+                entry.deleted === true ||
+                typeof entry.name !== 'string' ||
+                !entry.name.length ||
+                residentNames.has(entry.name) ||
+                seen.has(entry.name) ||
+                !knownNames.has(entry.name)
+            ) {
+                continue;
+            }
+            seen.add(entry.name);
+            const codepoints = Array.isArray(entry.codepoints)
+                ? entry.codepoints.filter(
+                      (cp: unknown): cp is number =>
+                          typeof cp === 'number' && Number.isFinite(cp)
+                  )
+                : [];
+            result.push({ name: entry.name, codepoints });
+        }
+        return result;
+    }
+
+    /**
      * Rename glyphs and every font-owned reference to them in one undoable
      * transaction. The mapping is simultaneous, so swaps are safe.
      * `referenceRewires` is the Rename Glyph(s) dialog's optional plan:

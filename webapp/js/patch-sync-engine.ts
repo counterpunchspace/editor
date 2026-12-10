@@ -22129,15 +22129,39 @@ export class PatchSyncEngine {
     }
 
     private _trimChangeLogIfNeeded(): void {
-        const MAX_CHANGE_LOG_ENTRIES = 2000;
-        if (this._changeLog.length <= MAX_CHANGE_LOG_ENTRIES) {
+        const MAX_CHANGE_LOG_ITEMS = 2000;
+        const MAX_CHANGE_LOG_ENTRIES = 20000;
+        if (this._changeLog.length <= MAX_CHANGE_LOG_ITEMS) {
             return;
         }
         // Only trim entries already emitted to local-update listeners so
         // pending packet cursors stay intact, and never split a logical
         // historyItemId group.
         const maxTrimmable = this._lastLocalUpdateLogIndex;
-        const targetTrim = this._changeLog.length - MAX_CHANGE_LOG_ENTRIES;
+        let targetTrim = Math.max(
+            0,
+            this._changeLog.length - MAX_CHANGE_LOG_ENTRIES
+        );
+        // Count logical history items from the end so multi-station /
+        // composite edits keep up to MAX_CHANGE_LOG_ITEMS undoable steps.
+        let itemCount = 0;
+        let lastItemId: string | null | undefined = undefined;
+        let itemCutoff = 0;
+        for (let i = this._changeLog.length - 1; i >= 0; i -= 1) {
+            const id = this._changeLog[i]?.historyItemId ?? null;
+            if (id === null || id !== lastItemId) {
+                itemCount += 1;
+                lastItemId = id;
+                if (itemCount > MAX_CHANGE_LOG_ITEMS) {
+                    itemCutoff = i + 1;
+                    break;
+                }
+            }
+        }
+        targetTrim = Math.max(targetTrim, itemCutoff);
+        if (targetTrim <= 0) {
+            return;
+        }
         let cut = Math.min(targetTrim, maxTrimmable);
         if (cut <= 0) {
             return;

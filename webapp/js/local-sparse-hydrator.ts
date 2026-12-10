@@ -470,14 +470,17 @@ export class LocalSparseHydrator {
                 if (this.disposed || window.patchSyncEngine !== bridge) {
                     return false;
                 }
+                const catchUpBatch = encodedShards.map(
+                    ({ documentId, bytes }) => ({
+                        documentId,
+                        update: bytes.slice()
+                    })
+                );
                 await fontCompilation.replaceWorkerDocuments(encodedShards, {
                     preserveLocalFont: true
                 });
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(
-                    encodedShards.map(({ documentId, bytes }) => ({
-                        documentId,
-                        update: bytes
-                    }))
+                    catchUpBatch
                 );
                 const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
                 window.windowSync?.broadcastSparseResidency?.({
