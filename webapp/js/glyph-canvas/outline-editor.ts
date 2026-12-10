@@ -23341,6 +23341,13 @@ export class OutlineEditor {
                         (currentDrawingData.anchors.length > 0 ||
                             Array.isArray(directModelDrawingData?.anchors));
                     const shouldSyncGuides =
+                        (this._dragType === 'guide' ||
+                            (Array.isArray(
+                                authoritativeOptionalDrawingFields
+                            ) &&
+                                authoritativeOptionalDrawingFields.includes(
+                                    'guides'
+                                ))) &&
                         Array.isArray(currentDrawingData.guides) &&
                         (currentDrawingData.guides.length > 0 ||
                             Array.isArray(directModelDrawingData?.guides));
@@ -23829,6 +23836,18 @@ export class OutlineEditor {
                         currentDrawingData,
                         activeStoredDrawing
                     );
+                    if (
+                        this._dragType !== 'guide' &&
+                        typeof activeStoredDrawing.toJSON === 'function'
+                    ) {
+                        const storedJson =
+                            activeStoredDrawing.toJSON() as Babelfont.Layer;
+                        currentDrawingData.guides = Array.isArray(
+                            storedJson?.guides
+                        )
+                            ? JSON.parse(JSON.stringify(storedJson.guides))
+                            : [];
+                    }
                 }
                 console.log(
                     `[SaveDrawingData] Saving ROOT glyph "${rootGlyphName}" with stack: ${this.glyphStack}`
@@ -23850,6 +23869,18 @@ export class OutlineEditor {
                             currentDrawingData,
                             activeStoredDrawing
                         );
+                        if (
+                            this._dragType !== 'guide' &&
+                            typeof activeStoredDrawing.toJSON === 'function'
+                        ) {
+                            const storedJson =
+                                activeStoredDrawing.toJSON() as Babelfont.Layer;
+                            currentDrawingData.guides = Array.isArray(
+                                storedJson?.guides
+                            )
+                                ? JSON.parse(JSON.stringify(storedJson.guides))
+                                : [];
+                        }
                     }
                     // Get the currently edited glyph name from the stack
                     const componentGlyphName =
