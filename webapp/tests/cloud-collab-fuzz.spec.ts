@@ -22487,10 +22487,47 @@ test.describe('cloud collaboration fuzz', () => {
                                     const dx = px.glyphX - p0.glyphX;
                                     const dy = py.glyphY - p0.glyphY;
                                     if (!dx || !dy) return null;
-                                    const canvasX =
+                                    let canvasX =
                                         ((node.x - p0.glyphX) / dx) * 100;
-                                    const canvasY =
+                                    let canvasY =
                                         ((node.y - p0.glyphY) / dy) * 100;
+                                    const frame =
+                                        gc.getCanvasContentFrame?.() ?? {
+                                            left: 0,
+                                            top: 0,
+                                            width: gc.canvas.clientWidth,
+                                            height: gc.canvas.clientHeight
+                                        };
+                                    const vm = gc.viewportManager;
+                                    if (
+                                        vm &&
+                                        (canvasX < frame.left + 24 ||
+                                            canvasX >
+                                                frame.left + frame.width - 24 ||
+                                            canvasY < frame.top + 24 ||
+                                            canvasY >
+                                                frame.top + frame.height - 24)
+                                    ) {
+                                        vm.panX +=
+                                            frame.left +
+                                            frame.width * 0.5 -
+                                            canvasX;
+                                        vm.panY +=
+                                            frame.top +
+                                            frame.height * 0.5 -
+                                            canvasY;
+                                        gc.render();
+                                        const p0b = gc.toGlyphLocal(0, 0);
+                                        const pxb = gc.toGlyphLocal(100, 0);
+                                        const pyb = gc.toGlyphLocal(0, 100);
+                                        const dxb = pxb.glyphX - p0b.glyphX;
+                                        const dyb = pyb.glyphY - p0b.glyphY;
+                                        if (!dxb || !dyb) return null;
+                                        canvasX =
+                                            ((node.x - p0b.glyphX) / dxb) * 100;
+                                        canvasY =
+                                            ((node.y - p0b.glyphY) / dyb) * 100;
+                                    }
                                     const rect =
                                         gc.canvas.getBoundingClientRect();
                                     return {
@@ -28714,10 +28751,47 @@ test.describe('cloud collaboration fuzz', () => {
                                     const dx = px.glyphX - p0.glyphX;
                                     const dy = py.glyphY - p0.glyphY;
                                     if (!dx || !dy) return null;
-                                    const canvasX =
+                                    let canvasX =
                                         ((node.x - p0.glyphX) / dx) * 100;
-                                    const canvasY =
+                                    let canvasY =
                                         ((node.y - p0.glyphY) / dy) * 100;
+                                    const frame =
+                                        gc.getCanvasContentFrame?.() ?? {
+                                            left: 0,
+                                            top: 0,
+                                            width: gc.canvas.clientWidth,
+                                            height: gc.canvas.clientHeight
+                                        };
+                                    const vm = gc.viewportManager;
+                                    if (
+                                        vm &&
+                                        (canvasX < frame.left + 24 ||
+                                            canvasX >
+                                                frame.left + frame.width - 24 ||
+                                            canvasY < frame.top + 24 ||
+                                            canvasY >
+                                                frame.top + frame.height - 24)
+                                    ) {
+                                        vm.panX +=
+                                            frame.left +
+                                            frame.width * 0.5 -
+                                            canvasX;
+                                        vm.panY +=
+                                            frame.top +
+                                            frame.height * 0.5 -
+                                            canvasY;
+                                        gc.render();
+                                        const p0b = gc.toGlyphLocal(0, 0);
+                                        const pxb = gc.toGlyphLocal(100, 0);
+                                        const pyb = gc.toGlyphLocal(0, 100);
+                                        const dxb = pxb.glyphX - p0b.glyphX;
+                                        const dyb = pyb.glyphY - p0b.glyphY;
+                                        if (!dxb || !dyb) return null;
+                                        canvasX =
+                                            ((node.x - p0b.glyphX) / dxb) * 100;
+                                        canvasY =
+                                            ((node.y - p0b.glyphY) / dyb) * 100;
+                                    }
                                     const rect =
                                         gc.canvas.getBoundingClientRect();
                                     return {
@@ -29975,10 +30049,47 @@ test.describe('cloud collaboration fuzz', () => {
                                     const dx = px.glyphX - p0.glyphX;
                                     const dy = py.glyphY - p0.glyphY;
                                     if (!dx || !dy) return null;
-                                    const canvasX =
+                                    let canvasX =
                                         ((node.x - p0.glyphX) / dx) * 100;
-                                    const canvasY =
+                                    let canvasY =
                                         ((node.y - p0.glyphY) / dy) * 100;
+                                    const frame =
+                                        gc.getCanvasContentFrame?.() ?? {
+                                            left: 0,
+                                            top: 0,
+                                            width: gc.canvas.clientWidth,
+                                            height: gc.canvas.clientHeight
+                                        };
+                                    const vm = gc.viewportManager;
+                                    if (
+                                        vm &&
+                                        (canvasX < frame.left + 24 ||
+                                            canvasX >
+                                                frame.left + frame.width - 24 ||
+                                            canvasY < frame.top + 24 ||
+                                            canvasY >
+                                                frame.top + frame.height - 24)
+                                    ) {
+                                        vm.panX +=
+                                            frame.left +
+                                            frame.width * 0.5 -
+                                            canvasX;
+                                        vm.panY +=
+                                            frame.top +
+                                            frame.height * 0.5 -
+                                            canvasY;
+                                        gc.render();
+                                        const p0b = gc.toGlyphLocal(0, 0);
+                                        const pxb = gc.toGlyphLocal(100, 0);
+                                        const pyb = gc.toGlyphLocal(0, 100);
+                                        const dxb = pxb.glyphX - p0b.glyphX;
+                                        const dyb = pyb.glyphY - p0b.glyphY;
+                                        if (!dxb || !dyb) return null;
+                                        canvasX =
+                                            ((node.x - p0b.glyphX) / dxb) * 100;
+                                        canvasY =
+                                            ((node.y - p0b.glyphY) / dyb) * 100;
+                                    }
                                     const rect =
                                         gc.canvas.getBoundingClientRect();
                                     return {
