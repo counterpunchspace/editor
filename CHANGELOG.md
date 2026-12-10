@@ -1,5 +1,9 @@
 # Unreleased
 
+- **Add items here** for the next release (Replace this comment)
+
+# v0.5.0
+
 - **Automatic updates on cold launch and last-tab reload, with a Preferences switch**: Counterpunch now updates automatically (enabled by default) when you open it with no other windows open or reload your last open window, showing an update message in the loading screen before booting straight into the latest version. While other tabs or font windows are open, new versions still wait in the background and show the update notice so open sessions stay on one build. Turning **Automatic updates** off in Preferences prevents Counterpunch from updating automatically under any circumstances — even after closing all windows or restarting your browser — until you update manually.
 - **GitHub repositories open without signing in, with full branch, pull request, fork, and multi-file support**: Fonts in public GitHub repositories now open transparently without logging in or adding a token, using `raw.githubusercontent.com` so large `.ufo`, `.designspace`, and `.glyphspackage` sources don’t hit the anonymous API rate limit. Counterpunch asks you to sign in only when you save (or when an API rate limit is reached), supports opening and saving across branches, pull requests (including draft and fork PRs), tags, commits, and server-side forks, and commits multi-file sources inline in a single request.
 
