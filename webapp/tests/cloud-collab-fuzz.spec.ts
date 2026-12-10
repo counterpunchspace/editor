@@ -30937,6 +30937,38 @@ test.describe('cloud collaboration fuzz', () => {
                     ).not.toBeNull();
 
                     // 1. Real-pointer LSB drag (`side === 'left'`)
+                    // Pan the LSB handle to canvas center so it never sits near
+                    // the bottom `#glyph-properties-section` overlay (which can
+                    // fire `mouseleave` -> `onMouseUp` on drag start).
+                    await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        const vm = gc?.viewportManager;
+                        const handle = (
+                            oe?.getVisibleSidebearingHandles?.() ?? []
+                        ).find(
+                            (h: any) =>
+                                h?.side === 'left' && h?.editable === true
+                        );
+                        if (!gc?.canvas || !oe || !vm || !handle) return;
+                        const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                            x: 0,
+                            y: 0
+                        };
+                        const fontX = origin.x + Number(handle.x);
+                        const fontY = (origin.y || 0) + Number(handle.y);
+                        const frame = gc.getCanvasContentFrame?.() ?? {
+                            left: 0,
+                            top: 0,
+                            width: gc.canvas.clientWidth,
+                            height: gc.canvas.clientHeight
+                        };
+                        const sc = vm.fontToScreenCoordinates(fontX, fontY);
+                        vm.panX += frame.left + frame.width * 0.5 - sc.x;
+                        vm.panY += frame.top + frame.height * 0.5 - sc.y;
+                        gc.render();
+                    });
                     let lsbStartX = 0;
                     let lsbStartY = 0;
                     await expect
@@ -31319,6 +31351,35 @@ test.describe('cloud collaboration fuzz', () => {
 
                     // 2. Real-pointer RSB drag (`side === 'right'`)
                     await mainPage.bringToFront();
+                    await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const gc = w.glyphCanvas;
+                        const oe = gc?.outlineEditor;
+                        const vm = gc?.viewportManager;
+                        const handle = (
+                            oe?.getVisibleSidebearingHandles?.() ?? []
+                        ).find(
+                            (h: any) =>
+                                h?.side === 'right' && h?.editable === true
+                        );
+                        if (!gc?.canvas || !oe || !vm || !handle) return;
+                        const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                            x: 0,
+                            y: 0
+                        };
+                        const fontX = origin.x + Number(handle.x);
+                        const fontY = (origin.y || 0) + Number(handle.y);
+                        const frame = gc.getCanvasContentFrame?.() ?? {
+                            left: 0,
+                            top: 0,
+                            width: gc.canvas.clientWidth,
+                            height: gc.canvas.clientHeight
+                        };
+                        const sc = vm.fontToScreenCoordinates(fontX, fontY);
+                        vm.panX += frame.left + frame.width * 0.5 - sc.x;
+                        vm.panY += frame.top + frame.height * 0.5 - sc.y;
+                        gc.render();
+                    });
                     let rsbStartX = 0;
                     let rsbStartY = 0;
                     await expect
