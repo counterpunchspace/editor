@@ -5458,4 +5458,287 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         );
         expect(editor.currentGlyphName).toBe('secondChild');
     });
+
+    test('PM-405: keyboard LSB nudge defers materialized background drawing translation until commit in one single undo transaction', async () => {
+        const prevPatchSyncEngine = window.patchSyncEngine;
+        const callOrder = [];
+        const translateBg = jest.fn((deltaX) => {
+            callOrder.push(`translateBg:${deltaX}`);
+        });
+        const bridge = {
+            beginTransaction: jest.fn((label) => {
+                callOrder.push(`begin:${label}`);
+            }),
+            endTransaction: jest.fn(() => {
+                callOrder.push('end');
+            }),
+            abortTransaction: jest.fn(() => {
+                callOrder.push('abort');
+            })
+        };
+        window.patchSyncEngine = bridge;
+
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor._pendingSidebearingBackgroundDeltaX = 0;
+            editor._sidebearingAffectedGlyphNames = new Set();
+            editor._lastLiveSidebearingPreviewTargets = [];
+            editor._lastLiveSidebearingRecomposeTargets = [];
+            editor._pendingSidebearingCommitSync = null;
+            editor.isDraggingSidebearing = false;
+            editor.selectedSidebearingHandle = { side: 'left', editable: true };
+            editor.selectedPoints = [];
+            editor.selectedAnchors = [];
+            editor.selectedComponents = [];
+            const drawingData = {
+                width: 500,
+                isInterpolated: false,
+                shapes: [
+                    {
+                        nodes: [
+                            { x: 50, y: 0, nodetype: 'Line' },
+                            { x: 450, y: 0, nodetype: 'Line' }
+                        ],
+                        closed: true
+                    }
+                ],
+                anchors: [{ name: 'top', x: 250, y: 600 }]
+            };
+            const bgDrawing = {
+                is_background: true,
+                shapes: [
+                    {
+                        nodes: [{ x: 100, y: 0, nodetype: 'Line' }],
+                        closed: true
+                    }
+                ]
+            };
+            const fgModel = {
+                is_background: false,
+                backgroundDrawing: bgDrawing,
+                translateMaterializedBackgroundDrawingContentsX: translateBg
+            };
+            editor.getCurrentDrawingDataFromStack = jest.fn(() => drawingData);
+            editor.getCurrentDrawingModel = jest.fn(() => fgModel);
+            editor.isEditingBackgroundDrawing = jest.fn(() => false);
+            editor.getBoundingBoxCenterScreenPosition = jest.fn(() => null);
+            editor.parseGlyphStack = jest.fn(() => [
+                { glyphName: 'A', layerId: 'M1' }
+            ]);
+            editor.getCurrentDrawingId = jest.fn(() => 'M1');
+            editor.getActiveDrawingSourceTargets = jest.fn(() => ({
+                activeDrawingId: 'M1',
+                sourceTargets: [{ glyphName: 'A', layerId: 'M1' }]
+            }));
+            editor.computeRecompositionClosure = jest.fn(() => ({
+                recomposeTargets: [],
+                allTargets: [],
+                previewTargets: []
+            }));
+            editor.collectLiveAdvanceWidths = jest.fn(() => ({}));
+            editor.captureLiveSidebearingSessionBaselines = jest.fn();
+            editor.syncLiveSidebearingAdvancesToRenderer = jest.fn();
+            editor.applySidebearingBboxCenterAnchor = jest.fn();
+            editor.getCommittedCompileMetadata = jest.fn(() => ({
+                changeSource: 'keyboard-sidebearing',
+                editType: 'sidebearing'
+            }));
+            editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-sidebearing'
+            );
+            editor.getCurrentSelectionEditKinds = jest.fn(
+                () => new Set(['sidebearing'])
+            );
+            editor.getCurrentKeyboardSelectionHistoryDesc = jest.fn(
+                () => 'LSB 70'
+            );
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+                async () => {}
+            );
+            editor.saveDrawingData = jest.fn(async () => {
+                callOrder.push('saveDrawingData');
+            });
+            editor._syncCurrentGlyphToYDoc = jest.fn(() => {
+                callOrder.push('syncToYDoc');
+            });
+            editor.verifyPreviewEditCommitted = jest.fn();
+            editor.revertLiveSidebearingSessionAdvances = jest.fn();
+            editor.glyphCanvas = {
+                getCurrentGlyphName: jest.fn(() => 'A'),
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+            editor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'LSB 50' },
+                guard: null,
+                sidebearingActive: true,
+                refreshAfterCommit: false
+            };
+
+            // Two keyboard LSB nudges (-10px handle drag = +10 LSB each, total +20)
+            expect(editor.moveSelectedSidebearing(-10, { render: false })).toBe(
+                true
+            );
+            expect(editor.moveSelectedSidebearing(-10, { render: false })).toBe(
+                true
+            );
+
+            // Live model background drawing MUST NOT be mutated during preview!
+            expect(translateBg).not.toHaveBeenCalled();
+            expect(editor._pendingSidebearingBackgroundDeltaX).toBe(20);
+            expect(drawingData.width).toBe(520);
+            expect(drawingData.anchors[0].x).toBe(270);
+
+            // Ghost rendering visually tracks the pending +20 offset without mutating model.
+            const ghostPaths = editor.getPairedDrawingGhostPaths();
+            expect(ghostPaths[0].nodes[0].x).toBe(120);
+            expect(bgDrawing.shapes[0].nodes[0].x).toBe(100);
+
+            // Now commit the debounced keyboard preview.
+            await editor.commitPendingKeyboardPreviewCommit();
+
+            expect(translateBg).toHaveBeenCalledTimes(1);
+            expect(translateBg).toHaveBeenCalledWith(20);
+            expect(editor._pendingSidebearingBackgroundDeltaX).toBe(0);
+            expect(bridge.beginTransaction).toHaveBeenCalledTimes(1);
+            expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+            expect(callOrder).toEqual([
+                'begin:Arrow key',
+                'saveDrawingData',
+                'translateBg:20',
+                'syncToYDoc',
+                'end'
+            ]);
+        } finally {
+            window.patchSyncEngine = prevPatchSyncEngine;
+        }
+    });
+
+    test('PM-405: discarded/conflicted keyboard LSB preview leaves materialized background drawing untouched', async () => {
+        const prevPatchSyncEngine = window.patchSyncEngine;
+        const translateBg = jest.fn();
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+
+        try {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor._pendingSidebearingBackgroundDeltaX = 0;
+            editor._sidebearingAffectedGlyphNames = new Set();
+            editor.isDraggingSidebearing = false;
+            editor.selectedSidebearingHandle = { side: 'left', editable: true };
+            const drawingData = {
+                width: 500,
+                isInterpolated: false,
+                shapes: [],
+                anchors: []
+            };
+            editor.getCurrentDrawingDataFromStack = jest.fn(() => drawingData);
+            editor.getCurrentDrawingModel = jest.fn(() => ({
+                is_background: false,
+                translateMaterializedBackgroundDrawingContentsX: translateBg
+            }));
+            editor.isEditingBackgroundDrawing = jest.fn(() => false);
+            editor.getBoundingBoxCenterScreenPosition = jest.fn(() => null);
+            editor.parseGlyphStack = jest.fn(() => [
+                { glyphName: 'A', layerId: 'M1' }
+            ]);
+            editor.getCurrentDrawingId = jest.fn(() => 'M1');
+            editor.getCommittedKeyboardSelectionChangeSource = jest.fn(
+                () => 'keyboard-sidebearing'
+            );
+            editor.getCommittedCompileMetadata = jest.fn(() => ({
+                changeSource: 'keyboard-sidebearing',
+                editType: 'sidebearing'
+            }));
+            editor.refreshFinalSidebearingWorkerStateBeforeCommit = jest.fn(
+                async () => {}
+            );
+            editor.isPreviewEditTargetCurrent = jest.fn(() => true);
+            editor.previewEditConflicts = jest.fn(() => true);
+            editor.reportPreviewEditLost = jest.fn();
+            editor.revertLiveSidebearingSessionAdvances = jest.fn();
+            editor.glyphCanvas = {
+                getCurrentGlyphName: jest.fn(() => 'A'),
+                updatePropertyPanel: jest.fn(),
+                render: jest.fn()
+            };
+            editor._keyboardPreviewCommitState = {
+                kind: 'pending',
+                commit: { preMoveDesc: 'LSB 50' },
+                guard: { glyphName: 'A', drawingId: 'M1' },
+                sidebearingActive: true,
+                refreshAfterCommit: false
+            };
+
+            editor.moveSelectedSidebearing(-15, { render: false });
+            expect(editor._pendingSidebearingBackgroundDeltaX).toBe(15);
+            expect(translateBg).not.toHaveBeenCalled();
+
+            await editor.commitPendingKeyboardPreviewCommit();
+
+            expect(translateBg).not.toHaveBeenCalled();
+            expect(editor._pendingSidebearingBackgroundDeltaX).toBe(0);
+            expect(editor.reportPreviewEditLost).toHaveBeenCalledTimes(1);
+        } finally {
+            window.patchSyncEngine = prevPatchSyncEngine;
+        }
+    });
+
+    test('PM-405: mid-LSB-drag role demotion does not throw ReadOnlyFontError during mousemove', () => {
+        const readOnlyError = new Error('Font is read-only');
+        readOnlyError.name = 'ReadOnlyFontError';
+        const translateBg = jest.fn(() => {
+            throw readOnlyError;
+        });
+
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor._pendingSidebearingBackgroundDeltaX = 0;
+        editor._sidebearingAffectedGlyphNames = new Set();
+        editor.isDraggingSidebearing = true;
+        editor._keyboardPreviewCommitState = {
+            kind: 'idle',
+            guard: null,
+            sidebearingActive: false
+        };
+        editor.selectedSidebearingHandle = { side: 'left', editable: true };
+        const drawingData = {
+            width: 500,
+            isInterpolated: false,
+            shapes: [],
+            anchors: []
+        };
+        editor.getCurrentDrawingDataFromStack = jest.fn(() => drawingData);
+        editor.getCurrentDrawingModel = jest.fn(() => ({
+            is_background: false,
+            translateMaterializedBackgroundDrawingContentsX: translateBg
+        }));
+        editor.isEditingBackgroundDrawing = jest.fn(() => false);
+        editor.getBoundingBoxCenterScreenPosition = jest.fn(() => null);
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'A', layerId: 'M1' }
+        ]);
+        editor.getCurrentDrawingId = jest.fn(() => 'M1');
+        editor.refreshLiveVisibleSidebearingDependents = jest.fn();
+        editor.glyphCanvas = {
+            getCurrentGlyphName: jest.fn(() => 'A'),
+            toGlyphLocal: jest.fn(() => ({ glyphX: 0, glyphY: 0 })),
+            mouseX: 0,
+            mouseY: 0,
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        // During mousemove after role demotion, _updateDraggedSidebearing must NOT
+        // mutate the live model's materialized background drawing or throw.
+        expect(() => editor._updateDraggedSidebearing(-12)).not.toThrow();
+        expect(translateBg).not.toHaveBeenCalled();
+        expect(editor._pendingSidebearingBackgroundDeltaX).toBe(12);
+    });
 });

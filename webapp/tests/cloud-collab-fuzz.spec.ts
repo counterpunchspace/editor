@@ -30890,8 +30890,687 @@ test.describe('cloud collaboration fuzz', () => {
                         waitForCloudLiveIdle(o2Page)
                     ]);
 
+                    // ── FH-216 (PM-402): Real-pointer LSB + RSB sidebearing drags during concurrent remote edits ──
+                    // Folded into Phase 4d-drag-commit right before the single existing checkAll():
+                    //   1. Real-pointer LSB drag (`side === 'left'`): O2 adds a disjoint drawing guide
+                    //      mid-drag (`pendingRemoteRefreshAfterDrag === true`); assert M shifts contours,
+                    //      `width`, AND `top` anchor together (not snapped back to pre-shift `ax`) while
+                    //      preserving O2's disjoint guide.
+                    //   2. Real-pointer RSB drag (`side === 'right'`): O2 nudges a contour node mid-drag
+                    //      (`pendingRemoteRefreshAfterDrag === true`); assert M commits its new `width`
+                    //      while preserving O2's concurrent contour edit.
+                    // Zero extra checkAll() calls, zero private-method monkey-patching.
+                    await mainPage.bringToFront();
+
+                    const preLsbState = await mainPage.evaluate(
+                        ({ name, ci, ni }) => {
+                            const w = window as any;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            const node =
+                                drawing?.shapes?.[ci]?.nodes?.[ni] ?? null;
+                            const anchor = (drawing?.anchors ?? []).find(
+                                (a: any) => a?.name === 'top'
+                            );
+                            return {
+                                width:
+                                    drawing?.width == null
+                                        ? null
+                                        : Number(drawing.width),
+                                nx: node?.x == null ? null : Number(node.x),
+                                ny: node?.y == null ? null : Number(node.y),
+                                ax: anchor?.x == null ? null : Number(anchor.x),
+                                ay: anchor?.y == null ? null : Number(anchor.y),
+                                guidesCount: (drawing?.guides ?? []).length
+                            };
+                        },
+                        { name: dragGlyph, ci: contourIndex, ni: nodeIndex }
+                    );
+                    expect(
+                        preLsbState.width,
+                        'FH-216: pre-LSB-drag width available'
+                    ).not.toBeNull();
+                    expect(
+                        preLsbState.ax,
+                        'FH-216: pre-LSB-drag top anchor available'
+                    ).not.toBeNull();
+
+                    // 1. Real-pointer LSB drag (`side === 'left'`)
+                    let lsbStartX = 0;
+                    let lsbStartY = 0;
+                    await expect
+                        .poll(
+                            async () => {
+                                const handlePt = await mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const handle = (
+                                        oe?.getVisibleSidebearingHandles?.() ??
+                                        []
+                                    ).find(
+                                        (h: any) =>
+                                            h?.side === 'left' &&
+                                            h?.editable === true
+                                    );
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !handle ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
+                                        return null;
+                                    }
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((Number(handle.x) - p0.glyphX) / dx) *
+                                        100;
+                                    const canvasY =
+                                        ((Number(handle.y) - p0.glyphY) / dy) *
+                                        100;
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
+                                    };
+                                });
+                                if (!handlePt) return false;
+                                lsbStartX = handlePt.clientX;
+                                lsbStartY = handlePt.clientY;
+                                await mainPage.mouse.move(
+                                    lsbStartX - 3,
+                                    lsbStartY - 3
+                                );
+                                await mainPage.mouse.move(lsbStartX, lsbStartY);
+                                return await mainPage.evaluate(async () => {
+                                    await new Promise<void>((resolve) =>
+                                        requestAnimationFrame(() =>
+                                            requestAnimationFrame(() =>
+                                                resolve()
+                                            )
+                                        )
+                                    );
+                                    const oe = (window as any).glyphCanvas
+                                        ?.outlineEditor;
+                                    return (
+                                        oe?.hoveredSidebearingHandle?.side ===
+                                        'left'
+                                    );
+                                });
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-216 (PM-402): real mouse hover hit left sidebearing handle on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    record(
+                        `LSB pointer drag (FH-216 / PM-402): M drags left sidebearing handle on ${dragGlyph}/M1 while O2 adds a disjoint drawing guide, then commits`
+                    );
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(lsbStartX - 24, lsbStartY, {
+                        steps: 5
+                    });
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((origWidth) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const liveWidth =
+                                        oe?.drawingData?.width == null
+                                            ? null
+                                            : Number(oe.drawingData.width);
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        dragType: oe?._dragType ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        hasMoved: oe?._hasMoved === true,
+                                        widthChanged:
+                                            liveWidth !== null &&
+                                            liveWidth !== origWidth
+                                    };
+                                }, preLsbState.width!),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M started real pointer LSB drag on a/M1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'sidebearing',
+                            draggingSomething: true,
+                            hasMoved: true,
+                            widthChanged: true
+                        });
+
+                    // Mid-drag, O2 adds a disjoint drawing guide on a/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'guide',
+                            scope: 'drawing',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            op: 'add',
+                            index: 0,
+                            name: 'fh216-lsb',
+                            x: 120,
+                            y: 260,
+                            angle: 0
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        dragType: oe?._dragType ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        pendingRemoteRefreshAfterDrag:
+                                            oe?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        guidesCount: (drawing?.guides ?? [])
+                                            .length
+                                    };
+                                }, dragGlyph),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M received O2 disjoint guide mid-LSB-drag with pendingRemoteRefreshAfterDrag === true'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'sidebearing',
+                            draggingSomething: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            guidesCount: preLsbState.guidesCount + 1
+                        });
+
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    let lsbPostState: {
+                        width: number;
+                        nx: number;
+                        ny: number;
+                        ax: number;
+                        ay: number;
+                        guidesCount: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await mainPage.evaluate(
+                                    ({
+                                        name,
+                                        ci,
+                                        ni,
+                                        origWidth,
+                                        origNx,
+                                        origAx
+                                    }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const node =
+                                            drawing?.shapes?.[ci]?.nodes?.[
+                                                ni
+                                            ] ?? null;
+                                        const anchor = (
+                                            drawing?.anchors ?? []
+                                        ).find((a: any) => a?.name === 'top');
+                                        const width =
+                                            drawing?.width == null
+                                                ? null
+                                                : Number(drawing.width);
+                                        const nx =
+                                            node?.x == null
+                                                ? null
+                                                : Number(node.x);
+                                        const ny =
+                                            node?.y == null
+                                                ? null
+                                                : Number(node.y);
+                                        const ax =
+                                            anchor?.x == null
+                                                ? null
+                                                : Number(anchor.x);
+                                        const ay =
+                                            anchor?.y == null
+                                                ? null
+                                                : Number(anchor.y);
+                                        const dw =
+                                            width !== null
+                                                ? width - origWidth
+                                                : 0;
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            widthChanged:
+                                                width !== null && dw !== 0,
+                                            nodeShiftedWithLsb:
+                                                nx !== null &&
+                                                dw !== 0 &&
+                                                Math.abs(nx - origNx - dw) <
+                                                    0.5,
+                                            anchorShiftedWithLsb:
+                                                ax !== null &&
+                                                dw !== 0 &&
+                                                Math.abs(ax - origAx - dw) <
+                                                    0.5,
+                                            guidesCount: (drawing?.guides ?? [])
+                                                .length,
+                                            width,
+                                            nx,
+                                            ny,
+                                            ax,
+                                            ay
+                                        };
+                                    },
+                                    {
+                                        name: dragGlyph,
+                                        ci: contourIndex,
+                                        ni: nodeIndex,
+                                        origWidth: preLsbState.width!,
+                                        origNx: preLsbState.nx!,
+                                        origAx: preLsbState.ax!
+                                    }
+                                );
+                                if (
+                                    state.width !== null &&
+                                    state.nx !== null &&
+                                    state.ny !== null &&
+                                    state.ax !== null &&
+                                    state.ay !== null
+                                ) {
+                                    lsbPostState = {
+                                        width: state.width,
+                                        nx: state.nx,
+                                        ny: state.ny,
+                                        ax: state.ax,
+                                        ay: state.ay,
+                                        guidesCount: state.guidesCount
+                                    };
+                                }
+                                return {
+                                    inTransaction: state.inTransaction,
+                                    draggingSomething: state.draggingSomething,
+                                    pendingRemoteRefreshAfterDrag:
+                                        state.pendingRemoteRefreshAfterDrag,
+                                    widthChanged: state.widthChanged,
+                                    nodeShiftedWithLsb:
+                                        state.nodeShiftedWithLsb,
+                                    anchorShiftedWithLsb:
+                                        state.anchorShiftedWithLsb,
+                                    guidesCount: state.guidesCount
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M committed LSB drag shifting contours, width, and top anchor together while preserving O2 guide'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: false,
+                            draggingSomething: false,
+                            pendingRemoteRefreshAfterDrag: false,
+                            widthChanged: true,
+                            nodeShiftedWithLsb: true,
+                            anchorShiftedWithLsb: true,
+                            guidesCount: preLsbState.guidesCount + 1
+                        });
+                    expect(
+                        lsbPostState,
+                        'FH-216: captured post-LSB-drag state'
+                    ).not.toBeNull();
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+
+                    // 2. Real-pointer RSB drag (`side === 'right'`)
+                    await mainPage.bringToFront();
+                    let rsbStartX = 0;
+                    let rsbStartY = 0;
+                    await expect
+                        .poll(
+                            async () => {
+                                const handlePt = await mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const gc = w.glyphCanvas;
+                                    const oe = gc?.outlineEditor;
+                                    const handle = (
+                                        oe?.getVisibleSidebearingHandles?.() ??
+                                        []
+                                    ).find(
+                                        (h: any) =>
+                                            h?.side === 'right' &&
+                                            h?.editable === true
+                                    );
+                                    if (
+                                        !gc?.canvas ||
+                                        !oe ||
+                                        !handle ||
+                                        typeof gc.toGlyphLocal !== 'function'
+                                    ) {
+                                        return null;
+                                    }
+                                    const p0 = gc.toGlyphLocal(0, 0);
+                                    const px = gc.toGlyphLocal(100, 0);
+                                    const py = gc.toGlyphLocal(0, 100);
+                                    const dx = px.glyphX - p0.glyphX;
+                                    const dy = py.glyphY - p0.glyphY;
+                                    if (!dx || !dy) return null;
+                                    const canvasX =
+                                        ((Number(handle.x) - p0.glyphX) / dx) *
+                                        100;
+                                    const canvasY =
+                                        ((Number(handle.y) - p0.glyphY) / dy) *
+                                        100;
+                                    const rect =
+                                        gc.canvas.getBoundingClientRect();
+                                    return {
+                                        clientX: rect.left + canvasX,
+                                        clientY: rect.top + canvasY
+                                    };
+                                });
+                                if (!handlePt) return false;
+                                rsbStartX = handlePt.clientX;
+                                rsbStartY = handlePt.clientY;
+                                await mainPage.mouse.move(
+                                    rsbStartX - 3,
+                                    rsbStartY - 3
+                                );
+                                await mainPage.mouse.move(rsbStartX, rsbStartY);
+                                return await mainPage.evaluate(async () => {
+                                    await new Promise<void>((resolve) =>
+                                        requestAnimationFrame(() =>
+                                            requestAnimationFrame(() =>
+                                                resolve()
+                                            )
+                                        )
+                                    );
+                                    const oe = (window as any).glyphCanvas
+                                        ?.outlineEditor;
+                                    return (
+                                        oe?.hoveredSidebearingHandle?.side ===
+                                        'right'
+                                    );
+                                });
+                            },
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message: `FH-216 (PM-402): real mouse hover hit right sidebearing handle on ${dragGlyph}/M1`
+                            }
+                        )
+                        .toBe(true);
+
+                    record(
+                        `RSB pointer drag (FH-216 / PM-402): M drags right sidebearing handle on ${dragGlyph}/M1 while O2 nudges a contour node, then commits`
+                    );
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(rsbStartX + 28, rsbStartY, {
+                        steps: 5
+                    });
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate((origWidth) => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    const liveWidth =
+                                        oe?.drawingData?.width == null
+                                            ? null
+                                            : Number(oe.drawingData.width);
+                                    return {
+                                        inTransaction:
+                                            w.patchSyncEngine?.inTransaction ===
+                                            true,
+                                        dragType: oe?._dragType ?? null,
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        hasMoved: oe?._hasMoved === true,
+                                        widthChanged:
+                                            liveWidth !== null &&
+                                            liveWidth !== origWidth
+                                    };
+                                }, lsbPostState!.width),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M started real pointer RSB drag on a/M1'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'sidebearing',
+                            draggingSomething: true,
+                            hasMoved: true,
+                            widthChanged: true
+                        });
+
+                    // Mid-drag, O2 commits a contour node nudge (+10 Y) on a/M1.
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'nudge',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            target: 'point',
+                            shape: contourIndex,
+                            index: nodeIndex,
+                            key: 'ArrowUp',
+                            shift: true
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    ({ name, ci, ni, origNy }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const node =
+                                            drawing?.shapes?.[ci]?.nodes?.[
+                                                ni
+                                            ] ?? null;
+                                        const ny =
+                                            node?.y == null
+                                                ? null
+                                                : Number(node.y);
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            dragType: oe?._dragType ?? null,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            remoteNodeMoved:
+                                                ny !== null && ny !== origNy
+                                        };
+                                    },
+                                    {
+                                        name: dragGlyph,
+                                        ci: contourIndex,
+                                        ni: nodeIndex,
+                                        origNy: lsbPostState!.ny
+                                    }
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M received O2 contour node nudge mid-RSB-drag with pendingRemoteRefreshAfterDrag === true'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: true,
+                            dragType: 'sidebearing',
+                            draggingSomething: true,
+                            pendingRemoteRefreshAfterDrag: true,
+                            remoteNodeMoved: true
+                        });
+
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    let rsbPostState: {
+                        width: number;
+                        nx: number;
+                        ny: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await mainPage.evaluate(
+                                    ({ name, ci, ni, origWidth, origNy }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const node =
+                                            drawing?.shapes?.[ci]?.nodes?.[
+                                                ni
+                                            ] ?? null;
+                                        const width =
+                                            drawing?.width == null
+                                                ? null
+                                                : Number(drawing.width);
+                                        const nx =
+                                            node?.x == null
+                                                ? null
+                                                : Number(node.x);
+                                        const ny =
+                                            node?.y == null
+                                                ? null
+                                                : Number(node.y);
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            widthChanged:
+                                                width !== null &&
+                                                width !== origWidth,
+                                            remoteNodePreserved:
+                                                ny !== null &&
+                                                ny === origNy + 10,
+                                            width,
+                                            nx,
+                                            ny
+                                        };
+                                    },
+                                    {
+                                        name: dragGlyph,
+                                        ci: contourIndex,
+                                        ni: nodeIndex,
+                                        origWidth: lsbPostState!.width,
+                                        origNy: lsbPostState!.ny
+                                    }
+                                );
+                                if (
+                                    state.width !== null &&
+                                    state.nx !== null &&
+                                    state.ny !== null
+                                ) {
+                                    rsbPostState = {
+                                        width: state.width,
+                                        nx: state.nx,
+                                        ny: state.ny
+                                    };
+                                }
+                                return {
+                                    inTransaction: state.inTransaction,
+                                    draggingSomething: state.draggingSomething,
+                                    pendingRemoteRefreshAfterDrag:
+                                        state.pendingRemoteRefreshAfterDrag,
+                                    widthChanged: state.widthChanged,
+                                    remoteNodePreserved:
+                                        state.remoteNodePreserved
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-216 (PM-402): M committed RSB drag new width while preserving O2 concurrent contour node edit'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: false,
+                            draggingSomething: false,
+                            pendingRemoteRefreshAfterDrag: false,
+                            widthChanged: true,
+                            remoteNodePreserved: true
+                        });
+                    expect(
+                        rsbPostState,
+                        'FH-216: captured post-RSB-drag state'
+                    ).not.toBeNull();
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+
                     snapshot = await checkAll(
-                        'after committed pointer drag + anchor drag during remote edits (FH-208b/FH-213a)',
+                        'after committed pointer drag + anchor drag + LSB/RSB sidebearing drags during remote edits (FH-208b/FH-213a/FH-216)',
                         { convergeTimeout: 90000, expectChange: true }
                     );
                     const convergedNode = (snapshot.glyphs[dragGlyph] as any)
@@ -30907,26 +31586,23 @@ test.describe('cloud collaboration fuzz', () => {
                             width: Number(
                                 (snapshot.glyphs[dragGlyph] as any)?.M1?.width
                             ),
-                            guides:
+                            guidesCount: (
                                 (snapshot.glyphs[dragGlyph] as any)?.M1
-                                    ?.guides ?? [],
+                                    ?.guides ?? []
+                            ).length,
                             topAnchor: convergedTopAnchor ?? null,
                             topAnchorMoved:
                                 convergedTopAnchor != null &&
                                 (convergedTopAnchor[1] !== ax0 ||
                                     convergedTopAnchor[2] !== ay0)
                         },
-                        `committed pointer drag (FH-208b/FH-210b/PM-387/FH-213a/PM-393): all 5 windows converged to committed node (${committedCoords!.x}, ${committedCoords!.y}), dragged top anchor (${committedAnchorCoords!.x}, ${committedAnchorCoords!.y}), O2 width ${width0 + 18}, and guides: [] (not resurrected)`
+                        `committed pointer drag (FH-208b/FH-210b/PM-387/FH-213a/PM-393/FH-216/PM-402): all 5 windows converged to final node (${rsbPostState!.nx}, ${rsbPostState!.ny}), shifted top anchor (${lsbPostState!.ax}, ${lsbPostState!.ay}), final width ${rsbPostState!.width}, and ${preLsbState.guidesCount + 1} guide(s)`
                     ).toEqual({
-                        x: committedCoords!.x,
-                        y: committedCoords!.y,
-                        width: width0 + 18,
-                        guides: [],
-                        topAnchor: [
-                            'top',
-                            committedAnchorCoords!.x,
-                            committedAnchorCoords!.y
-                        ],
+                        x: rsbPostState!.nx,
+                        y: rsbPostState!.ny,
+                        width: rsbPostState!.width,
+                        guidesCount: preLsbState.guidesCount + 1,
+                        topAnchor: ['top', lsbPostState!.ax, lsbPostState!.ay],
                         topAnchorMoved: true
                     });
                 } finally {

@@ -1460,6 +1460,7 @@ export class OutlineEditor {
     private _dragMetricsFlushTimer: number | null = null;
     private _pointDragDeltaX: number = 0;
     private _componentDragDeltaX: number = 0;
+    private _pendingSidebearingBackgroundDeltaX: number = 0;
     private _sidebearingAffectedGlyphNames: Set<string> = new Set();
     /** Last live-refreshed model widths (not shaped ax) for width→width deltas. */
     private _lastLiveSidebearingAdvances: Record<string, number> = {};
@@ -2511,6 +2512,9 @@ export class OutlineEditor {
             return [];
         }
 
+        const pendingBackgroundOffsetX = !this.isEditingBackgroundDrawing()
+            ? this._pendingSidebearingBackgroundDeltaX
+            : 0;
         const paths: Array<{ nodes: Babelfont.Node[]; closed: boolean }> = [];
         const appendPath = (rawNodes: unknown, closed: boolean): void => {
             if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
@@ -2530,7 +2534,7 @@ export class OutlineEditor {
                     );
                 }
                 return {
-                    x,
+                    x: x + pendingBackgroundOffsetX,
                     y,
                     nodetype: nodetype as Babelfont.Node['nodetype'],
                     smooth: node?.smooth === true
@@ -5543,6 +5547,9 @@ export class OutlineEditor {
                     : null
         };
         try {
+            if (isKeyboardSidebearing) {
+                this.applyPendingSidebearingBackgroundTranslation();
+            }
             this._syncCurrentGlyphToYDoc(
                 'Arrow key',
                 pendingCommit.preMoveDesc,
@@ -5606,6 +5613,7 @@ export class OutlineEditor {
             options?.discardPending ? { discardPending: true } : undefined
         );
         this._pendingSidebearingBboxCenterAnchorScreen = null;
+        this._pendingSidebearingBackgroundDeltaX = 0;
         this.activeSidebearingDragLayout = null;
         if (shouldRefresh) {
             // A reload of the edited drawing waited for this commit.
@@ -11454,6 +11462,7 @@ export class OutlineEditor {
         this.pendingRemoteRefreshAfterDrag = false;
         this._pointDragDeltaX = 0;
         this._componentDragDeltaX = 0;
+        this._pendingSidebearingBackgroundDeltaX = 0;
         this._pointDragPreserveHandlePositions = false;
         this.activePathDrawingSession = null;
         this.suppressSelectedEndpointCommandSeedUntilCommandRelease = false;
@@ -12233,6 +12242,7 @@ export class OutlineEditor {
             this.isDraggingSidebearing = true;
             this._metricsKeyInteractionSide = null;
             this._sidebearingPointerBaselineReady = false;
+            this._pendingSidebearingBackgroundDeltaX = 0;
             const startingSidebearing = this.getCurrentDirectSidebearing(
                 this.hoveredSidebearingHandle.side
             );
@@ -14976,6 +14986,7 @@ export class OutlineEditor {
         this._dragSeparatedFromCoincidentEndpointPair = false;
         this._pointDragDeltaX = 0;
         this._componentDragDeltaX = 0;
+        this._pendingSidebearingBackgroundDeltaX = 0;
         this._sidebearingAffectedGlyphNames = new Set();
         this._anchorAffectedGlyphNames = new Set();
         this._metricsKeyInteractionSide = null;
@@ -15582,6 +15593,7 @@ export class OutlineEditor {
                 fontManager.clearLiveDragPreview?.();
                 this._pointDragDeltaX = 0;
                 this._componentDragDeltaX = 0;
+                this._pendingSidebearingBackgroundDeltaX = 0;
                 this._sidebearingAffectedGlyphNames = new Set();
                 this._anchorAffectedGlyphNames = new Set();
                 this._hasMoved = false;
@@ -15907,6 +15919,9 @@ export class OutlineEditor {
                                         : []
                                 ));
                             }
+                            if (dragType === 'sidebearing') {
+                                this.applyPendingSidebearingBackgroundTranslation();
+                            }
                             this._syncCurrentGlyphToYDoc(
                                 label,
                                 preDragDesc ?? undefined,
@@ -15983,6 +15998,7 @@ export class OutlineEditor {
                         fontManager.clearLiveDragPreview();
                         this._pointDragDeltaX = 0;
                         this._componentDragDeltaX = 0;
+                        this._pendingSidebearingBackgroundDeltaX = 0;
                         this._sidebearingAffectedGlyphNames = new Set();
                         this._anchorAffectedGlyphNames = new Set();
                         // End sessions only after drain/Yjs/overlay clear.
@@ -20529,9 +20545,23 @@ export class OutlineEditor {
         return null;
     }
 
+    private applyPendingSidebearingBackgroundTranslation(): void {
+        const deltaX = this._pendingSidebearingBackgroundDeltaX;
+        if (deltaX === 0) {
+            return;
+        }
+        this._pendingSidebearingBackgroundDeltaX = 0;
+        if (!this.isEditingBackgroundDrawing()) {
+            this.getCurrentDrawingModel()?.translateMaterializedBackgroundDrawingContentsX?.(
+                deltaX
+            );
+        }
+    }
+
     private applySidebearingDelta(
         side: 'left' | 'right',
-        sidebearingDelta: number
+        sidebearingDelta: number,
+        options: { deferBackgroundCommit?: boolean } = {}
     ): boolean {
         if (this.isEditingBackgroundDrawing() || sidebearingDelta === 0) {
             return false;
@@ -20592,9 +20622,13 @@ export class OutlineEditor {
                 },
                 sidebearingDelta
             );
-            this.getCurrentDrawingModel()?.translateMaterializedBackgroundDrawingContentsX?.(
-                sidebearingDelta
-            );
+            if (options.deferBackgroundCommit) {
+                this._pendingSidebearingBackgroundDeltaX += sidebearingDelta;
+            } else {
+                this.getCurrentDrawingModel()?.translateMaterializedBackgroundDrawingContentsX?.(
+                    sidebearingDelta
+                );
+            }
         }
 
         currentDrawingData.width =
@@ -20887,7 +20921,9 @@ export class OutlineEditor {
         const side = this.selectedSidebearingHandle.side;
         const sidebearingDelta = side === 'left' ? -deltaX : deltaX;
 
-        return this.applySidebearingDelta(side, sidebearingDelta);
+        return this.applySidebearingDelta(side, sidebearingDelta, {
+            deferBackgroundCommit: true
+        });
     }
 
     moveSelectedSidebearing(

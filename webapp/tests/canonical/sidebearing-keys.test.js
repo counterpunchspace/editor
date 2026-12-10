@@ -366,13 +366,23 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
 
         canvas.outlineEditor._updateDraggedSidebearing(-20);
 
-        expect(sourcePath.nodes[0].x).toBe(sourceBackgroundX + 20);
-        expect(sourceBackground.anchors[0].x).toBe(
-            sourceBackgroundAnchorX + 20
-        );
+        // PM-405: live LSB drag does not mutate/record the active drawing's
+        // materialized background model mid-drag; ghost preview tracks the
+        // offset and the model translates atomically on commit.
+        expect(sourcePath.nodes[0].x).toBe(sourceBackgroundX);
+        expect(sourceBackground.anchors[0].x).toBe(sourceBackgroundAnchorX);
+        expect(
+            canvas.outlineEditor.getPairedDrawingGhostPaths()[0].nodes[0].x
+        ).toBe(sourceBackgroundX + 20);
         expect(dependentPath.nodes[0].x).toBeCloseTo(
             dependentBackgroundX + (dependentDrawing.lsb - dependentLsb),
             8
+        );
+
+        canvas.outlineEditor.applyPendingSidebearingBackgroundTranslation();
+        expect(sourcePath.nodes[0].x).toBe(sourceBackgroundX + 20);
+        expect(sourceBackground.anchors[0].x).toBe(
+            sourceBackgroundAnchorX + 20
         );
     });
 
