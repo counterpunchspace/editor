@@ -31150,14 +31150,59 @@ test.describe('cloud collaboration fuzz', () => {
                                     const dx = px.glyphX - p0.glyphX;
                                     const dy = py.glyphY - p0.glyphY;
                                     if (!dx || !dy) return null;
-                                    const canvasX =
+                                    let canvasX =
                                         ((Number(anchor.x) - p0.glyphX) / dx) *
                                         100;
-                                    const canvasY =
+                                    let canvasY =
                                         ((Number(anchor.y) - p0.glyphY) / dy) *
                                         100;
                                     const rect =
                                         gc.canvas.getBoundingClientRect();
+                                    const vm = gc.viewportManager;
+                                    const hitEl = document.elementFromPoint(
+                                        rect.left + canvasX,
+                                        rect.top + canvasY
+                                    );
+                                    if (
+                                        vm &&
+                                        (canvasX < 120 ||
+                                            canvasX > rect.width - 120 ||
+                                            canvasY < 120 ||
+                                            canvasY > rect.height - 120 ||
+                                            hitEl !== gc.canvas)
+                                    ) {
+                                        const frame =
+                                            gc.getCanvasContentFrame?.() ?? {
+                                                left: 0,
+                                                top: 0,
+                                                width: rect.width,
+                                                height: rect.height
+                                            };
+                                        const targetX =
+                                            frame.left + frame.width * 0.5;
+                                        const targetY =
+                                            frame.top + frame.height * 0.5;
+                                        vm.panX += targetX - canvasX;
+                                        vm.panY += targetY - canvasY;
+                                        gc.render();
+                                        const rp0 = gc.toGlyphLocal(0, 0);
+                                        const rpx = gc.toGlyphLocal(100, 0);
+                                        const rpy = gc.toGlyphLocal(0, 100);
+                                        const rdx = rpx.glyphX - rp0.glyphX;
+                                        const rdy = rpy.glyphY - rp0.glyphY;
+                                        if (rdx && rdy) {
+                                            canvasX =
+                                                ((Number(anchor.x) -
+                                                    rp0.glyphX) /
+                                                    rdx) *
+                                                100;
+                                            canvasY =
+                                                ((Number(anchor.y) -
+                                                    rp0.glyphY) /
+                                                    rdy) *
+                                                100;
+                                        }
+                                    }
                                     return {
                                         clientX: rect.left + canvasX,
                                         clientY: rect.top + canvasY
