@@ -32430,7 +32430,7 @@ test.describe('cloud collaboration fuzz', () => {
                     // FH-219 (PM-416 / PM-417): Also mutate format_specific and
                     // non-geometry drawing metadata (color) on a/M1 mid-drag so
                     // we verify both survive M's mouseup save.
-                    const fh219Color = { r: 0.25, g: 0.5, b: 0.75, a: 1 };
+                    const fh219Color = { r: 64, g: 128, b: 192, a: 255 };
                     await o2Page.evaluate(
                         ({ name, color }) => {
                             const w = window as any;
