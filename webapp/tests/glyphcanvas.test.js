@@ -5254,6 +5254,10 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 expect.any(String),
                 'left',
                 {
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ],
                     changedDrawingTargets: [
                         { glyphName: 'l', layerId: 'master-layer' },
                         { glyphName: 'n', layerId: 'master-layer' }
@@ -5408,6 +5412,10 @@ describe('GlyphCanvas property panel metrics edits', () => {
                 'RIGHT',
                 'right',
                 {
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ],
                     changedDrawingTargets: [
                         { glyphName: 'l', layerId: 'master-layer' },
                         { glyphName: 'n', layerId: 'master-layer' }
@@ -13814,7 +13822,12 @@ describe('GlyphCanvas anchor movement', () => {
                     anchors: [{ name: 'top', x: 140, y: 760 }],
                     shapes: rebuiltDependentShapes
                 }),
-                { authoritativeOptionalDrawingFields: ['anchors'] }
+                {
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ]
+                }
             );
             expect(
                 currentFont.babelfontData.glyphs[1].layers[0].shapes

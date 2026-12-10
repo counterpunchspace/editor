@@ -867,6 +867,81 @@ export async function captureCloudSaveSeedState(
     };
 }
 
+function uint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
+    if (a === b) {
+        return true;
+    }
+    if (a.byteLength !== b.byteLength) {
+        return false;
+    }
+    for (let index = 0; index < a.byteLength; index += 1) {
+        if (a[index] !== b[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+export function findChangedCloudSaveSeedShards(
+    previousShards: ReadonlyArray<EncodedShard>,
+    latestShards: ReadonlyArray<EncodedShard>
+): EncodedShard[] {
+    const previousById = new Map<string, Uint8Array>();
+    for (const shard of previousShards) {
+        previousById.set(shard.documentId, shard.bytes);
+    }
+    const changed: EncodedShard[] = [];
+    for (const shard of latestShards) {
+        const prevBytes = previousById.get(shard.documentId);
+        if (!prevBytes || !uint8ArraysEqual(prevBytes, shard.bytes)) {
+            changed.push(shard);
+        }
+    }
+    return changed;
+}
+
+export async function recaptureCloudSaveSeedAfterDisconnect(
+    capture: CloudSaveSeedCapture
+): Promise<{ seed: CloudSaveSeedCapture; changedShards: EncodedShard[] }> {
+    const liveBridge = window.patchSyncEngine;
+    const bridge =
+        liveBridge && liveBridge !== capture.bridge
+            ? liveBridge
+            : capture.bridge;
+    const latestShards =
+        typeof bridge.encodeDocumentSetForSeed === 'function'
+            ? (bridge.encodeDocumentSetForSeed() ?? [])
+            : cloneEncodedShards(bridge.encodeDocumentSet?.() ?? []);
+    if (!latestShards.length) {
+        return { seed: capture, changedShards: [] };
+    }
+    const changedShards = findChangedCloudSaveSeedShards(
+        capture.shards,
+        latestShards
+    );
+    if (
+        bridge === capture.bridge &&
+        changedShards.length === 0 &&
+        latestShards.length === capture.shards.length
+    ) {
+        return { seed: capture, changedShards: [] };
+    }
+    assertEncodableDocumentSet(latestShards);
+    const snapshot = getCloudFontJsonFromBridge(bridge);
+    const fontJson = snapshot ? cloneCloudFontJson(snapshot) : capture.fontJson;
+    return {
+        seed: {
+            ...capture,
+            bridge,
+            fontJson,
+            shards: latestShards,
+            glyphCount: listGlyphRecords(fontJson).length,
+            byteLength: encodedShardByteLength(latestShards)
+        },
+        changedShards
+    };
+}
+
 export async function recaptureCloudSaveSeedIfBridgeChanged(
     capture: CloudSaveSeedCapture
 ): Promise<CloudSaveSeedCapture> {

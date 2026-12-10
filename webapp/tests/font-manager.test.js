@@ -7573,6 +7573,100 @@ describe('Mega-Round 4 compile pipeline fixes', () => {
             fontCompilation.isInitialized = prevInit;
         }
     });
+
+    test('CW-263: compileEditingFont merges compile-filter drawings underneath staged non-fused live preview overlay instead of sending compileFilterOverlay', async () => {
+        const compileFilterHost = require('../js/compile-filter-host');
+        const prepareSpy = jest
+            .spyOn(compileFilterHost, 'prepareCompileFilters')
+            .mockResolvedValueOnce({
+                drawingUpdates: [
+                    {
+                        glyphName: 'A',
+                        layerId: 'layer-1',
+                        layerData: { width: 550, shapes: [] }
+                    },
+                    {
+                        glyphName: 'B',
+                        layerId: 'layer-1',
+                        layerData: { width: 610, shapes: [] }
+                    }
+                ],
+                features: ''
+            });
+        const prevInit = fontCompilation.isInitialized;
+        fontCompilation.isInitialized = true;
+        const saveSpy = jest
+            .spyOn(fontManager, 'saveEditingFontToFileSystem')
+            .mockImplementation(() => undefined);
+        const sendOverlaySpy = jest
+            .spyOn(fontManager, 'sendWorkerPreviewDrawingOverlay')
+            .mockResolvedValue(true);
+        const compileSpy = jest
+            .spyOn(fontCompilation, 'compileEditingFromJsonCached')
+            .mockResolvedValueOnce({
+                result: new Uint8Array([0, 1, 0, 0]),
+                filename: 'editing-font.ttf',
+                time_taken: 1,
+                fontRevisionKey: '2'
+            });
+        const json = fontManager.generateEmptyFontJson();
+        const fontData = JSON.parse(json);
+        const opened = {
+            babelfontJson: json,
+            babelfontData: fontData,
+            fontModel: Font.fromData(fontData),
+            name: 'Untitled',
+            path: 'test.babelfont',
+            changeVersion: 2,
+            compileRequestVersion: 2,
+            hasUnsavedChanges: false,
+            isCloudBacked: () => false,
+            syncJsonFromModel: () => {},
+            serializedFontData: () => fontData,
+            serializationEpoch: 1
+        };
+        fontManager.openedFonts = new Map([['cw263-font', opened]]);
+        fontManager.currentFontId = 'cw263-font';
+        fontManager.recordEditingCompileRequestContext('2', {
+            changeSource: 'linked-live-preview',
+            editType: null,
+            dataFreshnessMode: 'live-drag-worker-preview'
+        });
+
+        try {
+            const staged = await fontManager.stageLinkedLivePreviewOverlay([
+                {
+                    glyphName: 'A',
+                    layerId: 'layer-1',
+                    layerData: { width: 777, shapes: [] }
+                }
+            ]);
+            expect(staged).toBe(true);
+
+            await fontManager.compileEditingFont(' ', [], ['A', 'B']);
+            expect(compileSpy).toHaveBeenCalledTimes(1);
+            const compileOpts = compileSpy.mock.calls[0][2];
+            expect(compileOpts.usePreviewDrawingOverlay).toBe(true);
+            expect(compileOpts.compileFilterOverlay).toBeUndefined();
+            expect(compileOpts.previewOverlay).toBeDefined();
+            const updatesByGlyph = new Map(
+                compileOpts.previewOverlay.layerUpdates.map((u) => [
+                    u.glyphName,
+                    u.layerData
+                ])
+            );
+            // Live preview wins for A; compile-filter drawing preserved for B.
+            expect(updatesByGlyph.get('A').width).toBe(777);
+            expect(updatesByGlyph.get('B').width).toBe(610);
+        } finally {
+            fontManager.clearLiveDragPreview({ notifyPeers: false });
+            prepareSpy.mockRestore();
+            saveSpy.mockRestore();
+            sendOverlaySpy.mockRestore();
+            compileSpy.mockRestore();
+            fontCompilation.isInitialized = prevInit;
+        }
+    });
 });
 
 describe('CC-1: compileEditingFontUnqueued and recompileEditingFont session-epoch guards', () => {

@@ -6969,6 +6969,13 @@ class GlyphCanvas {
         x: number;
         y: number;
     }): Promise<void> {
+        if (
+            GlyphCanvas.prototype.hasPendingKeyboardPreviewCommitToFlush.call(
+                this
+            )
+        ) {
+            await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
+        }
         const drawing = this.getCurrentEditingDrawingModel();
         if (!drawing || drawing.is_background) {
             return;

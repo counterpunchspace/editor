@@ -5890,4 +5890,325 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         ]);
         expect(pointEditor.selectedComponents).toEqual([]);
     });
+
+    test('PM-413a: _syncCurrentGlyphToYDoc keeps anchors/format_specific authoritative on recomposed dependent drawings', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.selectedDrawingId = 'M1';
+        editor._dragType = 'point';
+        editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+        editor.selectedSidebearingHandle = null;
+        editor.getCurrentGlyphName = () => 'a';
+        editor.getCurrentDrawingId = () => 'M1';
+        editor.getCurrentDrawingDataFromStack = () => ({
+            id: 'M1',
+            width: 500,
+            shapes: [],
+            anchors: [{ name: 'top', x: 100, y: 500 }],
+            guides: []
+        });
+        editor.glyphCanvas = {
+            getCurrentGlyphName: () => 'a'
+        };
+
+        const directDrawing = {
+            id: 'M1',
+            is_background: false,
+            syncFromEditorDrawingData: jest.fn(),
+            invalidateContentCaches: jest.fn(),
+            toJSON: () => ({
+                id: 'M1',
+                width: 500,
+                shapes: [],
+                anchors: [{ name: 'top', x: 100, y: 500 }]
+            })
+        };
+        const dependentDrawing = {
+            id: 'M1',
+            is_background: false,
+            invalidateContentCaches: jest.fn(),
+            toJSON: () => ({
+                id: 'M1',
+                width: 500,
+                shapes: [],
+                anchors: [{ name: 'top', x: 250, y: 700 }]
+            })
+        };
+        const fontModel = {
+            findGlyph: (name) =>
+                name === 'a'
+                    ? { findDrawingById: () => directDrawing }
+                    : name === 'adieresis'
+                      ? { findDrawingById: () => dependentDrawing }
+                      : null,
+            invalidateLayoutCachesForGlyphs: jest.fn()
+        };
+        const fontManager = require('../js/font-manager').default;
+        const serializeSpy = jest
+            .spyOn(fontManager, 'serializeDrawingForCommittedSync')
+            .mockImplementation((_g, _l, data) => data);
+        const syncSnapshotsSpy = jest.fn();
+
+        const prevCurrentFont = fontManager.currentFont;
+        const prevOpenedFonts = fontManager.openedFonts;
+        const prevCurrentFontId = fontManager.currentFontId;
+        const prevBridge = window.patchSyncEngine;
+        const fakeCurrentFont = {
+            fontModel,
+            babelfontData: {
+                glyphs: [
+                    { name: 'a', layers: [{ id: 'M1' }] },
+                    { name: 'adieresis', layers: [{ id: 'M1' }] }
+                ]
+            }
+        };
+        fontManager.openedFonts = new Map([['pm413a', fakeCurrentFont]]);
+        fontManager.currentFontId = 'pm413a';
+        window.patchSyncEngine = {
+            assertLocalWriteAllowed: jest.fn(),
+            syncDrawingSnapshotsFromJson: syncSnapshotsSpy
+        };
+
+        try {
+            editor._syncCurrentGlyphToYDoc(
+                'Move point',
+                undefined,
+                undefined,
+                null,
+                {
+                    changedDrawingTargets: [
+                        { glyphName: 'a', layerId: 'M1' },
+                        { glyphName: 'adieresis', layerId: 'M1' }
+                    ],
+                    workerReplayTargets: [
+                        { glyphName: 'a', layerId: 'M1' },
+                        { glyphName: 'adieresis', layerId: 'M1' }
+                    ]
+                }
+            );
+
+            expect(syncSnapshotsSpy).toHaveBeenCalledTimes(1);
+            const snapshots = syncSnapshotsSpy.mock.calls[0][0];
+            const directSnap = snapshots.find((s) => s.glyphName === 'a');
+            const depSnap = snapshots.find((s) => s.glyphName === 'adieresis');
+            expect(directSnap.authoritativeOptionalDrawingFields).toEqual([]);
+            expect(depSnap.authoritativeOptionalDrawingFields).toEqual([
+                'anchors',
+                'format_specific'
+            ]);
+            expect(serializeSpy).toHaveBeenNthCalledWith(
+                2,
+                'adieresis',
+                'M1',
+                expect.anything(),
+                {
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ]
+                }
+            );
+        } finally {
+            serializeSpy.mockRestore();
+            fontManager.openedFonts = prevOpenedFonts;
+            fontManager.currentFontId = prevCurrentFontId;
+            if (prevCurrentFont && !prevOpenedFonts?.size) {
+                fontManager.currentFont = prevCurrentFont;
+            }
+            window.patchSyncEngine = prevBridge;
+        }
+    });
+
+    test('PM-413b: deleteSelectedNodes marks guides authoritative when deleting a drawing guide', async () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        const drawingModel = {
+            id: 'M1',
+            guides: [{ name: 'g1', pos: { x: 0, y: 200, angle: 0 } }],
+            removeGuide: jest.fn(function (idx) {
+                this.guides.splice(idx, 1);
+            })
+        };
+        const glyphModel = {
+            name: 'a',
+            drawings: [drawingModel]
+        };
+        editor.selectedPoints = [];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+        editor.selectedGuideHandle = { scope: 'drawing', index: 0 };
+        editor.hoveredGuideHandle = null;
+        editor.selectedDrawingId = 'M1';
+        editor._keyboardPreviewCommitState = { kind: 'idle' };
+        editor.hasPendingKeyboardPreviewCommit = () => false;
+        editor.getActiveDrawingContext = () => ({
+            glyph: glyphModel,
+            drawing: drawingModel,
+            linkedDrawings: []
+        });
+        editor.getCurrentDrawingDataFromStack = () => ({
+            id: 'M1',
+            shapes: [],
+            guides: [{ name: 'g1', pos: { x: 0, y: 200, angle: 0 } }]
+        });
+        editor.checkOutlineWriteAllowed = () => true;
+        editor.syncCurrentExactDrawingDataFromModel = jest.fn();
+        editor.commitStructuralOutlineChange = jest.fn();
+        editor.getActiveTransactionAbortGlyphNames = () => new Set(['a']);
+        editor.glyphCanvas = {
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+
+        try {
+            await editor.deleteSelectedNodes();
+
+            expect(drawingModel.removeGuide).toHaveBeenCalledWith(0);
+            expect(editor.commitStructuralOutlineChange).toHaveBeenCalledWith(
+                expect.any(String),
+                expect.objectContaining({
+                    authoritativeOptionalDrawingFields: ['guides']
+                })
+            );
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
+
+    test('PM-413c: setSidebearingValue passes anchors and format_specific as authoritative even without selectedSidebearingHandle', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.selectedSidebearingHandle = null;
+        editor.selectedPoints = [];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+        editor._lastLiveSidebearingRecomposeTargets = [];
+        editor._lastLiveSidebearingPreviewTargets = [];
+        editor.isEditingBackgroundDrawing = () => false;
+        editor.isAutomaticComposedDrawing = () => false;
+        editor.getCurrentDirectSidebearing = () => 50;
+        editor.checkOutlineWriteAllowed = () => true;
+        editor.getCurrentDrawingId = () => 'M1';
+        editor.getSelectionScopeDrawingModel = () => ({
+            clearEffectiveSidebearingKey: jest.fn()
+        });
+        editor.applySidebearingDelta = jest.fn(() => true);
+        editor.saveDrawingData = jest.fn();
+        editor.getActiveDrawingSourceTargets = () => ({
+            activeDrawingId: 'M1',
+            sourceTargets: [{ glyphName: 'a', layerId: 'M1' }]
+        });
+        editor.getCommittedCompileMetadata = () => ({});
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.glyphCanvas = {
+            viewportManager: { panX: 0, panY: 0 },
+            updatePropertyPanel: jest.fn(),
+            render: jest.fn()
+        };
+
+        const prevBridge = window.patchSyncEngine;
+        window.patchSyncEngine = {
+            beginTransaction: jest.fn(),
+            endTransaction: jest.fn(),
+            abortTransaction: jest.fn()
+        };
+
+        try {
+            expect(editor.setSidebearingValue('left', 80)).toBe(true);
+            expect(editor._syncCurrentGlyphToYDoc).toHaveBeenCalledWith(
+                'Set sidebearing',
+                expect.anything(),
+                expect.anything(),
+                'left',
+                expect.objectContaining({
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ]
+                }),
+                expect.anything()
+            );
+        } finally {
+            window.patchSyncEngine = prevBridge;
+        }
+    });
+
+    test('PM-414: deleteSelectedNodes, handleCanvasContextMenuAction, and addGuideAtPosition flush pending keyboard preview commit first', async () => {
+        const { GlyphCanvas } = require('../js/glyph-canvas');
+        const order = [];
+
+        // 1. deleteSelectedNodes
+        const delEditor = Object.create(OutlineEditor.prototype);
+        delEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        delEditor.hasPendingKeyboardPreviewCommit = () => true;
+        delEditor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-delete');
+            delEditor._keyboardPreviewCommitState = { kind: 'idle' };
+        });
+        delEditor.getActiveDrawingContext = jest.fn(() => {
+            order.push('delete-body');
+            return null;
+        });
+        delEditor.getCurrentDrawingDataFromStack = () => null;
+        delEditor.selectedPoints = [];
+        delEditor.selectedAnchors = [];
+        delEditor.selectedComponents = [];
+        delEditor.selectedGuideHandle = null;
+        await delEditor.deleteSelectedNodes();
+
+        // 2. handleCanvasContextMenuAction (also preserves canvasContextMenuTarget across flush)
+        const ctxEditor = Object.create(OutlineEditor.prototype);
+        const savedTarget = { isComponent: true, componentIndex: 0 };
+        ctxEditor.canvasContextMenuTarget = savedTarget;
+        ctxEditor._keyboardPreviewCommitState = { kind: 'pending' };
+        ctxEditor.hasPendingKeyboardPreviewCommit = () => true;
+        ctxEditor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+            order.push('flush-context');
+            ctxEditor.canvasContextMenuTarget = null; // Simulate tippy onHidden clearing target mid-await
+            ctxEditor._keyboardPreviewCommitState = { kind: 'idle' };
+        });
+        ctxEditor.decomposeContextMenuComponents = jest.fn(() => {
+            order.push(
+                ctxEditor.canvasContextMenuTarget === savedTarget
+                    ? 'context-body-preserved'
+                    : 'context-body-lost-target'
+            );
+            return true;
+        });
+        await ctxEditor.handleCanvasContextMenuAction(
+            'decompose-component',
+            null
+        );
+
+        // 3. GlyphCanvas.addGuideAtPosition
+        const gc = Object.create(GlyphCanvas.prototype);
+        gc.outlineEditor = {
+            _keyboardPreviewCommitState: { kind: 'pending' },
+            hasPendingKeyboardPreviewCommit: () => true,
+            flushPendingKeyboardPreviewCommit: jest.fn(async () => {
+                order.push('flush-guide');
+                gc.outlineEditor._keyboardPreviewCommitState = { kind: 'idle' };
+            })
+        };
+        gc.getCurrentEditingDrawingModel = jest.fn(() => {
+            order.push('guide-body');
+            return null;
+        });
+        await gc.addGuideAtPosition({ x: 10, y: 20 });
+
+        expect(order).toEqual([
+            'flush-delete',
+            'delete-body',
+            'flush-context',
+            'context-body-preserved',
+            'flush-guide',
+            'guide-body'
+        ]);
+    });
 });

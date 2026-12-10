@@ -16,6 +16,7 @@ import {
     estimateCloudTransferTimeoutMs,
     formatCloudByteCount,
     prepareAndCreatePendingCloudAsset,
+    recaptureCloudSaveSeedAfterDisconnect,
     recaptureCloudSaveSeedIfBridgeChanged,
     type CloudPendingAssetHost,
     type CloudSaveSeedCapture
@@ -110,6 +111,8 @@ export const cloudPluginSaveAsMethods = {
                 seedReceipts = seeded.attestations;
             }
         } catch (error) {
+            seeder?.disconnect();
+            seeder = null;
             await this._abortPendingAsset(assetId).catch((abortError) => {
                 console.warn(
                     '[CloudPlugin]',
@@ -118,14 +121,81 @@ export const cloudPluginSaveAsMethods = {
                 );
             });
             throw error;
-        } finally {
-            seeder?.disconnect();
         }
 
         let attachMs = 0;
         let finalizeMs = 0;
         try {
             this._disconnectCurrent();
+            const attachCredentials = canReuseRoomToken(
+                token,
+                ROOM_TOKEN_REUSE_MIN_TTL_MS,
+                { reuseNonJwt: true }
+            )
+                ? { token, roomUrl }
+                : await this._fetchRoomToken(assetId);
+
+            // Cloud Font A's session stayed live during upload so a cancelled
+            // or failed Save As leaves it intact (CT-356). Now that it is
+            // disconnected, check whether seed.bridge mutated while uploading
+            // and push any changed shards before attaching with bootstrapMode
+            // 'skip' so Cloud Font B matches seed.bridge byte-for-byte (CT-358).
+            const postDisconnect =
+                await recaptureCloudSaveSeedAfterDisconnect(seed);
+            if (postDisconnect.changedShards.length > 0 && seeder) {
+                const deltaSeeded = await seedDocumentSetWithProgress({
+                    seeder,
+                    token: attachCredentials.token,
+                    roomUrl: attachCredentials.roomUrl,
+                    shards: postDisconnect.changedShards,
+                    glyphCount: postDisconnect.seed.glyphCount
+                });
+                const deltaCoreCheckpoint =
+                    deltaSeeded && typeof deltaSeeded === 'object'
+                        ? deltaSeeded.coreCheckpointLogId
+                        : typeof deltaSeeded === 'number'
+                          ? deltaSeeded
+                          : null;
+                if (deltaCoreCheckpoint !== null) {
+                    seededCheckpointLogId = deltaCoreCheckpoint;
+                }
+                if (
+                    deltaSeeded &&
+                    typeof deltaSeeded === 'object' &&
+                    Array.isArray(deltaSeeded.attestations)
+                ) {
+                    const receiptByShardId = new Map<
+                        string,
+                        CloudSeededShardAttestation
+                    >();
+                    for (const receipt of seedReceipts) {
+                        receiptByShardId.set(receipt.shardId, receipt);
+                    }
+                    for (const receipt of deltaSeeded.attestations) {
+                        receiptByShardId.set(receipt.shardId, receipt);
+                    }
+                    const latestShardIds = new Set(
+                        postDisconnect.seed.shards.map(
+                            (shard) => shard.documentId
+                        )
+                    );
+                    seedReceipts = [...receiptByShardId.values()].filter(
+                        (receipt) => latestShardIds.has(receipt.shardId)
+                    );
+                }
+                seed = postDisconnect.seed;
+            } else if (postDisconnect.seed !== seed) {
+                const latestShardIds = new Set(
+                    postDisconnect.seed.shards.map((shard) => shard.documentId)
+                );
+                seedReceipts = seedReceipts.filter((receipt) =>
+                    latestShardIds.has(receipt.shardId)
+                );
+                seed = postDisconnect.seed;
+            }
+            seeder?.disconnect();
+            seeder = null;
+
             if (seedReceipts.length) {
                 rememberLoadedDocumentLogCursors(
                     seed.bridge,
@@ -136,13 +206,6 @@ export const cloudPluginSaveAsMethods = {
                     'save-as-seed'
                 );
             }
-            const attachCredentials = canReuseRoomToken(
-                token,
-                ROOM_TOKEN_REUSE_MIN_TTL_MS,
-                { reuseNonJwt: true }
-            )
-                ? { token, roomUrl }
-                : await this._fetchRoomToken(assetId);
             const attachStartedAt = performance.now();
             // Set active asset before attaching so status, read-only, offline
             // limit, and catch-up callbacks during attach/finalize match it.
@@ -179,6 +242,9 @@ export const cloudPluginSaveAsMethods = {
                 );
             });
             throw error;
+        } finally {
+            seeder?.disconnect();
+            seeder = null;
         }
 
         this._cacheAssetRole(assetId, asset.role);

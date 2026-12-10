@@ -5039,8 +5039,8 @@ export class OutlineEditor {
 
     hasPendingKeyboardPreviewCommit(): boolean {
         return (
-            this._keyboardPreviewCommitState.kind !== 'idle' ||
-            this.keyboardPreviewEditFunnel.hasPendingWork()
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle' ||
+            (this.keyboardPreviewEditFunnel?.hasPendingWork?.() ?? false)
         );
     }
 
@@ -5561,7 +5561,13 @@ export class OutlineEditor {
                 {
                     changedDrawingTargets,
                     workerReplayTargets,
-                    sourceDrawingIsRecomposed: !!pendingSidebearingSync
+                    sourceDrawingIsRecomposed: !!pendingSidebearingSync,
+                    ...(isKeyboardSidebearing && {
+                        authoritativeOptionalDrawingFields: [
+                            'anchors',
+                            'format_specific'
+                        ]
+                    })
                 },
                 this.getCommittedCompileMetadata(committedChangeSource)
             );
@@ -7525,6 +7531,9 @@ export class OutlineEditor {
                 glyphName: string;
                 layerId: string;
             }>;
+            authoritativeOptionalDrawingFields?: Array<
+                'anchors' | 'guides' | 'format_specific'
+            >;
         }
     ): void {
         const bridge = window.patchSyncEngine;
@@ -7599,7 +7608,12 @@ export class OutlineEditor {
                 null,
                 {
                     changedDrawingTargets: finalChangedDrawingTargets,
-                    workerReplayTargets: finalWorkerReplayTargets
+                    workerReplayTargets: finalWorkerReplayTargets,
+                    ...(options?.authoritativeOptionalDrawingFields !==
+                        undefined && {
+                        authoritativeOptionalDrawingFields:
+                            options.authoritativeOptionalDrawingFields
+                    })
                 },
                 this.getCommittedCompileMetadata(compileChangeSource)
             );
@@ -17899,7 +17913,10 @@ export class OutlineEditor {
 
                     const contextPoint = this.canvasContextMenuPoint;
                     instance.hide();
-                    this.handleCanvasContextMenuAction(action, contextPoint);
+                    void this.handleCanvasContextMenuAction(
+                        action,
+                        contextPoint
+                    );
                 });
             }
         });
@@ -18414,58 +18431,79 @@ export class OutlineEditor {
         tippyInstance.show();
     }
 
-    private handleCanvasContextMenuAction(
+    private async handleCanvasContextMenuAction(
         action: string,
         contextPoint: CanvasPoint | null = this.canvasContextMenuPoint
-    ): void {
-        if (action === 'add-component') {
-            this.glyphCanvas.openAddComponentDialog();
-            return;
-        }
-
-        if (action === 'add-anchor') {
-            if (contextPoint) {
-                void this.glyphCanvas.openAddAnchorDialogAt(contextPoint);
+    ): Promise<void> {
+        const savedTarget = this.canvasContextMenuTarget;
+        let restoredTarget = false;
+        if (
+            this.hasPendingKeyboardPreviewCommit() ||
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+        ) {
+            await this.flushPendingKeyboardPreviewCommit();
+            if (this.canvasContextMenuTarget === null && savedTarget !== null) {
+                this.canvasContextMenuTarget = savedTarget;
+                restoredTarget = true;
             }
-            return;
         }
-
-        if (action === 'add-guideline') {
-            if (contextPoint) {
-                void this.glyphCanvas.addGuideAtPosition(contextPoint);
+        try {
+            if (action === 'add-component') {
+                this.glyphCanvas.openAddComponentDialog();
+                return;
             }
-            return;
-        }
 
-        if (action === 'decompose-component') {
-            this.decomposeContextMenuComponents();
-            return;
-        }
+            if (action === 'add-anchor') {
+                if (contextPoint) {
+                    void this.glyphCanvas.openAddAnchorDialogAt(contextPoint);
+                }
+                return;
+            }
 
-        if (action === 'set-start-node') {
-            this.setContextMenuPathStartNode();
-            return;
-        }
+            if (action === 'add-guideline') {
+                if (contextPoint) {
+                    void this.glyphCanvas.addGuideAtPosition(contextPoint);
+                }
+                return;
+            }
 
-        if (action === 'reverse-path-direction') {
-            this.reverseContextMenuPathDirection();
-            return;
-        }
+            if (action === 'decompose-component') {
+                this.decomposeContextMenuComponents();
+                return;
+            }
 
-        if (action === 'bring-forward') {
-            this.moveSelectedShapes('forward');
-            return;
-        }
-        if (action === 'send-backward') {
-            this.moveSelectedShapes('backward');
-            return;
-        }
-        if (action === 'bring-to-front') {
-            this.moveSelectedShapes('front');
-            return;
-        }
-        if (action === 'send-to-back') {
-            this.moveSelectedShapes('back');
+            if (action === 'set-start-node') {
+                this.setContextMenuPathStartNode();
+                return;
+            }
+
+            if (action === 'reverse-path-direction') {
+                this.reverseContextMenuPathDirection();
+                return;
+            }
+
+            if (action === 'bring-forward') {
+                this.moveSelectedShapes('forward');
+                return;
+            }
+            if (action === 'send-backward') {
+                this.moveSelectedShapes('backward');
+                return;
+            }
+            if (action === 'bring-to-front') {
+                this.moveSelectedShapes('front');
+                return;
+            }
+            if (action === 'send-to-back') {
+                this.moveSelectedShapes('back');
+            }
+        } finally {
+            if (
+                restoredTarget &&
+                this.canvasContextMenuTarget === savedTarget
+            ) {
+                this.canvasContextMenuTarget = null;
+            }
         }
     }
 
@@ -20883,7 +20921,11 @@ export class OutlineEditor {
                 {
                     changedDrawingTargets,
                     workerReplayTargets,
-                    sourceDrawingIsRecomposed: true
+                    sourceDrawingIsRecomposed: true,
+                    authoritativeOptionalDrawingFields: [
+                        'anchors',
+                        'format_specific'
+                    ]
                 },
                 this.getCommittedCompileMetadata('keyboard-sidebearing')
             );
@@ -21293,6 +21335,12 @@ export class OutlineEditor {
      * neighbor configurations (line-line, line-curve, curve-curve).
      */
     async deleteSelectedNodes(): Promise<void> {
+        if (
+            this.hasPendingKeyboardPreviewCommit() ||
+            (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
+        ) {
+            await this.flushPendingKeyboardPreviewCommit();
+        }
         const ctx = this.getActiveDrawingContext();
         const currentDrawingData = this.getCurrentDrawingDataFromStack();
         const hasPointSelection = this.selectedPoints.length > 0;
@@ -21591,10 +21639,21 @@ export class OutlineEditor {
                     ? 'keyboard-anchor'
                     : 'keyboard-outline';
 
+            const authoritativeOptionalDrawingFields: Array<
+                'anchors' | 'guides' | 'format_specific'
+            > = [];
+            if (deletedAnchorStructure) {
+                authoritativeOptionalDrawingFields.push('anchors');
+            }
+            if (deletedGuideStructure) {
+                authoritativeOptionalDrawingFields.push('guides');
+            }
+
             this.commitStructuralOutlineChange(deletionLabel, {
                 reuseTransaction: true,
                 layerTargets: structuralDrawingTargets,
-                compileChangeSource
+                compileChangeSource,
+                authoritativeOptionalDrawingFields
             });
 
             if (deletedStructuralGeometry) {
@@ -23319,6 +23378,9 @@ export class OutlineEditor {
                 glyphName: string;
                 layerId: string;
                 drawingJson: unknown;
+                authoritativeOptionalDrawingFields?: Array<
+                    'anchors' | 'guides' | 'format_specific'
+                >;
             }> = [];
             const fontModel = fontManager.currentFont?.fontModel;
             const storedGlyphs = fontManager.currentFont?.babelfontData?.glyphs;
@@ -23450,13 +23512,29 @@ export class OutlineEditor {
                         typeof modelDrawing?.toJSON === 'function'
                             ? modelDrawing.toJSON()
                             : (targetCurrentDrawingData ?? modelDrawing);
+                    const targetAuthoritativeOptionalDrawingFields: Array<
+                        'anchors' | 'guides' | 'format_specific'
+                    > = isDirectEditedDrawing
+                        ? authoritativeOptionalDrawingFields
+                        : [
+                              ...new Set<
+                                  'anchors' | 'guides' | 'format_specific'
+                              >([
+                                  ...authoritativeOptionalDrawingFields,
+                                  'anchors',
+                                  'format_specific'
+                              ])
+                          ];
                     const serializedDrawing =
                         fontManager.serializeDrawingForCommittedSync(
                             target.glyphName,
                             target.layerId,
                             modelDrawingJson,
-                            authoritativeOptionalDrawingFields.length
-                                ? { authoritativeOptionalDrawingFields }
+                            targetAuthoritativeOptionalDrawingFields.length
+                                ? {
+                                      authoritativeOptionalDrawingFields:
+                                          targetAuthoritativeOptionalDrawingFields
+                                  }
                                 : undefined
                         );
                     if (!serializedDrawing) {
@@ -23481,11 +23559,8 @@ export class OutlineEditor {
                         glyphName: target.glyphName,
                         layerId: target.layerId,
                         drawingJson: serializedDrawing,
-                        ...(Array.isArray(
-                            authoritativeOptionalDrawingFields
-                        ) && {
-                            authoritativeOptionalDrawingFields
-                        })
+                        authoritativeOptionalDrawingFields:
+                            targetAuthoritativeOptionalDrawingFields
                     });
                 }
             }

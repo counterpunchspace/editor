@@ -6084,4 +6084,198 @@ describe('CloudPlugin Phase B hardening', () => {
 
         expect(markSignedOut).toHaveBeenCalledTimes(1);
     });
+
+    test('CT-359: authStateChanged reaches _attachingSession for both sign-in and sign-out', () => {
+        const plugin = new CloudPlugin();
+        const resumeAfterSignIn = jest.fn();
+        const markSignedOut = jest.fn();
+        plugin._liveSession = null;
+        plugin._attachingSession = { resumeAfterSignIn, markSignedOut };
+
+        window.dispatchEvent(
+            new CustomEvent('authStateChanged', {
+                detail: { isAuthenticated: false }
+            })
+        );
+        expect(markSignedOut).toHaveBeenCalledTimes(1);
+
+        window.dispatchEvent(
+            new CustomEvent('authStateChanged', {
+                detail: { isAuthenticated: true }
+            })
+        );
+        expect(resumeAfterSignIn).toHaveBeenCalledTimes(1);
+    });
+
+    test('CT-358: saveAs re-seeds shards mutated by live session during upload before attaching', async () => {
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+
+        const events = [];
+        const existingSession = {
+            destroy: jest.fn(() => {
+                events.push('disconnect-existing');
+            }),
+            pendingSyncCount: 0
+        };
+        plugin._activeAssetId = 'existing-asset';
+        plugin._liveSession = existingSession;
+
+        jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+            id: 'user-1',
+            email: 'user@example.com'
+        });
+        jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(null);
+        jest.spyOn(plugin, '_fetchRoomToken').mockResolvedValue({
+            token: 'tok-new',
+            roomUrl: 'https://rooms.example/room-new'
+        });
+        const attachSpy = jest
+            .spyOn(plugin, '_attachLiveSession')
+            .mockImplementation(async () => {
+                events.push('attach');
+            });
+        const finalizeSpy = jest
+            .spyOn(plugin, '_finalizePendingAsset')
+            .mockResolvedValue(undefined);
+        jest.spyOn(plugin, '_cacheAssetRole').mockImplementation(() => {});
+        jest.spyOn(plugin, '_fetchAssetLimits').mockResolvedValue(null);
+        jest.spyOn(
+            plugin,
+            '_finalizeCurrentFontAsSavedCloudAsset'
+        ).mockImplementation(() => {});
+
+        const Y = require('yjs');
+        const coreDoc = new Y.Doc();
+        coreDoc.getMap('font').set('name', 'Existing');
+        const coreBytes = Y.encodeStateAsUpdate(coreDoc);
+
+        const glyphDoc = new Y.Doc();
+        glyphDoc.getMap('glyph').set('width', 500);
+        let glyphBytes = Y.encodeStateAsUpdate(glyphDoc);
+
+        const seedDocumentSet = jest.fn(async (_token, _roomUrl, shards) => {
+            events.push(`seed:${shards.map((s) => s.documentId).join(',')}`);
+            if (seedDocumentSet.mock.calls.length === 1) {
+                // Simulate a collaborator edit mutating glyph:A while T0 is uploading.
+                glyphDoc.getMap('glyph').set('width', 525);
+                glyphBytes = Y.encodeStateAsUpdate(glyphDoc);
+                return {
+                    coreCheckpointLogId: 10,
+                    attestations: [
+                        {
+                            shardId: 'font-core',
+                            checkpointLogId: 10,
+                            byteLength: coreBytes.byteLength
+                        },
+                        {
+                            shardId: 'glyph:A',
+                            checkpointLogId: 11,
+                            byteLength: shards[1].bytes.byteLength
+                        }
+                    ]
+                };
+            }
+            return {
+                coreCheckpointLogId: null,
+                attestations: [
+                    {
+                        shardId: 'glyph:A',
+                        checkpointLogId: 22,
+                        byteLength: glyphBytes.byteLength
+                    }
+                ]
+            };
+        });
+        const seederDisconnect = jest.fn();
+        const {
+            CloudAdapter: MockCloudAdapter
+        } = require('../js/cloud-adapter');
+        MockCloudAdapter.mockImplementationOnce(() => ({
+            seedDocumentSet,
+            disconnect: seederDisconnect
+        }));
+
+        const prevFetch = global.fetch;
+        const prevBridge = window.patchSyncEngine;
+        const prevModel = window.currentFontModel;
+        const prevFontManager = window.fontManager;
+        global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 201,
+            json: async () => ({
+                asset: { id: 'new-asset', name: 'New Font', role: 'owner' }
+            })
+        }));
+
+        window.patchSyncEngine = {
+            getFontJsonSnapshot: () => defaultCloudFontJson,
+            encodeDocumentSet: jest.fn(() => [
+                { documentId: 'font-core', bytes: coreBytes.slice() },
+                { documentId: 'glyph:A', bytes: glyphBytes.slice() }
+            ]),
+            getGlyphCount: jest.fn(() => 1)
+        };
+        window.currentFontModel = {
+            glyphs: [{ name: 'A', drawings: [{ id: 'L0', shapes: [] }] }]
+        };
+        window.fontManager = {
+            currentFont: {
+                name: 'Existing',
+                path: 'existing-asset',
+                babelfontJson: JSON.stringify(defaultCloudFontJson),
+                babelfontData: defaultCloudFontJson,
+                fontModel: window.currentFontModel,
+                syncJsonFromModel: jest.fn()
+            }
+        };
+
+        try {
+            await expect(plugin.saveAs('New Font')).resolves.toBe('new-asset');
+
+            expect(events).toEqual([
+                'seed:font-core,glyph:A',
+                'disconnect-existing',
+                'seed:glyph:A',
+                'attach'
+            ]);
+            expect(seedDocumentSet).toHaveBeenCalledTimes(2);
+            expect(seederDisconnect).toHaveBeenCalledTimes(1);
+            expect(attachSpy).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    assetId: 'new-asset',
+                    bootstrapMode: 'skip',
+                    checkpointLogId: 10
+                })
+            );
+            expect(finalizeSpy).toHaveBeenCalledWith(
+                'new-asset',
+                expect.objectContaining({
+                    shards: [
+                        { documentId: 'font-core', bytes: coreBytes },
+                        { documentId: 'glyph:A', bytes: glyphBytes }
+                    ],
+                    receipts: [
+                        {
+                            shardId: 'font-core',
+                            checkpointLogId: 10,
+                            byteLength: coreBytes.byteLength
+                        },
+                        {
+                            shardId: 'glyph:A',
+                            checkpointLogId: 22,
+                            byteLength: glyphBytes.byteLength
+                        }
+                    ]
+                })
+            );
+        } finally {
+            global.fetch = prevFetch;
+            window.patchSyncEngine = prevBridge;
+            window.currentFontModel = prevModel;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

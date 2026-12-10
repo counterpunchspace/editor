@@ -705,11 +705,12 @@ export class CloudPlugin extends FilesystemPlugin {
             this._eligibility = null;
             const detail = (event as CustomEvent<{ isAuthenticated: boolean }>)
                 .detail;
+            const session = this._liveSession ?? this._attachingSession;
             if (detail?.isAuthenticated) {
                 // A session that expired mid-edit stopped the sync; resume it.
-                this._liveSession?.resumeAfterSignIn();
+                session?.resumeAfterSignIn();
             } else if (detail?.isAuthenticated === false) {
-                this._liveSession?.markSignedOut?.();
+                session?.markSignedOut?.();
             }
         });
     }

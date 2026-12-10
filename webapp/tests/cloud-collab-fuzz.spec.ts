@@ -22928,29 +22928,51 @@ test.describe('cloud collaboration fuzz', () => {
                     o2RevokedTokenHandler
                 );
                 try {
-                    await o2Page.evaluate(async () => {
-                        const session = (window as any).cloudPlugin
-                            ?._liveSession;
-                        if (
-                            !session ||
-                            typeof session._refreshCredentialsOnce !==
-                                'function'
-                        ) {
-                            throw new Error(
-                                'cloudPlugin._liveSession._refreshCredentialsOnce missing'
-                            );
-                        }
-                        await session
-                            ._refreshCredentialsOnce({
-                                force: true,
-                                staleToken: session._token
-                            })
-                            .catch(() => false);
-                    });
-                    expect(
-                        revokedTokenHits,
-                        'access-revoked terminal 403 (FG-2): /room-token 403 intercept fired'
-                    ).toBeGreaterThanOrEqual(1);
+                    // FH-217c: A background credential refresh can start in the
+                    // ~1ms window between the idle poll above and route() mount.
+                    // Wait for idle after route mount and retry inside expect.poll
+                    // if the first attempt joined a pre-mount refresh.
+                    await expect
+                        .poll(
+                            async () => {
+                                if (revokedTokenHits >= 1) {
+                                    return revokedTokenHits;
+                                }
+                                await o2Page.evaluate(async () => {
+                                    const session = (window as any).cloudPlugin
+                                        ?._liveSession;
+                                    if (
+                                        !session ||
+                                        typeof session._refreshCredentialsOnce !==
+                                            'function'
+                                    ) {
+                                        throw new Error(
+                                            'cloudPlugin._liveSession._refreshCredentialsOnce missing'
+                                        );
+                                    }
+                                    if (
+                                        (session._credentialRefreshState
+                                            ?.kind ?? 'idle') !== 'idle'
+                                    ) {
+                                        return;
+                                    }
+                                    await session
+                                        ._refreshCredentialsOnce({
+                                            force: true,
+                                            staleToken: session._token
+                                        })
+                                        .catch(() => false);
+                                });
+                                return revokedTokenHits;
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'access-revoked terminal 403 (FG-2 / FH-217c): /room-token 403 intercept fired'
+                            }
+                        )
+                        .toBeGreaterThanOrEqual(1);
                     await expect
                         .poll(
                             () =>
@@ -28346,6 +28368,154 @@ test.describe('cloud collaboration fuzz', () => {
                             l1Kind: 'idle'
                         });
 
+                    // FH-217b (PM-410): Property-panel RSB input commit while a
+                    // keyboard preview burst is pending on a/M2 must flush the
+                    // pending +10 point move before applying the RSB edit, so
+                    // both survive in the single existing checkAll() below.
+                    const aM2Pre = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const drawing = w.currentFontModel
+                            ?.findGlyph?.('a')
+                            ?.findDrawingById?.('M2');
+                        const node =
+                            drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                        if (!drawing || !node) {
+                            throw new Error('FH-217b: missing a/M2 point 0:0');
+                        }
+                        return {
+                            x0: Number(node.x),
+                            width0: Number(drawing.width),
+                            rsb0: Number(drawing.rsb)
+                        };
+                    });
+                    const rsbFlushBurst = await mainPage.evaluate(() => {
+                        const w = window as any;
+                        const editor = w.glyphCanvas.outlineEditor;
+                        editor.selectedPoints = [
+                            { contourIndex: 0, nodeIndex: 0 }
+                        ];
+                        editor.selectedAnchors = [];
+                        editor.selectedComponents = [];
+                        editor.selectedGuideHandle = null;
+                        editor.selectedSidebearingHandle = null;
+                        w.glyphCanvas.canvas.dispatchEvent(
+                            new KeyboardEvent('keydown', {
+                                key: 'ArrowRight',
+                                code: 'ArrowRight',
+                                shiftKey: true,
+                                bubbles: true,
+                                cancelable: true
+                            })
+                        );
+                        return {
+                            commitKind:
+                                editor.keyboardPreviewCommitState?.kind ?? null
+                        };
+                    });
+                    expect(
+                        rsbFlushBurst.commitKind,
+                        'keyboard preview (FH-217b / PM-410): M entered keyboardPreviewCommitState pending on a/M2'
+                    ).toBe('pending');
+
+                    const targetM2Rsb = Math.round(aM2Pre.rsb0) + 15;
+                    await mainPage.evaluate((nextRsb) => {
+                        const input = document.querySelector(
+                            'input.glyph-property-input[data-property-field="side-right"]'
+                        ) as HTMLInputElement | null;
+                        if (!input) {
+                            throw new Error(
+                                'FH-217b: RSB property-panel input [data-property-field="side-right"] not found'
+                            );
+                        }
+                        input.value = String(nextRsb);
+                        input.dispatchEvent(
+                            new Event('change', { bubbles: true })
+                        );
+                    }, targetM2Rsb);
+
+                    let aM2PostWidth: number | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const [mState, l1Kind] = await Promise.all([
+                                    mainPage.evaluate((expectedX) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.('a')
+                                            ?.findDrawingById?.('M2');
+                                        const node =
+                                            drawing?.shapes?.[0]?.asPath?.()
+                                                ?.nodes?.[0];
+                                        return {
+                                            commitKind:
+                                                oe?.keyboardPreviewCommitState
+                                                    ?.kind ?? null,
+                                            senderKind:
+                                                w.windowSync
+                                                    ?.livePreviewSenderState
+                                                    ?.kind ?? null,
+                                            xMatches:
+                                                node != null &&
+                                                Number(node.x) === expectedX,
+                                            width:
+                                                drawing != null
+                                                    ? Number(drawing.width)
+                                                    : null,
+                                            rsb:
+                                                drawing != null
+                                                    ? Number(drawing.rsb)
+                                                    : null
+                                        };
+                                    }, aM2Pre.x0 + 10),
+                                    linkedPage.evaluate(
+                                        () =>
+                                            (window as any).windowSync
+                                                ?._livePreviewReceiver
+                                                ?.lifecycleState?.kind ?? null
+                                    )
+                                ]);
+                                if (
+                                    mState.commitKind === 'idle' &&
+                                    mState.senderKind === 'idle' &&
+                                    l1Kind === 'idle' &&
+                                    mState.xMatches &&
+                                    mState.rsb === targetM2Rsb &&
+                                    mState.width !== null
+                                ) {
+                                    aM2PostWidth = mState.width;
+                                }
+                                return {
+                                    commitKind: mState.commitKind,
+                                    senderKind: mState.senderKind,
+                                    l1Kind,
+                                    xMatches: mState.xMatches,
+                                    rsbMatches: mState.rsb === targetM2Rsb,
+                                    widthChanged:
+                                        mState.width !== null &&
+                                        mState.width !== aM2Pre.width0
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [10, 25, 50],
+                                message:
+                                    'keyboard preview (FH-217b / PM-410): RSB property-panel change flushed a/M2 +10 move, applied RSB edit, and returned M/L1 to idle'
+                            }
+                        )
+                        .toEqual({
+                            commitKind: 'idle',
+                            senderKind: 'idle',
+                            l1Kind: 'idle',
+                            xMatches: true,
+                            rsbMatches: true,
+                            widthChanged: true
+                        });
+                    expect(
+                        aM2PostWidth,
+                        'FH-217b: captured post-RSB width on a/M2'
+                    ).not.toBeNull();
+
                     await mainPage.evaluate(async () => {
                         const w = window as any;
                         w.patchSyncEngine?._cloudHold?.flushAll?.();
@@ -28370,6 +28540,21 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         `keyboard preview (FH-215b / PM-399): all 5 windows converged to aX0 + 10 on a/M1`
                     ).toBe(aX0 + 10);
+                    expect(
+                        {
+                            x: Number(
+                                (snapshot.glyphs['a'] as any)?.M2?.shapes?.[0]
+                                    ?.nodes?.[0]?.[0]
+                            ),
+                            width: Number(
+                                (snapshot.glyphs['a'] as any)?.M2?.width
+                            )
+                        },
+                        `keyboard preview (FH-217b / PM-410): all 5 windows converged to x=${aM2Pre.x0 + 10} and width=${aM2PostWidth} on a/M2`
+                    ).toEqual({
+                        x: aM2Pre.x0 + 10,
+                        width: aM2PostWidth
+                    });
 
                     const kbdUndone = await mainPage.evaluate(async (name) => {
                         const w = window as any;
@@ -31789,8 +31974,300 @@ test.describe('cloud collaboration fuzz', () => {
                         waitForCloudLiveIdle(o2Page)
                     ]);
 
+                    // ── FH-217a (PM-411 + PM-409c): Mixed point + anchor drag during concurrent O2 width +5 ──
+                    // Folded into Phase 4d-drag-commit right before the single existing checkAll():
+                    // selects BOTH (contourIndex, nodeIndex) and the `top` anchor on a/M1,
+                    // real-pointer drags the node while O2 commits width +5, and verifies
+                    // BOTH the contour node and top anchor shift by the exact same (dx, dy)
+                    // while O2's width +5 survives.
+                    await mainPage.bringToFront();
+                    const preMixedDrag = await mainPage.evaluate(
+                        ({ name, cIdx, nIdx }) => {
+                            const w = window as any;
+                            const gc = w.glyphCanvas;
+                            const oe = gc?.outlineEditor;
+                            const vm = gc?.viewportManager;
+                            if (!gc?.canvas || !oe || !vm) return null;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            const node =
+                                drawing?.shapes?.[cIdx]?.asPath?.()?.nodes?.[
+                                    nIdx
+                                ];
+                            const topAnchorIndex = (
+                                drawing?.anchors ?? []
+                            ).findIndex((a: any) => a?.name === 'top');
+                            const topAnchor =
+                                topAnchorIndex >= 0
+                                    ? drawing.anchors[topAnchorIndex]
+                                    : null;
+                            if (!drawing || !node || !topAnchor) return null;
+                            if (oe.isPreviewMode) oe.isPreviewMode = false;
+                            if (
+                                oe.activeEditTool &&
+                                oe.activeEditTool !== 'select'
+                            ) {
+                                oe.activeEditTool = 'select';
+                            }
+                            oe.selectedPoints = [
+                                { contourIndex: cIdx, nodeIndex: nIdx }
+                            ];
+                            oe.selectedAnchors = [topAnchorIndex];
+                            oe.selectedComponents = [];
+                            oe.selectedGuideHandle = null;
+                            oe.selectedSidebearingHandle = null;
+
+                            const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                                x: 0,
+                                y: 0
+                            };
+                            const fontX = origin.x + Number(node.x);
+                            const fontY = (origin.y || 0) + Number(node.y);
+                            const frame = gc.getCanvasContentFrame?.() ?? {
+                                left: 0,
+                                top: 0,
+                                width: gc.canvas.clientWidth,
+                                height: gc.canvas.clientHeight
+                            };
+                            const targetScreenX =
+                                frame.left + frame.width * 0.5;
+                            const targetScreenY =
+                                frame.top + frame.height * 0.5;
+                            let sc = vm.fontToScreenCoordinates(fontX, fontY);
+                            vm.panX += targetScreenX - sc.x;
+                            vm.panY += targetScreenY - sc.y;
+                            gc.render();
+                            sc = vm.fontToScreenCoordinates(fontX, fontY);
+                            const rect = gc.canvas.getBoundingClientRect();
+                            return {
+                                clientX: rect.left + sc.x,
+                                clientY: rect.top + sc.y,
+                                nx0: Number(node.x),
+                                ny0: Number(node.y),
+                                ax0: Number(topAnchor.x),
+                                ay0: Number(topAnchor.y),
+                                width0: Number(drawing.width),
+                                topAnchorIndex
+                            };
+                        },
+                        {
+                            name: dragGlyph,
+                            cIdx: contourIndex,
+                            nIdx: nodeIndex
+                        }
+                    );
+                    expect(
+                        preMixedDrag,
+                        'FH-217a: captured pre-mixed-drag node + top anchor state'
+                    ).not.toBeNull();
+
+                    record(
+                        `mixed point+anchor drag (FH-217a / PM-411 + PM-409c): M drags selected node (${contourIndex}:${nodeIndex}) + top anchor on ${dragGlyph}/M1 while O2 commits width +5`
+                    );
+                    await mainPage.mouse.move(
+                        preMixedDrag!.clientX,
+                        preMixedDrag!.clientY
+                    );
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    await mainPage.mouse.move(
+                        preMixedDrag!.clientX + 24,
+                        preMixedDrag!.clientY - 18,
+                        { steps: 6 }
+                    );
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(() => {
+                                    const w = window as any;
+                                    const oe = w.glyphCanvas?.outlineEditor;
+                                    return {
+                                        draggingSomething:
+                                            oe?.draggingSomething === true,
+                                        inTransaction:
+                                            w.patchSyncEngine?.isInTransaction?.() ===
+                                            true
+                                    };
+                                }),
+                            {
+                                timeout: 10000,
+                                intervals: [25, 50, 100],
+                                message:
+                                    'FH-217a (PM-411): M started real pointer mixed point+anchor drag on a/M1'
+                            }
+                        )
+                        .toEqual({
+                            draggingSomething: true,
+                            inTransaction: true
+                        });
+
+                    await applyFuzzEdit(
+                        o2Page,
+                        {
+                            kind: 'width',
+                            glyph: dragGlyph,
+                            master: 'M1',
+                            dw: 5
+                        },
+                        { skipOpen: true, awaitCloud: true }
+                    );
+
+                    await expect
+                        .poll(
+                            () =>
+                                mainPage.evaluate(
+                                    () =>
+                                        (window as any).glyphCanvas
+                                            ?.outlineEditor
+                                            ?.pendingRemoteRefreshAfterDrag ===
+                                        true
+                                ),
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-217a (PM-411): M received O2 width +5 mid-mixed-drag with pendingRemoteRefreshAfterDrag === true'
+                            }
+                        )
+                        .toBe(true);
+
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+
+                    let mixedPostState: {
+                        nx: number;
+                        ny: number;
+                        ax: number;
+                        ay: number;
+                        width: number;
+                    } | null = null;
+                    await expect
+                        .poll(
+                            async () => {
+                                const state = await mainPage.evaluate(
+                                    ({ name, cIdx, nIdx }) => {
+                                        const w = window as any;
+                                        const oe = w.glyphCanvas?.outlineEditor;
+                                        const drawing = w.currentFontModel
+                                            ?.findGlyph?.(name)
+                                            ?.findDrawingById?.('M1');
+                                        const node =
+                                            drawing?.shapes?.[cIdx]?.asPath?.()
+                                                ?.nodes?.[nIdx];
+                                        const topAnchor = (
+                                            drawing?.anchors ?? []
+                                        ).find((a: any) => a?.name === 'top');
+                                        return {
+                                            inTransaction:
+                                                w.patchSyncEngine?.isInTransaction?.() ===
+                                                true,
+                                            draggingSomething:
+                                                oe?.draggingSomething === true,
+                                            pendingRemoteRefreshAfterDrag:
+                                                oe?.pendingRemoteRefreshAfterDrag ===
+                                                true,
+                                            nx:
+                                                node != null
+                                                    ? Number(node.x)
+                                                    : null,
+                                            ny:
+                                                node != null
+                                                    ? Number(node.y)
+                                                    : null,
+                                            ax:
+                                                topAnchor != null
+                                                    ? Number(topAnchor.x)
+                                                    : null,
+                                            ay:
+                                                topAnchor != null
+                                                    ? Number(topAnchor.y)
+                                                    : null,
+                                            width:
+                                                drawing != null
+                                                    ? Number(drawing.width)
+                                                    : null
+                                        };
+                                    },
+                                    {
+                                        name: dragGlyph,
+                                        cIdx: contourIndex,
+                                        nIdx: nodeIndex
+                                    }
+                                );
+                                const dx =
+                                    state.nx !== null
+                                        ? state.nx - preMixedDrag!.nx0
+                                        : 0;
+                                const dy =
+                                    state.ny !== null
+                                        ? state.ny - preMixedDrag!.ny0
+                                        : 0;
+                                const moved = dx !== 0 || dy !== 0;
+                                const anchorMatchedDelta =
+                                    state.ax !== null &&
+                                    state.ay !== null &&
+                                    state.ax - preMixedDrag!.ax0 === dx &&
+                                    state.ay - preMixedDrag!.ay0 === dy;
+                                const remoteWidthPreserved =
+                                    state.width === preMixedDrag!.width0 + 5;
+                                if (
+                                    !state.inTransaction &&
+                                    !state.draggingSomething &&
+                                    !state.pendingRemoteRefreshAfterDrag &&
+                                    moved &&
+                                    anchorMatchedDelta &&
+                                    remoteWidthPreserved &&
+                                    state.nx !== null &&
+                                    state.ny !== null &&
+                                    state.ax !== null &&
+                                    state.ay !== null &&
+                                    state.width !== null
+                                ) {
+                                    mixedPostState = {
+                                        nx: state.nx,
+                                        ny: state.ny,
+                                        ax: state.ax,
+                                        ay: state.ay,
+                                        width: state.width
+                                    };
+                                }
+                                return {
+                                    inTransaction: state.inTransaction,
+                                    draggingSomething: state.draggingSomething,
+                                    pendingRemoteRefreshAfterDrag:
+                                        state.pendingRemoteRefreshAfterDrag,
+                                    moved,
+                                    anchorMatchedDelta,
+                                    remoteWidthPreserved
+                                };
+                            },
+                            {
+                                timeout: 15000,
+                                intervals: [25, 50, 100, 200],
+                                message:
+                                    'FH-217a (PM-411 + PM-409c): M committed mixed point+anchor drag shifting both by same (dx, dy) while preserving O2 width +5'
+                            }
+                        )
+                        .toEqual({
+                            inTransaction: false,
+                            draggingSomething: false,
+                            pendingRemoteRefreshAfterDrag: false,
+                            moved: true,
+                            anchorMatchedDelta: true,
+                            remoteWidthPreserved: true
+                        });
+                    expect(
+                        mixedPostState,
+                        'FH-217a: captured post-mixed-drag state'
+                    ).not.toBeNull();
+                    await Promise.all([
+                        waitForCloudLiveIdle(mainPage),
+                        waitForCloudLiveIdle(o2Page)
+                    ]);
+
                     snapshot = await checkAll(
-                        'after committed pointer drag + anchor drag + LSB/RSB sidebearing drags during remote edits (FH-208b/FH-213a/FH-216)',
+                        'after committed pointer drag + anchor drag + LSB/RSB sidebearing drags + mixed point+anchor drag during remote edits (FH-208b/FH-213a/FH-216/FH-217a)',
                         { convergeTimeout: 90000, expectChange: true }
                     );
                     const convergedNode = (snapshot.glyphs[dragGlyph] as any)
@@ -31816,13 +32293,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 (convergedTopAnchor[1] !== ax0 ||
                                     convergedTopAnchor[2] !== ay0)
                         },
-                        `committed pointer drag (FH-208b/FH-210b/PM-387/FH-213a/PM-393/FH-216/PM-402): all 5 windows converged to final node (${rsbPostState!.nx}, ${rsbPostState!.ny}), shifted top anchor (${lsbPostState!.ax}, ${lsbPostState!.ay}), final width ${rsbPostState!.width}, and ${preLsbState.guidesCount + 1} guide(s)`
+                        `committed pointer drag (FH-208b/FH-210b/PM-387/FH-213a/PM-393/FH-216/PM-402/FH-217a/PM-411): all 5 windows converged to final node (${mixedPostState!.nx}, ${mixedPostState!.ny}), shifted top anchor (${mixedPostState!.ax}, ${mixedPostState!.ay}), final width ${mixedPostState!.width}, and ${preLsbState.guidesCount + 1} guide(s)`
                     ).toEqual({
-                        x: rsbPostState!.nx,
-                        y: rsbPostState!.ny,
-                        width: rsbPostState!.width,
+                        x: mixedPostState!.nx,
+                        y: mixedPostState!.ny,
+                        width: mixedPostState!.width,
                         guidesCount: preLsbState.guidesCount + 1,
-                        topAnchor: ['top', lsbPostState!.ax, lsbPostState!.ay],
+                        topAnchor: [
+                            'top',
+                            mixedPostState!.ax,
+                            mixedPostState!.ay
+                        ],
                         topAnchorMoved: true
                     });
                 } finally {

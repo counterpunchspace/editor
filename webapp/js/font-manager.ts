@@ -1617,6 +1617,7 @@ class FontManager {
     >;
     private stickyTypingSubsetGlyphs: Set<string> = new Set();
     private _fusedPreviewOverlay: FusedPreviewOverlay | null = null;
+    private _stagedNonFusedPreviewOverlay: FusedPreviewOverlay | null = null;
     private workerYjsSendQueue: Promise<unknown>;
     private workerPreviewSendQueue: Promise<unknown>;
     private pendingCloudBadgeVisibleAtByAssetId: Map<string, number>;
@@ -2821,6 +2822,7 @@ class FontManager {
         this.lastAppliedLivePreviewRevision = -1;
         this.lastAppliedEditingRevision = -1;
         this._fusedPreviewOverlay = null;
+        this._stagedNonFusedPreviewOverlay = null;
         this._stagedLinkedPreview = null;
         this.pendingBabelfontJsonSyncAfterDrag = false;
         this.forceFullEditingCacheRefresh = false;
@@ -5460,6 +5462,7 @@ class FontManager {
 
                 if (dataFreshnessModeAtRequest === 'authoritative-worker-yjs') {
                     this._fusedPreviewOverlay = null;
+                    this._stagedNonFusedPreviewOverlay = null;
                 }
                 let fusedPreviewOverlay: FusedPreviewOverlay | null =
                     dataFreshnessModeAtRequest === 'live-drag-worker-preview'
@@ -5468,6 +5471,11 @@ class FontManager {
                 if (fusedPreviewOverlay) {
                     this._fusedPreviewOverlay = null;
                 }
+                const livePreviewForFilterMerge: FusedPreviewOverlay | null =
+                    fusedPreviewOverlay ??
+                    (dataFreshnessModeAtRequest === 'live-drag-worker-preview'
+                        ? this._stagedNonFusedPreviewOverlay
+                        : null);
 
                 const hasFilterDrawingUpdates =
                     compileFilters.drawingUpdates.length > 0;
@@ -5483,11 +5491,12 @@ class FontManager {
                           invalidateLayoutClosure: boolean;
                       }
                     | undefined;
-                if (hasFilterDrawingUpdates && fusedPreviewOverlay) {
+                if (hasFilterDrawingUpdates && livePreviewForFilterMerge) {
                     // Merge compile-filter drawing updates underneath the live
-                    // drag overlay so Rust's single PREVIEW_OVERLAY slot holds
-                    // both (live drag wins per glyphName/layerId) without a
-                    // separate apply/clear round-trip clobbering the drag.
+                    // preview overlay (fused or non-fused) so Rust's single
+                    // PREVIEW_OVERLAY slot holds both (live preview wins per
+                    // glyphName/layerId) without compileFilterOverlay wiping
+                    // the staged live preview (CW-263).
                     const filterBase = mergeFusedPreviewOverlay(null, {
                         layerUpdates: compileFilters.drawingUpdates.map(
                             (update) => ({
@@ -5500,7 +5509,7 @@ class FontManager {
                     });
                     fusedPreviewOverlay = mergeFusedPreviewOverlay(
                         filterBase,
-                        fusedPreviewOverlay
+                        livePreviewForFilterMerge
                     );
                 } else if (hasFilterDrawingUpdates) {
                     // Fuse compile-filter drawing updates directly into the
@@ -6901,6 +6910,7 @@ class FontManager {
     reseedWorkerFromBridge(reason: string): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         this._fusedPreviewOverlay = null;
+        this._stagedNonFusedPreviewOverlay = null;
         window.fullFontCompilation?.resetWorkerDocumentTracking?.();
         const queuedReseed = this.workerYjsSendQueue
             .catch(() => undefined)
@@ -6918,6 +6928,7 @@ class FontManager {
                     return false;
                 }
                 this._fusedPreviewOverlay = null;
+                this._stagedNonFusedPreviewOverlay = null;
                 return this.recoverWorkerCacheFromAuthoritativeState(reason, {
                     quiet: true
                 });
@@ -7140,6 +7151,7 @@ class FontManager {
         // apply_yjs_update, which clears PREVIEW_OVERLAY on every committed
         // document mutation.
         this._fusedPreviewOverlay = null;
+        this._stagedNonFusedPreviewOverlay = null;
         const forwardedUpdatePromise = this.forwardWorkerYjsUpdateInternal(
             update,
             changedGlyphs,
@@ -7418,7 +7430,7 @@ class FontManager {
                 layerData: this.normalizeDrawingForRust(update.layerData)
             }));
 
-            return await this.sendWorkerPreviewDrawingOverlay(
+            const applied = await this.sendWorkerPreviewDrawingOverlay(
                 normalizedUpdates,
                 Array.from(
                     new Set(normalizedUpdates.map((update) => update.glyphName))
@@ -7430,6 +7442,21 @@ class FontManager {
                     layerId: drawingId
                 }))
             );
+            if (applied) {
+                this._stagedNonFusedPreviewOverlay = mergeFusedPreviewOverlay(
+                    null,
+                    {
+                        layerUpdates: normalizedUpdates.map((update) => ({
+                            glyphName: update.glyphName,
+                            layerId: update.layerId,
+                            layerData: update.layerData as Babelfont.Layer
+                        })),
+                        invalidateLayoutClosure:
+                            options?.invalidateLayoutClosure ?? false
+                    }
+                );
+            }
+            return applied;
         } catch (error) {
             console.warn(
                 '[FontManager] Failed to submit live-drag drawing overlay to worker preview cache:',
@@ -7918,6 +7945,7 @@ class FontManager {
                         )
                     })
                 );
+                this._stagedNonFusedPreviewOverlay = null;
                 this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
                     this._fusedPreviewOverlay,
                     {
@@ -8128,9 +8156,11 @@ class FontManager {
      */
     clearPendingFusedPreviewOverlay(): void {
         this._fusedPreviewOverlay = null;
+        this._stagedNonFusedPreviewOverlay = null;
     }
 
     private enqueueClearPreviewOverlay(warnMessage: string): Promise<void> {
+        this._stagedNonFusedPreviewOverlay = null;
         if (!fontCompilation?.isInitialized) {
             return Promise.resolve();
         }
@@ -8152,6 +8182,7 @@ class FontManager {
     clearLiveDragPreview(options?: { notifyPeers?: boolean }): void {
         this._stagedLinkedPreview = null;
         this._fusedPreviewOverlay = null;
+        this._stagedNonFusedPreviewOverlay = null;
         if (options?.notifyPeers !== false) {
             window.windowSync?.endLivePreview?.();
         }
