@@ -1,3 +1,14 @@
+# v0.5.0
+
+A technical release focused on much lower memory usage, faster font opening and live editing, and more reliable cloud collaboration.
+
+- **Much lower, flat memory usage**: Counterpunch holds far less duplicate font data in memory and runs Python in one shared runtime instead of two, cutting total memory by **41%** on Fustat (863 MB → 509 MB, with JS heap and compiler memory each down **80%**) and **75%** on KleeOne-Regular (15,450 CJK glyphs, 7.28 GB → 1.84 GB). Compiler memory now stays completely flat (**0 MB growth** over 200 consecutive edits) instead of climbing across long sessions.
+- **Much faster font opening**: Large local fonts now load glyphs on demand as you type, edit, or scroll, opening Fustat **4.5× faster** (3.19 s → 0.71 s), KleeOne-Regular **24.7× faster** (112 s → 4.5 s), and IBM Plex Sans KR (12,241 glyphs × 2 stations) cleanly in **3.83 s**.
+- **Faster live editing and 60 fps Glyph Overview**: Outline, sidebearing, anchor, and kerning edits update only the affected glyphs in the compiled preview while you drag or nudge — cutting live compile times **3.5×** on 18-station Truculenta (24.7 ms → 7.1 ms), bringing live LTR and RTL kerning updates down to **~4 ms**, speeding up Arabic typing and automatic composite updates, and removing frame flicker and canvas jumps. The redesigned single-canvas Glyph Overview scrolls at a **locked 60 fps** across all tile sizes with zero blank frames.
+- **More reliable cloud collaboration**: Hundreds of fixes across live cloud editing, offline reconnects, linked windows, undo and redo, and font compilation — including safe **Save As** from a live cloud font, keeping edits made right before switching drawings or pressing Undo, preserving drawing metadata and guides when collaborators edit at the same time, and keeping fonts compiling cleanly even with incompatible outlines, components, or variations.
+- **Automatic updates on startup**: Counterpunch now updates automatically when you open it with no other windows open or reload your last window, with an **Automatic updates** switch in Preferences if you prefer to update manually. You’ll need to update to this version manually once before automatic updates take over.
+- **Open public GitHub fonts without signing in**: Fonts in public GitHub repositories open right away without logging in or adding a token, asking you to sign in only when you save, with support for branches, pull requests, forks, tags, and multi-file projects.
+
 # v0.4.5
 
 Counterpunch moves from alpha to early beta. The main features are in place; some still need finishing, and the interface still needs polish.
