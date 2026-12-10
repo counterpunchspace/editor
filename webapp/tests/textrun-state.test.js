@@ -153,4 +153,56 @@ describe('TextRunEditor explicit state machines & cluster lookup (SY-2, SY-5)', 
         expect(editor.isGlyphFromTypedCharacter(0).logicalPosition).toBe(0);
         expect(editor.isGlyphFromTypedCharacter(1).logicalPosition).toBe(1);
     });
+
+    test('PM-423: selectGlyphByIndex() awaits outlineEditor.prepareForHistoryUndoRedo() before mutating selectedGlyphIndex or dispatching glyphselected', async () => {
+        const editor = createTextRunEditor();
+        editor.shapedGlyphs = [
+            { g: 1, cl: 0, ax: 500, ay: 0, dx: 0, dy: 0, lineIndex: 0 },
+            { g: 2, cl: 1, ax: 500, ay: 0, dx: 0, dy: 0, lineIndex: 0 }
+        ];
+        editor.selectedGlyphIndex = 0;
+
+        let resolveCommit;
+        const order = [];
+        const prepareForHistoryUndoRedo = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveCommit = () => {
+                        order.push('drag-commit-settled');
+                        resolve();
+                    };
+                })
+        );
+        const prevGlyphCanvas = window.glyphCanvas;
+        window.glyphCanvas = {
+            outlineEditor: {
+                active: true,
+                isDragCommitInFlight: true,
+                prepareForHistoryUndoRedo,
+                hasPendingKeyboardPreviewCommit: () => false
+            }
+        };
+        editor.on('glyphselected', () => {
+            order.push(`glyphselected:${editor.selectedGlyphIndex}`);
+        });
+
+        try {
+            const selectPromise = editor.selectGlyphByIndex(1, true);
+            await Promise.resolve();
+
+            // Must still be waiting on the in-flight drag commit before changing
+            // selectedGlyphIndex or notifying glyphselected listeners.
+            expect(prepareForHistoryUndoRedo).toHaveBeenCalledTimes(1);
+            expect(editor.selectedGlyphIndex).toBe(0);
+            expect(order).toEqual([]);
+
+            resolveCommit();
+            await selectPromise;
+
+            expect(editor.selectedGlyphIndex).toBe(1);
+            expect(order).toEqual(['drag-commit-settled', 'glyphselected:1']);
+        } finally {
+            window.glyphCanvas = prevGlyphCanvas;
+        }
+    });
 });

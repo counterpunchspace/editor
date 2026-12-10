@@ -939,6 +939,250 @@ describe('OutlineEditor mid-drag Escape / clearState / exitComponentEditing tran
         expect(editor._activeDragCommitPromise).toBeNull();
     });
 
+    test('PM-421: selectDrawing() awaits in-flight onMouseUp drag commit before switching selectedDrawingId or glyphStack', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.flushPendingDragMetricsUpdate = jest.fn((source) =>
+            editor.saveDrawingData(source)
+        );
+        editor._buildNodeDesc = jest.fn(() => 'after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+
+        editor.selectedDrawingId = 'M1';
+        editor.glyphStack = 'A=M1';
+        editor.drawingData = {
+            id: 'M1',
+            width: 500,
+            shapes: [],
+            anchors: [],
+            guides: []
+        };
+        const savedDrawingIds = [];
+        editor.saveDrawingData = jest.fn(() => {
+            savedDrawingIds.push({
+                selectedDrawingId: editor.selectedDrawingId,
+                glyphStack: editor.glyphStack
+            });
+            return Promise.resolve();
+        });
+        editor.resolveDrawingForSelection = jest.fn((d) => d);
+        editor.cancelPendingDrawingSwitchAnimation = jest.fn();
+        editor.captureInterpolationBboxCenterAnchor = jest.fn();
+        editor.clearQueuedInterpolationRequest = jest.fn();
+        editor.getCurrentDrawingModel = jest.fn(() => ({ id: 'M1' }));
+        editor.rebuildGlyphStackWithNewDrawing = jest.fn((id) => {
+            editor.glyphStack = `A=${id}`;
+        });
+        editor.getSelectionStateForDrawingTransition = jest.fn(() => ({
+            selectedPoints: [],
+            selectedAnchors: [],
+            selectedComponents: []
+        }));
+        editor.applySelectionState = jest.fn();
+        editor.drawingSelectionStateByKey = new Map();
+        editor.fetchDrawingData = jest.fn().mockResolvedValue(undefined);
+        editor.updateSlidersToDrawing = jest.fn();
+        editor.performHitDetection = jest.fn();
+        editor.glyphCanvas.updatePropertiesUI = jest.fn();
+        editor.glyphCanvas.updateLayerListSelection = jest.fn();
+        editor.glyphCanvas.updateDrawingsList = jest.fn();
+        editor.glyphCanvas.updateComponentBreadcrumb = jest.fn();
+        editor.glyphCanvas.updatePropertyPanel = jest.fn();
+        editor.glyphCanvas.render = jest.fn();
+
+        startPointDrag(editor);
+        const mouseUpPromise = editor.onMouseUp({});
+        expect(editor._activeDragCommitPromise).toBeTruthy();
+
+        const selectPromise = editor.selectDrawing({
+            id: 'M2',
+            master: { AssociatedWithMaster: 'M2' }
+        });
+        await Promise.resolve();
+
+        // While Drag 1's commit is still in flight, selectedDrawingId and
+        // glyphStack must stay on M1 so saveDrawingData writes to M1, not M2.
+        expect(editor.selectedDrawingId).toBe('M1');
+        expect(editor.glyphStack).toBe('A=M1');
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        resolveDrain();
+        await Promise.all([mouseUpPromise, selectPromise]);
+
+        expect(savedDrawingIds).toEqual([
+            { selectedDrawingId: 'M1', glyphStack: 'A=M1' }
+        ]);
+        expect(editor.selectedDrawingId).toBe('M2');
+        expect(editor.glyphStack).toBe('A=M2');
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+    });
+
+    test('PM-422: onBlur() does not cancel/abort an already-released drag whose _activeDragCommitPromise is in flight, but still cancels a held drag', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.flushPendingDragMetricsUpdate = jest.fn(() => undefined);
+        editor._buildNodeDesc = jest.fn(() => 'after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+        editor.setCommandKeyPressed = jest.fn();
+        editor.cancelQueuedKeyboardPreviewMoves = jest.fn();
+
+        // Case 1: drag already released; commit is in flight.
+        startPointDrag(editor);
+        const mouseUpPromise = editor.onMouseUp({});
+        expect(editor.isDragCommitInFlight).toBe(true);
+        const genBeforeBlur = editor._dragTransactionGeneration;
+
+        editor.onBlur();
+
+        expect(editor.cancelQueuedKeyboardPreviewMoves).toHaveBeenCalledTimes(
+            1
+        );
+        expect(editor.setCommandKeyPressed).toHaveBeenCalledWith(false);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor._dragTransactionGeneration).toBe(genBeforeBlur);
+
+        resolveDrain();
+        await mouseUpPromise;
+        expect(bridge.endTransaction).toHaveBeenCalledTimes(1);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor.isDragCommitInFlight).toBe(false);
+
+        // Case 2: pointer drag is still actively held (_activeDragCommitPromise === null).
+        startPointDrag(editor);
+        expect(editor.isDragCommitInFlight).toBe(false);
+        editor.onBlur();
+        expect(bridge.abortTransaction).toHaveBeenCalledTimes(1);
+        expect(editor._hasOpenDragTransaction).toBe(false);
+    });
+
+    test('PM-423: requestExitGlyphEditMode() and exitComponentEditing() await in-flight _activeDragCommitPromise instead of aborting the completed drag', async () => {
+        const { editor, bridge } = createDragHarness();
+        let resolveDrain;
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+        editor.flushPendingDragMetricsUpdate = jest.fn(() => undefined);
+        editor._buildNodeDesc = jest.fn(() => 'after');
+        editor.hasActiveMetricsKey = jest.fn(() => false);
+        editor._metricsKeyEditedSide = null;
+        editor.computeRecompositionClosure = jest.fn(() => ({
+            recomposeTargets: [],
+            allTargets: []
+        }));
+        editor._syncCurrentGlyphToYDoc = jest.fn();
+        editor.getCommittedCompileMetadata = jest.fn(() => ({}));
+        editor.getCurrentDrawingDataFromStack = jest.fn(
+            () => editor.drawingData
+        );
+
+        // Part A: requestExitGlyphEditMode()
+        const orderA = [];
+        bridge.endTransaction.mockImplementation(() => {
+            orderA.push('drag-endTransaction');
+        });
+        editor.glyphCanvas.exitGlyphEditMode = jest.fn(() => {
+            orderA.push('exitGlyphEditMode');
+        });
+        editor.glyphCanvas.axesManager = { isLoopAnimating: false };
+
+        startPointDrag(editor);
+        const mouseUpA = editor.onMouseUp({});
+        const exitPromise = editor.requestExitGlyphEditMode();
+        await Promise.resolve();
+
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor.glyphCanvas.exitGlyphEditMode).not.toHaveBeenCalled();
+
+        resolveDrain();
+        await Promise.all([mouseUpA, exitPromise]);
+
+        expect(orderA).toEqual(['drag-endTransaction', 'exitGlyphEditMode']);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+
+        // Part B: exitComponentEditing()
+        const orderB = [];
+        bridge.endTransaction.mockImplementation(() => {
+            orderB.push('drag-endTransaction');
+        });
+        editor.glyphStack = 'A=M1/B=M1:0';
+        editor.isEditingComponent = jest.fn(() => true);
+        editor.saveCurrentDrawingSelectionState = jest.fn(() => {
+            orderB.push('saveSelection');
+        });
+        editor.getAuthoringRootGlyphName = jest.fn(() => 'A');
+        editor.buildGlyphStack = jest.fn(() => {
+            editor.glyphStack = 'A=M1';
+            orderB.push('buildGlyphStack');
+        });
+        editor.restoreDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.getComponentDepth = jest.fn(() => 1);
+        editor.parseGlyphStack = jest.fn(() => [
+            { glyphName: 'A', drawingId: 'M1' },
+            { glyphName: 'B', drawingId: 'M1', componentIndex: 0 }
+        ]);
+        editor.drainLiveDragRefreshBeforeCommit = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    resolveDrain = resolve;
+                })
+        );
+
+        startPointDrag(editor);
+        const mouseUpB = editor.onMouseUp({});
+        const exitCompPromise = editor.exitComponentEditing(true);
+        await Promise.resolve();
+
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+        expect(editor.buildGlyphStack).not.toHaveBeenCalled();
+
+        resolveDrain();
+        await Promise.all([mouseUpB, exitCompPromise]);
+
+        expect(orderB).toEqual([
+            'drag-endTransaction',
+            'saveSelection',
+            'buildGlyphStack'
+        ]);
+        expect(bridge.abortTransaction).not.toHaveBeenCalled();
+    });
+
     test('stale onMouseUp after cancelActivePointerDrag() or clearState() does not call endTransaction() or wipe newer drag state', async () => {
         const { editor, bridge } = createDragHarness();
         let resolveDrain;

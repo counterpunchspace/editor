@@ -11777,8 +11777,15 @@ export class OutlineEditor {
             return;
         }
 
-        if (this._hasOpenDragTransaction) {
-            this.cancelActivePointerDrag();
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return;
+            }
         }
 
         if (this.hasPendingKeyboardPreviewCommit()) {
@@ -21793,36 +21800,38 @@ export class OutlineEditor {
         this.cancelQueuedKeyboardPreviewMoves();
         this.setCommandKeyPressed(false);
         this.spaceKeyPressed = false;
-        const wasDragging =
-            this._hasOpenDragTransaction ||
-            this.isResizingSelection ||
-            this.isDraggingPoint ||
-            this.isDraggingAnchor ||
-            this.isDraggingComponent ||
-            this.isDraggingSidebearing ||
-            this.isDraggingGuide;
-        const wasMarqueeSelecting = this.isMarqueeSelecting;
-        const wasDraggingTransientAnchor = this.isDraggingTransientAnchor;
-        if (wasDragging) {
-            this.cancelActivePointerDrag();
-            this.glyphCanvas?.render?.();
-        } else {
-            this.resetInteractionState();
-            if (wasMarqueeSelecting) {
-                this.resetMarqueeSelection();
+        if (!this.isDragCommitInFlight) {
+            const wasDragging =
+                this._hasOpenDragTransaction ||
+                this.isResizingSelection ||
+                this.isDraggingPoint ||
+                this.isDraggingAnchor ||
+                this.isDraggingComponent ||
+                this.isDraggingSidebearing ||
+                this.isDraggingGuide;
+            const wasMarqueeSelecting = this.isMarqueeSelecting;
+            const wasDraggingTransientAnchor = this.isDraggingTransientAnchor;
+            if (wasDragging) {
+                this.cancelActivePointerDrag();
+                this.glyphCanvas?.render?.();
+            } else {
+                this.resetInteractionState();
+                if (wasMarqueeSelecting) {
+                    this.resetMarqueeSelection();
+                }
+                if (wasDraggingTransientAnchor) {
+                    this._dragType = null;
+                    this._transientDrag = null;
+                    this._hasMoved = false;
+                    this.resetDragGestureState();
+                }
+                if (wasMarqueeSelecting || wasDraggingTransientAnchor) {
+                    this.flushPendingRemoteRefreshAfterDrag();
+                }
             }
-            if (wasDraggingTransientAnchor) {
-                this._dragType = null;
-                this._transientDrag = null;
-                this._hasMoved = false;
-                this.resetDragGestureState();
-            }
-            if (wasMarqueeSelecting || wasDraggingTransientAnchor) {
-                this.flushPendingRemoteRefreshAfterDrag();
-            }
+            this.isSlidingSmoothPointAlongCurve = false;
+            this.isSnappedToCloseOpenPath = false;
         }
-        this.isSlidingSmoothPointAlongCurve = false;
-        this.isSnappedToCloseOpenPath = false;
         // Exit preview mode if active
         if (this.isPreviewMode) {
             this.glyphCanvas.setPreviewMode(false);
@@ -22510,7 +22519,18 @@ export class OutlineEditor {
     }
 
     async selectDrawing(drawing: Babelfont.Layer | Drawing): Promise<void> {
+        const wasActive = this.active;
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+        }
         await this.flushPendingKeyboardPreviewCommit();
+        if (wasActive && !this.active) {
+            return;
+        }
         drawing = this.resolveDrawingForSelection(drawing);
 
         this.cancelPendingDrawingSwitchAnimation();
@@ -24268,8 +24288,15 @@ export class OutlineEditor {
             return false; // Not in component mode
         }
 
-        if (this._hasOpenDragTransaction) {
-            this.cancelActivePointerDrag();
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.isEditingComponent()) {
+                return false;
+            }
         }
 
         if ((this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle') {
