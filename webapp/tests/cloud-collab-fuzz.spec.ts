@@ -31016,35 +31016,79 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `LSB pointer drag (FH-216 / PM-402): M drags left sidebearing handle on ${dragGlyph}/M1 while O2 adds a disjoint drawing guide, then commits`
                     );
+                    await mainPage.mouse.move(lsbStartX, lsbStartY);
                     await mainPage.mouse.down();
                     mouseDown = true;
                     await mainPage.mouse.move(lsbStartX - 24, lsbStartY, {
                         steps: 5
                     });
 
+                    let lastLsbDragDiag: Record<string, unknown> | null = null;
                     await expect
                         .poll(
-                            () =>
-                                mainPage.evaluate((origWidth) => {
-                                    const w = window as any;
-                                    const oe = w.glyphCanvas?.outlineEditor;
-                                    const liveWidth =
-                                        oe?.drawingData?.width == null
-                                            ? null
-                                            : Number(oe.drawingData.width);
-                                    return {
-                                        inTransaction:
-                                            w.patchSyncEngine?.inTransaction ===
-                                            true,
-                                        dragType: oe?._dragType ?? null,
-                                        draggingSomething:
-                                            oe?.draggingSomething === true,
-                                        hasMoved: oe?._hasMoved === true,
-                                        widthChanged:
-                                            liveWidth !== null &&
-                                            liveWidth !== origWidth
-                                    };
-                                }, preLsbState.width!),
+                            async () => {
+                                const res = await mainPage.evaluate(
+                                    (origWidth) => {
+                                        const w = window as any;
+                                        const gc = w.glyphCanvas;
+                                        const oe = gc?.outlineEditor;
+                                        const liveWidth =
+                                            oe?.drawingData?.width == null
+                                                ? null
+                                                : Number(oe.drawingData.width);
+                                        return {
+                                            state: {
+                                                inTransaction:
+                                                    w.patchSyncEngine
+                                                        ?.inTransaction ===
+                                                    true,
+                                                dragType: oe?._dragType ?? null,
+                                                draggingSomething:
+                                                    oe?.draggingSomething ===
+                                                    true,
+                                                hasMoved:
+                                                    oe?._hasMoved === true,
+                                                widthChanged:
+                                                    liveWidth !== null &&
+                                                    liveWidth !== origWidth
+                                            },
+                                            diag: {
+                                                selectedSidebearing:
+                                                    oe
+                                                        ?.selectedSidebearingHandle
+                                                        ?.side ?? null,
+                                                hoveredSidebearing:
+                                                    oe?.hoveredSidebearingHandle
+                                                        ?.side ?? null,
+                                                hasFocus: document.hasFocus(),
+                                                visibility:
+                                                    document.visibilityState,
+                                                browserWindowActive:
+                                                    gc?.browserWindowActive ??
+                                                    null,
+                                                active: oe?.active === true,
+                                                activeEditTool:
+                                                    oe?.activeEditTool ?? null,
+                                                hoveredGlyphIndex:
+                                                    oe?.hoveredGlyphIndex ??
+                                                    null,
+                                                selectedGlyphIndex:
+                                                    gc?.textRunEditor
+                                                        ?.selectedGlyphIndex ??
+                                                    null,
+                                                canMutate:
+                                                    w.cloudPlugin?.canMutateCurrentAsset?.() ??
+                                                    null,
+                                                liveWidth,
+                                                origWidth
+                                            }
+                                        };
+                                    },
+                                    preLsbState.width!
+                                );
+                                lastLsbDragDiag = res.diag;
+                                return res.state;
+                            },
                             {
                                 timeout: 10000,
                                 intervals: [25, 50, 100, 200],
@@ -31058,6 +31102,11 @@ test.describe('cloud collaboration fuzz', () => {
                             draggingSomething: true,
                             hasMoved: true,
                             widthChanged: true
+                        })
+                        .catch((err) => {
+                            throw new Error(
+                                `${err.message} | diag=${JSON.stringify(lastLsbDragDiag)}`
+                            );
                         });
 
                     // Mid-drag, O2 adds a disjoint drawing guide on a/M1.
