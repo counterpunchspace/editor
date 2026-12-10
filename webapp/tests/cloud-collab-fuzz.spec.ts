@@ -30909,7 +30909,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 ?.findGlyph?.(name)
                                 ?.findDrawingById?.('M1');
                             const node =
-                                drawing?.shapes?.[ci]?.nodes?.[ni] ?? null;
+                                drawing?.shapes?.[ci]?.asPath?.()?.nodes?.[
+                                    ni
+                                ] ?? null;
                             const anchor = (drawing?.anchors ?? []).find(
                                 (a: any) => a?.name === 'top'
                             );
@@ -31226,9 +31228,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             ?.findGlyph?.(name)
                                             ?.findDrawingById?.('M1');
                                         const node =
-                                            drawing?.shapes?.[ci]?.nodes?.[
-                                                ni
-                                            ] ?? null;
+                                            drawing?.shapes?.[ci]?.asPath?.()
+                                                ?.nodes?.[ni] ?? null;
                                         const anchor = (
                                             drawing?.anchors ?? []
                                         ).find((a: any) => a?.name === 'top');
@@ -31530,9 +31531,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             ?.findGlyph?.(name)
                                             ?.findDrawingById?.('M1');
                                         const node =
-                                            drawing?.shapes?.[ci]?.nodes?.[
-                                                ni
-                                            ] ?? null;
+                                            drawing?.shapes?.[ci]?.asPath?.()
+                                                ?.nodes?.[ni] ?? null;
                                         const ny =
                                             node?.y == null
                                                 ? null
@@ -31592,9 +31592,8 @@ test.describe('cloud collaboration fuzz', () => {
                                             ?.findGlyph?.(name)
                                             ?.findDrawingById?.('M1');
                                         const node =
-                                            drawing?.shapes?.[ci]?.nodes?.[
-                                                ni
-                                            ] ?? null;
+                                            drawing?.shapes?.[ci]?.asPath?.()
+                                                ?.nodes?.[ni] ?? null;
                                         const width =
                                             drawing?.width == null
                                                 ? null
