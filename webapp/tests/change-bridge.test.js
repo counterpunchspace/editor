@@ -15635,4 +15635,95 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             receiver.destroy();
         }
     });
+
+    test('adding a new glyph and an anchor to its drawing in one transaction does not throw duplicate anchor ID error', () => {
+        const fontJson = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphOrder: ['A'],
+            glyphs: [
+                {
+                    name: 'A',
+                    category: 'Base',
+                    layers: [
+                        {
+                            id: 'M1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: [],
+                            anchors: []
+                        }
+                    ]
+                }
+            ]
+        };
+
+        const engine = new ChangeBridge('new-glyph-with-anchor');
+        engine.initFromJson(fontJson);
+        try {
+            const newGlyph = {
+                name: 'acutecomb',
+                category: 'Mark',
+                layers: [
+                    {
+                        id: 'M1',
+                        master: { type: 'DefaultForMaster', master: 'M1' },
+                        width: 0,
+                        shapes: [],
+                        anchors: []
+                    }
+                ]
+            };
+
+            engine.beginTransaction('Create mark glyph with anchor', null, {
+                compileChangeSource: 'skill-compose',
+                compileEditType: null
+            });
+            // Simulate model mutation during the same transaction:
+            // 1. Add glyph to _fontJson and recordAdd on the new glyph (before anchors exist).
+            fontJson.glyphs.push(newGlyph);
+            engine.recordAdd(['glyphs', 'acutecomb'], {
+                ...newGlyph,
+                layers: [
+                    {
+                        ...newGlyph.layers[0],
+                        anchors: []
+                    }
+                ]
+            });
+            // 2. Later in the same transaction, mutate newGlyph.layers[0].anchors
+            //    (as drawing.addAnchor() does) and recordAdd the anchor.
+            const anchor = { id: 'anc-top-1', name: '_top', x: 0, y: 500 };
+            newGlyph.layers[0].anchors.push(anchor);
+            engine.recordAdd(
+                ['glyphs', 'acutecomb', 'layers', 'M1', 'anchors', 0],
+                anchor
+            );
+
+            expect(() => engine.endTransaction()).not.toThrow();
+
+            const committedGlyph = engine
+                .getFontJsonSnapshot()
+                .glyphs.find((g) => g.name === 'acutecomb');
+            expect(committedGlyph).toBeDefined();
+            expect(committedGlyph.layers[0].anchors).toHaveLength(1);
+            expect(committedGlyph.layers[0].anchors[0]).toMatchObject({
+                id: 'anc-top-1',
+                name: '_top',
+                x: 0,
+                y: 500
+            });
+        } finally {
+            engine.destroy();
+        }
+    });
 });

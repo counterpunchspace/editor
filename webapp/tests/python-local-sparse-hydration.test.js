@@ -10,8 +10,41 @@ describe('Local sparse Python pre-hydration and scoped snapshots', () => {
         delete window.fontManager;
         delete window.patchSyncEngine;
         delete window.cloudPlugin;
+        delete window.glyphCanvas;
         window.pythonExecutionHistoryContext = null;
         jest.restoreAllMocks();
+    });
+
+    test('plans active outline-editor glyph for Drawing() and CurrentGlyph() calls', () => {
+        window.glyphCanvas = {
+            outlineEditor: { currentGlyphName: 'A' }
+        };
+        expect(
+            planLocalSparseHydrationForPython(
+                'Drawing().paths[0].nodes[0].y += 100'
+            )
+        ).toEqual({
+            mode: 'named',
+            names: ['A']
+        });
+        expect(
+            planLocalSparseHydrationForPython(
+                'g = CurrentGlyph()\nprint(g.name)'
+            )
+        ).toEqual({
+            mode: 'named',
+            names: ['A']
+        });
+
+        window.glyphCanvas = {
+            outlineEditor: { currentGlyphName: 'undefined' }
+        };
+        expect(
+            planLocalSparseHydrationForPython('Drawing().width = 500')
+        ).toEqual({
+            mode: 'none',
+            names: []
+        });
     });
 
     test('plans zero hydration for non-glyph or active-glyph Python code', () => {

@@ -78,6 +78,22 @@ export function planLocalSparseHydrationForPython(
 
     const literalNames = new Set<string>();
 
+    // When Python edits the active drawing/glyph via Drawing() or
+    // CurrentGlyph(), ensure the active glyph's write closure is hydrated.
+    if (/\b(?:Drawing|CurrentGlyph)\s*\(/.test(stripped)) {
+        const activeGlyphName =
+            typeof window !== 'undefined'
+                ? window.glyphCanvas?.outlineEditor?.currentGlyphName
+                : undefined;
+        if (
+            typeof activeGlyphName === 'string' &&
+            activeGlyphName.length > 0 &&
+            activeGlyphName !== 'undefined'
+        ) {
+            literalNames.add(activeGlyphName);
+        }
+    }
+
     // Collect literal findGlyph("...") / findGlyph('...') calls; any dynamic
     // argument forces full hydration.
     const findGlyphRegex = /\bfindGlyph\s*\(([^)]*)\)/g;

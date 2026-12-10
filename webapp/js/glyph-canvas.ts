@@ -3545,7 +3545,12 @@ class GlyphCanvas {
                         targetGlyphName &&
                         targetGlyphName !== 'undefined' &&
                         window.fontManager?.isLocalSparseFont?.() &&
-                        !window.currentFontModel?.findGlyph?.(targetGlyphName)
+                        (!window.currentFontModel?.findGlyph?.(
+                            targetGlyphName
+                        ) ||
+                            (window.patchSyncEngine?.listSparseWriteBlockers?.([
+                                targetGlyphName
+                            ])?.length ?? 0) > 0)
                     ) {
                         await window.fontManager.ensureLocalGlyphsHydrated([
                             targetGlyphName
@@ -9090,6 +9095,19 @@ class GlyphCanvas {
             return;
         }
 
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            const blockers =
+                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                    context.station.id || '',
+                    context.selectedFirstKey,
+                    context.selectedSecondKey,
+                    context.isRTL
+                ) ?? [];
+            if (blockers.length > 0) {
+                await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+            }
+        }
+
         // Write now when no kerning compile is pending; otherwise the pacer
         // writes the latest value once it lands. The compile that follows
         // shows the value at every instance of the pair in the text.
@@ -9149,10 +9167,32 @@ class GlyphCanvas {
         }
         if (
             context.status !== 'ready' ||
+            !context.station ||
             !context.selectedFirstKey ||
             !context.selectedSecondKey
         ) {
             return;
+        }
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            const blockers =
+                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                    context.station.id || '',
+                    context.selectedFirstKey,
+                    context.selectedSecondKey,
+                    context.isRTL
+                ) ?? [];
+            if (blockers.length > 0) {
+                await window.fontManager.ensureLocalGlyphsHydrated(blockers);
+                context = this.getCurrentTextModeKerningContext();
+                if (
+                    context.status !== 'ready' ||
+                    !context.station ||
+                    !context.selectedFirstKey ||
+                    !context.selectedSecondKey
+                ) {
+                    return;
+                }
+            }
         }
 
         // A nudge while the previous one compiles adds to the value that
@@ -9487,10 +9527,8 @@ class GlyphCanvas {
             window.autoCompileManager?.checkAndSchedule?.();
         };
 
-        try {
-            if (storedValue === finalValue) {
-                revertOverlayToAuthoritative();
-            } else {
+        const commitWrite = (): void => {
+            try {
                 // Commit one authoritative Yjs transaction + full subsetted fontc
                 // catch-up compile (compileEditType: null) so the worker clears its
                 // transient kerning overlay and verifies 100% full-compile parity.
@@ -9502,13 +9540,58 @@ class GlyphCanvas {
                     session.isRTL,
                     { fullCatchUpCompile: true }
                 );
+            } catch (error) {
+                revertOverlayToAuthoritative();
+                reportRefusedEdit(error);
+            } finally {
+                this.refreshPropertyPanelForTextModeKerning(
+                    session.focusCanvas
+                );
             }
-        } catch (error) {
-            revertOverlayToAuthoritative();
-            reportRefusedEdit(error);
-        } finally {
-            this.refreshPropertyPanelForTextModeKerning(session.focusCanvas);
+        };
+
+        if (storedValue === finalValue) {
+            try {
+                revertOverlayToAuthoritative();
+            } catch (error) {
+                revertOverlayToAuthoritative();
+                reportRefusedEdit(error);
+            } finally {
+                this.refreshPropertyPanelForTextModeKerning(
+                    session.focusCanvas
+                );
+            }
+            return;
         }
+
+        const blockers = window.fontManager?.isLocalSparseFont?.()
+            ? (window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                  session.station.id || '',
+                  session.firstKey,
+                  session.secondKey,
+                  session.isRTL
+              ) ?? [])
+            : [];
+        if (
+            blockers.length > 0 &&
+            window.fontManager?.ensureLocalGlyphsHydrated
+        ) {
+            void window.fontManager.ensureLocalGlyphsHydrated(blockers).then(
+                () => {
+                    commitWrite();
+                },
+                (error: unknown) => {
+                    revertOverlayToAuthoritative();
+                    reportRefusedEdit(error);
+                    this.refreshPropertyPanelForTextModeKerning(
+                        session.focusCanvas
+                    );
+                }
+            );
+            return;
+        }
+
+        commitWrite();
     }
 
     private getTextModeKerningWriteKey(
@@ -9788,6 +9871,18 @@ class GlyphCanvas {
             !context.selectedSecondKey
         ) {
             return false;
+        }
+        if (window.fontManager?.isLocalSparseFont?.()) {
+            const blockers =
+                window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
+                    context.station.id || '',
+                    context.selectedFirstKey,
+                    context.selectedSecondKey,
+                    context.isRTL
+                ) ?? [];
+            if (blockers.length > 0) {
+                void window.fontManager.ensureLocalGlyphsHydrated(blockers);
+            }
         }
         const startValue = context.selectedValue ?? 0;
         this.textModeKerningHandleDrag = {

@@ -5503,6 +5503,27 @@ export class PatchSyncEngine {
         }
     }
 
+    /**
+     * Return catalog glyph names for any non-resident ligature write blockers
+     * that must be hydrated before editing a kerning pair in a sparse session.
+     */
+    listSparseKerningWriteBlockers(
+        stationId: string,
+        firstKey: string,
+        secondKey: string,
+        isRtl: boolean = false
+    ): string[] {
+        if (!this._sparseSession || !firstKey || !secondKey) {
+            return [];
+        }
+        const pairKey = `${firstKey}:${secondKey}`;
+        const prop = isRtl ? 'kerning_rtl' : 'kerning';
+        const { blockerGlyphIds } = this._listSparseKerningWriteBlockerGlyphIds(
+            ['masters', stationId || '0', prop, pairKey]
+        );
+        return blockerGlyphIds.map((id) => this._catalogGlyphName(id) || id);
+    }
+
     replaceSparseWorkingGlyphIds(glyphIds: string[]): void {
         this.beginSparseWorkingSet(glyphIds);
     }
@@ -21144,16 +21165,10 @@ export class PatchSyncEngine {
 
             const existingFromYDoc =
                 glyphMap.size > 0 ? fromYType(glyphMap) : undefined;
-            const fontGlyphs = (this._fontJson as Unsafe)?.glyphs;
-            const existingGlyphSnapshot =
-                existingFromYDoc ??
-                (Array.isArray(fontGlyphs)
-                    ? this._findFontJsonGlyphByName(fontGlyphs, glyphName)
-                    : undefined);
             const glyphJson = this._normalizeGlyphSnapshot(
                 glyphSnapshot,
-                existingGlyphSnapshot,
-                { cloneExisting: !existingFromYDoc }
+                existingFromYDoc,
+                { cloneExisting: false }
             ) as Record<string, unknown>;
             // Every glyph writer stores a category (Rust always serializes it,
             // and glyphs created in the editor get one). A snapshot is merged

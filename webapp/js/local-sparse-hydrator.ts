@@ -473,6 +473,23 @@ export class LocalSparseHydrator {
                 await fontCompilation.replaceWorkerDocuments(encodedShards, {
                     preserveLocalFont: true
                 });
+                window.windowSync?.broadcastDocumentCatchUpBatch?.(
+                    encodedShards.map(({ documentId, bytes }) => ({
+                        documentId,
+                        update: bytes
+                    }))
+                );
+                const liveIds = bridge.listLiveGlyphDocumentIds?.() ?? [];
+                window.windowSync?.broadcastSparseResidency?.({
+                    sparse: bridge.hasSparseWorkingSet?.() === true,
+                    workingGlyphIds: bridge.listSparseWorkingGlyphIds?.() ?? [],
+                    residentGlyphIds: liveIds.map((documentId) =>
+                        documentId.startsWith('glyph:')
+                            ? documentId.slice('glyph:'.length)
+                            : documentId
+                    ),
+                    previewOnly: false
+                });
             }
         }
         console.log(`Hydrated ${missing.length} local sparse glyphs on demand`);

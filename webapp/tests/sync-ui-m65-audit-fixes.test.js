@@ -10,12 +10,12 @@
  *               flushPending() write font.features once (capturing true
  *               oldValue for Undo) and leave font.features unchanged on
  *               read-only refusal without firing generatedFeaturesChanged.
- *  - SY-3 (P1): patch-sync-engine.ts recording methods (recordChange,
- *               recordAdd, recordRemove, renameGlyphs, applySyntheticChangeSet,
- *               syncDrawingSnapshotsFromJson, syncGlyphsFromJson) assert
- *               _assertLocalWriteAllowed() before assertCloudAssetMutable() so
- *               in-transaction setReadOnly('viewer') throws ReadOnlyFontError
- *               immediately and rolls back model mutations.
+ *  - SY-3 (P1): patch-sync-engine.ts recording methods enforce
+ *               _assertLocalWriteAllowed() before assertCloudAssetMutable():
+ *               non-transactional mutations throw ReadOnlyFontError immediately,
+ *               while in-transaction mutations refuse cleanly on endTransaction()
+ *               with the transaction label, reset transaction depth, and roll back
+ *               model mutations from Y.Doc.
  *  - SY-4 (P1): glyph-canvas/kerning-group-widget.ts ensureGroupsForPairSide()
  *               returns the live recording Proxy after initializing
  *               first_kern_groups / second_kern_groups, so the first kerning
@@ -304,8 +304,8 @@ describe('Cycle 65 Sync, Model & UI Audit Fixes', () => {
         });
     });
 
-    describe('SY-3: PatchSyncEngine recording methods enforce _assertLocalWriteAllowed() immediately', () => {
-        test('in-transaction drawing.width setter throws ReadOnlyFontError immediately and rolls back model when setReadOnly is active', () => {
+    describe('SY-3: PatchSyncEngine enforces _assertLocalWriteAllowed() on read-only fonts', () => {
+        test('in-transaction drawing.width setter refuses cleanly on endTransaction() with transaction label, resets depth, and rolls back model', () => {
             const fontData = makeFontData();
             const { font, bridge } = attachModelAndBridge(fontData);
             bridge.setReadOnly('viewer');
@@ -320,13 +320,14 @@ describe('Cycle 65 Sync, Model & UI Audit Fixes', () => {
             });
             try {
                 drawing.width = 999;
+                bridge.endTransaction();
             } catch (error) {
                 caught = error;
-            } finally {
-                bridge.endTransaction();
             }
 
             expect(caught).toBeInstanceOf(ReadOnlyFontError);
+            expect(caught.message).toContain('Edit width');
+            expect(bridge.txDepth).toBe(0);
             expect(drawing.width).toBe(600);
             expect(bridge.getFontJsonSnapshot().glyphs[0].layers[0].width).toBe(
                 600

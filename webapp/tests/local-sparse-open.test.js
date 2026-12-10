@@ -7,10 +7,12 @@
 
 const {
     LOCAL_SPARSE_GLYPH_THRESHOLD,
+    LocalSparseHydrator,
     sanitizeGlyphEmptyReferenceComponents,
     buildLocalSparseBootstrap,
     computeLocalWorkingSetNames
 } = require('../js/local-sparse-hydrator.ts');
+const { fontCompilation } = require('../js/font-compilation.ts');
 const { PatchSyncEngine } = require('../js/patch-sync-engine.ts');
 const {
     sparseWriteClosureIds
@@ -367,5 +369,267 @@ describe('Local sparse font open & hydration', () => {
         expect(() => engine.initFromJson(fontData)).not.toThrow();
         const fontJson = engine.getFontJsonSnapshot();
         expect(fontJson.glyphs[0].layers[0].shapes).toHaveLength(0);
+    });
+
+    test('listSparseKerningWriteBlockers returns unhydrated ligature names for LTR/RTL kerning pairs', () => {
+        const entries = [
+            {
+                name: '.notdef',
+                codepoints: [],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            },
+            {
+                name: 'lam',
+                codepoints: [0x0644],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            },
+            {
+                name: 'alef',
+                codepoints: [0x0627],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            },
+            {
+                name: 'lam_alef',
+                codepoints: [],
+                category: 'Ligature',
+                exported: true,
+                component_deps: ['lam', 'alef'],
+                metrics_deps: []
+            }
+        ];
+
+        const bootstrap = buildLocalSparseBootstrap(makeSparseResult(entries));
+        const idNotdef = bootstrap.glyphIdByName.get('.notdef');
+        const idLam = bootstrap.glyphIdByName.get('lam');
+        const idAlef = bootstrap.glyphIdByName.get('alef');
+        const idLamAlef = bootstrap.glyphIdByName.get('lam_alef');
+
+        const engine = new PatchSyncEngine();
+        engine.initFromJson({
+            ...bootstrap.coreData,
+            glyphs: [
+                {
+                    id: idNotdef,
+                    name: '.notdef',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-notdef',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: idLam,
+                    name: 'lam',
+                    codepoints: [0x0644],
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-lam',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 400,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: idAlef,
+                    name: 'alef',
+                    codepoints: [0x0627],
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-alef',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 300,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        });
+        engine.seedFontDepsFromIndex(bootstrap.fontDeps);
+        engine.beginSparseWorkingSet([idNotdef, idLam, idAlef]);
+
+        expect(
+            engine.listSparseKerningWriteBlockers('m1', 'lam', 'alef', true)
+        ).toEqual(['lam_alef']);
+        expect(
+            engine.listSparseKerningWriteBlockers('m1', 'lam', 'alef', false)
+        ).toEqual(['lam_alef']);
+
+        engine.hydrateLocalGlyphsFromWorker([
+            {
+                glyphId: idLamAlef,
+                glyphName: 'lam_alef',
+                glyphJson: {
+                    id: idLamAlef,
+                    name: 'lam_alef',
+                    category: 'Ligature',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-la',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 700,
+                            shapes: []
+                        }
+                    ]
+                }
+            }
+        ]);
+
+        expect(
+            engine.listSparseKerningWriteBlockers('m1', 'lam', 'alef', true)
+        ).toEqual([]);
+        engine.destroy();
+    });
+
+    test('LocalSparseHydrator relays newly hydrated shards and sparse residency to linked windows', async () => {
+        const entries = [
+            {
+                name: '.notdef',
+                codepoints: [],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            },
+            {
+                name: 'A',
+                codepoints: [65],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            },
+            {
+                name: 'B',
+                codepoints: [66],
+                category: 'Base',
+                exported: true,
+                component_deps: [],
+                metrics_deps: []
+            }
+        ];
+
+        const bootstrap = buildLocalSparseBootstrap(makeSparseResult(entries));
+        bootstrap.isSparse = true;
+        const idNotdef = bootstrap.glyphIdByName.get('.notdef');
+        const idA = bootstrap.glyphIdByName.get('A');
+        const idB = bootstrap.glyphIdByName.get('B');
+
+        const engine = new PatchSyncEngine();
+        engine.initFromJson({
+            ...bootstrap.coreData,
+            glyphs: [
+                {
+                    id: idNotdef,
+                    name: '.notdef',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-notdef',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 500,
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    id: idA,
+                    name: 'A',
+                    codepoints: [65],
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-a',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 600,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        });
+        engine.seedFontDepsFromIndex(bootstrap.fontDeps);
+        engine.beginSparseWorkingSet([idNotdef, idA]);
+
+        const prevEngine = window.patchSyncEngine;
+        const prevWindowSync = window.windowSync;
+        const broadcastDocumentCatchUpBatch = jest.fn();
+        const broadcastSparseResidency = jest.fn();
+        window.patchSyncEngine = engine;
+        window.windowSync = {
+            broadcastDocumentCatchUpBatch,
+            broadcastSparseResidency
+        };
+
+        const requestSpy = jest
+            .spyOn(fontCompilation, 'requestGlyphsJsonBatch')
+            .mockResolvedValue([
+                {
+                    name: 'B',
+                    codepoints: [66],
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-b',
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            width: 550,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]);
+        const replaceSpy = jest
+            .spyOn(fontCompilation, 'replaceWorkerDocuments')
+            .mockResolvedValue(undefined);
+
+        try {
+            const hydrator = new LocalSparseHydrator(bootstrap);
+            const hydrated = await hydrator.ensureHydrated({
+                glyphNames: ['B']
+            });
+            expect(hydrated).toEqual(['B']);
+            expect(replaceSpy).toHaveBeenCalledTimes(1);
+            expect(broadcastDocumentCatchUpBatch).toHaveBeenCalledTimes(1);
+            expect(broadcastDocumentCatchUpBatch.mock.calls[0][0]).toEqual([
+                expect.objectContaining({
+                    documentId: `glyph:${idB}`,
+                    update: expect.any(Uint8Array)
+                })
+            ]);
+            expect(broadcastSparseResidency).toHaveBeenCalledWith({
+                sparse: true,
+                workingGlyphIds: expect.arrayContaining([idNotdef, idA, idB]),
+                residentGlyphIds: expect.arrayContaining([idNotdef, idA, idB]),
+                previewOnly: false
+            });
+        } finally {
+            requestSpy.mockRestore();
+            replaceSpy.mockRestore();
+            window.patchSyncEngine = prevEngine;
+            window.windowSync = prevWindowSync;
+            engine.destroy();
+        }
     });
 });
