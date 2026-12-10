@@ -737,6 +737,7 @@ export type CloudSaveSeedCapture = {
     glyphCount: number;
     byteLength: number;
     captureEncodeMs: number;
+    deferredNormalization?: boolean;
 };
 
 export function estimateCloudTransferTimeoutMs(
@@ -815,6 +816,7 @@ export type CloudPreparedSeedShards = {
     bridge: PatchSyncEngine;
     shards: EncodedShard[];
     changeVersion: number | undefined;
+    deferredNormalization?: boolean;
 };
 
 export async function captureCloudSaveSeedState(
@@ -842,7 +844,8 @@ export async function captureCloudSaveSeedState(
         !!preEncoded &&
         preEncoded.bridge === bridge &&
         preEncoded.shards.length > 0 &&
-        preEncoded.changeVersion === currentChangeVersion;
+        (preEncoded.deferredNormalization === true ||
+            preEncoded.changeVersion === currentChangeVersion);
     const shards = canReusePreEncoded
         ? preEncoded.shards
         : typeof bridge.encodeDocumentSetForSeed === 'function'
@@ -863,7 +866,10 @@ export async function captureCloudSaveSeedState(
         shards,
         glyphCount: listGlyphRecords(fontJson).length,
         byteLength: encodedShardByteLength(shards),
-        captureEncodeMs
+        captureEncodeMs,
+        ...(canReusePreEncoded && preEncoded?.deferredNormalization
+            ? { deferredNormalization: true }
+            : {})
     };
 }
 

@@ -468,6 +468,92 @@ describe('Cycle 45 sync audit fixes', () => {
             }
             expect(getUndoRedoLifecycleState()).toEqual({ kind: 'idle' });
         });
+
+        test('PM-418: runBridgeUndoRedo cancels active OutlineEditor pointer drag and awaits in-flight drag commit before bridge.undo/redo', async () => {
+            const {
+                OutlineEditor
+            } = require('../js/glyph-canvas/outline-editor');
+            const origEngine = window.patchSyncEngine;
+            const origGlyphCanvas = window.glyphCanvas;
+            const order = [];
+
+            try {
+                // Case 1: Active pointer drag -> cancelled before bridge.undo()
+                const editor = Object.create(OutlineEditor.prototype);
+                editor.active = true;
+                editor._interactionState = { kind: 'dragging-points' };
+                editor._hasOpenDragTransaction = true;
+                editor._activeDragCommitPromise = null;
+                editor.cancelActivePointerDrag = jest.fn(() => {
+                    order.push('cancelActivePointerDrag');
+                    editor._interactionState = { kind: 'idle' };
+                    editor._hasOpenDragTransaction = false;
+                });
+                editor.flushPendingKeyboardPreviewCommit = jest.fn(async () => {
+                    order.push('flushKeyboard');
+                });
+
+                window.glyphCanvas = {
+                    flushLiveKerningPreview: jest.fn(() => {
+                        order.push('flushKerning');
+                    }),
+                    outlineEditor: editor
+                };
+                window.patchSyncEngine = {
+                    canUndo: jest.fn(() => true),
+                    undo: jest.fn(() => {
+                        order.push('bridge.undo');
+                        return null;
+                    })
+                };
+
+                await runBridgeUndoRedo('undo', 'A', 'A', 'L-A');
+                expect(editor.cancelActivePointerDrag).toHaveBeenCalledTimes(1);
+                expect(order.indexOf('cancelActivePointerDrag')).toBeLessThan(
+                    order.indexOf('bridge.undo')
+                );
+
+                // Case 2: In-flight drag commit -> awaited to completion before bridge.redo()
+                order.length = 0;
+                let resolveCommit;
+                const commitPromise = new Promise((resolve) => {
+                    resolveCommit = () => {
+                        order.push('dragCommitResolved');
+                        editor._activeDragCommitPromise = null;
+                        editor._hasOpenDragTransaction = false;
+                        resolve();
+                    };
+                });
+                editor._interactionState = { kind: 'idle' };
+                editor._hasOpenDragTransaction = true;
+                editor._activeDragCommitPromise = commitPromise;
+                editor.cancelActivePointerDrag.mockClear();
+
+                window.patchSyncEngine = {
+                    canRedo: jest.fn(() => true),
+                    redo: jest.fn(() => {
+                        order.push('bridge.redo');
+                        return null;
+                    })
+                };
+
+                const redoPromise = runBridgeUndoRedo('redo', 'A', 'A', 'L-A');
+                await Promise.resolve();
+                await Promise.resolve();
+                expect(window.patchSyncEngine.redo).not.toHaveBeenCalled();
+
+                resolveCommit();
+                await redoPromise;
+
+                expect(editor.cancelActivePointerDrag).not.toHaveBeenCalled();
+                expect(order.indexOf('dragCommitResolved')).toBeLessThan(
+                    order.indexOf('bridge.redo')
+                );
+            } finally {
+                window.patchSyncEngine = origEngine;
+                window.glyphCanvas = origGlyphCanvas;
+            }
+        });
     });
 
     describe('SY-5: WindowSync LivePreviewSenderState & FontManager CloudPersistFailureState', () => {

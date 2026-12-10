@@ -3468,6 +3468,7 @@ export function runBridgeUndoRedo(
     return enqueueBridgeSync(async () => {
         try {
             window.glyphCanvas?.flushLiveKerningPreview?.();
+            await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
             await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
             const activeElement = document.activeElement;

@@ -15025,6 +15025,15 @@ export class OutlineEditor {
         }
     }
 
+    public async prepareForHistoryUndoRedo(): Promise<void> {
+        if (this._activeDragCommitPromise) {
+            await this._activeDragCommitPromise;
+        }
+        if (this.draggingSomething || this._hasOpenDragTransaction) {
+            this.cancelActivePointerDrag();
+        }
+    }
+
     private cancelActivePointerDrag(): void {
         this._pointerReleaseGeneration =
             (this._pointerReleaseGeneration ?? 0) + 1;
@@ -23899,6 +23908,35 @@ export class OutlineEditor {
             currentDrawingData.guides = Array.isArray(storedJson.guides)
                 ? JSON.parse(JSON.stringify(storedJson.guides))
                 : [];
+        }
+        if (storedJson) {
+            const metadataKeys = [
+                'name',
+                'location',
+                'color',
+                'background_layer_id',
+                'master',
+                'height',
+                'vertWidth',
+                'layer_index',
+                'is_background'
+            ] as const;
+            const target = currentDrawingData as unknown as Record<
+                string,
+                unknown
+            >;
+            const source = storedJson as unknown as Record<string, unknown>;
+            for (const key of metadataKeys) {
+                const value = source[key];
+                if (value !== undefined) {
+                    target[key] =
+                        typeof value === 'object' && value !== null
+                            ? JSON.parse(JSON.stringify(value))
+                            : value;
+                } else {
+                    delete target[key];
+                }
+            }
         }
         if (storedJson && this._dragType !== 'sidebearing') {
             if (

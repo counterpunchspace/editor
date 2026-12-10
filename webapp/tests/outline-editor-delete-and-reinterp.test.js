@@ -6424,4 +6424,81 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
             'com.counterpunch.rsb_expression': 'local'
         });
     });
+
+    test('PM-417: _reconcilePendingRemoteDrawingFieldsBeforeDragSave reconciles all non-geometry drawing metadata fields', () => {
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.pendingRemoteRefreshAfterDrag = true;
+        editor._dragType = 'point';
+        editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor.selectedAnchors = [];
+        editor.selectedComponents = [];
+
+        // Case 1: remote updated name, location, color, master, height, vertWidth, layer_index, is_background
+        const remoteLocation = { wght: 650 };
+        const remoteColor = { r: 0.25, g: 0.5, b: 0.75, a: 1 };
+        const remoteMaster = { AssociatedWithMaster: 'M2' };
+        const drawing = {
+            width: 500,
+            shapes: [],
+            anchors: [],
+            guides: [],
+            name: 'Old Name',
+            location: { wght: 500 },
+            color: { r: 1, g: 0, b: 0, a: 1 },
+            background_layer_id: 'BG-1',
+            master: { AssociatedWithMaster: 'M1' },
+            height: 1000,
+            vertWidth: 900,
+            layer_index: 0,
+            is_background: false
+        };
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(drawing, {
+            width: 500,
+            toJSON: () => ({
+                width: 500,
+                shapes: [],
+                anchors: [],
+                guides: [],
+                name: 'Renamed Remote',
+                location: remoteLocation,
+                color: remoteColor,
+                master: remoteMaster,
+                height: 1100,
+                vertWidth: 950,
+                layer_index: 2,
+                is_background: true
+            })
+        });
+        expect(drawing.name).toBe('Renamed Remote');
+        expect(drawing.location).toEqual(remoteLocation);
+        expect(drawing.location).not.toBe(remoteLocation);
+        expect(drawing.color).toEqual(remoteColor);
+        expect(drawing.color).not.toBe(remoteColor);
+        expect('background_layer_id' in drawing).toBe(false);
+        expect(drawing.master).toEqual(remoteMaster);
+        expect(drawing.master).not.toBe(remoteMaster);
+        expect(drawing.height).toBe(1100);
+        expect(drawing.vertWidth).toBe(950);
+        expect(drawing.layer_index).toBe(2);
+        expect(drawing.is_background).toBe(true);
+
+        // Case 2: remote cleared color and location -> deleted from drawingData
+        editor._reconcilePendingRemoteDrawingFieldsBeforeDragSave(drawing, {
+            width: 500,
+            toJSON: () => ({
+                width: 500,
+                shapes: [],
+                anchors: [],
+                guides: [],
+                name: 'Renamed Remote'
+            })
+        });
+        expect('color' in drawing).toBe(false);
+        expect('location' in drawing).toBe(false);
+        expect('background_layer_id' in drawing).toBe(false);
+        expect('height' in drawing).toBe(false);
+        expect('vertWidth' in drawing).toBe(false);
+        expect('layer_index' in drawing).toBe(false);
+        expect('is_background' in drawing).toBe(false);
+    });
 });

@@ -6332,4 +6332,350 @@ describe('CloudPlugin Phase B hardening', () => {
             window.fontManager = prevFontManager;
         }
     });
+
+    test.each(['editor', 'viewer'])(
+        'CT-361: failed saveAs from live Room Layout 1 cloud font (%s) leaves bridge.roomLayout === null and emits zero mutations to Cloud Font A',
+        async (role) => {
+            const { PatchSyncEngine } = jest.requireActual(
+                '../js/patch-sync-engine'
+            );
+            const plugin = new CloudPlugin();
+            Object.defineProperty(plugin, '_websiteBaseUrl', {
+                get: () => 'https://site.test'
+            });
+
+            const layout1FontJson = {
+                upm: 1000,
+                names: { family_name: { dflt: 'Legacy Font' } },
+                axes: [],
+                masters: [
+                    {
+                        id: 'M1',
+                        name: { dflt: 'Regular' },
+                        location: {},
+                        kerning: { 'A,V': -50 }
+                    }
+                ],
+                features: {
+                    features: [['kern', 'feature kern { pos A V -50; } kern;']]
+                },
+                glyphs: [
+                    {
+                        id: 'g-A',
+                        name: 'A',
+                        codepoints: [65],
+                        layers: [
+                            {
+                                id: 'L1',
+                                master: {
+                                    type: 'DefaultForMaster',
+                                    master: 'M1'
+                                },
+                                width: 600,
+                                shapes: []
+                            }
+                        ]
+                    }
+                ]
+            };
+
+            const bridge = new PatchSyncEngine(`win-${role}`);
+            bridge.initFromJson(JSON.parse(JSON.stringify(layout1FontJson)));
+            expect(bridge.roomLayout).toBeNull();
+            if (role === 'viewer') {
+                bridge.setReadOnly('viewer');
+            }
+
+            const emittedLocalUpdates = [];
+            const unsubCore = bridge.yDoc.on('update', (update, origin) => {
+                emittedLocalUpdates.push({
+                    doc: 'font-core',
+                    origin,
+                    len: update.byteLength
+                });
+            });
+            const unsubDeps = bridge.depsDoc.on('update', (update, origin) => {
+                emittedLocalUpdates.push({
+                    doc: 'font-deps',
+                    origin,
+                    len: update.byteLength
+                });
+            });
+
+            const existingSession = { destroy: jest.fn(), pendingSyncCount: 0 };
+            plugin._activeAssetId = 'legacy-font-a';
+            plugin._liveSession = existingSession;
+            plugin._readOnlyEngine = bridge;
+
+            jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+                id: 'user-1',
+                email: 'user@example.com'
+            });
+            jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(
+                null
+            );
+            jest.spyOn(plugin, '_fetchRoomToken').mockResolvedValue({
+                token: 'tok-new',
+                roomUrl: 'https://rooms.example/room-b'
+            });
+            jest.spyOn(plugin, '_abortPendingAsset').mockResolvedValue(
+                undefined
+            );
+            jest.spyOn(plugin, 'canAddGlyphs').mockResolvedValue({
+                allowed: true
+            });
+
+            const {
+                CloudAdapter: MockCloudAdapter
+            } = require('../js/cloud-adapter');
+            MockCloudAdapter.mockImplementationOnce(() => ({
+                seedDocumentSet: jest
+                    .fn()
+                    .mockRejectedValue(new Error('saveAs cancelled')),
+                disconnect: jest.fn()
+            }));
+
+            const prevFetch = global.fetch;
+            const prevBridge = window.patchSyncEngine;
+            const prevModel = window.currentFontModel;
+            const prevFontManager = window.fontManager;
+            global.fetch = jest.fn(async () => ({
+                ok: true,
+                status: 201,
+                json: async () => ({
+                    asset: { id: 'new-font-b', name: 'Copy', role: 'owner' }
+                })
+            }));
+            window.patchSyncEngine = bridge;
+            window.currentFontModel = {
+                glyphs: [{ name: 'A', drawings: [{ id: 'L1', shapes: [] }] }],
+                toJSON: () => JSON.parse(JSON.stringify(layout1FontJson))
+            };
+            window.fontManager = {
+                currentFont: {
+                    name: 'Legacy Font',
+                    path: 'legacy-font-a',
+                    changeVersion: 1,
+                    babelfontJson: JSON.stringify(layout1FontJson),
+                    babelfontData: layout1FontJson,
+                    fontModel: window.currentFontModel,
+                    syncJsonFromModel: jest.fn()
+                }
+            };
+
+            try {
+                await expect(plugin.saveAs('Copy')).rejects.toThrow(
+                    'saveAs cancelled'
+                );
+                expect(bridge.roomLayout).toBeNull();
+                expect(emittedLocalUpdates).toEqual([]);
+                expect(existingSession.destroy).not.toHaveBeenCalled();
+                expect(plugin._liveSession).toBe(existingSession);
+                expect(plugin._activeAssetId).toBe('legacy-font-a');
+                if (role === 'viewer') {
+                    expect(bridge.isReadOnly()).toBe(true);
+                }
+            } finally {
+                bridge.yDoc.off('update', unsubCore);
+                bridge.depsDoc.off('update', unsubDeps);
+                bridge.destroy();
+                global.fetch = prevFetch;
+                window.patchSyncEngine = prevBridge;
+                window.currentFontModel = prevModel;
+                window.fontManager = prevFontManager;
+            }
+        }
+    );
+
+    test('CT-361: successful saveAs from live Room Layout 1 cloud font (viewer) seeds valid Layout 2 Cloud Font B and switches cleanly', async () => {
+        const { PatchSyncEngine } = jest.requireActual(
+            '../js/patch-sync-engine'
+        );
+        const plugin = new CloudPlugin();
+        Object.defineProperty(plugin, '_websiteBaseUrl', {
+            get: () => 'https://site.test'
+        });
+
+        const layout1FontJson = {
+            upm: 1000,
+            names: { family_name: { dflt: 'Legacy Font' } },
+            axes: [],
+            masters: [
+                {
+                    id: 'M1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    kerning: { 'A,V': -50 }
+                }
+            ],
+            features: {
+                features: [['kern', 'feature kern { pos A V -50; } kern;']]
+            },
+            glyphs: [
+                {
+                    id: 'g-A',
+                    name: 'A',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'L1',
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            width: 600,
+                            shapes: []
+                        }
+                    ]
+                }
+            ]
+        };
+
+        const bridge = new PatchSyncEngine('win-viewer-success');
+        bridge.initFromJson(JSON.parse(JSON.stringify(layout1FontJson)));
+        bridge.setReadOnly('viewer');
+        expect(bridge.roomLayout).toBeNull();
+
+        let preDisconnectMutated = false;
+        let disconnected = false;
+        const onCoreUpdate = () => {
+            if (!disconnected) {
+                preDisconnectMutated = true;
+            }
+        };
+        bridge.yDoc.on('update', onCoreUpdate);
+
+        const existingSession = {
+            destroy: jest.fn(() => {
+                disconnected = true;
+            }),
+            pendingSyncCount: 0
+        };
+        const relayedUpdates = [];
+        const newLiveSession = {
+            destroy: jest.fn(),
+            pendingSyncCount: 0,
+            relayForwardedUpdate: jest.fn(
+                async (update, envelope, documentId) => {
+                    relayedUpdates.push({ update, envelope, documentId });
+                    return true;
+                }
+            )
+        };
+
+        plugin._activeAssetId = 'legacy-font-a';
+        plugin._liveSession = existingSession;
+        plugin._readOnlyEngine = bridge;
+
+        jest.spyOn(plugin, '_ensureCloudUser').mockResolvedValue({
+            id: 'user-1',
+            email: 'user@example.com'
+        });
+        jest.spyOn(plugin, '_ensureCloudSizePolicy').mockResolvedValue(null);
+        jest.spyOn(plugin, '_fetchRoomToken').mockResolvedValue({
+            token: 'tok-new',
+            roomUrl: 'https://rooms.example/room-b'
+        });
+        jest.spyOn(plugin, 'canAddGlyphs').mockResolvedValue({ allowed: true });
+        jest.spyOn(plugin, '_attachLiveSession').mockImplementation(
+            async () => {
+                plugin._liveSession = newLiveSession;
+            }
+        );
+        jest.spyOn(plugin, '_finalizePendingAsset').mockResolvedValue(
+            undefined
+        );
+        jest.spyOn(plugin, '_cacheAssetRole').mockImplementation(() => {});
+        jest.spyOn(plugin, '_fetchAssetLimits').mockResolvedValue(null);
+        jest.spyOn(
+            plugin,
+            '_finalizeCurrentFontAsSavedCloudAsset'
+        ).mockImplementation(() => {});
+
+        let seededShards = [];
+        const {
+            CloudAdapter: MockCloudAdapter
+        } = require('../js/cloud-adapter');
+        MockCloudAdapter.mockImplementationOnce(() => ({
+            seedDocumentSet: jest.fn(async (_token, _roomUrl, shards) => {
+                seededShards = shards;
+                return {
+                    coreCheckpointLogId: 1,
+                    attestations: shards.map((s, idx) => ({
+                        shardId: s.documentId,
+                        checkpointLogId: idx + 1,
+                        byteLength: s.bytes.byteLength
+                    }))
+                };
+            }),
+            disconnect: jest.fn()
+        }));
+
+        const prevFetch = global.fetch;
+        const prevBridge = window.patchSyncEngine;
+        const prevModel = window.currentFontModel;
+        const prevFontManager = window.fontManager;
+        global.fetch = jest.fn(async () => ({
+            ok: true,
+            status: 201,
+            json: async () => ({
+                asset: { id: 'new-font-b', name: 'Copy', role: 'owner' }
+            })
+        }));
+        window.patchSyncEngine = bridge;
+        window.currentFontModel = {
+            glyphs: [{ name: 'A', drawings: [{ id: 'L1', shapes: [] }] }],
+            toJSON: () => JSON.parse(JSON.stringify(layout1FontJson))
+        };
+        window.fontManager = {
+            currentFont: {
+                name: 'Legacy Font',
+                path: 'legacy-font-a',
+                changeVersion: 1,
+                babelfontJson: JSON.stringify(layout1FontJson),
+                babelfontData: layout1FontJson,
+                fontModel: window.currentFontModel,
+                syncJsonFromModel: jest.fn()
+            }
+        };
+
+        try {
+            const newId = await plugin.saveAs('Copy');
+            expect(newId).toBe('new-font-b');
+            expect(preDisconnectMutated).toBe(false);
+            expect(existingSession.destroy).toHaveBeenCalledTimes(1);
+            expect(bridge.isReadOnly()).toBe(false);
+            expect(bridge.roomLayout).not.toBeNull();
+            expect(bridge.roomLayout.version).toBe(2);
+            // Seeded shards must include Room Layout 2 documents.
+            const seededIds = seededShards.map((s) => s.documentId);
+            expect(seededIds).toContain('font-core');
+            expect(seededIds).toContain('font-deps');
+            expect(seededIds).toContain('features');
+            expect(seededIds.some((id) => id.startsWith('catalog:'))).toBe(
+                true
+            );
+            expect(seededIds.some((id) => id.startsWith('kerning:'))).toBe(
+                true
+            );
+            // No post-Pass-1 edits occurred, so zero redundant WebSocket deltas are relayed.
+            expect(relayedUpdates).toEqual([]);
+
+            // Seeded shards hydrate cleanly into a fresh Layout 2 PatchSyncEngine.
+            const peer = new PatchSyncEngine('peer-b');
+            try {
+                peer.applyDocumentSetState(seededShards);
+                expect(peer.roomLayout).toEqual(bridge.roomLayout);
+                const snap = peer.getFontJsonSnapshot();
+                expect(snap.glyphs).toHaveLength(1);
+                expect(snap.glyphs[0].name).toBe('A');
+            } finally {
+                peer.destroy();
+            }
+        } finally {
+            bridge.yDoc.off('update', onCoreUpdate);
+            bridge.destroy();
+            global.fetch = prevFetch;
+            window.patchSyncEngine = prevBridge;
+            window.currentFontModel = prevModel;
+            window.fontManager = prevFontManager;
+        }
+    });
 });

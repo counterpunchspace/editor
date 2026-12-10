@@ -28336,6 +28336,14 @@ test.describe('cloud collaboration fuzz', () => {
                                         return {
                                             selectedDrawingId:
                                                 oe?.selectedDrawingId ?? null,
+                                            isDrawingSwitchAnimating:
+                                                oe?.isDrawingSwitchAnimating ===
+                                                true,
+                                            drawingDataId:
+                                                oe?.drawingData?.id ?? null,
+                                            drawingDataInterpolated:
+                                                oe?.drawingData
+                                                    ?.isInterpolated === true,
                                             commitKind:
                                                 oe?.keyboardPreviewCommitState
                                                     ?.kind ?? null,
@@ -28358,11 +28366,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 timeout: 15000,
                                 intervals: [10, 25, 50],
                                 message:
-                                    'keyboard preview (FH-215b / PM-399): clicking M2 flushed a/M1 commit, switched selectedDrawingId to M2, and returned M/L1 to idle'
+                                    'keyboard preview (FH-215b / FH-217e / PM-399): clicking M2 flushed a/M1 commit, settled drawingData on exact M2, and returned M/L1 to idle'
                             }
                         )
                         .toEqual({
                             selectedDrawingId: 'M2',
+                            isDrawingSwitchAnimating: false,
+                            drawingDataId: 'M2',
+                            drawingDataInterpolated: false,
                             commitKind: 'idle',
                             senderKind: 'idle',
                             l1Kind: 'idle'
@@ -32338,25 +32349,75 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         { skipOpen: true, awaitCloud: true }
                     );
+                    // FH-219 (PM-416 / PM-417): Also mutate format_specific and
+                    // non-geometry drawing metadata (color) on a/M1 mid-drag so
+                    // we verify both survive M's mouseup save.
+                    const fh219Color = { r: 0.25, g: 0.5, b: 0.75, a: 1 };
+                    await o2Page.evaluate(
+                        ({ name, color }) => {
+                            const w = window as any;
+                            const drawing = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1');
+                            if (!drawing) {
+                                throw new Error(
+                                    'FH-219: O2 missing a/M1 drawing'
+                                );
+                            }
+                            w.patchSyncEngine.beginTransaction(
+                                'FH-219 mid-drag metadata',
+                                {
+                                    editType: 'glyph',
+                                    changedGlyphNames: [name],
+                                    changedLayerIds: ['M1']
+                                }
+                            );
+                            try {
+                                drawing.format_specific = {
+                                    ...(drawing.format_specific || {}),
+                                    'com.counterpunch.fh219': 'kept'
+                                };
+                                drawing.color = color;
+                            } finally {
+                                w.patchSyncEngine.endTransaction();
+                            }
+                        },
+                        { name: dragGlyph, color: fh219Color }
+                    );
+                    await waitForCloudLiveIdle(o2Page);
 
                     await expect
                         .poll(
                             () =>
-                                mainPage.evaluate(
-                                    () =>
-                                        (window as any).glyphCanvas
-                                            ?.outlineEditor
-                                            ?.pendingRemoteRefreshAfterDrag ===
-                                        true
-                                ),
+                                mainPage.evaluate((name) => {
+                                    const w = window as any;
+                                    const drawing = w.currentFontModel
+                                        ?.findGlyph?.(name)
+                                        ?.findDrawingById?.('M1');
+                                    return {
+                                        pendingRemoteRefreshAfterDrag:
+                                            w.glyphCanvas?.outlineEditor
+                                                ?.pendingRemoteRefreshAfterDrag ===
+                                            true,
+                                        fh219Marker:
+                                            drawing?.format_specific?.[
+                                                'com.counterpunch.fh219'
+                                            ] ?? null,
+                                        fh219ColorR: drawing?.color?.r ?? null
+                                    };
+                                }, dragGlyph),
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'FH-217a (PM-411): M received O2 width +5 mid-mixed-drag with pendingRemoteRefreshAfterDrag === true'
+                                    'FH-217a / FH-219 (PM-411/PM-416/PM-417): M received O2 width +5 + format_specific + color mid-mixed-drag with pendingRemoteRefreshAfterDrag === true'
                             }
                         )
-                        .toBe(true);
+                        .toEqual({
+                            pendingRemoteRefreshAfterDrag: true,
+                            fh219Marker: 'kept',
+                            fh219ColorR: fh219Color.r
+                        });
 
                     await mainPage.mouse.up();
                     mouseDown = false;
@@ -32412,7 +32473,12 @@ test.describe('cloud collaboration fuzz', () => {
                                             width:
                                                 drawing != null
                                                     ? Number(drawing.width)
-                                                    : null
+                                                    : null,
+                                            fh219Marker:
+                                                drawing?.format_specific?.[
+                                                    'com.counterpunch.fh219'
+                                                ] ?? null,
+                                            fh219Color: drawing?.color ?? null
                                         };
                                     },
                                     {
@@ -32437,6 +32503,12 @@ test.describe('cloud collaboration fuzz', () => {
                                     state.ay - preMixedDrag!.ay0 === dy;
                                 const remoteWidthPreserved =
                                     state.width === preMixedDrag!.width0 + 5;
+                                const remoteMetadataPreserved =
+                                    state.fh219Marker === 'kept' &&
+                                    state.fh219Color?.r === fh219Color.r &&
+                                    state.fh219Color?.g === fh219Color.g &&
+                                    state.fh219Color?.b === fh219Color.b &&
+                                    state.fh219Color?.a === fh219Color.a;
                                 if (
                                     !state.inTransaction &&
                                     !state.draggingSomething &&
@@ -32444,6 +32516,7 @@ test.describe('cloud collaboration fuzz', () => {
                                     moved &&
                                     anchorMatchedDelta &&
                                     remoteWidthPreserved &&
+                                    remoteMetadataPreserved &&
                                     state.nx !== null &&
                                     state.ny !== null &&
                                     state.ax !== null &&
@@ -32465,14 +32538,15 @@ test.describe('cloud collaboration fuzz', () => {
                                         state.pendingRemoteRefreshAfterDrag,
                                     moved,
                                     anchorMatchedDelta,
-                                    remoteWidthPreserved
+                                    remoteWidthPreserved,
+                                    remoteMetadataPreserved
                                 };
                             },
                             {
                                 timeout: 15000,
                                 intervals: [25, 50, 100, 200],
                                 message:
-                                    'FH-217a (PM-411 + PM-409c): M committed mixed point+anchor drag shifting both by same (dx, dy) while preserving O2 width +5'
+                                    'FH-217a / FH-219 (PM-411 + PM-409c + PM-416 + PM-417): M committed mixed point+anchor drag shifting both by same (dx, dy) while preserving O2 width +5, format_specific, and color'
                             }
                         )
                         .toEqual({
@@ -32481,7 +32555,8 @@ test.describe('cloud collaboration fuzz', () => {
                             pendingRemoteRefreshAfterDrag: false,
                             moved: true,
                             anchorMatchedDelta: true,
-                            remoteWidthPreserved: true
+                            remoteWidthPreserved: true,
+                            remoteMetadataPreserved: true
                         });
                     expect(
                         mixedPostState,

@@ -52,6 +52,9 @@ interface CloudPluginSaveAsHost extends CloudPendingAssetHost {
         assetId: string
     ): Promise<{ token: string; roomUrl: string }>;
     _disconnectCurrent(): void;
+    _applyDeferredSeedNormalizationAfterDisconnect?(
+        seed: CloudSaveSeedCapture
+    ): void;
     _abortPendingAsset(assetId: string): Promise<void>;
     _attachLiveSession(options: {
         assetId: string;
@@ -186,6 +189,7 @@ export const cloudPluginSaveAsMethods = {
         let finalizeMs = 0;
         try {
             this._disconnectCurrent();
+            this._applyDeferredSeedNormalizationAfterDisconnect?.(seed);
             const attachCredentials = canReuseRoomToken(
                 token,
                 ROOM_TOKEN_REUSE_MIN_TTL_MS,

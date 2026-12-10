@@ -145,6 +145,7 @@ import {
     flushPendingCloudSaveMutations,
     waitForCloudSaveReady,
     type CloudPreparedSeedShards,
+    type CloudSaveSeedCapture,
     type CloudAssetSizeWarningState,
     type CloudSaveSizeWarningState,
     type CloudAssetRole,
@@ -2440,31 +2441,63 @@ export class CloudPlugin extends FilesystemPlugin {
         return prepared;
     }
 
+    private _applyDeferredSeedNormalizationAfterDisconnect(
+        seed: CloudSaveSeedCapture
+    ): void {
+        if (!seed.deferredNormalization) {
+            return;
+        }
+        const liveBridge = window.patchSyncEngine ?? seed.bridge;
+        if (typeof liveBridge?.adoptPreparedSeedShards !== 'function') {
+            return;
+        }
+        const fontJson = this._currentFontJson() ?? seed.fontJson;
+        const owned = applyCloudOwnedData(fontJson);
+        liveBridge.adoptPreparedSeedShards({
+            shards: seed.shards,
+            owned,
+            fontJson
+        });
+    }
+
     async prepareToSeed(): Promise<void> {
         this._lastPreparedSeed = null;
         await flushPendingCloudSaveMutations();
-        const fontJson = this._currentFontJson();
-        if (!fontJson) {
+        const rawFontJson = this._currentFontJson();
+        if (!rawFontJson) {
             return;
         }
         const blocker = await this.getSaveAsBlocker();
         if (blocker) {
             throw new Error(blocker.title);
         }
+        const hasLiveCloudSession = Boolean(
+            this._liveSession || this._attachingSession
+        );
+        const fontJson = hasLiveCloudSession
+            ? (JSON.parse(JSON.stringify(rawFontJson)) as Record<
+                  string,
+                  unknown
+              >)
+            : rawFontJson;
         const owned = applyCloudOwnedData(fontJson);
-        window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
+        if (!hasLiveCloudSession) {
+            window.patchSyncEngine?.syncCloudOwnedProjection?.(owned);
+        }
         const incomplete = incompleteCloudSeedReason(fontJson);
         if (incomplete) {
             throw new Error(incomplete);
         }
-        const wroteDeps =
-            window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
-                fontJson
-            );
-        if (wroteDeps === false) {
-            throw new Error(
-                'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
-            );
+        if (!hasLiveCloudSession) {
+            const wroteDeps =
+                window.patchSyncEngine?.syncCompleteFontDepsFromLoadedGlyphs?.(
+                    fontJson
+                );
+            if (wroteDeps === false) {
+                throw new Error(
+                    'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
+                );
+            }
         }
         const gate = await this.canAddGlyphs(0);
         if (!gate.allowed) {
@@ -2472,15 +2505,39 @@ export class CloudPlugin extends FilesystemPlugin {
                 gate.reason || 'Cloud seed blocked: glyph quota exceeded.'
             );
         }
-        // New cloud fonts use room layout 2: features, the catalog and
-        // kerning in their own rooms, so font-core stays small.
-        window.patchSyncEngine?.adoptRoomLayout?.(
-            chooseRoomLayout(roomLayoutCounts(fontJson)),
-            { seedsWholeAsset: true }
-        );
-        // Every part must fit what the cloud can store and compact.
+        const targetLayout = chooseRoomLayout(roomLayoutCounts(fontJson));
         const bridge = window.patchSyncEngine;
-        const shards = bridge?.encodeDocumentSetForSeed?.() ?? [];
+        let shards: EncodedShard[];
+        if (hasLiveCloudSession) {
+            // While Cloud Font A is still connected, build Room Layout 2 /
+            // normalized seed shards on a detached clone so cancelling or
+            // failing Save As before cutover never mutates Cloud Font A's
+            // live PatchSyncEngine (CT-361).
+            if (typeof bridge?.prepareDetachedSeedShards === 'function') {
+                const detached = bridge.prepareDetachedSeedShards({
+                    owned,
+                    fontJson,
+                    layout: targetLayout
+                });
+                if (!detached.wroteDeps) {
+                    throw new Error(
+                        'Cloud seed blocked: font-deps could not be rebuilt from loaded glyphs.'
+                    );
+                }
+                shards = detached.shards;
+            } else {
+                shards =
+                    typeof bridge?.encodeDocumentSetForSeed === 'function'
+                        ? (bridge.encodeDocumentSetForSeed() ?? [])
+                        : (bridge?.encodeDocumentSet?.() ?? []);
+            }
+        } else {
+            // New cloud fonts use room layout 2: features, the catalog and
+            // kerning in their own rooms, so font-core stays small.
+            bridge?.adoptRoomLayout?.(targetLayout, { seedsWholeAsset: true });
+            shards = bridge?.encodeDocumentSetForSeed?.() ?? [];
+        }
+        // Every part must fit what the cloud can store and compact.
         const problems = findRoomsThatDoNotFit(shards, {
             glyphName: (documentId) =>
                 glyphNameForCloudDocument(fontJson, documentId)
@@ -2492,7 +2549,8 @@ export class CloudPlugin extends FilesystemPlugin {
             this._lastPreparedSeed = {
                 bridge,
                 shards,
-                changeVersion: window.fontManager?.currentFont?.changeVersion
+                changeVersion: window.fontManager?.currentFont?.changeVersion,
+                ...(hasLiveCloudSession ? { deferredNormalization: true } : {})
             };
         }
     }

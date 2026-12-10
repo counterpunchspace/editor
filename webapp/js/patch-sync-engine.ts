@@ -151,6 +151,7 @@ import {
 } from './filesystem-plugins/cloud-glyph-catalog';
 import {
     buildFontDepsForGlyphWithIndex,
+    buildFontDepsIndex,
     catalogNameIndexFromEntries,
     catalogEntriesForDepsParse,
     parseMetricsKeyReferencedNames,
@@ -3978,6 +3979,227 @@ export class PatchSyncEngine {
             ...kerningRoomIds(layout)
         ]);
         return true;
+    }
+
+    /**
+     * Build normalized Room Layout 2 seed shards on a detached clone so
+     * `saveAs()` from a live cloud session never mutates the live bridge
+     * (catalog, deps, or room layout) before Cloud Font A disconnects.
+     */
+    prepareDetachedSeedShards(options: {
+        owned: CloudOwnedFontData;
+        fontJson: Record<string, unknown>;
+        layout: RoomLayout;
+    }): { shards: EncodedShard[]; wroteDeps: boolean } {
+        const clone = new PatchSyncEngine('save-as-seed-clone');
+        try {
+            clone.applySnapshotBytes(
+                this.encodeDocumentSet({ copyBytes: false })
+            );
+            clone._roomLayoutCache = undefined;
+            clone._fontJson = JSON.parse(JSON.stringify(options.fontJson));
+            clone.syncCloudOwnedProjection(options.owned);
+            const wroteDeps = clone.syncCompleteFontDepsFromLoadedGlyphs(
+                options.fontJson
+            );
+            if (!wroteDeps) {
+                return { shards: [], wroteDeps: false };
+            }
+            clone.adoptRoomLayout(options.layout, { seedsWholeAsset: true });
+            return {
+                shards: clone.encodeDocumentSetForSeed(),
+                wroteDeps: true
+            };
+        } finally {
+            clone.destroy();
+        }
+    }
+
+    /**
+     * After disconnecting Cloud Font A during `saveAs()`, merge Pass 1's
+     * detached non-glyph shards (core layout, deps, and layout docs) into the
+     * live bridge so it shares Pass 1's exact Yjs state vectors, then carry
+     * over any mutations that landed on Cloud Font A during Pass 1.
+     */
+    adoptPreparedSeedShards(options: {
+        shards: ReadonlyArray<EncodedShard>;
+        owned: CloudOwnedFontData;
+        fontJson: Record<string, unknown>;
+    }): void {
+        const wasLayout1 = !this.roomLayout;
+        const preApplyFeatures = wasLayout1
+            ? this._readTopLevelJsonFromY('features')
+            : undefined;
+        const preApplyStations = wasLayout1
+            ? this._readTopLevelJsonFromY('masters')
+            : undefined;
+
+        const nonGlyphShards = options.shards.filter(
+            (shard) =>
+                shard.documentId === FONT_CORE_DOCUMENT_ID ||
+                shard.documentId === FONT_DEPS_DOCUMENT_ID ||
+                isLayoutDocumentId(shard.documentId)
+        );
+        if (nonGlyphShards.length > 0) {
+            this.applySnapshotBytes(nonGlyphShards);
+            this._roomLayoutCache = undefined;
+        }
+
+        const layout = this.roomLayout;
+        if (layout) {
+            for (const documentId of layoutDocumentIds(layout)) {
+                this._ensureLayoutDoc(documentId);
+                this._noteWholeStateDelivered(documentId);
+                this._stateLoadedDocumentIds.add(documentId);
+            }
+            this._noteWholeStateDelivered(FONT_CORE_DOCUMENT_ID);
+            this._noteWholeStateDelivered(FONT_DEPS_DOCUMENT_ID);
+            this._layoutCoreOutbox = null;
+        }
+
+        if (wasLayout1 && layout) {
+            // Remove any Layout 1 keys resurrected by concurrent edits during Pass 1.
+            this._pushApplyKind(ApplyKind.ManualEmit);
+            try {
+                const hasResidualCoreKeys =
+                    this.fontMap.has('features') ||
+                    this.fontMap.has(CORE_GLYPH_CATALOG_KEY) ||
+                    this.fontMap.has(CORE_CODEPOINT_INDEX_KEY);
+                const stationsY = this.fontMap.get('masters');
+                let hasResidualStationKerning = false;
+                if (stationsY instanceof Y.Array) {
+                    for (const station of stationsY.toArray()) {
+                        if (
+                            station instanceof Y.Map &&
+                            (station.has('kerning') ||
+                                station.has('kerning_rtl'))
+                        ) {
+                            hasResidualStationKerning = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasResidualCoreKeys || hasResidualStationKerning) {
+                    this.yDoc.transact(() => {
+                        this.fontMap.delete('features');
+                        this.fontMap.delete(CORE_GLYPH_CATALOG_KEY);
+                        this.fontMap.delete(CORE_CODEPOINT_INDEX_KEY);
+                        if (stationsY instanceof Y.Array) {
+                            for (const station of stationsY.toArray()) {
+                                if (station instanceof Y.Map) {
+                                    station.delete('kerning');
+                                    station.delete('kerning_rtl');
+                                }
+                            }
+                        }
+                    }, FONT_EDIT_ORIGIN);
+                }
+
+                // Carry over any features edit that happened in Layout 1 during Pass 1.
+                const existingFeatures = fromYType(
+                    this._featuresRoot().get('features')
+                );
+                if (
+                    JSON.stringify(preApplyFeatures) !==
+                    JSON.stringify(existingFeatures)
+                ) {
+                    this._ensureLayoutDoc(FONT_FEATURES_DOCUMENT_ID).transact(
+                        () => {
+                            if (preApplyFeatures !== undefined) {
+                                setYPath(
+                                    this._featuresRoot(),
+                                    ['features'],
+                                    preApplyFeatures
+                                );
+                            } else {
+                                this._featuresRoot().delete('features');
+                            }
+                        },
+                        FONT_EDIT_ORIGIN
+                    );
+                }
+
+                // Carry over any kerning edits that happened in Layout 1 during Pass 1.
+                const desiredKerningByDoc = new Map<
+                    string,
+                    Map<string, unknown>
+                >();
+                for (const documentId of kerningRoomIds(layout)) {
+                    desiredKerningByDoc.set(documentId, new Map());
+                }
+                for (const station of Array.isArray(preApplyStations)
+                    ? preApplyStations
+                    : []) {
+                    const record = (station ?? {}) as Record<string, unknown>;
+                    const stationId =
+                        typeof record.id === 'string' ? record.id : '';
+                    if (!stationId) continue;
+                    for (const direction of ['l', 'r'] as const) {
+                        const pairs = flattenKerningMap(
+                            record[kerningFieldForDirection(direction)]
+                        );
+                        for (const [pair, value] of Object.entries(pairs)) {
+                            const documentId = kerningRoomFor(layout, pair);
+                            const bucket = desiredKerningByDoc.get(documentId);
+                            if (bucket) {
+                                bucket.set(
+                                    kerningKey(stationId, direction, pair),
+                                    value
+                                );
+                            }
+                        }
+                    }
+                }
+                for (const [documentId, desired] of desiredKerningByDoc) {
+                    const doc = this._ensureLayoutDoc(documentId);
+                    const map = doc.getMap(KERNING_ROOT_KEY);
+                    let dirty = false;
+                    for (const [key, value] of desired) {
+                        if (map.get(key) !== value) {
+                            dirty = true;
+                            break;
+                        }
+                    }
+                    if (!dirty) {
+                        for (const key of map.keys()) {
+                            if (!desired.has(key)) {
+                                dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (dirty) {
+                        doc.transact(() => {
+                            for (const [key, value] of desired) {
+                                if (map.get(key) !== value) {
+                                    map.set(key, value);
+                                }
+                            }
+                            for (const key of [...map.keys()]) {
+                                if (!desired.has(key)) {
+                                    map.delete(key);
+                                }
+                            }
+                        }, FONT_EDIT_ORIGIN);
+                    }
+                }
+            } finally {
+                this._popApplyKind();
+            }
+
+            this._notifyWorkerDocumentReplace([
+                FONT_CORE_DOCUMENT_ID,
+                FONT_FEATURES_DOCUMENT_ID,
+                ...kerningRoomIds(layout)
+            ]);
+        }
+
+        this.syncCloudOwnedProjection(options.owned);
+        const existingDeps = readFontDepsIndex(this.depsDoc.getMap('deps'));
+        const desiredDeps = buildFontDepsIndex(options.fontJson);
+        if (JSON.stringify(existingDeps) !== JSON.stringify(desiredDeps)) {
+            this.syncCompleteFontDepsFromLoadedGlyphs(options.fontJson);
+        }
     }
 
     /**
