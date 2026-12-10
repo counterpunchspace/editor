@@ -6780,7 +6780,11 @@ export class OutlineEditor {
         dragType: string | null = this._dragType
     ): Array<'anchors' | 'guides' | 'format_specific'> {
         const fields = new Set<'anchors' | 'guides' | 'format_specific'>();
-        if (editKinds.has('anchor')) {
+        if (
+            editKinds.has('anchor') ||
+            editKinds.has('sidebearing') ||
+            (this.selectedAnchors?.length ?? 0) > 0
+        ) {
             fields.add('anchors');
         }
         if (editKinds.has('sidebearing')) {
@@ -23475,9 +23479,10 @@ export class OutlineEditor {
                         glyphName: target.glyphName,
                         layerId: target.layerId,
                         drawingJson: serializedDrawing,
-                        ...(authoritativeOptionalDrawingFields.length > 0 && {
-                            authoritativeOptionalLayerFields:
-                                authoritativeOptionalDrawingFields
+                        ...(Array.isArray(
+                            authoritativeOptionalDrawingFields
+                        ) && {
+                            authoritativeOptionalDrawingFields
                         })
                     });
                 }
