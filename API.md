@@ -1,6 +1,6 @@
 # Font Object Model API Documentation
 
-**Version:** v0.4.5
+**Version:** v0.5.0
 
 *Auto-generated from JavaScript object model introspection*
 
@@ -19,7 +19,7 @@
   - [Node](#node) - Point in a path
   - [Component](#component) - 
   - [Anchor](#anchor) - Anchor point in a drawing
-  - [Guide](#guide) - Guideline in a drawing or station
+  - [Guide](#guide) - 
   - [Axis](#axis) - Variation axis in a variable font
   - [Station](#station) - A station: a font-wide named location in the designspace that carries metrics, kerning and guides
   - [Instance](#instance) - Named instance in a variable font
@@ -179,7 +179,6 @@ font.features.features[0][0]  # feature tag
 → glyph names. Generally keyed by the glyph's *right-side* profile.
 - **`second_kern_groups`** (dict | None): Kerning groups for the second (right, in LTR) operand: group name (no `@`)
 → glyph names. Generally keyed by the glyph's *left-side* profile.
-- **`format_specific`** (dict | None)
 - **`source`** (str | None)
 
 #### Read-Only Properties
@@ -294,15 +293,7 @@ glyphs = font.findGlyphsUsingComponent("o")
 # Returns ["ö", "õ", "ø", ...] if they use "o" as a component
 ```
 
-#### `duplicateGlyph(glyph: [Glyph](#glyph), newName: str) -> [Glyph](#glyph)`
-Duplicate a glyph with a new name, inserted immediately after the source.
-The duplicate does not keep Unicode codepoints.
-
-**Example:**
-```python
-new_glyph = font.duplicateGlyph(glyph, "A.alt")
-```
-
+#### `duplicateGlyph(glyph: [Glyph](#glyph), newName: str, existingDrawingIds: Set<string> | None = None) -> [Glyph](#glyph)`
 #### `allocateUniqueGlyphName(baseName: str) -> str`
 Next free glyph name using Glyphs-style .001 / .002 suffixes.
 `a` → `a`; if taken → `a.001`, then `a.002`, …
@@ -450,7 +441,6 @@ glyph = font.findGlyph("A")
 - **`codepoints`** (list[float | int] | None)
 - **`exported`** (bool | None)
 - **`direction`** (Babelfont.Direction | None)
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -617,7 +607,6 @@ Assign a node, anchor, component, guide, or a list of them to replace the select
 - **`background_drawing_id`** (str | None)
 - **`location`** (dict[str, float | int] | None): The free drawing’s own designspace location. Access axis tags as attributes
 (`drawing.location.wght`). Absent when the drawing sits at its station.
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -793,7 +782,7 @@ Split an open path into two open paths at an interior on-curve node.
 #### `connectOpenPathEndpoints(sourcePathOrIndex: float | int | [Shape](#shape) | [Path](#path), sourceEdge: 'start' | 'end', targetPathOrIndex: float | int | [Shape](#shape) | [Path](#path), targetEdge: 'start' | 'end') -> { shapeIndex: number; boundaryNodeIndex: number; closed: boolean; } | None`
 Connect two open-path endpoints or close a single open path by merging its endpoints.
 
-#### `removeShape(shapeOrIndex: float | int | [Shape](#shape) | [Path](#path) | [Component](#component)) -> None`
+#### `removeShape(shapeOrIndex: float | int | [Shape](#shape) | [Path](#path) | [Component](#component), options: { skipAutomaticRebuild?: boolean } | None = None) -> None`
 Remove a shape at the specified index
 
 #### `addAnchor(x: float | int, y: float | int, name: str | None = None) -> [Anchor](#anchor)`
@@ -988,7 +977,6 @@ component.transform.translation = [10, 0]
 - **`automaticAlignment`** (bool): Whether this component explicitly opts into Glyphs automatic alignment.
 Unlike isAutomaticAligned(), this is per-component metadata and does not
 depend on the rest of its containing drawing.
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -1044,7 +1032,6 @@ anchor = drawing.anchors[0]
 - **`x`** (float | int)
 - **`y`** (float | int)
 - **`name`** (str | None)
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -1058,8 +1045,6 @@ anchor = drawing.anchors[0]
 
 
 ## Guide
-
-Guideline in a drawing or station
 
 **Access:**
 ```python
@@ -1081,7 +1066,6 @@ guide.pos.y = 700
 ```
 - **`name`** (str | None)
 - **`color`** (dict | None): RGBA color channels `r`, `g`, `b`, `a`.
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -1119,7 +1103,6 @@ All properties are read/write:
 - **`map`** (list[[number, number]] | None): avar mapping: list of `[userspace, designspace]` coordinate pairs.
 - **`hidden`** (bool | None)
 - **`values`** (list[float | int] | None)
-- **`format_specific`** (dict | None)
 
 ### Methods
 
@@ -1185,7 +1168,6 @@ station.kerning_rtl["reh-ar:alef-ar"] = -80
 - **`custom_ot_values`** (dict[str, Any] | None): Per-station OpenType table overrides as a live dict (not a list).
 Same keys as `Font.custom_ot_values`. Station-varying vertical metrics
 belong on `metrics`, not here.
-- **`format_specific`** (dict | None)
 
 #### Read-Only Properties
 
@@ -1225,7 +1207,6 @@ attributes (`instance.custom_names.family_name.dflt`). Do not use
 `.get()`.
 - **`variable`** (bool | None)
 - **`linked_style`** (str | None)
-- **`format_specific`** (dict | None)
 
 ### Methods
 
