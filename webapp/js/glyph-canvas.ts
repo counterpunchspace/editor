@@ -5312,6 +5312,16 @@ class GlyphCanvas {
             const selectFeatureVariation = async (
                 featureVariationId: string | null
             ): Promise<void> => {
+                if (
+                    this.outlineEditor.isDragCommitInFlight ||
+                    this.outlineEditor.draggingSomething ||
+                    this.outlineEditor.hasOpenDragTransaction
+                ) {
+                    await this.outlineEditor.prepareForHistoryUndoRedo();
+                    if (!this.outlineEditor.active) {
+                        return;
+                    }
+                }
                 await this.outlineEditor.flushPendingKeyboardPreviewCommit();
                 this.outlineEditor.setRootFeatureVariationSelection(
                     featureVariationId,
@@ -5607,6 +5617,16 @@ class GlyphCanvas {
             target: DrawingListContextTarget,
             action: string | null
         ): Promise<void> => {
+            if (
+                this.outlineEditor.isDragCommitInFlight ||
+                this.outlineEditor.draggingSomething ||
+                this.outlineEditor.hasOpenDragTransaction
+            ) {
+                await this.outlineEditor.prepareForHistoryUndoRedo();
+                if (!this.outlineEditor.active) {
+                    return;
+                }
+            }
             if (this.hasPendingKeyboardPreviewCommitToFlush()) {
                 await this.outlineEditor.flushPendingKeyboardPreviewCommit?.();
             }
@@ -11468,7 +11488,10 @@ class GlyphCanvas {
                     this.outlineEditor.updateDrawingSelection();
                     return;
                 }
-                if (this.outlineEditor.draggingSomething) {
+                if (
+                    this.outlineEditor.draggingSomething ||
+                    this.outlineEditor.isDragCommitInFlight
+                ) {
                     console.log(
                         '[DRAG-DEBUG] Skipping autoSelectMatchingDrawing from updatePropertiesUI during drag'
                     );

@@ -6752,3 +6752,473 @@ describe('Cycle 121 fixes (PM-397..PM-400)', () => {
         expect('smart_component_location' in drawing).toBe(false);
     });
 });
+
+describe('PM-424 / PM-425 / PM-426: in-flight drag commit guards', () => {
+    function makeDeferred() {
+        let resolve;
+        const promise = new Promise((r) => {
+            resolve = r;
+        });
+        return { promise, resolve };
+    }
+
+    test('PM-424: enterComponentEditing awaits _activeDragCommitPromise before mutating glyphStack / selectedDrawingId / selections', async () => {
+        const dragCommit = makeDeferred();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor._hasOpenDragTransaction = false;
+        editor._activeDragCommitPromise = dragCommit.promise;
+        editor.glyphStack = 'A/L1';
+        editor.currentGlyphName = 'A';
+        editor.selectedDrawingId = 'L1';
+        editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+        editor.hasPendingKeyboardPreviewCommit = () => false;
+        editor.getCurrentDrawingDataFromStack = () => ({
+            shapes: [componentShape('CompA', 10, 0)]
+        });
+        editor.saveCurrentDrawingSelectionState = jest.fn();
+        editor.clearAllSelections = jest.fn(() => {
+            editor.selectedPoints = [];
+        });
+        editor.parseGlyphStack = () => [{ glyphName: 'A', drawingId: 'L1' }];
+        editor.getComponentDepth = () => 0;
+        editor.getRootDrawingStackToken = () => 'L1';
+        editor.buildGlyphStack = jest.fn((root, token, path) => {
+            editor.glyphStack = `${root}/${token}:${path.join(',')}`;
+        });
+        editor.getCurrentDrawingId = () => 'CAL1';
+        editor.fetchDrawingData = jest.fn().mockResolvedValue(undefined);
+        editor.restoreCurrentDrawingSelectionState = jest.fn();
+        editor.refreshComponentStackUI = jest.fn();
+        editor.glyphCanvas = { getCurrentGlyphName: () => 'A' };
+
+        const enterPromise = editor.enterComponentEditing(0);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(editor.glyphStack).toBe('A/L1');
+        expect(editor.selectedDrawingId).toBe('L1');
+        expect(editor.currentGlyphName).toBe('A');
+        expect(editor.clearAllSelections).not.toHaveBeenCalled();
+        expect(editor.buildGlyphStack).not.toHaveBeenCalled();
+
+        editor._activeDragCommitPromise = null;
+        dragCommit.resolve();
+        await enterPromise;
+
+        expect(editor.glyphStack).toBe('A/L1:0');
+        expect(editor.currentGlyphName).toBe('CompA');
+        expect(editor.selectedDrawingId).toBe('CAL1');
+        expect(editor.clearAllSelections).toHaveBeenCalledTimes(1);
+        expect(editor.fetchDrawingData).toHaveBeenCalledWith(true);
+    });
+
+    test('PM-425: onKeyDown awaits _activeDragCommitPromise for Delete, Cmd+Shift+B, and ArrowRight but ignores Shift', async () => {
+        const makeEditor = (deferred) => {
+            const editor = Object.create(OutlineEditor.prototype);
+            editor.active = true;
+            editor._hasOpenDragTransaction = false;
+            editor._activeDragCommitPromise = deferred.promise;
+            editor.selectedDrawingId = 'L1';
+            editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+            editor.selectedAnchors = [];
+            editor.selectedComponents = [];
+            editor.selectedSidebearingHandle = null;
+            editor.selectedGuideHandle = null;
+            editor.selectedTransientAnchor = null;
+            editor._keyboardPreviewInFlightPromise = () => null;
+            editor.hasPendingKeyboardPreviewCommit = () => false;
+            editor.deleteSelectedNodes = jest.fn().mockResolvedValue(undefined);
+            editor.toggleBackgroundDrawingEditing = jest
+                .fn()
+                .mockResolvedValue(true);
+            editor.getArrowKeyNudgeDelta = jest.fn((event) =>
+                event.key === 'ArrowRight' ? { dx: 1, dy: 0 } : null
+            );
+            editor.getCurrentKeyboardSelectionHistoryDesc = jest.fn(
+                () => 'Move point'
+            );
+            editor.checkOutlineWriteAllowed = jest.fn(() => true);
+            editor.ensureGlyphModelRebuildSubscription = jest.fn();
+            editor.capturePreviewEditBaseline = jest.fn();
+            editor.queueKeyboardPreviewMovement = jest.fn();
+            return editor;
+        };
+
+        // Case 1: Delete
+        const d1 = makeDeferred();
+        const e1 = makeEditor(d1);
+        const p1 = e1.onKeyDown({
+            key: 'Delete',
+            code: 'Delete',
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            preventDefault: jest.fn()
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(e1.deleteSelectedNodes).not.toHaveBeenCalled();
+        e1._activeDragCommitPromise = null;
+        d1.resolve();
+        await p1;
+        expect(e1.deleteSelectedNodes).toHaveBeenCalledTimes(1);
+
+        // Case 2: Cmd+Shift+B
+        const d2 = makeDeferred();
+        const e2 = makeEditor(d2);
+        const p2 = e2.onKeyDown({
+            key: 'B',
+            code: 'KeyB',
+            metaKey: true,
+            ctrlKey: false,
+            shiftKey: true,
+            altKey: false,
+            preventDefault: jest.fn()
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(e2.toggleBackgroundDrawingEditing).not.toHaveBeenCalled();
+        e2._activeDragCommitPromise = null;
+        d2.resolve();
+        await p2;
+        expect(e2.toggleBackgroundDrawingEditing).toHaveBeenCalledTimes(1);
+
+        // Case 3: ArrowRight
+        const d3 = makeDeferred();
+        const e3 = makeEditor(d3);
+        const p3 = e3.onKeyDown({
+            key: 'ArrowRight',
+            code: 'ArrowRight',
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: false,
+            altKey: false,
+            preventDefault: jest.fn()
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(e3.queueKeyboardPreviewMovement).not.toHaveBeenCalled();
+        e3._activeDragCommitPromise = null;
+        d3.resolve();
+        await p3;
+        expect(e3.queueKeyboardPreviewMovement).toHaveBeenCalledTimes(1);
+
+        // Case 4: Modifier-only key (Shift) does not await prepareForHistoryUndoRedo
+        const d4 = makeDeferred();
+        const e4 = makeEditor(d4);
+        e4.prepareForHistoryUndoRedo = jest.fn();
+        await e4.onKeyDown({
+            key: 'Shift',
+            code: 'ShiftLeft',
+            metaKey: false,
+            ctrlKey: false,
+            shiftKey: true,
+            altKey: false,
+            preventDefault: jest.fn()
+        });
+        expect(e4.prepareForHistoryUndoRedo).not.toHaveBeenCalled();
+    });
+
+    test('PM-426: fetchDrawingData(true) does not overwrite drawingData while isDragCommitInFlight is true', async () => {
+        const interpolateSpy = jest
+            .spyOn(fontInterpolation, 'interpolateGlyph')
+            .mockResolvedValue({
+                width: 600,
+                shapes: [rect(0, 0, 100, 100)],
+                anchors: [],
+                guides: []
+            });
+        try {
+            const draggedData = {
+                width: 600,
+                shapes: [rect(50, 50, 350, 350)],
+                anchors: [],
+                guides: []
+            };
+            const staleModelData = {
+                width: 600,
+                shapes: [rect(0, 0, 300, 300)],
+                anchors: [],
+                guides: []
+            };
+            const editor = Object.create(OutlineEditor.prototype);
+            editor._activeDragCommitPromise = new Promise(() => {});
+            editor._drawingDataFetchGeneration = 0;
+            editor.selectedDrawingId = 'L1';
+            editor.drawingData = draggedData;
+            editor.protectPendingPreviewBeforeReload = () => 'proceed';
+            editor.ensureGlyphModelRebuildSubscription = jest.fn();
+            editor.clearQueuedInterpolationRequest = jest.fn();
+            editor.resolveExactDrawingTarget = () => ({
+                glyphName: 'A',
+                selectionGlyphName: 'A'
+            });
+            editor.getExactDrawingDataForSelection = jest.fn(
+                () => staleModelData
+            );
+            editor.applyExactSelectedDrawingData = jest.fn();
+            editor.finalizeFetchedDrawingData = jest.fn();
+            editor.getRootDrawingModel = () => ({ is_background: false });
+            editor.getUserspaceLocationForDrawing = () => ({ wght: 400 });
+            editor.getRootFeatureVariationDrawingIds = () => null;
+            editor.hasPendingKeyboardPreviewCommit = () => false;
+
+            await editor.fetchDrawingData(true);
+
+            expect(editor.applyExactSelectedDrawingData).not.toHaveBeenCalled();
+            expect(editor.finalizeFetchedDrawingData).not.toHaveBeenCalled();
+            expect(editor.drawingData).toBe(draggedData);
+        } finally {
+            interpolateSpy.mockRestore();
+        }
+    });
+
+    test('PM-426: autoSelectMatchingDrawing awaits _activeDragCommitPromise before mutating selectedDrawingId', async () => {
+        const dragCommit = makeDeferred();
+        const editor = Object.create(OutlineEditor.prototype);
+        editor.active = true;
+        editor.suppressAutoDrawingMatching = false;
+        editor._hasOpenDragTransaction = false;
+        editor._activeDragCommitPromise = dragCommit.promise;
+        editor.selectedDrawingId = 'L1';
+        editor.isInterpolating = false;
+        editor.parseGlyphStack = () => [];
+        editor.getAuthoringRootGlyphName = () => 'A';
+        editor.isEditingComponent = () => false;
+        editor.getTransitionPreviousDrawingModel = () => null;
+        editor.getCurrentDrawingModel = () => null;
+        editor.findMatchingDrawingForActiveEdit = jest.fn(() => null);
+        editor.updateDrawingSelection = jest.fn();
+        editor.interpolateCurrentGlyph = jest.fn().mockResolvedValue(undefined);
+        editor.syncEditToolAvailability = jest.fn();
+        editor.buildGlyphStack = jest.fn();
+        editor.glyphCanvas = { updatePropertyPanel: jest.fn() };
+
+        const autoPromise = editor.autoSelectMatchingDrawing({
+            skipRender: true
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(editor.findMatchingDrawingForActiveEdit).not.toHaveBeenCalled();
+        expect(editor.selectedDrawingId).toBe('L1');
+
+        editor._activeDragCommitPromise = null;
+        dragCommit.resolve();
+        await autoPromise;
+
+        expect(editor.findMatchingDrawingForActiveEdit).toHaveBeenCalledTimes(
+            1
+        );
+    });
+
+    test('PM-426: GlyphCanvas.updatePropertiesUI skips autoSelectMatchingDrawing while isDragCommitInFlight is true', async () => {
+        const { GlyphCanvas } = require('../js/glyph-canvas');
+        const canvas = Object.create(GlyphCanvas.prototype);
+        const section = document.createElement('div');
+        canvas.propertiesSection = section;
+        canvas.isUpdatingPropertiesUI = false;
+        canvas.axesManager = null;
+        canvas.textRunEditor = {
+            selectedGlyphIndex: 0,
+            shapedGlyphs: [{ g: 1 }]
+        };
+        canvas.outlineEditor = {
+            active: true,
+            draggingSomething: false,
+            isDragCommitInFlight: true,
+            autoSelectMatchingDrawing: jest.fn(),
+            updateDrawingSelection: jest.fn(),
+            performHitDetection: jest.fn()
+        };
+        canvas.displayStationsList = jest.fn().mockResolvedValue(undefined);
+        canvas.displayInstancesList = jest.fn().mockResolvedValue(undefined);
+        canvas.render = jest.fn();
+
+        await canvas.updatePropertiesUI();
+
+        expect(
+            canvas.outlineEditor.autoSelectMatchingDrawing
+        ).not.toHaveBeenCalled();
+        expect(canvas.render).not.toHaveBeenCalled();
+    });
+
+    test('PM-426: selectFeatureVariation and runDrawingContextAction await prepareForHistoryUndoRedo while isDragCommitInFlight is true', async () => {
+        const { GlyphCanvas } = require('../js/glyph-canvas');
+        const originalFontModel = window.currentFontModel;
+        const dragCommit = makeDeferred();
+        const variation = {
+            id: 'var-1',
+            axisRules: [{ axisTag: 'wght', min: 500 }],
+            drawings: []
+        };
+        const sourceGlyph = {
+            name: 'A',
+            drawings: [
+                {
+                    id: 'M1',
+                    station: { type: 'DefaultForMaster', master: 'M1' },
+                    location: { wght: 400 },
+                    is_background: false,
+                    fingerprint: 'fp1'
+                }
+            ],
+            featureVariations: [variation],
+            addFeatureVariation: jest.fn(() => variation),
+            removeFeatureVariation: jest.fn()
+        };
+        const fontModel = {
+            axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+            stations: [{ id: 'M1', name: 'Regular', location: { wght: 400 } }],
+            glyphs: [sourceGlyph],
+            findGlyph: jest.fn(() => sourceGlyph),
+            resolveGlyphView: jest.fn(() => sourceGlyph)
+        };
+        window.currentFontModel = fontModel;
+        const currentFontSpy = jest
+            .spyOn(fontManager, 'currentFont', 'get')
+            .mockReturnValue({ fontModel });
+        const fetchGlyphDataSpy = jest
+            .spyOn(fontManager, 'fetchGlyphData')
+            .mockResolvedValue({
+                glyphName: 'A',
+                layers: [{ id: 'M1' }]
+            });
+
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        try {
+            const canvas = Object.create(GlyphCanvas.prototype);
+            canvas.outlineEditor = {
+                active: true,
+                selectedDrawingId: 'M1',
+                draggingSomething: false,
+                isDragCommitInFlight: true,
+                hasOpenDragTransaction: false,
+                prepareForHistoryUndoRedo: jest.fn(async () => {
+                    await dragCommit.promise;
+                    canvas.outlineEditor.isDragCommitInFlight = false;
+                }),
+                flushPendingKeyboardPreviewCommit: jest
+                    .fn()
+                    .mockResolvedValue(undefined),
+                reinterpolateDrawingById: jest
+                    .fn()
+                    .mockResolvedValue(undefined),
+                isEditingComponent: jest.fn(() => false),
+                getAuthoringRootGlyphName: jest.fn(() => 'A'),
+                parseGlyphStack: jest.fn(() => [{ glyphName: 'A' }]),
+                getSelectedRootFeatureVariationId: jest.fn(() => null),
+                setRootFeatureVariationSelection: jest.fn(),
+                autoSelectMatchingDrawing: jest
+                    .fn()
+                    .mockResolvedValue(undefined),
+                interpolateCurrentGlyph: jest.fn().mockResolvedValue(undefined),
+                getDrawingLinkGlyphName: jest.fn(() => 'A'),
+                findMatchingDrawing: jest.fn(() => null),
+                areAllDrawingsLinked: jest.fn(() => false),
+                isDrawingLinked: jest.fn(() => false),
+                isEditingBackgroundDrawing: jest.fn(() => false),
+                getPairedDrawingModel: jest.fn(() => null),
+                getCurrentUserspaceLocation: jest.fn(() => ({ wght: 400 })),
+                findClosestStationId: jest.fn(() => 'M1')
+            };
+            canvas.textRunEditor = { selectedStationId: 'M1' };
+            canvas.getCurrentGlyphName = jest.fn(() => 'A');
+            canvas.hasPendingKeyboardPreviewCommitToFlush = jest.fn(
+                () => false
+            );
+            canvas.updatePropertiesUI = jest.fn().mockResolvedValue(undefined);
+            canvas.render = jest.fn();
+
+            await canvas.displayStationsList(container, false);
+
+            // 1. selectFeatureVariation waits for prepareForHistoryUndoRedo
+            const varItem = container.querySelector(
+                '.editor-feature-variation-item[data-feature-variation-id="var-1"]'
+            );
+            expect(varItem).not.toBeNull();
+            varItem.click();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(
+                canvas.outlineEditor.prepareForHistoryUndoRedo
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                canvas.outlineEditor.setRootFeatureVariationSelection
+            ).not.toHaveBeenCalled();
+
+            dragCommit.resolve();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(
+                canvas.outlineEditor.setRootFeatureVariationSelection
+            ).toHaveBeenCalledWith('var-1', { clearDrawingSelection: true });
+
+            // 2. runDrawingContextAction waits for prepareForHistoryUndoRedo
+            const dragCommit2 = makeDeferred();
+            canvas.outlineEditor.isDragCommitInFlight = true;
+            canvas.outlineEditor.prepareForHistoryUndoRedo = jest.fn(
+                async () => {
+                    await dragCommit2.promise;
+                    canvas.outlineEditor.isDragCommitInFlight = false;
+                }
+            );
+            const drawingItem = container.querySelector(
+                '.editor-drawing-item[data-drawing-id="M1"]'
+            );
+            expect(drawingItem).not.toBeNull();
+            drawingItem.dispatchEvent(
+                new MouseEvent('contextmenu', {
+                    bubbles: true,
+                    cancelable: true,
+                    clientX: 10,
+                    clientY: 10
+                })
+            );
+            drawingItem._tippy?.props?.onShown?.(drawingItem._tippy);
+            const reinterpItem = document.querySelector(
+                '.plugin-menu-item[data-action="reinterpolate-drawing"]'
+            );
+            expect(reinterpItem).not.toBeNull();
+            reinterpItem.click();
+            await new Promise((resolve) =>
+                requestAnimationFrame(() =>
+                    requestAnimationFrame(() => setTimeout(resolve, 0))
+                )
+            );
+
+            expect(
+                canvas.outlineEditor.prepareForHistoryUndoRedo
+            ).toHaveBeenCalledTimes(1);
+            expect(
+                canvas.outlineEditor.reinterpolateDrawingById
+            ).not.toHaveBeenCalled();
+
+            dragCommit2.resolve();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(
+                canvas.outlineEditor.reinterpolateDrawingById
+            ).toHaveBeenCalledWith(
+                'M1',
+                expect.objectContaining({
+                    glyphName: 'A',
+                    changeSource: 'drawing-reinterpolate-context-menu',
+                    selectNewDrawing: true
+                })
+            );
+        } finally {
+            document
+                .querySelectorAll('.editor-drawing-list-context-menu-backdrop')
+                .forEach((el) => el.remove());
+            container.remove();
+            fetchGlyphDataSpy.mockRestore();
+            currentFontSpy.mockRestore();
+            window.currentFontModel = originalFontModel;
+        }
+    });
+});

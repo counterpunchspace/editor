@@ -1705,6 +1705,9 @@ export class OutlineEditor {
     public get isDragCommitInFlight(): boolean {
         return this._activeDragCommitPromise != null;
     }
+    public get hasOpenDragTransaction(): boolean {
+        return this._hasOpenDragTransaction;
+    }
     currentGlyphName: string | null = null;
     private authoringRootGlyphName: string | null = null;
     private rootFeatureVariationSelection: {
@@ -2568,6 +2571,16 @@ export class OutlineEditor {
     }
 
     async toggleBackgroundDrawingEditing(): Promise<boolean> {
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return false;
+            }
+        }
         const currentDrawing = this.getCurrentDrawingModel();
         if (!currentDrawing) {
             return false;
@@ -2613,7 +2626,17 @@ export class OutlineEditor {
         return nextVisible;
     }
 
-    private copySelectedShapesToPairedDrawing(): boolean {
+    private async copySelectedShapesToPairedDrawing(): Promise<boolean> {
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return false;
+            }
+        }
         const sourceDrawing = this.getCurrentDrawingModel();
         if (!sourceDrawing) {
             return false;
@@ -21386,6 +21409,16 @@ export class OutlineEditor {
      */
     async deleteSelectedNodes(): Promise<void> {
         if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return;
+            }
+        }
+        if (
             this.hasPendingKeyboardPreviewCommit() ||
             (this._keyboardPreviewCommitState?.kind ?? 'idle') !== 'idle'
         ) {
@@ -22087,6 +22120,17 @@ export class OutlineEditor {
 
     async onKeyDown(e: KeyboardEvent) {
         if (!this.active) return;
+        const isModifierOnlyKey =
+            e.key === 'Shift' ||
+            e.key === 'Alt' ||
+            e.key === 'Meta' ||
+            e.key === 'Control';
+        if (this.isDragCommitInFlight && !isModifierOnlyKey) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return;
+            }
+        }
         const isKeyboardPreviewArrowKey =
             !e.metaKey &&
             !e.ctrlKey &&
@@ -22103,11 +22147,6 @@ export class OutlineEditor {
         if (isKeyboardPreviewArrowKey && inFlight) {
             await inFlight;
         }
-        const isModifierOnlyKey =
-            e.key === 'Shift' ||
-            e.key === 'Alt' ||
-            e.key === 'Meta' ||
-            e.key === 'Control';
         if (
             this.hasPendingKeyboardPreviewCommit() &&
             !isKeyboardPreviewArrowKey &&
@@ -22132,7 +22171,7 @@ export class OutlineEditor {
             e.code === 'KeyB'
         ) {
             e.preventDefault();
-            this.copySelectedShapesToPairedDrawing();
+            await this.copySelectedShapesToPairedDrawing();
             return;
         }
         // Handle space bar press to enter preview mode and enable panning
@@ -22439,6 +22478,16 @@ export class OutlineEditor {
     }
 
     private async cycleRootFeatureVariations(moveUp: boolean): Promise<void> {
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return;
+            }
+        }
         const featureVariations =
             this.getRootGlyphModel()?.featureVariations || [];
         if (featureVariations.length === 0) {
@@ -22898,6 +22947,12 @@ export class OutlineEditor {
             );
             return;
         }
+        if (this.isDragCommitInFlight) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active || this.suppressAutoDrawingMatching) {
+                return;
+            }
+        }
 
         const parsedStack = this.parseGlyphStack();
         const rootGlyphName = this.getAuthoringRootGlyphName();
@@ -23247,7 +23302,12 @@ export class OutlineEditor {
                 error
             );
         }
-        if (exactDrawingData && isCurrentFetch()) {
+        if (
+            exactDrawingData &&
+            isCurrentFetch() &&
+            !this.draggingSomething &&
+            !this.isDragCommitInFlight
+        ) {
             this.applyExactSelectedDrawingData(exactDrawingData, null);
             this.finalizeFetchedDrawingData(glyphName, skipRender);
         }
@@ -24160,6 +24220,16 @@ export class OutlineEditor {
         // With glyph_stack approach: we DON'T swap drawingData, we just update the stack
         // drawingData ALWAYS remains the root glyph's data
         // skipUIUpdate: if true, skip UI updates (useful when rebuilding component stack)
+        if (
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction
+        ) {
+            await this.prepareForHistoryUndoRedo();
+            if (!this.active) {
+                return;
+            }
+        }
         if (this.hasPendingKeyboardPreviewCommit()) {
             await this.flushPendingKeyboardPreviewCommit();
             if (!this.active) {

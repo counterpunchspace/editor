@@ -32401,7 +32401,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         draggingSomething:
                                             oe?.draggingSomething === true,
                                         inTransaction:
-                                            w.patchSyncEngine?.isInTransaction?.() ===
+                                            w.patchSyncEngine?.inTransaction ===
                                             true
                                     };
                                 }),
@@ -32525,8 +32525,8 @@ test.describe('cloud collaboration fuzz', () => {
                                         ).find((a: any) => a?.name === 'top');
                                         return {
                                             inTransaction:
-                                                w.patchSyncEngine?.isInTransaction?.() ===
-                                                true,
+                                                w.patchSyncEngine
+                                                    ?.inTransaction === true,
                                             draggingSomething:
                                                 oe?.draggingSomething === true,
                                             pendingRemoteRefreshAfterDrag:
