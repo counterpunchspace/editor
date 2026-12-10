@@ -69,6 +69,7 @@ describe('binary font export', () => {
             write: jest.fn().mockResolvedValue(undefined),
             close: jest.fn().mockResolvedValue(undefined)
         });
+        resolvePicker = null;
         showSaveFilePickerMock = jest.fn().mockImplementation(
             () =>
                 new Promise((resolve) => {
@@ -136,7 +137,9 @@ describe('binary font export', () => {
     });
 
     function finishPicker() {
-        resolvePicker({
+        const resolve = resolvePicker;
+        resolvePicker = null;
+        resolve?.({
             name: 'Example.ttf',
             createWritable: createWritableMock
         });
@@ -236,8 +239,9 @@ describe('binary font export', () => {
 
         const { exportBinaryFont } = require('../js/binary-font-export.ts');
         const exportPromise = exportBinaryFont();
-        await flushAsyncWork();
-        await flushAsyncWork();
+        for (let i = 0; i < 10 && !resolvePicker; i += 1) {
+            await flushAsyncWork();
+        }
         finishPicker();
         await exportPromise;
 
@@ -328,7 +332,9 @@ describe('binary font export', () => {
         finishPicker();
         await exportPromise;
 
-        expect(seedWorkerDocumentSetMock).toHaveBeenCalledWith(documentSet);
+        expect(seedWorkerDocumentSetMock).toHaveBeenCalledWith(documentSet, {
+            skipInitAwait: true
+        });
         expect(bootstrapWorkerCacheFromFontStateMock).not.toHaveBeenCalled();
         expect(
             seedWorkerDocumentSetMock.mock.invocationCallOrder[0]
@@ -346,7 +352,8 @@ describe('binary font export', () => {
         await exportPromise;
 
         expect(bootstrapWorkerCacheFromFontStateMock).toHaveBeenCalledWith(
-            new Uint8Array([4, 5, 6])
+            new Uint8Array([4, 5, 6]),
+            { skipInitAwait: true }
         );
         expect(seedWorkerDocumentSetMock).not.toHaveBeenCalled();
     });
@@ -375,8 +382,9 @@ describe('binary font export', () => {
         const { exportBinaryFont } = require('../js/binary-font-export.ts');
 
         const exportPromise = exportBinaryFont();
-        await flushAsyncWork();
-        await flushAsyncWork();
+        for (let i = 0; i < 10 && !resolvePicker; i += 1) {
+            await flushAsyncWork();
+        }
         finishPicker();
         await exportPromise;
 

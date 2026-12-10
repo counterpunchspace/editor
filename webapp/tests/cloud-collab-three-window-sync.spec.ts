@@ -429,11 +429,20 @@ test.describe('three-window sync scenarios', () => {
             await mainPage.evaluate(() => {
                 const bridge = (window as any).changeBridge;
                 (window as any).__cloudGlyphSyncTrace = [];
-                const adapters = Array.from(
-                    (
-                        window as any
-                    ).cloudPlugin?._liveSession?._adapters?.values?.() ?? []
-                );
+                const session = (window as any).cloudPlugin?._liveSession;
+                const adapters: any[] = [];
+                if (session?.coreAdapter) {
+                    adapters.push(session.coreAdapter);
+                }
+                for (const [, state] of session?._transportStates ?? []) {
+                    if (
+                        (state.kind === 'socket' ||
+                            state.kind === 'draining') &&
+                        state.adapter
+                    ) {
+                        adapters.push(state.adapter);
+                    }
+                }
                 for (const adapter of adapters as any[]) {
                     const socket = adapter?._ws;
                     if (!socket || socket.__cloudTraceWrapped) {

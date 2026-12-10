@@ -52,7 +52,7 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(posted[3].compileRequest.featureOverlay).toBe('');
     });
 
-    test('M34.7b & M34.8c: fontc-worker openFontSparse delegates to handleOpenFontMessage which resets Rust Y.Doc up front and uses postTypedWorkerError', () => {
+    test('M34.7b & M34.8c: fontc-worker openFontSparse delegates to handleOpenFontMessage which defers Rust Y.Doc reset until after wasmOpen (CW-255) and uses postTypedWorkerError', () => {
         const workerSrc = fs.readFileSync(
             path.join(__dirname, '../js/fontc-worker.ts'),
             'utf8'
@@ -68,17 +68,19 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(helperEnd).toBeGreaterThan(helperStart);
         const helperBlock = workerSrc.slice(helperStart, helperEnd);
 
-        const resetIdx = helperBlock.indexOf('reset_ydoc_set();');
         const prepareIdx = helperBlock.indexOf('prepareOpenFontWasmInput(');
-        expect(resetIdx).toBeGreaterThan(-1);
-        expect(prepareIdx).toBeGreaterThan(resetIdx);
+        const wasmOpenIdx = helperBlock.indexOf('config.wasmOpen(');
+        const resetIdx = helperBlock.indexOf('reset_ydoc_set();');
+        expect(prepareIdx).toBeGreaterThan(-1);
+        expect(wasmOpenIdx).toBeGreaterThan(prepareIdx);
+        expect(resetIdx).toBeGreaterThan(wasmOpenIdx);
         expect(helperBlock).toContain(
             'postTypedWorkerError(id, config.messageType, e)'
         );
 
         const sparseStart = workerSrc.indexOf('openFontSparse: (ctx) =>');
         const sparseEnd = workerSrc.indexOf(
-            'getGlyphsJsonBatch: (ctx) =>',
+            'getGlyphsJsonBatch: typedWorkerHandler(',
             sparseStart
         );
         expect(sparseStart).toBeGreaterThan(-1);
@@ -89,22 +91,19 @@ describe('Mega-Round 34 compile-pipeline audit fixes', () => {
         expect(sparseBlock).toContain('wasmOpen: open_font_file_sparse');
         expect(sparseBlock).toContain("resultField: 'envelopeJson'");
 
-        const batchStart = workerSrc.indexOf('getGlyphsJsonBatch: (ctx) =>');
-        const batchEnd = workerSrc.indexOf(
-            'getGlyphOutlines: (ctx) =>',
-            batchStart
+        expect(workerSrc).toContain(
+            "getGlyphsJsonBatch: typedWorkerHandler(\n        'getGlyphsJsonBatch',"
         );
-        expect(batchStart).toBeGreaterThan(-1);
-        expect(batchEnd).toBeGreaterThan(batchStart);
-        expect(workerSrc.slice(batchStart, batchEnd)).toContain(
-            "errorMode: 'typed'"
+        expect(workerSrc).toContain(
+            "sourceWasmOp: typedWorkerHandler(\n        'sourceWasmOp',"
         );
-
-        const sourceOpStart = workerSrc.indexOf('sourceWasmOp: (ctx) =>');
-        expect(sourceOpStart).toBeGreaterThan(-1);
-        expect(workerSrc.slice(sourceOpStart, sourceOpStart + 400)).toContain(
-            "errorMode: 'typed'"
+        const typedHelperStart = workerSrc.indexOf(
+            'function typedWorkerHandler('
         );
+        expect(typedHelperStart).toBeGreaterThan(-1);
+        expect(
+            workerSrc.slice(typedHelperStart, typedHelperStart + 600)
+        ).toContain("errorMode: 'typed'");
         expect(workerSrc).toContain(
             'postTypedWorkerError(\n                data.id,\n                messageType,\n                error,'
         );

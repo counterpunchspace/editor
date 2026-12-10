@@ -6641,7 +6641,14 @@ export class PatchSyncEngine {
             });
         }
         if (names.length === 0) {
-            for (const name of this._glyphIdByName.keys()) {
+            for (const [name, glyphId] of this._glyphIdByName) {
+                const residentShard = this._glyphShards.get(glyphId);
+                if (
+                    residentShard?.kind === 'live' &&
+                    residentShard.doc.getMap('glyph').size === 0
+                ) {
+                    continue;
+                }
                 if (name && !seen.has(name)) {
                     seen.add(name);
                     names.push(name);
@@ -10892,7 +10899,9 @@ export class PatchSyncEngine {
         newVal: unknown
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
-        this._assertLocalWriteAllowed('edit');
+        if (this._tx.kind !== 'open') {
+            this._assertLocalWriteAllowed('edit');
+        }
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident([...path, prop], oldVal, newVal);
 
@@ -10920,7 +10929,9 @@ export class PatchSyncEngine {
         newValue: unknown
     ): void {
         if (this._suppressRecording || this._isSyncing) return;
-        this._assertLocalWriteAllowed('edit');
+        if (this._tx.kind !== 'open') {
+            this._assertLocalWriteAllowed('edit');
+        }
         assertCloudAssetMutable();
         this._assertSparseWriteClosureResident(path, oldValue, newValue);
 
@@ -14760,21 +14771,6 @@ export class PatchSyncEngine {
         const fontRecord = this._fontJson as Record<string, unknown>;
         const nextTopLevelKeys = this._logicalTopLevelKeys();
 
-        const preserveDormantExisting =
-            options?.preserveDormantExisting === true;
-        if (!preserveDormantExisting) {
-            this._withGlyphEvictionSuspended(() =>
-                this._syncAllGlyphsFromYDoc(
-                    options?.mergeExistingGlyphs === true,
-                    { preserveDormantExisting }
-                )
-            );
-        } else {
-            this._syncAllGlyphsFromYDoc(options?.mergeExistingGlyphs === true, {
-                preserveDormantExisting
-            });
-        }
-
         for (const key of nextTopLevelKeys) {
             if (key === 'glyphs' || key === 'glyphOrder') {
                 continue;
@@ -14792,6 +14788,21 @@ export class PatchSyncEngine {
             if (!nextTopLevelKeys.has(key)) {
                 delete fontRecord[key];
             }
+        }
+
+        const preserveDormantExisting =
+            options?.preserveDormantExisting === true;
+        if (!preserveDormantExisting) {
+            this._withGlyphEvictionSuspended(() =>
+                this._syncAllGlyphsFromYDoc(
+                    options?.mergeExistingGlyphs === true,
+                    { preserveDormantExisting }
+                )
+            );
+        } else {
+            this._syncAllGlyphsFromYDoc(options?.mergeExistingGlyphs === true, {
+                preserveDormantExisting
+            });
         }
     }
 
@@ -17904,6 +17915,16 @@ export class PatchSyncEngine {
                 reusePreStampedTokens ? revisionTokensForCommit : undefined
             );
         } finally {
+            for (const remap of glyphNameRemaps) {
+                this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
+            }
+            for (const remap of glyphNameRemaps) {
+                if (!remap.newName) {
+                    continue;
+                }
+                this._glyphIdByName.set(remap.newName, remap.glyphId);
+                this._glyphNameById.set(remap.glyphId, remap.newName);
+            }
             const persistChainAfterEmit = this._cloudEmitPersistChain;
             const releaseCatalogDefer = (): void => this._releaseCatalogDefer();
             if (persistChainAfterEmit !== persistChainBeforeEmit) {
@@ -17914,17 +17935,6 @@ export class PatchSyncEngine {
             } else {
                 releaseCatalogDefer();
             }
-        }
-
-        for (const remap of glyphNameRemaps) {
-            this._deleteGlyphNameIfOwned(remap.oldName, remap.glyphId);
-        }
-        for (const remap of glyphNameRemaps) {
-            if (!remap.newName) {
-                continue;
-            }
-            this._glyphIdByName.set(remap.newName, remap.glyphId);
-            this._glyphNameById.set(remap.glyphId, remap.newName);
         }
 
         if (!this._isApplyingRemote) {

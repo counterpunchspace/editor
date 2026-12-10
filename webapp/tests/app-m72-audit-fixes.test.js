@@ -430,6 +430,7 @@ describe('Cycle 72 General App audit fixes', () => {
         test('does not invoke destroyed PyProxy during in-flight rediscovery and destroys stale concurrent results', async () => {
             const deferredRuns = [];
             jest.doMock('../js/skills/host-python', () => ({
+                ...jest.requireActual('../js/skills/host-python'),
                 runHostPythonAsync: jest.fn(
                     () =>
                         new Promise((resolve) => {

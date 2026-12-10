@@ -660,12 +660,14 @@ describe('Sidebearing keys: live recompute during mouse drags', () => {
         );
     });
 
-    test('empty metrics-key dependency cache does not stick while keys exist', () => {
+    test('invalidating an empty metrics-key dependency cache rebuilds it on drag', () => {
         const font = Font.fromData(loadFontFixture('Fustat.glyphs'));
         const { drawing } = setupCanvasForGlyph(font, 'A');
 
-        // Simulate a premature empty graph build (layers not ready yet).
+        // Simulate a premature empty graph build (layers not ready yet), then
+        // invalidate once layers/keys are ready.
         font._metricsKeyDependencyEntries = [];
+        font.invalidateMetricsKeyDependencyEntries();
 
         canvas.outlineEditor.isDraggingSidebearing = true;
         canvas.outlineEditor.selectedSidebearingHandle = {

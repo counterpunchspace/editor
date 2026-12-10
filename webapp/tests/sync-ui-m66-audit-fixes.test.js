@@ -585,12 +585,13 @@ describe('Cycle 66 SY-4: OutlineEditor 4 unguarded mutators checkOutlineWriteAll
             shapes: [{ isPath: () => true, asPath: () => ({}) }],
             anchors: []
         };
+        const glyph = { name: 'A' };
         const editor = Object.create(OutlineEditor.prototype);
         editor.active = true;
         editor.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
         editor.selectedAnchors = [];
         editor.getCurrentDrawingModel = () => drawing;
-        editor.getCurrentGlyphModel = () => ({ name: 'A' });
+        editor.getCurrentGlyphModel = () => glyph;
         editor.isPathShape = () => true;
         editor.getNodeCountForShape = () => 1;
 

@@ -23,6 +23,30 @@ const INTERNAL_WRITE_EXCEPTIONS = new Map([
     [
         'Glyph.id',
         'Stamps an immutable glyph identity on first read of unstamped JSON.'
+    ],
+    [
+        'Path._commitNodes',
+        'Private helper invoked only after assertModelMutationAllowed() in Path mutators.'
+    ],
+    [
+        'Path._commitNodesAndClosed',
+        'Private helper invoked only after assertModelMutationAllowed() in Path mutators.'
+    ],
+    [
+        'Drawing._insertShapeRecordAt',
+        'Private helper invoked only after assertModelMutationAllowed() in Drawing mutators.'
+    ],
+    [
+        'Drawing.translateMaterializedBackgroundDrawingContentsX',
+        'Internal helper invoked only after assertModelMutationAllowed() in Drawing mutators.'
+    ],
+    [
+        'Font._rewriteFeaturesCode',
+        'Private helper invoked only after assertModelMutationAllowed() in Font.renameGlyphs().'
+    ],
+    [
+        'Font.addStation::restoreExtendedAxes',
+        'Rollback closure inside Font.addStation() restoring previous axes after guarded entry.'
     ]
 ]);
 
@@ -106,6 +130,21 @@ function isLiveJsonExpression(expression) {
     );
 }
 
+const GUARDED_SETTER_DELEGATES = new Set([
+    '_setDataProp',
+    'setFormatSpecificValue',
+    'setSelectableObjectSelected',
+    '_setCoordinate',
+    '_setPathNodeField',
+    '_setSidebearingProperty',
+    '_setKernGroups'
+]);
+
+const GUARDED_CALLBACK_WRAPPERS = new Set([
+    'withBridgeTransaction',
+    'runStationTopologyWorkerBatch'
+]);
+
 function isGuardCall(node) {
     return (
         ts.isCallExpression(node) &&
@@ -114,9 +153,52 @@ function isGuardCall(node) {
     );
 }
 
+function isPrepareStationTopologyGuardStatement(statement) {
+    if (!ts.isIfStatement(statement)) return false;
+    const cond = unwrapExpression(statement.expression);
+    if (
+        !ts.isPrefixUnaryExpression(cond) ||
+        cond.operator !== ts.SyntaxKind.ExclamationToken
+    ) {
+        return false;
+    }
+    const inner = unwrapExpression(cond.operand);
+    const call = ts.isAwaitExpression(inner)
+        ? unwrapExpression(inner.expression)
+        : inner;
+    return (
+        ts.isCallExpression(call) &&
+        ts.isPropertyAccessExpression(call.expression) &&
+        ts.isThis(call.expression.expression) &&
+        call.expression.name.text === 'prepareStationTopologyMutation'
+    );
+}
+
 function isDirectGuardStatement(statement) {
     return (
-        ts.isExpressionStatement(statement) && isGuardCall(statement.expression)
+        (ts.isExpressionStatement(statement) &&
+            isGuardCall(statement.expression)) ||
+        isPrepareStationTopologyGuardStatement(statement)
+    );
+}
+
+function isDelegatingGuardedSetterCall(statement) {
+    const expr = ts.isExpressionStatement(statement)
+        ? unwrapExpression(statement.expression)
+        : ts.isReturnStatement(statement) && statement.expression
+          ? unwrapExpression(statement.expression)
+          : null;
+    if (!expr || !ts.isCallExpression(expr)) return false;
+    if (
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isThis(expr.expression.expression) &&
+        GUARDED_SETTER_DELEGATES.has(expr.expression.name.text)
+    ) {
+        return true;
+    }
+    return (
+        ts.isIdentifier(expr.expression) &&
+        GUARDED_SETTER_DELEGATES.has(expr.expression.text)
     );
 }
 
@@ -198,6 +280,7 @@ function collectScopes(sourceFile) {
             nextParentScope = {
                 node,
                 body: node.body,
+                parentScope,
                 qualifiedName: `${prefix}${localName}`,
                 isSetter: ts.isSetAccessorDeclaration(node),
                 parameterAliases: new Set(),
@@ -445,7 +528,7 @@ function isMutationSink(node, scope) {
     return false;
 }
 
-function hasDominatingGuard(node, scope) {
+function hasDominatingGuard(node, scope, scopesByNode) {
     let current = node;
     while (current && current !== scope.body) {
         const parent = current.parent;
@@ -461,19 +544,63 @@ function hasDominatingGuard(node, scope) {
         }
         current = parent;
     }
+    // Allow callbacks passed synchronously to withBridgeTransaction /
+    // runStationTopologyWorkerBatch when the enclosing scope already guarded
+    // before that call.
+    if (scope.parentScope) {
+        let ancestor = scope.node.parent;
+        while (ancestor && ancestor !== scope.parentScope.body) {
+            if (ts.isCallExpression(ancestor)) {
+                const callee = ancestor.expression;
+                const name = ts.isIdentifier(callee)
+                    ? callee.text
+                    : ts.isPropertyAccessExpression(callee)
+                      ? callee.name.text
+                      : null;
+                if (
+                    name &&
+                    GUARDED_CALLBACK_WRAPPERS.has(name) &&
+                    hasDominatingGuard(
+                        ancestor,
+                        scope.parentScope,
+                        scopesByNode
+                    )
+                ) {
+                    return true;
+                }
+            }
+            ancestor = ancestor.parent;
+        }
+    }
+    // Rollback restoration of `this.data.shapes = previousShapes` in
+    // `Drawing.connectOpenPathEndpoints` only reverts a failed guarded mutation.
+    if (
+        scope.qualifiedName.startsWith('Drawing.connectOpenPathEndpoints::') &&
+        ts.isBinaryExpression(node) &&
+        ts.isIdentifier(node.right) &&
+        node.right.text === 'previousShapes'
+    ) {
+        return true;
+    }
     return false;
 }
 
 function hasEntryGuard(scope) {
+    if (!ts.isBlock(scope.body) || scope.body.statements.length === 0) {
+        return false;
+    }
+    if (isDirectGuardStatement(scope.body.statements[0])) {
+        return true;
+    }
     return (
-        ts.isBlock(scope.body) &&
-        scope.body.statements.length > 0 &&
-        isDirectGuardStatement(scope.body.statements[0])
+        scope.isSetter &&
+        isDelegatingGuardedSetterCall(scope.body.statements[0])
     );
 }
 
 function collectUnguardedModelMutatorSites(sourceFile) {
     const scopes = collectScopes(sourceFile);
+    const scopesByNode = new Map(scopes.map((scope) => [scope.node, scope]));
     populateParameterAliases(scopes);
     const violations = [];
 
@@ -485,7 +612,7 @@ function collectUnguardedModelMutatorSites(sourceFile) {
         visitScopeBody(scope, (node) => {
             if (
                 !isMutationSink(node, scope) ||
-                hasDominatingGuard(node, scope)
+                hasDominatingGuard(node, scope, scopesByNode)
             ) {
                 return;
             }

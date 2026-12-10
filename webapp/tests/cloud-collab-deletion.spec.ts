@@ -61,7 +61,7 @@ async function proveGlyphDeletion(page: Page, assetId: string): Promise<void> {
         .poll(() =>
             page.evaluate(
                 () =>
-                    (window as any).cloudPlugin._glyphOrphanState
+                    (window as any).cloudPlugin.catalogSyncState?.orphanState
                         ?.reconciled === true
             )
         )

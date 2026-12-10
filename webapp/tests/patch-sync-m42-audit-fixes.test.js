@@ -459,20 +459,27 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
                 listSparseWriteBlockers: () => []
             };
             let resolveBatch;
+            let batchRequested;
+            const batchRequestedPromise = new Promise((resolve) => {
+                batchRequested = resolve;
+            });
             window.currentFontModel = font;
             window.patchSyncEngine = bridge;
             window.fontManager = {
                 buildWorkerAddStationWithInterpolatedDrawingsBatch: jest.fn(
-                    () =>
-                        new Promise((resolve) => {
+                    () => {
+                        batchRequested();
+                        return new Promise((resolve) => {
                             resolveBatch = resolve;
-                        })
+                        });
+                    }
                 )
             };
 
             const promise = font.addStation(undefined, {
                 location: { wght: 900 }
             });
+            await batchRequestedPromise;
             // Axis was tentatively extended to 900 before worker await.
             expect(font._data.axes[0].max).toBe(900);
 
@@ -585,8 +592,7 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
                 resolveHydration(['a']);
                 await p;
 
-                expect(fm.coveredSparseHydrationKey).toBeNull();
-                expect(fm.coveredSparseHydrationState).toBeNull();
+                expect(fm._sparseHydrationState).toEqual({ kind: 'idle' });
             } finally {
                 window.cloudPlugin = prevCloudPlugin;
             }

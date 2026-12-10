@@ -101,6 +101,12 @@ test.describe('Cross-window ChangeBridge sync', () => {
 
         await alignEditorCanvas(linkedPage, 'a', { wght: 200 });
 
+        await mainPage.evaluate(async () => {
+            await (window as any).fontManager?.ensureLocalGlyphsHydrated?.([
+                'a'
+            ]);
+        });
+
         const outlineLastSyncTime = await getLastFontModelSyncTime(linkedPage);
         const outlineEditResult = await mainPage.evaluate(async (drawingId) => {
             const bridge = (window as any).changeBridge;
@@ -375,7 +381,10 @@ async function nudgeFirstNode(
     dx: number
 ): Promise<void> {
     const result = await page.evaluate(
-        ({ layerId: drawingId, dx }) => {
+        async ({ layerId: drawingId, dx }) => {
+            await (window as any).fontManager?.ensureLocalGlyphsHydrated?.([
+                'a'
+            ]);
             const bridge = (window as any).changeBridge;
             const drawing = (window as any).currentFontModel
                 .findGlyph('a')

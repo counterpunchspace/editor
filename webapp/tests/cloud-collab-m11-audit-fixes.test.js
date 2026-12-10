@@ -109,6 +109,7 @@ describe('Mega-Round 11 cloud collab audit fixes', () => {
             const makeAdapter = (overrides) => ({
                 status: overrides._status ?? 'disconnected',
                 _isStopped: () => overrides._destroyed === true,
+                _outboundInFlightAcks: new Map(),
                 _outboundAckSentAtBySeq: new Map([[1, Date.now() - 60_000]]),
                 _armOutboundAckTimeout: jest.fn(),
                 ...overrides

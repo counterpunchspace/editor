@@ -161,6 +161,7 @@ describe('SY-1: OutlineEditor mixed component+path shapeIndex→pathIndex & shar
         };
         engine._applyKind = 'local';
         engine._isSyncing = false;
+        engine._readOnlyReason = null;
         engine._fontHasGlyphDocuments = () => true;
         engine._findFontJsonGlyphByName = (glyphs, name) =>
             glyphs.find((g) => g.name === name);
@@ -415,7 +416,7 @@ describe('FG-1: GlyphCanvas live kerning preview overlay cleanup & no-op/error r
             });
             requestRecompile.mockClear();
 
-            expect(() => canvas.flushLiveKerningPreview()).toThrow('read-only');
+            expect(() => canvas.flushLiveKerningPreview()).not.toThrow();
             expect(clearSpy).toHaveBeenCalledWith({ notifyPeers: false });
             expect(requestRecompile).toHaveBeenCalledWith({
                 compileContext: {

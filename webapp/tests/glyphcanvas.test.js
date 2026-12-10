@@ -2031,6 +2031,7 @@ describe('GlyphCanvas onMouseUp', () => {
                         { glyphName: 'n', layerId: 'layer-1' },
                         { glyphName: 'a', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'l', layerId: 'layer-1' },
@@ -2156,7 +2157,8 @@ describe('GlyphCanvas onMouseUp', () => {
                 refreshFinalSidebearingSpy.mock.invocationCallOrder[0]
             ).toBeLessThan(saveDrawingDataSpy.mock.invocationCallOrder[0]);
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-sidebearing'
+                'mouse-drag-sidebearing',
+                'layer-1'
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Set RSB',
@@ -2167,6 +2169,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'l', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'l', layerId: 'layer-1' }
@@ -2856,6 +2859,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3047,6 +3051,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with metrics-key side change still syncs even if point description matches', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3069,6 +3074,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3076,6 +3082,7 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor.selectedDrawingId = 'layer-1';
             canvas.outlineEditor.glyphStack = 'A@layer-1';
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._hasMoved = true;
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
@@ -3084,7 +3091,8 @@ describe('GlyphCanvas onMouseUp', () => {
             await canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 });
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3095,6 +3103,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
@@ -3109,6 +3118,7 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3118,6 +3128,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag mouseup waits for final layer save before YDoc sync', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest
@@ -3143,6 +3154,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3150,6 +3162,7 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor.selectedDrawingId = 'layer-1';
             canvas.outlineEditor.glyphStack = 'A@layer-1';
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._hasMoved = true;
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
@@ -3173,6 +3186,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
@@ -3187,6 +3201,7 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             syncSpy.mockRestore();
@@ -3197,6 +3212,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag mouseup rejection skips YDoc sync and resets drag bookkeeping', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const changeBridgeInit = require('../js/change-bridge-init');
@@ -3221,6 +3237,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3228,6 +3245,7 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor.selectedDrawingId = 'layer-1';
             canvas.outlineEditor.glyphStack = 'A@layer-1';
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._hasMoved = true;
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
@@ -3239,10 +3257,11 @@ describe('GlyphCanvas onMouseUp', () => {
 
             await expect(
                 canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 })
-            ).rejects.toBe(saveError);
+            ).resolves.toBeUndefined();
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(syncSpy).not.toHaveBeenCalled();
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
@@ -3259,6 +3278,7 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(queueCanvasRefreshSpy).toHaveBeenCalledTimes(1);
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             syncSpy.mockRestore();
@@ -3269,6 +3289,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with left metrics key syncs when recorded x delta changed', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3300,6 +3321,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3307,6 +3329,7 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor.selectedDrawingId = 'layer-1';
             canvas.outlineEditor.glyphStack = 'A@layer-1';
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._hasMoved = true;
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
@@ -3316,7 +3339,8 @@ describe('GlyphCanvas onMouseUp', () => {
             await canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 });
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3327,6 +3351,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
@@ -3341,6 +3366,7 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3610,6 +3636,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag with left metrics key keeps cumulative x delta across compensated straight-left moves', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3654,6 +3681,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3684,6 +3712,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 { contourIndex: 0, nodeIndex: 1 }
             ];
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
             canvas.outlineEditor.lastGlyphX = null;
@@ -3726,7 +3755,8 @@ describe('GlyphCanvas onMouseUp', () => {
             await canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 });
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -3737,6 +3767,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
@@ -3753,6 +3784,7 @@ describe('GlyphCanvas onMouseUp', () => {
             pointerSpy.mockRestore();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -3877,6 +3909,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 { contourIndex: 0, nodeIndex: 1 }
             ];
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._preDragDesc = "node '(105, 282)'";
             canvas.outlineEditor.lastGlyphX = null;
@@ -3941,7 +3974,8 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(clearLiveDragPreviewSpy).toHaveBeenCalledTimes(1);
             expect(saveDrawingDataSpy).toHaveBeenNthCalledWith(
                 1,
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(canvas.viewportManager.panX).toBe(100);
         } finally {
@@ -3969,6 +4003,7 @@ describe('GlyphCanvas onMouseUp', () => {
 
     test('point drag keeps the last non-null interaction side for undo metadata when the final frame clears _metricsKeyEditedSide', async () => {
         const originalWindowChangeBridge = window.changeBridge;
+        const originalWindowPatchSyncEngine = window.patchSyncEngine;
         const originalFlushPendingDebugEditingFontSaveAfterDrag =
             fontManager.flushPendingDebugEditingFontSaveAfterDrag;
         const syncSpy = jest.spyOn(
@@ -3991,6 +4026,7 @@ describe('GlyphCanvas onMouseUp', () => {
                 recordAdd: jest.fn(),
                 recordRemove: jest.fn()
             };
+            window.patchSyncEngine = window.changeBridge;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag = jest.fn();
 
             canvas.outlineEditor.active = true;
@@ -3998,6 +4034,7 @@ describe('GlyphCanvas onMouseUp', () => {
             canvas.outlineEditor.selectedDrawingId = 'layer-1';
             canvas.outlineEditor.glyphStack = 'A@layer-1';
             canvas.outlineEditor.isDraggingPoint = true;
+            canvas.outlineEditor._hasOpenDragTransaction = true;
             canvas.outlineEditor._dragType = 'point';
             canvas.outlineEditor._hasMoved = true;
             canvas.outlineEditor._preDragDesc = "node '(205, 182)'";
@@ -4008,7 +4045,8 @@ describe('GlyphCanvas onMouseUp', () => {
             await canvas.outlineEditor.onMouseUp({ clientX: 13, clientY: 23 });
 
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-outline'
+                'mouse-drag-outline',
+                'layer-1'
             );
             expect(syncSpy).toHaveBeenCalledWith(
                 'Drag point',
@@ -4019,6 +4057,7 @@ describe('GlyphCanvas onMouseUp', () => {
                     changedDrawingTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
                     ],
+                    fallbackDrawingId: 'layer-1',
                     sourceDrawingIsRecomposed: false,
                     workerReplayTargets: [
                         { glyphName: 'A', layerId: 'layer-1' }
@@ -4033,6 +4072,7 @@ describe('GlyphCanvas onMouseUp', () => {
             expect(window.changeBridge.endTransaction).toHaveBeenCalled();
         } finally {
             window.changeBridge = originalWindowChangeBridge;
+            window.patchSyncEngine = originalWindowPatchSyncEngine;
             fontManager.flushPendingDebugEditingFontSaveAfterDrag =
                 originalFlushPendingDebugEditingFontSaveAfterDrag;
             buildNodeDescSpy.mockRestore();
@@ -4857,31 +4897,6 @@ describe('GlyphCanvas property panel metrics edits', () => {
         expect(
             window.autoCompileManager.checkAndSchedule
         ).toHaveBeenCalledTimes(1);
-    });
-
-    test('armSidebearingKeyCompileContext routes keyed commits through full sidebearing mode', () => {
-        const requestRecompileWithoutDataChange = jest.fn();
-
-        fontManager.openedFonts = new Map([
-            [
-                'test-font',
-                {
-                    requestRecompileWithoutDataChange
-                }
-            ]
-        ]);
-        fontManager.currentFontId = 'test-font';
-        fontManager.scheduleFullCompileDebounce = jest.fn();
-
-        canvas.armSidebearingKeyCompileContext();
-
-        expect(fontManager.lastChangeSource).toBe('keyboard-sidebearing');
-        expect(fontManager.lastEditType).toBeNull();
-        expect(requestRecompileWithoutDataChange).not.toHaveBeenCalled();
-        expect(fontManager.scheduleFullCompileDebounce).not.toHaveBeenCalled();
-        expect(
-            window.autoCompileManager.checkAndSchedule
-        ).not.toHaveBeenCalled();
     });
 
     test('commitPropertyPanelValue leaves the viewport unchanged for left sidebearing edits', async () => {
@@ -10456,6 +10471,7 @@ describe('GlyphCanvas deleteSelectedNodes', () => {
     test('restores a component transform from the model during exact refresh', () => {
         const editor = canvas.outlineEditor;
         editor.active = true;
+        editor.selectedDrawingId = 'layer-1';
         editor.drawingData = {
             id: 'layer-1',
             width: 500,
@@ -18373,6 +18389,7 @@ describe('OutlineEditor exact selected layers', () => {
                         {
                             id: 'dollar-base',
                             width: 500,
+                            shapes: [],
                             master: {
                                 type: 'DefaultForMaster',
                                 master: 'master-1'
@@ -18381,6 +18398,7 @@ describe('OutlineEditor exact selected layers', () => {
                         {
                             id: 'dollar-feature',
                             width: 600,
+                            shapes: [],
                             master: {
                                 type: 'AssociatedWithMaster',
                                 master: 'master-1'
@@ -18582,6 +18600,7 @@ describe('OutlineEditor exact selected layers', () => {
                         {
                             id: 'dollar-base',
                             width: 500,
+                            shapes: [],
                             master: {
                                 type: 'DefaultForMaster',
                                 master: 'master-1'
@@ -18590,6 +18609,7 @@ describe('OutlineEditor exact selected layers', () => {
                         {
                             id: 'dollar-feature',
                             width: 600,
+                            shapes: [],
                             master: {
                                 type: 'AssociatedWithMaster',
                                 master: 'master-1'
@@ -18617,6 +18637,8 @@ describe('OutlineEditor exact selected layers', () => {
             .spyOn(canvas, 'updatePropertiesUI')
             .mockResolvedValue();
 
+        const previousCurrentFontModel = window.currentFontModel;
+        window.currentFontModel = font;
         currentFontSpy.mockReturnValue({ fontModel: font });
         fetchGlyphDataSpy.mockResolvedValue({
             glyphName: 'dollar',
@@ -18779,6 +18801,7 @@ describe('OutlineEditor exact selected layers', () => {
                 .drawings.some((drawing) => drawing.id === 'dollar-feature')
         ).toBe(false);
 
+        window.currentFontModel = previousCurrentFontModel;
         updatePropertiesUISpy.mockRestore();
     });
 

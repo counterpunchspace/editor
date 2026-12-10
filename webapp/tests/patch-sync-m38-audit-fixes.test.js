@@ -135,13 +135,22 @@ describe('Mega-Round 38 sync / model / font-info audit fixes', () => {
 
         let capturedOld = null;
         let capturedNew = null;
+        let recordingSuppressed = false;
         window.patchSyncEngine = {
             beginTransaction: jest.fn(),
             endTransaction: jest.fn(),
-            runWithoutRecording: (fn) => fn(),
-            recordChange: (op) => {
-                capturedOld = op.oldValue;
-                capturedNew = op.newValue;
+            runWithoutRecording: (fn) => {
+                recordingSuppressed = true;
+                try {
+                    return fn();
+                } finally {
+                    recordingSuppressed = false;
+                }
+            },
+            recordChange: (_path, _prop, oldVal, newVal) => {
+                if (recordingSuppressed) return;
+                capturedOld = oldVal;
+                capturedNew = newVal;
             },
             applySyntheticChangeSet: (_label, ops) => {
                 capturedOld = ops[0].oldValue;
@@ -195,11 +204,10 @@ describe('Mega-Round 38 sync / model / font-info audit fixes', () => {
 
         const manager = Object.create(FontInfoManagerProto);
         manager.compileFilterPicker = null;
-        manager.compileFilterPickerEscape = null;
 
         manager.openCompileFilterPicker();
         expect(document.querySelector('.info-popup-overlay')).not.toBeNull();
-        expect(manager.compileFilterPickerEscape).not.toBeNull();
+        expect(manager.compileFilterPicker).not.toBeNull();
 
         // Dispatch Escape on document body (outside overlay focus) — bindModalEscape handles it.
         const escapeEvent = new KeyboardEvent('keydown', {
@@ -210,7 +218,7 @@ describe('Mega-Round 38 sync / model / font-info audit fixes', () => {
         document.body.dispatchEvent(escapeEvent);
         expect(escapeEvent.defaultPrevented).toBe(true);
         expect(document.querySelector('.info-popup-overlay')).toBeNull();
-        expect(manager.compileFilterPickerEscape).toBeNull();
+        expect(manager.compileFilterPicker).toBeNull();
 
         // Features search Escape handler must ignore already-prevented Escape events.
         const input = document.createElement('input');

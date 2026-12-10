@@ -11,7 +11,8 @@ const { relayGlyphStateToLinkedWindows, sha256Digest } = cloudAdapterSupport;
 const { collaborationMessageKey } = require('../js/collaboration-message.ts');
 const {
     CloudDurableWal,
-    CloudWalPersistError
+    CloudWalPersistError,
+    recordKey
 } = require('../js/cloud-durable-wal.ts');
 const { CloudLiveSession } = require('../js/cloud-live-session.ts');
 const {
@@ -136,16 +137,21 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
         try {
             const wal = new CloudDurableWal();
             let resolvePut;
+            let putSpy;
             const putStarted = new Promise((r) => {
-                jest.spyOn(wal, '_putRowsWithRetry').mockImplementation(
-                    () =>
-                        new Promise((resolve) => {
-                            resolvePut = resolve;
-                            r();
-                        })
-                );
+                putSpy = jest
+                    .spyOn(wal, '_putRowsWithRetry')
+                    .mockImplementation(
+                        () =>
+                            new Promise((resolve) => {
+                                resolvePut = resolve;
+                                r();
+                            })
+                    );
             });
-            jest.spyOn(wal, '_deleteKeysWithRetry').mockResolvedValue();
+            const deleteSpy = jest
+                .spyOn(wal, '_deleteKeysWithRetry')
+                .mockResolvedValue();
 
             const listener = jest.fn();
             wal.onChange(listener);
@@ -167,13 +173,18 @@ describe('Mega-Round 14 cloud collab audit fixes (#995.1–#995.8)', () => {
             await appendPromise;
 
             expect(listener).not.toHaveBeenCalled();
-            // CT-67: post-close WAL durability still retains the written row.
-            expect(wal.recordsFor()).toHaveLength(1);
+            // CT-67: close() clears in-memory write tracking so closed WAL _records
+            // stays empty while the IDB write still completes and tracks the persisted key.
+            expect(wal.recordsFor()).toHaveLength(0);
+            expect(putSpy).toHaveBeenCalledTimes(1);
+            expect(wal._persistedKeys.has(recordKey(record))).toBe(true);
 
-            // An acknowledgeMany arriving after close must not open a new BroadcastChannel.
+            // An acknowledgeMany arriving after close must not open a new BroadcastChannel,
+            // and still deletes the persisted IDB key.
             await wal.acknowledgeMany('asset-1', 'font-core', [
                 'tx-post-close'
             ]);
+            expect(deleteSpy).toHaveBeenCalledWith([recordKey(record)]);
             expect(createdChannels).toBe(0);
             expect(closedChannels).toBe(0);
             expect(listener).not.toHaveBeenCalled();

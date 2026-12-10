@@ -12,6 +12,9 @@ const {
     computeLocalWorkingSetNames
 } = require('../js/local-sparse-hydrator.ts');
 const { PatchSyncEngine } = require('../js/patch-sync-engine.ts');
+const {
+    sparseWriteClosureIds
+} = require('../js/filesystem-plugins/cloud-font-deps.ts');
 
 function makeMinimalCoreFont(glyphOrder) {
     return {
@@ -151,6 +154,32 @@ describe('Local sparse font open & hydration', () => {
             'Eacute',
             'B'
         ]);
+
+        // fontDeps.edges must be oriented forward (dependent -> component/base)
+        // so sparseWriteClosureIds walks reverse dependents accurately.
+        const idA = smallBootstrap.glyphIdByName.get('A');
+        const idAcutecomb = smallBootstrap.glyphIdByName.get('acutecomb');
+        const idAacute = smallBootstrap.glyphIdByName.get('Aacute');
+        const idE = smallBootstrap.glyphIdByName.get('E');
+        const idEacute = smallBootstrap.glyphIdByName.get('Eacute');
+        const idB = smallBootstrap.glyphIdByName.get('B');
+        expect(smallBootstrap.fontDeps.edges[idAacute]?.[idA]).toBe('both');
+        expect(smallBootstrap.fontDeps.edges[idAacute]?.[idAcutecomb]).toBe(
+            'component'
+        );
+        expect(smallBootstrap.fontDeps.edges[idA]).toBeUndefined();
+        expect(smallBootstrap.fontDeps.edges[idAcutecomb]).toBeUndefined();
+
+        const writeClosureA = sparseWriteClosureIds({
+            sourceIds: [idA],
+            edges: smallBootstrap.fontDeps.edges
+        });
+        expect(writeClosureA).toEqual(
+            expect.arrayContaining([idAacute, idAcutecomb])
+        );
+        expect(writeClosureA).not.toContain(idE);
+        expect(writeClosureA).not.toContain(idEacute);
+        expect(writeClosureA).not.toContain(idB);
 
         // Typing 'Á' (Aacute) pulls in forward component/metrics deps (A, acutecomb)
         const forwardSet = computeLocalWorkingSetNames(

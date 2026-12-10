@@ -232,16 +232,16 @@ describe('Mega-Round 34 sync / Y.Doc / undo / font-deps / station-reorder fixes'
 
         const undoResult = engine.undo('a', 'M1');
         expect(undoResult).not.toBeNull();
-        // `_replayHistoryActionInScope` snapshots once for rollback; `_prepareHistoryReplay`
-        // must not add a second snapshot or restore when there are no glyph renames.
-        expect(snapSpy).toHaveBeenCalledTimes(1);
+        // Neither `_replayHistoryActionInScope` nor `_prepareHistoryReplay`
+        // snapshots or restores full-font glyph name maps when no glyph renames exist.
+        expect(snapSpy).toHaveBeenCalledTimes(0);
         expect(restoreSpy).toHaveBeenCalledTimes(0);
 
         snapSpy.mockClear();
         restoreSpy.mockClear();
         const redoResult = engine.redo('a', 'M1');
         expect(redoResult).not.toBeNull();
-        expect(snapSpy).toHaveBeenCalledTimes(1);
+        expect(snapSpy).toHaveBeenCalledTimes(0);
         expect(restoreSpy).toHaveBeenCalledTimes(0);
 
         engine.destroy();

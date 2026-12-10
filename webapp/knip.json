@@ -33,6 +33,7 @@
         "harfbuzzjs",
         "jquery",
         "jquery.terminal",
+        "jsdom",
         "marked"
     ],
     "ignoreIssues": {

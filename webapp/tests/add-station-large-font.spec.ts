@@ -129,6 +129,7 @@ test('adding a master to a 1,000-glyph font finishes and keeps the page responsi
             w.__compiles.push((event as CustomEvent).detail?.error ?? null);
         });
     });
+    await page.evaluate(() => (window as any).focusView?.('view-fontinfo'));
     for (const [action, stations] of [
         ['undo', before.masters],
         ['redo', before.masters + 1]

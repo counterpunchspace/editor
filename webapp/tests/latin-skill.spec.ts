@@ -56,7 +56,7 @@ test('adding a composed glyph stays responsive', async ({ page }) => {
     ).toContainText('Composition output for new glyphs');
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="ccmp"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="ccmp"]'
         )
     ).toBeChecked();
     await search.fill('U+1EAC');
@@ -176,17 +176,17 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
     ).toContainText('Empty');
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="none"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="none"]'
         )
     ).toBeVisible();
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="materialized"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="materialized"]'
         )
     ).toBeVisible();
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="ccmp"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="ccmp"]'
         )
     ).toBeChecked();
     await page
@@ -214,7 +214,7 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
     await openAddGlyphs(page);
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="none"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="none"]'
         )
     ).toBeChecked();
     await addSearchedGlyph(page, 'U+08A8');
@@ -492,7 +492,7 @@ test('arabic add glyphs can stay empty or copy composition outlines', async ({
     await openAddGlyphs(page);
     await expect(
         page.locator(
-            '#add-glyphs-modal input[type="radio"][name="composition_output"][value="ccmp"]'
+            '#add-glyphs-modal input[type="radio"][name^="composition_output__"][value="ccmp"]'
         )
     ).toBeChecked();
     await addSearchedGlyph(page, 'U+08A8');

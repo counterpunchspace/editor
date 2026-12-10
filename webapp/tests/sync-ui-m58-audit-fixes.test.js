@@ -344,11 +344,11 @@ describe('SY-5: Convert to Counterpunch awaits async readiness/hydration before 
             'utf8'
         );
         const fnMatch = src.match(
-            /async function runConvertToCounterpunch[\s\S]*?window\.patchSyncEngine\?\.endTransaction\(\);/
+            /async function runConvertToCounterpunch[\s\S]*?runBridgeTransaction\([\s\S]*?\n        \);/
         );
         expect(fnMatch).not.toBeNull();
         const body = fnMatch[0];
-        const beginIdx = body.indexOf('beginTransaction(');
+        const beginIdx = body.indexOf('runBridgeTransaction(');
         const hydrateIdx = body.indexOf('hydrateAllLocalGlyphs');
         const ensureReadyIdx = body.indexOf(
             'featureGeneratorEngine.ensureReady()'

@@ -363,7 +363,7 @@ export async function dumpLiveSessionState(
             const session = w.cloudPlugin?._liveSession;
             const bridge = w.changeBridge;
             return {
-                adapters: [...(session?._adapters?.keys?.() || [])],
+                adapters: session?.liveDocumentIds?.() || [],
                 desired: [...(session?._desiredDocumentIds || [])],
                 active: w.fontManager?.getActiveEditorGlyphName?.() ?? null,
                 current: w.glyphCanvas?.getCurrentGlyphName?.() ?? null,

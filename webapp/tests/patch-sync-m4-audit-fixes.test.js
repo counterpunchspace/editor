@@ -384,9 +384,11 @@ describe('Mega-Round 4 sync & model audit fixes', () => {
                 redo: () => null
             };
 
+            // runBridgeUndoRedo catches and reports refused edits rather than
+            // rejecting, while still clearing in-flight state cleanly.
             await expect(
                 runBridgeUndoRedo('undo', 'A', 'A', 'm1')
-            ).rejects.toThrow('simulated read-only undo failure');
+            ).resolves.toBeUndefined();
 
             // Subsequent call is not blocked by a leaked in-flight flag.
             await expect(

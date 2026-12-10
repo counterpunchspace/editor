@@ -254,14 +254,19 @@ describe('Cycle 57 Sync, Model & UI Audit Fixes', () => {
                 path.join(__dirname, '../js/glyph-overview.ts'),
                 'utf8'
             );
-            const shortcutIdx = overviewSource.indexOf(
-                "e.key.toLowerCase() === 'd'"
-            );
+            const shortcutIdx = overviewSource.indexOf("keyLower === 'd'");
             expect(shortcutIdx).toBeGreaterThan(-1);
-            const snippet = overviewSource.slice(
+            const shortcutSnippet = overviewSource.slice(
                 shortcutIdx,
-                shortcutIdx + 1600
+                shortcutIdx + 400
             );
+            expect(shortcutSnippet).toContain('this.duplicateSelectedGlyphs()');
+
+            const dupIdx = overviewSource.indexOf(
+                'public duplicateSelectedGlyphs()'
+            );
+            expect(dupIdx).toBeGreaterThan(-1);
+            const snippet = overviewSource.slice(dupIdx, dupIdx + 1200);
             expect(snippet).toContain('isGlyphHydrated');
             expect(snippet).toContain('canEditSparseGlyphs');
             expect(snippet).toContain('reportRefusedEdit');

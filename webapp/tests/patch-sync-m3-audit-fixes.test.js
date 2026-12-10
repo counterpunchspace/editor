@@ -417,25 +417,21 @@ describe('Mega-Round 3 sync & model audit fixes', () => {
             engine.undo(undefined, null, 'feature:liga', 'feature')
         ).not.toBeNull();
 
-        // Redo E2 out of order (font) -> now E2 is active.
-        expect(engine.redo(undefined, null, null, 'font')).not.toBeNull();
+        // Attempting to redo newer E2 out of order while earlier overlapping E1
+        // is undone must be blocked (CT-315: E1’s active state changed since E2
+        // was created).
+        expect(engine.redo(undefined, null, null, 'font')).toBeNull();
         expect(engine.getFontJsonSnapshot().features.features[0][1].code).toBe(
-            'sub f i by f_i; # E2'
+            'sub f i by f_i;'
         );
 
-        // Attempting to redo older E1 on top of active newer E2 must be blocked!
-        expect(
-            engine.redo(undefined, null, 'feature:liga', 'feature')
-        ).toBeNull();
-        expect(engine.getFontJsonSnapshot().features.features[0][1].code).toBe(
-            'sub f i by f_i; # E2'
-        );
-
-        // Now undo E2 and redo in proper LIFO order: E1 then E2 must both succeed.
-        expect(engine.undo(undefined, null, null, 'font')).not.toBeNull();
+        // Redoing in proper LIFO order (E1 then E2) must succeed.
         expect(
             engine.redo(undefined, null, 'feature:liga', 'feature')
         ).not.toBeNull();
+        expect(engine.getFontJsonSnapshot().features.features[0][1].code).toBe(
+            'sub f i by f_i; # E1'
+        );
         expect(engine.redo(undefined, null, null, 'font')).not.toBeNull();
         expect(engine.getFontJsonSnapshot().features.features[0][1].code).toBe(
             'sub f i by f_i; # E2'

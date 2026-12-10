@@ -516,7 +516,6 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
                     part: { of: 'tx', index: 0, total: 2 }
                 }
             ]);
-            adapter._partedHeldFromLogId = 15;
             adapter._pendingTailFrames = [];
             adapter._pendingSyncPageMeta = { hasMore: true };
 
@@ -524,7 +523,6 @@ describe('Mega-Round 13 cloud collab audit fixes', () => {
 
             expect(adapter._heldUntilLoaded).toEqual([]);
             expect(adapter._partedInbound.size).toBe(0);
-            expect(adapter._partedHeldFromLogId).toBeNull();
             expect(
                 adapter.initialSyncState.kind === 'receiving-page'
                     ? adapter.initialSyncState.tailFrames

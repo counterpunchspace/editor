@@ -2403,9 +2403,6 @@ describe('Automatic component editing canonical behavior', () => {
         const refreshWorkerCacheForReplayTargetsSpy = jest
             .spyOn(fontManager, 'refreshWorkerCacheForReplayTargets')
             .mockResolvedValue(true);
-        const updateWorkerFontCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         let saveDrawingDataSpy;
 
         try {
@@ -2437,17 +2434,16 @@ describe('Automatic component editing canonical behavior', () => {
                 currentFont.requestRecompileWithoutDataChange
             ).not.toHaveBeenCalled();
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-anchor'
+                'mouse-drag-anchor',
+                'A0'
             );
             expect(refreshGlyphsAfterModelBatchSpy).not.toHaveBeenCalled();
             expect(
                 refreshWorkerCacheForReplayTargetsSpy
             ).not.toHaveBeenCalled();
-            expect(updateWorkerFontCacheSpy).not.toHaveBeenCalled();
         } finally {
             refreshGlyphsAfterModelBatchSpy.mockRestore();
             refreshWorkerCacheForReplayTargetsSpy.mockRestore();
-            updateWorkerFontCacheSpy.mockRestore();
             saveDrawingDataSpy?.mockRestore();
             fontManager.updateEditingSubsetSnapshot([]);
         }
@@ -2472,9 +2468,6 @@ describe('Automatic component editing canonical behavior', () => {
         const refreshWorkerCacheForReplayTargetsSpy = jest
             .spyOn(fontManager, 'refreshWorkerCacheForReplayTargets')
             .mockResolvedValue(true);
-        const updateWorkerFontCacheSpy = jest
-            .spyOn(fontManager, 'updateWorkerFontCache')
-            .mockResolvedValue();
         let saveDrawingDataSpy;
 
         try {
@@ -2515,17 +2508,16 @@ describe('Automatic component editing canonical behavior', () => {
             // Post-commit overview refresh is now handled by the committed-change
             // funnel, so the old separate downstream-sync calls are not issued.
             expect(saveDrawingDataSpy).toHaveBeenCalledWith(
-                'mouse-drag-anchor'
+                'mouse-drag-anchor',
+                'A0'
             );
             expect(refreshGlyphsAfterModelBatchSpy).not.toHaveBeenCalled();
             expect(
                 refreshWorkerCacheForReplayTargetsSpy
             ).not.toHaveBeenCalled();
-            expect(updateWorkerFontCacheSpy).not.toHaveBeenCalled();
         } finally {
             refreshGlyphsAfterModelBatchSpy.mockRestore();
             refreshWorkerCacheForReplayTargetsSpy.mockRestore();
-            updateWorkerFontCacheSpy.mockRestore();
             saveDrawingDataSpy?.mockRestore();
         }
     });

@@ -72,7 +72,13 @@ test('catalog add, rename, and delete settle on a peer and after compaction', as
             })
             .toBe(before + 1);
         await inviteePage.waitForFunction(
-            (name) => !!(window as any).currentFontModel?.findGlyph?.(name),
+            (name) =>
+                Object.values(
+                    ((window as any).fontManager?.currentFont?.babelfontData
+                        ?.glyphCatalog ?? {}) as Record<string, any>
+                ).some(
+                    (entry) => entry?.name === name && entry?.deleted !== true
+                ),
             glyphName,
             { timeout: 120000 }
         );
@@ -87,7 +93,13 @@ test('catalog add, rename, and delete settle on a peer and after compaction', as
         );
         await waitForCloudLiveIdle(ownerPage);
         await inviteePage.waitForFunction(
-            (name) => !!(window as any).currentFontModel?.findGlyph?.(name),
+            (name) =>
+                Object.values(
+                    ((window as any).fontManager?.currentFont?.babelfontData
+                        ?.glyphCatalog ?? {}) as Record<string, any>
+                ).some(
+                    (entry) => entry?.name === name && entry?.deleted !== true
+                ),
             renamed,
             { timeout: 120000 }
         );
@@ -102,7 +114,13 @@ test('catalog add, rename, and delete settle on a peer and after compaction', as
             })
             .toBe(before);
         await inviteePage.waitForFunction(
-            (name) => !(window as any).currentFontModel?.findGlyph?.(name),
+            (name) =>
+                !Object.values(
+                    ((window as any).fontManager?.currentFont?.babelfontData
+                        ?.glyphCatalog ?? {}) as Record<string, any>
+                ).some(
+                    (entry) => entry?.name === name && entry?.deleted !== true
+                ),
             renamed,
             { timeout: 120000 }
         );

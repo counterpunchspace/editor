@@ -297,6 +297,7 @@ describe('SY-1: AddGlyphsDialog & applyCompositionPlan sparse catalog and stale-
         };
         dialog.results = [record];
         dialog.selectedKeys = new Set(['u:67']);
+        dialog.isOpen = () => true;
         dialog.getSourcePlugin = () => null;
         dialog.close = jest.fn();
 
@@ -393,6 +394,7 @@ describe('SY-2: GlyphOverview routes local sparse hydration through fontManager.
         const fakeOverview = {
             getSelectedGlyphNames: () => ['O'],
             isGlyphHydrated: () => false,
+            isGlyphResidentForEdit: () => false,
             isSparseHiddenSupportGlyph: () => false,
             reconcileTileHydration
         };

@@ -222,7 +222,7 @@ describe('SY-1: Transient keyboard commit cancellation/error handling & renameNa
             editor.commitPendingTransientAnchor(gen)
         ).resolves.toBeUndefined();
         expect(commitTransientAnchorSpy).toHaveBeenCalledTimes(1);
-        expect(editor.reloadTransientAnchors).not.toHaveBeenCalled();
+        expect(editor.reloadTransientAnchors).toHaveBeenCalledTimes(1);
         expect(editor._transientKeyboardCommitState.kind).toBe('idle');
     });
 

@@ -6066,7 +6066,7 @@ mod tests {
         }
         let receiver_layer = {
             let txn = receiver.transact();
-            ydoc_get_layer_json_with_txn("A", "brace-1", &txn)
+            crate::ydoc_get_layer_json_with_txn("A", "brace-1", &txn)
                 .unwrap()
                 .expect("the receiver stores the drawing")
         };

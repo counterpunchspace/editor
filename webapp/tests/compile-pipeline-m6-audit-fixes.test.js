@@ -169,7 +169,7 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
             });
         });
 
-        test('requestOpenFontConversion resets fontCompilation worker document tracking before posting', async () => {
+        test('requestOpenFontConversion resets fontCompilation worker document tracking on open success (CW-255)', async () => {
             const origWorker = fontCompilation.worker;
             const origInit = fontCompilation.isInitialized;
             const origDocCacheState = fontCompilation._workerDocCacheState;
@@ -183,22 +183,23 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                     listeners.get(event)?.delete(fn);
                 }),
                 postMessage: jest.fn((msg) => {
-                    // Readiness must already be cleared before the worker runs openFont.
-                    expect(fontCompilation.hasWorkerCacheDocument()).toBe(
-                        false
+                    // CW-255: Worker document state stays intact while openFont is in
+                    // flight so a failed open never wipes the currently open font's live cache.
+                    expect(fontCompilation.workerDocCacheState.kind).toBe(
+                        'ready'
                     );
                     expect(fontCompilation.hasSeededWorkerDocuments()).toBe(
-                        false
+                        true
                     );
                     expect(
                         (
                             fontCompilation.workerDocCacheState.loadedIds ??
                             new Set()
                         ).size
-                    ).toBe(0);
+                    ).toBe(2);
                     expect(
                         fontCompilation._queuedWorkerDocumentReplaces.size
-                    ).toBe(0);
+                    ).toBe(1);
                     for (const fn of listeners.get('message') || []) {
                         fn({
                             data: {
@@ -233,6 +234,14 @@ describe('Mega-Round 6 compile-pipeline hardening regressions', () => {
                 });
                 expect(json).toBe('{"glyphs":[]}');
                 expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
+                expect(fontCompilation.hasSeededWorkerDocuments()).toBe(false);
+                expect(
+                    (fontCompilation.workerDocCacheState.loadedIds ?? new Set())
+                        .size
+                ).toBe(0);
+                expect(fontCompilation._queuedWorkerDocumentReplaces.size).toBe(
+                    0
+                );
             } finally {
                 fontCompilation.worker = origWorker;
                 fontCompilation.isInitialized = origInit;

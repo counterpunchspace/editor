@@ -59,6 +59,11 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
             documentId: 'glyph:g1',
             clientTransactionId: 'tx-1',
             updateBytes: new Uint8Array([1, 2, 3]),
+            collaborationMessage: {
+                transactionId: 'tx-1',
+                source: 'local',
+                changes: []
+            },
             createdAt: Date.now(),
             attempts: 0,
             state: 'applied'
@@ -159,9 +164,8 @@ describe('Mega-Round 27 collab audit fixes (#1339)', () => {
         expect(ok).toBe(false);
         expect(wal.health).toBe('unavailable');
         expect(wal._pendingDeletes.has(key)).toBe(true);
-        await expect(wal.verifyWritable()).rejects.toThrow(
-            'Cloud write-ahead storage is unavailable'
-        );
+        await expect(wal.recover()).resolves.toBe(false);
+        expect(wal.health).toBe('unavailable');
         wal.close();
     });
 

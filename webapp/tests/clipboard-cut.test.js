@@ -104,7 +104,6 @@ describe('clipboard cut', () => {
         window.glyphCanvas = canvas;
         restoreClipboard = mockAsyncClipboard();
         jest.spyOn(fontManager, 'updateDirtyIndicator').mockResolvedValue();
-        jest.spyOn(fontManager, 'updateWorkerFontCache').mockResolvedValue();
     });
 
     afterEach(() => {

@@ -173,6 +173,7 @@ describe('FontManager sparse hydration', () => {
         };
         window.cloudPlugin = plugin;
         await fontManager.ensureSparseHydrationForCompile.call({
+            createSessionFence: () => () => false,
             isHydrationSparse() {
                 return true;
             },
@@ -243,6 +244,7 @@ describe('FontManager sparse hydration', () => {
         const host = {
             currentFont: { changeVersion: 7 },
             _sparseHydrationState: { kind: 'idle' },
+            createSessionFence: () => () => false,
             isHydrationSparse() {
                 return true;
             },
@@ -291,6 +293,7 @@ describe('FontManager sparse hydration', () => {
         const host = {
             currentFont: { changeVersion: 9 },
             _sparseHydrationState: { kind: 'idle' },
+            createSessionFence: () => () => false,
             resetSparseHydrationState: fontManager.resetSparseHydrationState,
             invalidateSparseHydrationCoverage:
                 fontManager.invalidateSparseHydrationCoverage,

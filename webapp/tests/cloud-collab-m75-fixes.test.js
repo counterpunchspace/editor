@@ -12,7 +12,7 @@ describe('Cycle 75 cloud/collab audit fixes (CL-1)', () => {
         delete window.__cloudOpenError;
     });
 
-    test('CL-1: pre-attach _fetchRoomToken failure releases WindowSync bootstrap gate', async () => {
+    test('CL-1: pre-attach _fetchRoomToken failure never enters bootstrap pending (CT-356) and releases WindowSync gate', async () => {
         const notifyCloudBootstrapPending = jest.fn();
         const notifyCloudBootstrapReady = jest.fn();
         window.windowSync = {
@@ -27,16 +27,18 @@ describe('Cycle 75 cloud/collab audit fixes (CL-1)', () => {
         plugin._fetchRoomToken = jest
             .fn()
             .mockRejectedValue(new Error('403 Forbidden'));
+        const disconnectSpy = jest.spyOn(plugin, '_disconnectCurrent');
 
         await expect(plugin.openAsset('asset-cl1-token')).rejects.toThrow(
             '403 Forbidden'
         );
 
-        expect(notifyCloudBootstrapPending).toHaveBeenCalledTimes(1);
+        expect(disconnectSpy).not.toHaveBeenCalled();
+        expect(notifyCloudBootstrapPending).not.toHaveBeenCalled();
         expect(notifyCloudBootstrapReady).toHaveBeenCalledTimes(1);
     });
 
-    test('CL-1: pre-attach hydration failure releases WindowSync bootstrap gate', async () => {
+    test('CL-1: pre-attach hydration failure never enters bootstrap pending (CT-356) and releases WindowSync gate', async () => {
         const notifyCloudBootstrapPending = jest.fn();
         const notifyCloudBootstrapReady = jest.fn();
         window.windowSync = {
@@ -55,12 +57,14 @@ describe('Cycle 75 cloud/collab audit fixes (CL-1)', () => {
         plugin._hydrateCoreDepsConsistent = jest
             .fn()
             .mockRejectedValue(new Error('Published glyph shards not found'));
+        const disconnectSpy = jest.spyOn(plugin, '_disconnectCurrent');
 
         await expect(plugin.openAsset('asset-cl1-hydrate')).rejects.toThrow(
             'Published glyph shards not found'
         );
 
-        expect(notifyCloudBootstrapPending).toHaveBeenCalledTimes(1);
+        expect(disconnectSpy).not.toHaveBeenCalled();
+        expect(notifyCloudBootstrapPending).not.toHaveBeenCalled();
         expect(notifyCloudBootstrapReady).toHaveBeenCalledTimes(1);
     });
 
@@ -99,7 +103,7 @@ describe('Cycle 75 cloud/collab audit fixes (CL-1)', () => {
         await Promise.resolve();
         await Promise.resolve();
 
-        expect(notifyCloudBootstrapPending).toHaveBeenCalledTimes(2);
+        expect(notifyCloudBootstrapPending).not.toHaveBeenCalled();
         expect(notifyCloudBootstrapReady).not.toHaveBeenCalled();
 
         // First open rejects after being superseded by secondOpen: must NOT release gate.

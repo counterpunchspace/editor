@@ -440,16 +440,13 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                 ]);
                 expect(sync.fullStateBootstrapState.kind).toBe('idle');
 
-                // CloudBootstrapGateState transitions cleanly: ready -> holding -> ready.
+                // Cloud bootstrap pending-request gate transitions cleanly: null -> 0 -> 1 -> null.
                 const sendSpy = jest
                     .spyOn(sync, 'sendFullStateSnapshot')
                     .mockResolvedValue(undefined);
-                expect(sync.cloudBootstrapGateState).toEqual({ kind: 'ready' });
+                expect(sync._cloudBootstrapPendingRequests).toBeNull();
                 sync.notifyCloudBootstrapPending();
-                expect(sync.cloudBootstrapGateState).toEqual({
-                    kind: 'holding',
-                    pendingRequests: 0
-                });
+                expect(sync._cloudBootstrapPendingRequests).toBe(0);
 
                 sync._handleMessage({
                     type: 'full-state-request',
@@ -457,13 +454,10 @@ describe('Cycle 43 sync audit fixes (SY-1..SY-5)', () => {
                     sessionId: 'main'
                 });
                 expect(sendSpy).not.toHaveBeenCalled();
-                expect(sync.cloudBootstrapGateState).toEqual({
-                    kind: 'holding',
-                    pendingRequests: 1
-                });
+                expect(sync._cloudBootstrapPendingRequests).toBe(1);
 
                 sync.notifyCloudBootstrapReady();
-                expect(sync.cloudBootstrapGateState).toEqual({ kind: 'ready' });
+                expect(sync._cloudBootstrapPendingRequests).toBeNull();
                 expect(sendSpy).toHaveBeenCalledTimes(1);
             } finally {
                 sync.destroy();

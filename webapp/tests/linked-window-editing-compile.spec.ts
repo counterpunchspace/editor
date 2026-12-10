@@ -1344,11 +1344,82 @@ async function getWorkerDrawingShapeCounts(
         const compareStoredDrawing = (glyphName: string, drawing: any) => {
             const normalizeDrawing = (candidate: any) => {
                 const normalized = cloneStorageValue(candidate);
+                if (!normalized || typeof normalized !== 'object') {
+                    return normalized;
+                }
                 if (
-                    normalized?.format_specific &&
+                    normalized.format_specific &&
                     Object.keys(normalized.format_specific).length === 0
                 ) {
                     delete normalized.format_specific;
+                }
+                if (
+                    Array.isArray(normalized.anchors) &&
+                    normalized.anchors.length === 0
+                ) {
+                    delete normalized.anchors;
+                }
+                if (
+                    Array.isArray(normalized.guides) &&
+                    normalized.guides.length === 0
+                ) {
+                    delete normalized.guides;
+                }
+                if (Array.isArray(normalized.shapes)) {
+                    for (const shape of normalized.shapes) {
+                        if (!shape || typeof shape !== 'object') continue;
+                        if (Array.isArray(shape.nodes)) {
+                            for (const node of shape.nodes) {
+                                if (
+                                    node &&
+                                    typeof node === 'object' &&
+                                    node.smooth === false
+                                ) {
+                                    delete node.smooth;
+                                }
+                            }
+                        }
+                        if (
+                            shape.transform &&
+                            typeof shape.transform === 'object' &&
+                            !Array.isArray(shape.transform)
+                        ) {
+                            const t = shape.transform;
+                            if (t.order === 'RestOfTheWorld') {
+                                delete t.order;
+                            }
+                            if (t.rotation === 0) {
+                                delete t.rotation;
+                            }
+                            if (
+                                Array.isArray(t.scale) &&
+                                t.scale.length === 2 &&
+                                t.scale[0] === 1 &&
+                                t.scale[1] === 1
+                            ) {
+                                delete t.scale;
+                            }
+                            if (
+                                Array.isArray(t.skew) &&
+                                t.skew.length === 2 &&
+                                t.skew[0] === 0 &&
+                                t.skew[1] === 0
+                            ) {
+                                delete t.skew;
+                            }
+                            if (
+                                Array.isArray(t.translation) &&
+                                t.translation.length === 2 &&
+                                t.translation[0] === 0 &&
+                                t.translation[1] === 0
+                            ) {
+                                delete t.translation;
+                            }
+                            if (Object.keys(t).length === 0) {
+                                delete shape.transform;
+                            }
+                        }
+                    }
                 }
                 return normalized;
             };

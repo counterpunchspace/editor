@@ -830,6 +830,7 @@ function collectMutableGetterSpecs() {
             for (const [name, descriptor] of Object.entries(descriptors)) {
                 if (
                     !descriptor.get ||
+                    name.startsWith('_') ||
                     GENERIC_MUTABLE_GETTER_EXCLUSIONS.has(name)
                 ) {
                     continue;
@@ -5434,20 +5435,48 @@ describe('Model setter change recording', () => {
                     expect(String(log[0].path)).toEqual(
                         expect.stringContaining('nodePositionsById')
                     );
+                    expect(
+                        getYDocDrawingNodeValue(
+                            bridge,
+                            String(path[1]),
+                            String(path[3]),
+                            Number(path[5]),
+                            Number(path[7]),
+                            expectedProperty
+                        )
+                    ).toEqual(expectedValue);
+                } else if (spec.property === 'format_specific') {
+                    expect(log[0].property).toBe('format_specific');
+                    expect(log[0].oldValue).toEqual(oldValue);
+                    expect(log[0].newValue).toEqual(expectedValue);
+                    expect(target.format_specific).toEqual(expectedValue);
                 } else {
                     expect(log[0].property).toBe('nodes');
                     expect(log[0].oldValue).toEqual(expect.any(Array));
                     expect(log[0].newValue).toEqual(expect.any(Array));
+                    expect(
+                        getYDocDrawingNodeValue(
+                            bridge,
+                            String(path[1]),
+                            String(path[3]),
+                            Number(path[5]),
+                            Number(path[7]),
+                            expectedProperty
+                        )
+                    ).toEqual(expectedValue);
                 }
+            } else if (
+                spec.className === 'Path' &&
+                spec.property === 'closed'
+            ) {
+                expect(log.length).toBeGreaterThanOrEqual(1);
+                expect(log.length).toBeLessThanOrEqual(2);
+                const closedEntry = log[log.length - 1];
+                expect(closedEntry.property).toBe(expectedProperty);
+                expect(closedEntry.oldValue).toEqual(oldValue);
+                expect(closedEntry.newValue).toEqual(expectedValue);
                 expect(
-                    getYDocDrawingNodeValue(
-                        bridge,
-                        String(path[1]),
-                        String(path[3]),
-                        Number(path[5]),
-                        Number(path[7]),
-                        expectedProperty
-                    )
+                    normalizeYValue(bridge.getYValue(expectedYPath))
                 ).toEqual(expectedValue);
             } else {
                 expect(log).toHaveLength(1);
@@ -6833,7 +6862,7 @@ describe('WindowSync', () => {
         await Promise.resolve();
         await Promise.resolve();
 
-        expect(sync2._pendingYjsMessages).toHaveLength(1);
+        expect(sync2._inboundQueue).toHaveLength(1);
         expect(applyRemoteUpdateSpy).not.toHaveBeenCalled();
 
         expect(
@@ -6848,7 +6877,7 @@ describe('WindowSync', () => {
         sync2._flushPendingYjsUpdates();
         expect(applyRemoteUpdateSpy).toHaveBeenCalledTimes(1);
 
-        expect(sync2._pendingYjsMessages).toHaveLength(0);
+        expect(sync2._inboundQueue).toHaveLength(0);
 
         sync2.destroy();
         bridge1.destroy();
@@ -11992,12 +12021,14 @@ describe('syncGlyphFromJson', () => {
             senderBridge.endTransaction();
         }
         // A sparse peer is not subscribed to B's glyph room, so only the
-        // font-core half of the delete reaches it.
+        // font-core half of the delete reaches it. While B is still live in
+        // the catalog and resident, #1889 preserves it until the catalog
+        // tombstone arrives.
         applyCapturedPackets(
             receiverBridge,
             packets.splice(0).filter((p) => p.documentId !== glyphDocumentId)
         );
-        expect(names()).toEqual(['A']);
+        expect(names()).toEqual(['A', 'B']);
 
         // The catalog tombstone is written after the delete; the stale room
         // lands in between, while nothing marks B deleted yet.
@@ -14103,7 +14134,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const prevEngine = window.patchSyncEngine;
         try {
             bridgeA.initFromJson(fontJsonA);
-            bridgeB.initFromJson(fontJsonB);
+            bridgeB.setFontJson(fontJsonB);
             bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
 
             const relay = (from, to, fromCollaborator) => {

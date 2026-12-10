@@ -159,8 +159,9 @@ describe('Mega-Round 32 compile-pipeline regressions', () => {
                 await Promise.resolve();
             }
             expect(posted).toHaveLength(1);
-            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
-            expect(fontCompilation.hasPendingWorkerDocumentSync()).toBe(true);
+            // CW-255: worker cache document tracking stays intact until open succeeds
+            // (and is reset on worker crash via handleWorkerError).
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(true);
             expect(fontCompilation.pendingCompilations.has(posted[0].id)).toBe(
                 true
             );
@@ -168,6 +169,7 @@ describe('Mega-Round 32 compile-pipeline regressions', () => {
             // Simulate worker crash via handleWorkerError -> rejects open cleanly.
             fontCompilation.handleWorkerError({ message: 'OOM crash' });
             await expect(openPromise).rejects.toThrow('OOM crash');
+            expect(fontCompilation.hasWorkerCacheDocument()).toBe(false);
             expect(fontCompilation.pendingCompilations.size).toBe(0);
             expect(fontCompilation.hasPendingWorkerDocumentSync()).toBe(false);
         });

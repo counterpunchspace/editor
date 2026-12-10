@@ -462,7 +462,7 @@ test('revoking a member closes an open glyph shard, and a new invite restores ed
         const hasGlyphAdapter = () =>
             inviteePage.evaluate(() => {
                 const session = (window as any).cloudPlugin?._liveSession;
-                return [...(session?._adapters?.keys?.() || [])].some((id) =>
+                return (session?.liveDocumentIds?.() || []).some((id: string) =>
                     String(id).startsWith('glyph:')
                 );
             });

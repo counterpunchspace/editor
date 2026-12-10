@@ -293,6 +293,9 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
         });
 
         test('tombstoned dormant glyph is not preserved on font-core checkpoint', () => {
+            const {
+                CORE_GLYPH_CATALOG_KEY
+            } = require('../js/filesystem-plugins/cloud-glyph-catalog');
             const engine = new PatchSyncEngine('win-m16-3c');
             engine.initFromJson(makeMinimalFont());
             expect(engine._parkGlyphDoc('glyph-A')).toBe(true);
@@ -310,6 +313,14 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
                         order.delete(idx, 1);
                     }
                 }
+                const catalog = new Y.Map();
+                catalog.set('glyph-A', {
+                    glyphId: 'glyph-A',
+                    name: 'A',
+                    deleted: true,
+                    generation: 2
+                });
+                fontMap.set(CORE_GLYPH_CATALOG_KEY, catalog);
             });
             engine.applyDocumentCheckpoint(
                 'font-core',

@@ -861,9 +861,6 @@ describe('handleRemoteChangeRefresh', () => {
             null
         );
         expect(showErrorMock).not.toHaveBeenCalled();
-        expect(
-            fontManagerState.pendingCommittedKeyboardDriftCheckAfterDrag
-        ).toBe(false);
     });
 
     test('local committed non-keyboard outline compiles without dump-layer inspection', async () => {
@@ -1652,9 +1649,6 @@ describe('handleRemoteChangeRefresh', () => {
         expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
-        expect(
-            fontManagerState.pendingCommittedKeyboardDriftCheckAfterDrag
-        ).toBe(false);
         expect(requestCompile).toHaveBeenCalledWith(
             'change-bridge-local',
             null

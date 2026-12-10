@@ -136,12 +136,16 @@ async function readFontCore(
 async function holdGlyphSockets(page: Page): Promise<number> {
     return page.evaluate(() => {
         const session = (window as any).cloudPlugin?._liveSession;
-        if (!session?._adapters) {
+        if (!session?._transportStates) {
             throw new Error('cloud live session is not open');
         }
         let held = 0;
-        for (const [documentId, adapter] of session._adapters) {
-            if (!String(documentId).startsWith('glyph:')) {
+        for (const [documentId, state] of session._transportStates) {
+            const adapter =
+                state.kind === 'socket' || state.kind === 'draining'
+                    ? state.adapter
+                    : null;
+            if (!adapter || !String(documentId).startsWith('glyph:')) {
                 continue;
             }
             if (!adapter.__originalScheduleReconnect) {
@@ -163,8 +167,15 @@ async function holdGlyphSockets(page: Page): Promise<number> {
 async function releaseGlyphSockets(page: Page): Promise<void> {
     await page.evaluate(() => {
         const session = (window as any).cloudPlugin?._liveSession;
-        for (const [documentId, adapter] of session._adapters) {
-            if (!String(documentId).startsWith('glyph:')) {
+        if (!session?._transportStates) {
+            return;
+        }
+        for (const [documentId, state] of session._transportStates) {
+            const adapter =
+                state.kind === 'socket' || state.kind === 'draining'
+                    ? state.adapter
+                    : null;
+            if (!adapter || !String(documentId).startsWith('glyph:')) {
                 continue;
             }
             const resume = adapter.__originalScheduleReconnect;
@@ -231,7 +242,7 @@ test('glyph catch-up applies edits made while the peer was offline, including a 
         expect(held).toBeGreaterThan(0);
         const coreStillUp = await inviteePage.evaluate(() => {
             const session = (window as any).cloudPlugin?._liveSession;
-            const core = session?._adapters?.get('font-core');
+            const core = session?.coreAdapter;
             return core?._ws?.readyState === WebSocket.OPEN;
         });
         expect(coreStillUp).toBe(true);

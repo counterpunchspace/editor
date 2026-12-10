@@ -194,7 +194,7 @@ export function buildLocalSparseBootstrap(
             const sourceId = glyphIdByName.get(depName);
             if (!sourceId || sourceId === dependentId) continue;
             compIds.push(sourceId);
-            addEdge(sourceId, dependentId, 'component');
+            addEdge(dependentId, sourceId, 'component');
             addNameEdge(forwardDepsByName, entry.name, depName);
             addNameEdge(reverseDepsByName, depName, entry.name);
         }
@@ -204,7 +204,7 @@ export function buildLocalSparseBootstrap(
         for (const depName of entry.metrics_deps ?? []) {
             const sourceId = glyphIdByName.get(depName);
             if (!sourceId || sourceId === dependentId) continue;
-            addEdge(sourceId, dependentId, 'metrics-key');
+            addEdge(dependentId, sourceId, 'metrics-key');
             addNameEdge(forwardDepsByName, entry.name, depName);
             addNameEdge(reverseDepsByName, depName, entry.name);
         }

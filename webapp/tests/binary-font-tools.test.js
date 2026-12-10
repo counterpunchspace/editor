@@ -250,7 +250,7 @@ describe('split binary-font assistant tools', () => {
         await expect(toolCall).resolves.toBe('binary-hash-1');
         expect(
             window.fullFontCompilation.bootstrapWorkerCacheFromFontState
-        ).toHaveBeenCalledWith(expect.any(Uint8Array));
+        ).toHaveBeenCalledWith(expect.any(Uint8Array), { skipInitAwait: true });
         expect(
             window.fullFontCompilation.compileBinaryFont
         ).toHaveBeenCalledWith(
@@ -290,7 +290,7 @@ describe('split binary-font assistant tools', () => {
 
         expect(
             window.fullFontCompilation.seedWorkerDocumentSet
-        ).toHaveBeenCalledWith(shards);
+        ).toHaveBeenCalledWith(shards, { skipInitAwait: true });
         expect(
             window.fullFontCompilation.bootstrapWorkerCacheFromFontState
         ).not.toHaveBeenCalled();

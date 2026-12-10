@@ -284,8 +284,8 @@ describe('OutlineEditor.applySelectedPathBoolean stale-context and transaction s
             throw new Error('simulated commit failure');
         });
 
-        await expect(editor.applySelectedPathBoolean('union')).rejects.toThrow(
-            'simulated commit failure'
+        await expect(editor.applySelectedPathBoolean('union')).resolves.toBe(
+            false
         );
 
         expect(editor.pathBooleanInFlight).toBe(false);

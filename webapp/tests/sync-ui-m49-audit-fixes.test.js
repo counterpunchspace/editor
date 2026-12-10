@@ -79,12 +79,14 @@ function makeFakeOutlineEditorForKeyboardCommit(overrides = {}) {
     editor._pendingSidebearingBboxCenterAnchorScreen = null;
     editor.activeSidebearingDragLayout = null;
     editor.getCommittedKeyboardSelectionChangeSource = () => 'keyboard-outline';
+    editor.isPreviewEditTargetCurrent = () => true;
     editor.previewEditConflicts = () => false;
     editor.reportPreviewEditLost = jest.fn();
     editor.saveDrawingData = jest.fn(() => Promise.resolve());
     editor.writeKeyboardPreviewCommit = jest.fn();
     editor.verifyPreviewEditCommitted = jest.fn();
     editor.requestEditedDrawingReload = jest.fn();
+    editor.syncCurrentExactDrawingDataFromModel = jest.fn();
     Object.assign(editor, overrides);
     return editor;
 }
@@ -160,7 +162,7 @@ describe('Cycle 49 sync & UI state-machine audit fixes', () => {
 
                 await expect(
                     editor.commitPendingKeyboardPreviewCommit()
-                ).rejects.toThrow(readOnlyErr);
+                ).resolves.toBeUndefined();
 
                 expect(editor.keyboardPreviewCommitState).toEqual({
                     kind: 'idle',

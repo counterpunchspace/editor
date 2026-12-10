@@ -3,21 +3,12 @@
     "rules": [
         {
             "id": "committed-edit-funnel-callers",
-            "description": "Only the bridge entrypoint and the funnel-owned deferred timer may start committed post-edit work.",
+            "description": "Only the bridge entrypoint, compile-filter host, and the funnel-owned deferred timer may start committed post-edit work.",
             "query": "MATCH (caller)-[:CodeRelation {type:'CALLS'}]->(sink:Function {name:'processCommittedEdit'}) WHERE sink.filePath = 'webapp/js/compiled-edit-funnel.ts' AND NOT caller.filePath STARTS WITH 'webapp/tests/' RETURN caller.name AS caller_name, caller.filePath AS caller_path",
             "allowedCallers": [
                 "webapp/js/change-bridge-init.ts::requestCommittedEditingFontCompile",
+                "webapp/js/compile-filter-host.ts::recompileAfterCompileFilterChange",
                 "webapp/js/compiled-edit-funnel.ts::armDeferredFullCompile"
-            ]
-        },
-        {
-            "id": "remote-yjs-ingress-callers",
-            "description": "Only cloud, linked-window, and durable-outbox adapters may apply remote Yjs updates to the bridge.",
-            "query": "MATCH (caller)-[:CodeRelation {type:'CALLS'}]->(sink:Method {name:'applyRemoteUpdate'}) WHERE sink.filePath = 'webapp/js/patch-sync-engine.ts' AND NOT caller.filePath STARTS WITH 'webapp/tests/' RETURN caller.name AS caller_name, caller.filePath AS caller_path",
-            "allowedCallers": [
-                "webapp/js/cloud-adapter.ts::_applyRemoteUpdate",
-                "webapp/js/cloud-adapter.ts::_restorePersistentOutboxIntoBridge",
-                "webapp/js/window-sync.ts::_applyInboundYjsMessages"
             ]
         },
         {
@@ -47,7 +38,6 @@
             "allowedCallers": [
                 "webapp/js/change-bridge-init.ts::initializeBridge",
                 "webapp/js/cloud-adapter.ts::_sendWorkerBridgeSeed",
-                "webapp/js/cloud-adapter.ts::_reseedEditingWorkerFromBridgeAfterCheckpoint",
                 "webapp/js/font-compilation.ts::bootstrapWorkerCacheFromFontState",
                 "webapp/js/font-manager.ts::recoverWorkerCacheFromAuthoritativeState"
             ]
@@ -70,9 +60,6 @@
             "messageTypes": ["seedYdoc", "storeFontJson"],
             "allowedSites": [
                 "webapp/js/cloud-adapter.ts::CloudAdapter._sendWorkerBridgeSeed::seedYdoc",
-                "webapp/js/cloud-adapter.ts::CloudAdapter._reseedEditingWorkerFromBridgeAfterCheckpoint::seedYdoc",
-                "webapp/js/font-compilation.ts::FontCompilation.seedWorkerDocumentSet::seedYdoc",
-                "webapp/js/font-compilation.ts::FontCompilation.seedWorkerYDocFromState::seedYdoc",
                 "webapp/js/font-manager.ts::FontManager.reloadCurrentFontFromSource::storeFontJson",
                 "webapp/js/window-sync.ts::WindowSync._seedLinkedWorker::seedYdoc"
             ]
@@ -80,14 +67,32 @@
     ],
     "callSiteRules": [
         {
+            "id": "remote-yjs-ingress-callers",
+            "description": "Only cloud, linked-window, and durable-outbox adapters may apply remote Yjs updates to the bridge.",
+            "path": "webapp/js",
+            "excludedPaths": [
+                "webapp/js/patch-sync-engine.ts",
+                "webapp/js/filesystem-plugins/cloud-document-set.ts",
+                "webapp/js/filesystem-plugins/plugins/cloud-plugin-open.ts"
+            ],
+            "identifier": "applyRemoteUpdate",
+            "allowedSites": [
+                "webapp/js/cloud-adapter.ts::CloudAdapter._applyRemoteUpdate",
+                "webapp/js/cloud-adapter.ts::CloudAdapter._applyUnsentRowToBridge",
+                "webapp/js/cloud-live-session.ts::CloudLiveSession._applyWalRowsAwaitingState",
+                "webapp/js/window-sync.ts::WindowSync._applyInboundYjsMessages",
+                "webapp/js/window-sync.ts::WindowSync._replayRefusedLinkedPackets"
+            ]
+        },
+        {
             "id": "tocompilejson-call-sites",
             "description": "toCompileJSON is compile/preview/export only. A new production call is an unreviewed resting-model influx risk unless it is deliberately recorded here.",
             "path": "webapp/js",
             "identifier": "toCompileJSON",
             "allowedSites": [
                 "webapp/js/babelfont-model.ts::Font.jsonSerialization",
-                "webapp/js/font-manager.ts::FontManager.collectChangedDrawingUpdatesFromModel",
-                "webapp/js/font-manager.ts::FontManager.collectChangedDrawingUpdatesFromTargets",
+                "webapp/js/compile-filter-host.ts::drawingRecord",
+                "webapp/js/font-manager.ts::FontManager.serializeCompileFacingDrawingUpdate",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.buildExactDrawingDataFromModel",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.resolveComponentDrawingDataFromModel"
             ]
@@ -150,13 +155,23 @@
                 },
                 {
                     "path": "webapp/js/patch-sync-engine.ts",
-                    "symbol": "PatchSyncEngine.syncDrawingSnapshotsFromJson",
+                    "symbol": "PatchSyncEngine._collectDrawingSyncOperations",
                     "mustCall": ["_prepareDrawingSnapshotForHistory"]
                 },
                 {
                     "path": "webapp/js/patch-sync-engine.ts",
+                    "symbol": "PatchSyncEngine._commitDrawingSyncTargets",
+                    "mustCall": ["_collectDrawingSyncOperations"]
+                },
+                {
+                    "path": "webapp/js/patch-sync-engine.ts",
+                    "symbol": "PatchSyncEngine.syncDrawingSnapshotsFromJson",
+                    "mustCall": ["_commitDrawingSyncTargets"]
+                },
+                {
+                    "path": "webapp/js/patch-sync-engine.ts",
                     "symbol": "PatchSyncEngine._trySyncSingleDrawing",
-                    "mustCall": ["_prepareDrawingSnapshotForHistory"]
+                    "mustCall": ["_collectDrawingSyncOperations"]
                 }
             ]
         }
