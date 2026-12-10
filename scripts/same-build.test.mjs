@@ -39,12 +39,21 @@ test("code changes in a version file are a different build", () => {
   ]);
 });
 
-test("regenerated API docs content is a different build", () => {
+test("regenerated API docs content is the same build", () => {
   const read = reader({
-    a: { "API.md": "# Docs\n\nOld text\n" },
-    b: { "API.md": "# Docs\n\n**Version:** v0.3\n\nNew text\n" },
+    a: {
+      "API.md": "# Docs\n\nOld text\n",
+      "documentation/python/06-python-api.md": "# Docs\n\nOld text\n",
+    },
+    b: {
+      "API.md": "# Docs\n\n**Version:** v0.5.0\n\nNew text\n",
+      "documentation/python/06-python-api.md": "# Docs\n\n**Version:** v0.5.0\n\nNew text\n",
+    },
   });
-  assert.equal(buildDifferences(["API.md"], "a", "b", read).length, 1);
+  assert.deepEqual(
+    buildDifferences(["API.md", "documentation/python/06-python-api.md"], "a", "b", read),
+    [],
+  );
 });
 
 test("any other changed file is a different build", () => {
@@ -56,7 +65,7 @@ test("any other changed file is a different build", () => {
 test("a version file that appears or disappears is a different build", () => {
   const read = reader({ b: { [SW]: "const VERSION = 'v1';\n" } });
   assert.equal(buildDifferences([SW], "a", "b", read).length, 1);
-  assert.equal(maskVersion("API.md", null), null);
+  assert.equal(maskVersion(SW, null), null);
 });
 
 test("release notes may be written after the preview", () => {

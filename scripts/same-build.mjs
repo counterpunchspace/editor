@@ -29,19 +29,23 @@ import { VERSION_ONLY_PATHS } from "./check-preview-first.mjs";
 const MAX_ANCESTORS = 20;
 
 /**
- * Masks the version strings release.sh writes. Builds overwrite the service
- * worker versions from the build tag, and the API docs only carry a
- * "**Version:**" header line. CHANGELOG.md and RELEASES.txt are not shipped or
- * tested.
+ * Masks the version strings and generated docs release.sh writes. Builds
+ * overwrite the service worker versions from the build tag; CHANGELOG.md,
+ * RELEASES.txt, and the generated API markdown docs are not shipped in the
+ * editor bundle or exercised by the test suites.
  */
 export function maskVersion(path, text) {
-  if (path === "CHANGELOG.md" || path === "RELEASES.txt") return "";
+  if (
+    path === "CHANGELOG.md" ||
+    path === "RELEASES.txt" ||
+    path === "API.md" ||
+    path === "documentation/python/06-python-api.md"
+  ) {
+    return "";
+  }
   if (text === null) return null;
   if (path === "webapp/coi-serviceworker.js") {
     return text.replace(/^(const (?:DISPLAY_)?VERSION = )'[^']*';$/gm, "$1'';");
-  }
-  if (path === "API.md" || path === "documentation/python/06-python-api.md") {
-    return text.replace(/^\*\*Version:\*\* [^\n]*\n\n/gm, "");
   }
   return text;
 }
