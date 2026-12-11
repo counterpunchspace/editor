@@ -54,6 +54,7 @@ jobs:
     if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64
@@ -72,7 +73,7 @@ jobs:
         with:
           working-directory: counterpunch-py
           target: ${{ matrix.target }}
-          args: --release --out dist --compatibility manylinux_2_28
+          args: --release --out dist
           manylinux: 2_28
       - uses: actions/upload-artifact@v4
         with:
@@ -82,8 +83,9 @@ jobs:
   build-macos:
     needs: resolve-version
     if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
+      fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
