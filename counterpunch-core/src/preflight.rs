@@ -1,0 +1,287 @@
+//! Preflights, outline compatibility, glyph rename/delete, and OpenType code analysis.
+
+use crate::error::{CoreError, CoreResult};
+use crate::layer::FontLayer;
+use babelfont::{Glyph, Shape};
+use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
+use std::collections::{HashMap, HashSet};
+
+/// Result of `Glyph.calculateOutlineCompatibility()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineCompatibility {
+    pub compatible: bool,
+    pub drawing_count: usize,
+    pub reference_drawing_id: Option<String>,
+    pub incompatible_drawing_ids: Vec<String>,
+}
+
+/// Check whether all foreground drawings of `glyph` have compatible shape/path/node topology.
+pub fn calculate_outline_compatibility(glyph: &Glyph) -> OutlineCompatibility {
+    let fg: Vec<_> = glyph.layers.iter().filter(|d| !d.is_background).collect();
+    if fg.len() <= 1 {
+        return OutlineCompatibility {
+            compatible: true,
+            drawing_count: fg.len(),
+            reference_drawing_id: fg.first().and_then(|d| d.id.clone()),
+            incompatible_drawing_ids: Vec::new(),
+        };
+    }
+
+    let ref_drawing = fg[0];
+    let ref_sig = drawing_topology_signature(ref_drawing);
+    let mut incompatible = Vec::new();
+    for drawing in &fg[1..] {
+        if drawing_topology_signature(drawing) != ref_sig {
+            incompatible.push(drawing.id.clone().unwrap_or_default());
+        }
+    }
+
+    OutlineCompatibility {
+        compatible: incompatible.is_empty(),
+        drawing_count: fg.len(),
+        reference_drawing_id: ref_drawing.id.clone(),
+        incompatible_drawing_ids: incompatible,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ShapeSig {
+    Path { closed: bool, node_types: Vec<u8> },
+    Component { reference: SmolStr },
+    FormatSpecific,
+}
+
+fn drawing_topology_signature(drawing: &babelfont::Layer) -> Vec<ShapeSig> {
+    drawing
+        .shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Path(p) => ShapeSig::Path {
+                closed: p.closed,
+                node_types: p
+                    .nodes
+                    .iter()
+                    .map(|n| match n.nodetype {
+                        babelfont::NodeType::Move => 0,
+                        babelfont::NodeType::Line => 1,
+                        babelfont::NodeType::OffCurve => 2,
+                        babelfont::NodeType::Curve => 3,
+                        babelfont::NodeType::QCurve => 4,
+                        babelfont::NodeType::Quartic => 5,
+                        babelfont::NodeType::Hobby => 6,
+                        babelfont::NodeType::Spiro => 7,
+                        babelfont::NodeType::RaphNewSpiral => 8,
+                    })
+                    .collect(),
+            },
+            Shape::Component(c) => ShapeSig::Component {
+                reference: c.reference.clone(),
+            },
+            Shape::FormatSpecific(_) => ShapeSig::FormatSpecific,
+        })
+        .collect()
+}
+
+/// Result of `Font.analyzeOpenTypeCode()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureTableAnalysis {
+    pub has_gsub: bool,
+    pub has_gpos: bool,
+}
+
+/// Lightweight lexical check for GSUB (`sub`/`rsub`) and GPOS (`pos`/`enum pos`) statements.
+pub fn analyze_opentype_code(code: &str) -> FeatureTableAnalysis {
+    let mut has_gsub = false;
+    let mut has_gpos = false;
+    for raw_line in code.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for &tok in &tokens {
+            if tok == "sub" || tok == "substitute" || tok == "rsub" || tok == "reversesub" {
+                has_gsub = true;
+            } else if tok == "pos" || tok == "position" {
+                has_gpos = true;
+            }
+        }
+    }
+    FeatureTableAnalysis { has_gsub, has_gpos }
+}
+
+/// Summary of references affected by deleting a set of glyphs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphDeletePreflight {
+    pub target_glyphs: Vec<String>,
+    pub affected_component_glyphs: Vec<String>,
+    pub affected_kerning_pairs: usize,
+}
+
+/// Inspect what deleting `names` would affect across components and kerning.
+pub fn preflight_delete_glyphs(layer: &FontLayer, names: &[String]) -> GlyphDeletePreflight {
+    let delete_set: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut affected_component_glyphs = Vec::new();
+    for gname in layer.glyph_order() {
+        if delete_set.contains(gname.as_str()) {
+            continue;
+        }
+        if let Some(glyph) = layer.get_glyph(&gname) {
+            let uses_deleted = glyph.layers.iter().any(|d| {
+                d.shapes.iter().any(|s| match s {
+                    Shape::Component(c) => delete_set.contains(c.reference.as_str()),
+                    _ => false,
+                })
+            });
+            if uses_deleted {
+                affected_component_glyphs.push(gname.to_string());
+            }
+        }
+    }
+
+    let mut affected_kerning_pairs = 0usize;
+    for station in layer.stations() {
+        for (left, right) in station.kerning.keys() {
+            if delete_set.contains(left.as_str()) || delete_set.contains(right.as_str()) {
+                affected_kerning_pairs += 1;
+            }
+        }
+        for (left, right) in station.kerning_rtl.keys() {
+            if delete_set.contains(left.as_str()) || delete_set.contains(right.as_str()) {
+                affected_kerning_pairs += 1;
+            }
+        }
+    }
+
+    GlyphDeletePreflight {
+        target_glyphs: names.to_vec(),
+        affected_component_glyphs,
+        affected_kerning_pairs,
+    }
+}
+
+/// Rename glyphs across the font layer, updating `glyph_order`, component references,
+/// kerning pairs, and kerning groups.
+pub fn rename_glyphs_in_layer(
+    layer: &mut FontLayer,
+    renames: &[(String, String)],
+) -> CoreResult<Vec<(SmolStr, SmolStr)>> {
+    let mut map: HashMap<SmolStr, SmolStr> = HashMap::new();
+    for (old, new) in renames {
+        if old == new {
+            continue;
+        }
+        if layer.get_glyph(old).is_none() {
+            return Err(CoreError::GlyphNotFound(old.clone()));
+        }
+        if new.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Target glyph name cannot be empty".to_string(),
+            ));
+        }
+        map.insert(SmolStr::new(old), SmolStr::new(new));
+    }
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Check target collisions against glyphs not being renamed away
+    for new_name in map.values() {
+        if layer.get_glyph(new_name).is_some() && !map.contains_key(new_name) {
+            return Err(CoreError::InvalidArgument(format!(
+                "Cannot rename to existing glyph '{new_name}'"
+            )));
+        }
+    }
+
+    // Extract renamed glyphs
+    let mut moved: Vec<(SmolStr, SmolStr, Glyph)> = Vec::new();
+    for (old_name, new_name) in &map {
+        let mut glyph = layer.get_glyph(old_name).unwrap().clone();
+        glyph.name = new_name.clone();
+        moved.push((old_name.clone(), new_name.clone(), glyph));
+    }
+
+    // Apply removals and insertions in delta
+    for (old_name, _, _) in &moved {
+        layer.delta.glyphs.insert(old_name.clone(), None);
+    }
+    for (_, new_name, glyph) in &moved {
+        layer
+            .delta
+            .glyphs
+            .insert(new_name.clone(), Some(std::sync::Arc::new(glyph.clone())));
+    }
+
+    // Update glyph_order in place
+    let order = layer.glyph_order_mut();
+    for item in order.iter_mut() {
+        if let Some(next) = map.get(item) {
+            *item = next.clone();
+        }
+    }
+
+    // Rewrite component references across all glyphs
+    let all_names = layer.glyph_order();
+    for gname in all_names {
+        let needs_rewrite = layer.get_glyph(&gname).is_some_and(|g| {
+            g.layers.iter().any(|d| {
+                d.shapes.iter().any(|s| match s {
+                    Shape::Component(c) => map.contains_key(&c.reference),
+                    _ => false,
+                })
+            })
+        });
+        if needs_rewrite {
+            if let Some(g) = layer.get_glyph_mut(&gname) {
+                for d in &mut g.layers {
+                    for s in &mut d.shapes {
+                        if let Shape::Component(c) = s {
+                            if let Some(next) = map.get(&c.reference) {
+                                c.reference = next.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Rewrite kerning groups
+    for members in layer.first_kern_groups_mut().values_mut() {
+        for m in members.iter_mut() {
+            if let Some(next) = map.get(m) {
+                *m = next.clone();
+            }
+        }
+    }
+    for members in layer.second_kern_groups_mut().values_mut() {
+        for m in members.iter_mut() {
+            if let Some(next) = map.get(m) {
+                *m = next.clone();
+            }
+        }
+    }
+
+    // Rewrite station kerning pairs
+    for station in layer.stations_mut() {
+        let mut new_kern = indexmap::IndexMap::with_capacity(station.kerning.len());
+        for ((l, r), v) in &station.kerning {
+            let nl = map.get(l).cloned().unwrap_or_else(|| l.clone());
+            let nr = map.get(r).cloned().unwrap_or_else(|| r.clone());
+            new_kern.insert((nl, nr), *v);
+        }
+        station.kerning = new_kern;
+
+        let mut new_rtl = indexmap::IndexMap::with_capacity(station.kerning_rtl.len());
+        for ((l, r), v) in &station.kerning_rtl {
+            let nl = map.get(l).cloned().unwrap_or_else(|| l.clone());
+            let nr = map.get(r).cloned().unwrap_or_else(|| r.clone());
+            new_rtl.insert((nl, nr), *v);
+        }
+        station.kerning_rtl = new_rtl;
+    }
+
+    Ok(moved.into_iter().map(|(o, n, _)| (o, n)).collect())
+}

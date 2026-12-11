@@ -9,11 +9,12 @@ default = []
 formats = ["babelfont/glyphs", "babelfont/ufo", "babelfont/fontlab", "babelfont/fontforge", "babelfont/ttf"]
 compiler = ["babelfont/fontir", "dep:fontc", "dep:fontbe", "dep:fontir", "dep:fea-rs", "dep:fea-rs-ast", "dep:write-fonts"]
 ydoc = ["dep:yrs"]
-shaping = []
+shaping = ["dep:harfrust"]
 
 [dependencies]
 babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "35857efee51f0bf84aea6867c8ea9c8efccf6251" }
 fontdrasil = { version = "1.0.0" }
+indexmap = "2"
 kurbo = "0.13"
 linesweeper = "0.4.0"
 read-fonts = "0.43"
@@ -21,6 +22,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 skrifa = "0.46"
 smol_str = "0.3"
+uuid = { version = "1", features = ["v4"] }
 
 # Optional feature-gated dependencies
 fontc = { version = "1.0.0", default-features = false, optional = true }
@@ -30,3 +32,4 @@ fea-rs = { version = "1.0.0", optional = true }
 fea-rs-ast = { version = "0.4.1", optional = true }
 write-fonts = { version = "0.52", features = ["read"], optional = true }
 yrs = { version = "0.18", optional = true }
+harfrust = { version = "0.16", optional = true }

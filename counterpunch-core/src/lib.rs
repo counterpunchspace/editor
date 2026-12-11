@@ -1,0 +1,545 @@
+//! Pure-Rust core for Counterpunch: font object model, layered `FontDelta`
+//! copy-on-write arena, domain invariants, automatic composite & metrics-key
+//! recomposition, sparse package saves, `fontc` compilation, `harfrust` shaping,
+//! and `yrs` cloud room hydration.
+//!
+//! Target-agnostic: contains no `wasm-bindgen` and no `pyo3` bindings.
+
+pub mod error;
+pub mod handles;
+pub mod kerning;
+pub mod layer;
+pub mod metrics;
+pub mod preflight;
+pub mod recomposition;
+pub mod session;
+pub mod sparse_save;
+
+#[cfg(feature = "compiler")]
+pub mod compile;
+#[cfg(feature = "shaping")]
+pub mod shaping;
+#[cfg(feature = "ydoc")]
+pub mod ydoc;
+
+pub use error::{CoreError, CoreResult};
+pub use handles::{ChangeOp, FontHandle, FontOpenOptions};
+pub use layer::{DirtyReport, FontDelta, FontLayer, FontParent};
+pub use session::SessionArena;
+
+/// Returns the crate version string.
+pub fn core_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::COMPONENT_ALIGNMENT_KEY;
+    use crate::recomposition::is_component_automatic;
+    use crate::sparse_save::{plan_sparse_package_save, PackageFormat};
+    use babelfont::{NodeType, Shape};
+    use indexmap::IndexMap;
+    use smol_str::SmolStr;
+
+    fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "closed": true,
+            "nodes": [
+                {"id": format!("{id}-n0"), "x": x0, "y": y0, "nodetype": "Line"},
+                {"id": format!("{id}-n1"), "x": x1, "y": y0, "nodetype": "Line"},
+                {"id": format!("{id}-n2"), "x": x1, "y": y1, "nodetype": "Line"},
+                {"id": format!("{id}-n3"), "x": x0, "y": y1, "nodetype": "Line"}
+            ],
+            "format_specific": {}
+        })
+    }
+
+    fn comp(reference: &str, id: &str, tx: f64, ty: f64, automatic: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "reference": reference,
+            "transform": {
+                "translation": [tx, ty],
+                "scale": [1.0, 1.0],
+                "rotation": 0.0,
+                "skew": [0.0, 0.0],
+                "tcenter": [0.0, 0.0]
+            },
+            "format_specific": {
+                COMPONENT_ALIGNMENT_KEY: if automatic { 1 } else { -1 }
+            }
+        })
+    }
+
+    fn anchor(name: &str, x: f64, y: f64, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "x": x,
+            "y": y,
+            "format_specific": {}
+        })
+    }
+
+    fn layer_json(
+        id: &str,
+        master: &str,
+        width: f64,
+        shapes: Vec<serde_json::Value>,
+        anchors: Vec<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "width": width,
+            "shapes": shapes,
+            "anchors": anchors,
+            "guides": [],
+            "master": {"type": "DefaultForMaster", "master": master},
+            "is_background": false,
+            "format_specific": {}
+        })
+    }
+
+    /// Mirrors `tests/python-api-contract/fixtures.py` 1:1.
+    fn contract_fixture_json() -> String {
+        let m_reg = "m-reg";
+        let m_bold = "m-bold";
+        serde_json::json!({
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "axes": [{
+                "id": "axis-wght",
+                "name": {"dflt": "Weight"},
+                "tag": "wght",
+                "min": 400,
+                "default": 400,
+                "max": 700,
+                "hidden": false,
+                "values": [],
+                "format_specific": {}
+            }],
+            "masters": [
+                {
+                    "id": m_reg,
+                    "name": {"dflt": "Regular"},
+                    "location": {"wght": 400},
+                    "metrics": {"Ascender": 800, "CapHeight": 700, "XHeight": 500, "Descender": -200},
+                    "guides": [],
+                    "kerning": {"A:V": -40, "@kern1_A:@kern2_V": -20},
+                    "kerning_rtl": {"reh-ar:alef-ar": -60},
+                    "format_specific": {}
+                },
+                {
+                    "id": m_bold,
+                    "name": {"dflt": "Bold"},
+                    "location": {"wght": 700},
+                    "metrics": {"Ascender": 820, "CapHeight": 700, "XHeight": 520, "Descender": -200},
+                    "guides": [],
+                    "kerning": {"A:V": -60, "@kern1_A:@kern2_V": -30},
+                    "kerning_rtl": {},
+                    "format_specific": {}
+                }
+            ],
+            "instances": [
+                {"id": "inst-reg", "name": {"dflt": "Regular"}, "location": {"wght": 400}, "custom_names": {}, "format_specific": {}},
+                {"id": "inst-bold", "name": {"dflt": "Bold"}, "location": {"wght": 700}, "custom_names": {}, "format_specific": {}}
+            ],
+            "names": {"family_name": {"dflt": "ContractSans"}},
+            "first_kern_groups": {"kern1_A": ["A"]},
+            "second_kern_groups": {"kern2_V": ["V"]},
+            "features": {
+                "classes": {},
+                "prefixes": {},
+                "features": [["liga", {"code": "sub A V by A_V;", "automatic": false}]],
+                "include_paths": []
+            },
+            "custom_ot_values": [],
+            "variation_sequences": {},
+            "format_specific": {},
+            "glyphs": [
+                {
+                    "name": ".notdef", "category": "Base", "codepoints": [], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("nd-reg", m_reg, 500.0, vec![rect_path(50.0, 0.0, 450.0, 700.0, "nd-reg-p0")], vec![]),
+                        layer_json("nd-bold", m_bold, 540.0, vec![rect_path(40.0, 0.0, 500.0, 700.0, "nd-bold-p0")], vec![])
+                    ]
+                },
+                {
+                    "name": "a", "category": "Base", "codepoints": [97], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("a-reg", m_reg, 500.0, vec![rect_path(50.0, 0.0, 450.0, 500.0, "a-reg-p0")],
+                            vec![anchor("top", 250.0, 520.0, "a-reg-t"), anchor("bottom", 250.0, -20.0, "a-reg-b")]),
+                        layer_json("a-bold", m_bold, 560.0, vec![rect_path(40.0, 0.0, 520.0, 520.0, "a-bold-p0")],
+                            vec![anchor("top", 280.0, 540.0, "a-bold-t"), anchor("bottom", 280.0, -20.0, "a-bold-b")])
+                    ]
+                },
+                {
+                    "name": "dieresiscomb", "category": "Mark", "codepoints": [776], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("dier-reg", m_reg, 0.0, vec![rect_path(100.0, 560.0, 260.0, 660.0, "dier-reg-p0")],
+                            vec![anchor("_top", 180.0, 520.0, "dier-reg-t")]),
+                        layer_json("dier-bold", m_bold, 0.0, vec![rect_path(90.0, 580.0, 270.0, 690.0, "dier-bold-p0")],
+                            vec![anchor("_top", 180.0, 540.0, "dier-bold-t")])
+                    ]
+                },
+                {
+                    "name": "acutecomb", "category": "Mark", "codepoints": [769], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("ac-reg", m_reg, 0.0, vec![rect_path(120.0, 560.0, 220.0, 700.0, "ac-reg-p0")],
+                            vec![anchor("_top", 170.0, 520.0, "ac-reg-t")]),
+                        layer_json("ac-bold", m_bold, 0.0, vec![rect_path(110.0, 580.0, 230.0, 720.0, "ac-bold-p0")],
+                            vec![anchor("_top", 170.0, 540.0, "ac-bold-t")])
+                    ]
+                },
+                {
+                    "name": "dotbelowcomb", "category": "Mark", "codepoints": [803], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("db-reg", m_reg, 0.0, vec![rect_path(140.0, -140.0, 220.0, -60.0, "db-reg-p0")],
+                            vec![anchor("_bottom", 180.0, -20.0, "db-reg-b")]),
+                        layer_json("db-bold", m_bold, 0.0, vec![rect_path(130.0, -150.0, 230.0, -50.0, "db-bold-p0")],
+                            vec![anchor("_bottom", 180.0, -20.0, "db-bold-b")])
+                    ]
+                },
+                {
+                    "name": "A", "category": "Base", "codepoints": [65], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("A-reg", m_reg, 600.0, vec![rect_path(40.0, 0.0, 560.0, 700.0, "A-reg-p0")], vec![]),
+                        layer_json("A-bold", m_bold, 640.0, vec![rect_path(30.0, 0.0, 610.0, 700.0, "A-bold-p0")], vec![])
+                    ]
+                },
+                {
+                    "name": "V", "category": "Base", "codepoints": [86], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("V-reg", m_reg, 600.0, vec![rect_path(30.0, 0.0, 570.0, 700.0, "V-reg-p0")], vec![]),
+                        layer_json("V-bold", m_bold, 640.0, vec![rect_path(25.0, 0.0, 615.0, 700.0, "V-bold-p0")], vec![])
+                    ]
+                },
+                {
+                    "name": "adieresis", "category": "Base", "codepoints": [228], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("ad-reg", m_reg, 500.0, vec![comp("a", "ad-r-0", 0.0, 0.0, true), comp("dieresiscomb", "ad-r-1", 70.0, 0.0, true)], vec![]),
+                        layer_json("ad-bold", m_bold, 560.0, vec![comp("a", "ad-b-0", 0.0, 0.0, true), comp("dieresiscomb", "ad-b-1", 100.0, 0.0, true)], vec![])
+                    ]
+                },
+                {
+                    "name": "adieresis.dotbelow", "category": "Base", "codepoints": [], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("adot-reg", m_reg, 500.0, vec![comp("adieresis", "adot-r-0", 0.0, 0.0, true), comp("dotbelowcomb", "adot-r-1", 70.0, 0.0, true)], vec![]),
+                        layer_json("adot-bold", m_bold, 560.0, vec![comp("adieresis", "adot-b-0", 0.0, 0.0, true), comp("dotbelowcomb", "adot-b-1", 100.0, 0.0, true)], vec![])
+                    ]
+                },
+                {
+                    "name": "A_V", "category": "Ligature", "codepoints": [], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("AV-reg", m_reg, 1160.0, vec![comp("A", "av-r-0", 0.0, 0.0, true), comp("V", "av-r-1", 560.0, 0.0, true)], vec![]),
+                        layer_json("AV-bold", m_bold, 1220.0, vec![comp("A", "av-b-0", 0.0, 0.0, true), comp("V", "av-b-1", 580.0, 0.0, true)], vec![])
+                    ]
+                },
+                {
+                    "name": "A.dup", "category": "Base", "codepoints": [], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("Adup-reg", m_reg, 600.0, vec![comp("A", "adup-r-0", 0.0, 0.0, true)], vec![]),
+                        layer_json("Adup-bold", m_bold, 640.0, vec![comp("A", "adup-b-0", 0.0, 0.0, true)], vec![])
+                    ]
+                },
+                {
+                    "name": "adieresis.offset", "category": "Base", "codepoints": [], "exported": true,
+                    "format_specific": {"metric_left": "=+25", "metric_right": "=-15"},
+                    "layers": [
+                        layer_json("aoff-reg", m_reg, 500.0, vec![comp("a", "aoff-r-0", 0.0, 0.0, true), comp("dieresiscomb", "aoff-r-1", 70.0, 0.0, true)], vec![]),
+                        layer_json("aoff-bold", m_bold, 560.0, vec![comp("a", "aoff-b-0", 0.0, 0.0, true), comp("dieresiscomb", "aoff-b-1", 100.0, 0.0, true)], vec![])
+                    ]
+                },
+                {
+                    "name": "adieresis.manual", "category": "Base", "codepoints": [], "exported": true, "format_specific": {},
+                    "layers": [
+                        layer_json("aman-reg", m_reg, 500.0, vec![comp("a", "aman-r-0", 0.0, 0.0, false), comp("dieresiscomb", "aman-r-1", 70.0, 0.0, false)], vec![]),
+                        layer_json("aman-bold", m_bold, 560.0, vec![comp("a", "aman-b-0", 0.0, 0.0, false), comp("dieresiscomb", "aman-b-1", 100.0, 0.0, false)], vec![])
+                    ]
+                },
+                {
+                    "name": "n", "category": "Base", "codepoints": [110], "exported": true,
+                    "format_specific": {"metric_left": "=a", "metric_right": "=a+20"},
+                    "layers": [
+                        layer_json("n-reg", m_reg, 500.0, vec![rect_path(50.0, 0.0, 430.0, 500.0, "n-reg-p0")], vec![]),
+                        layer_json("n-bold", m_bold, 560.0, vec![rect_path(40.0, 0.0, 500.0, 520.0, "n-bold-p0")], vec![])
+                    ]
+                },
+                {
+                    "name": "m", "category": "Base", "codepoints": [109], "exported": true,
+                    "format_specific": {"metric_left": "=adieresis", "metric_right": "=adieresis"},
+                    "layers": [
+                        layer_json("m-reg", m_reg, 780.0, vec![rect_path(50.0, 0.0, 730.0, 500.0, "m-reg-p0")], vec![]),
+                        layer_json("m-bold", m_bold, 840.0, vec![rect_path(40.0, 0.0, 800.0, 520.0, "m-bold-p0")], vec![])
+                    ]
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    fn comp_tx_ty(
+        arena: &SessionArena,
+        h: FontHandle,
+        g: &str,
+        d_id: &str,
+        idx: usize,
+    ) -> (f64, f64) {
+        let glyph = arena.layer(h).unwrap().get_glyph(g).unwrap();
+        let d = glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(d_id))
+            .unwrap();
+        let Shape::Component(c) = &d.shapes[idx] else {
+            panic!("not a component");
+        };
+        c.transform.translation
+    }
+
+    fn drawing_width(arena: &SessionArena, h: FontHandle, g: &str, d_id: &str) -> f64 {
+        let glyph = arena.layer(h).unwrap().get_glyph(g).unwrap();
+        glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(d_id))
+            .unwrap()
+            .width as f64
+    }
+
+    #[test]
+    fn eager_automatic_recomposition_all_edit_types() {
+        let mut arena = SessionArena::new();
+        let h = arena
+            .open_json(
+                &contract_fixture_json(),
+                FontOpenOptions::live_editable(true),
+            )
+            .unwrap();
+
+        // Preconditions: all automatic composites explicitly automatic; manual is false
+        for g in [
+            "adieresis",
+            "adieresis.dotbelow",
+            "A_V",
+            "A.dup",
+            "adieresis.offset",
+        ] {
+            let reg_id = arena.find_station_drawing_id(h, g, "m-reg").unwrap();
+            assert!(arena.is_automatic_aligned_drawing(h, g, &reg_id).unwrap());
+            let glyph = arena.layer(h).unwrap().get_glyph(g).unwrap();
+            for s in &glyph.layers[0].shapes {
+                let Shape::Component(c) = s else {
+                    panic!("expected component");
+                };
+                assert!(is_component_automatic(c));
+            }
+        }
+        assert!(!arena
+            .is_automatic_aligned_drawing(h, "adieresis.manual", "aman-reg")
+            .unwrap());
+
+        // 1. Outline / node edit on `a` -> cascades eagerly to `n` AND transitively via `adieresis` to `m`!
+        arena
+            .set_node_position(h, "a", "a-reg", 0, 0, 80.0, 0.0)
+            .unwrap();
+        arena
+            .set_node_position(h, "a", "a-reg", 0, 3, 80.0, 500.0)
+            .unwrap();
+        assert!((arena.drawing_lsb(h, "n", "n-reg").unwrap() - 80.0).abs() < 0.05);
+        assert!((arena.drawing_lsb(h, "m", "m-reg").unwrap() - 80.0).abs() < 0.05);
+        assert!((drawing_width(&arena, h, "adieresis.manual", "aman-reg") - 500.0).abs() < 0.05);
+
+        // Node insert & remove on `a`
+        arena
+            .insert_node(h, "a", "a-reg", 0, 2, 480.0, 250.0, NodeType::Line, false)
+            .unwrap();
+        assert!((arena.drawing_rsb(h, "n", "n-reg").unwrap() - 40.0).abs() < 0.05);
+        assert!((arena.drawing_rsb(h, "m", "m-reg").unwrap() - 20.0).abs() < 0.05);
+        arena.remove_node(h, "a", "a-reg", 0, 2).unwrap();
+        assert!((arena.drawing_rsb(h, "n", "n-reg").unwrap() - 70.0).abs() < 0.05);
+        assert!((arena.drawing_rsb(h, "m", "m-reg").unwrap() - 50.0).abs() < 0.05);
+
+        // 2. Width edit on `a` and `A` -> cascades eagerly!
+        arena.set_drawing_width(h, "a", "a-reg", 580.0).unwrap();
+        assert!((drawing_width(&arena, h, "adieresis", "ad-reg") - 580.0).abs() < 0.05);
+        assert!((drawing_width(&arena, h, "adieresis.dotbelow", "adot-reg") - 580.0).abs() < 0.05);
+        assert!((drawing_width(&arena, h, "adieresis.offset", "aoff-reg") - 590.0).abs() < 0.05);
+        assert!((drawing_width(&arena, h, "adieresis.manual", "aman-reg") - 500.0).abs() < 0.05);
+
+        arena.set_drawing_width(h, "A", "A-reg", 650.0).unwrap();
+        assert!((drawing_width(&arena, h, "A.dup", "Adup-reg") - 650.0).abs() < 0.05);
+        assert!((comp_tx_ty(&arena, h, "A_V", "AV-reg", 1).0 - 610.0).abs() < 0.05);
+        assert!((drawing_width(&arena, h, "A_V", "AV-reg") - 1210.0).abs() < 0.05);
+
+        // 3. Anchor move on `a` (top + bottom) and `dieresiscomb` -> cascades eagerly (including transitive dotbelow)!
+        arena
+            .update_anchor(h, "a", "a-reg", 0, Some(280.0), Some(545.0), None)
+            .unwrap();
+        assert_eq!(
+            comp_tx_ty(&arena, h, "adieresis", "ad-reg", 1),
+            (100.0, 25.0)
+        );
+        assert_eq!(
+            comp_tx_ty(&arena, h, "adieresis.manual", "aman-reg", 1),
+            (70.0, 0.0)
+        );
+
+        arena
+            .update_anchor(h, "a", "a-reg", 1, Some(290.0), Some(-50.0), None)
+            .unwrap();
+        assert_eq!(
+            comp_tx_ty(&arena, h, "adieresis.dotbelow", "adot-reg", 1),
+            (110.0, -30.0)
+        );
+
+        // 4. Component reference swap + automaticAlignment toggle
+        arena
+            .set_component_reference(h, "adieresis", "ad-reg", 1, "acutecomb")
+            .unwrap();
+        assert_eq!(
+            comp_tx_ty(&arena, h, "adieresis", "ad-reg", 1),
+            (110.0, 25.0)
+        ); // 280-170, 545-520
+
+        arena
+            .set_component_automatic_alignment(h, "adieresis", "ad-reg", 1, false)
+            .unwrap();
+        assert!(!arena
+            .is_automatic_aligned_drawing(h, "adieresis", "ad-reg")
+            .unwrap());
+        arena.set_drawing_width(h, "a", "a-reg", 600.0).unwrap();
+        assert!((drawing_width(&arena, h, "adieresis", "ad-reg") - 580.0).abs() < 0.05); // frozen
+        arena
+            .set_component_automatic_alignment(h, "adieresis", "ad-reg", 1, true)
+            .unwrap();
+        assert!((drawing_width(&arena, h, "adieresis", "ad-reg") - 600.0).abs() < 0.05); // snapped!
+
+        // 5. Kerning pair, @group, and group membership -> cascades eagerly to `A_V`!
+        arena
+            .set_kerning_pair(h, "m-reg", "A:V", Some(-100))
+            .unwrap();
+        assert!((comp_tx_ty(&arena, h, "A_V", "AV-reg", 1).0 - 550.0).abs() < 0.05); // 650 - 100
+        arena.set_kerning_pair(h, "m-reg", "A:V", None).unwrap(); // falls back to @kern1_A:@kern2_V (-20)
+        assert!((comp_tx_ty(&arena, h, "A_V", "AV-reg", 1).0 - 630.0).abs() < 0.05);
+        arena
+            .set_kerning_pair(h, "m-reg", "@kern1_A:@kern2_V", Some(-75))
+            .unwrap();
+        assert!((comp_tx_ty(&arena, h, "A_V", "AV-reg", 1).0 - 575.0).abs() < 0.05);
+        let mut empty_groups = IndexMap::new();
+        empty_groups.insert(SmolStr::new("kern1_A"), Vec::new());
+        arena.set_kern_groups(h, true, empty_groups).unwrap();
+        assert!((comp_tx_ty(&arena, h, "A_V", "AV-reg", 1).0 - 650.0).abs() < 0.05);
+
+        // 6. Multi-station isolation: Bold remained completely untouched!
+        assert!((drawing_width(&arena, h, "adieresis", "ad-bold") - 560.0).abs() < 0.05);
+        assert_eq!(
+            comp_tx_ty(&arena, h, "adieresis", "ad-bold", 1),
+            (100.0, 0.0)
+        );
+        assert!((drawing_width(&arena, h, "A_V", "AV-bold") - 1220.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn automatics_false_performs_pure_raw_data_access() {
+        let mut arena = SessionArena::new();
+        let h = arena
+            .open_json(
+                &contract_fixture_json(),
+                FontOpenOptions::live_editable(false),
+            )
+            .unwrap();
+
+        arena.set_drawing_width(h, "a", "a-reg", 620.0).unwrap();
+        // With automatics=false, `adieresis` must NOT cascade
+        assert!((drawing_width(&arena, h, "adieresis", "ad-reg") - 500.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn cow_copy_isolation_apply_delta_and_sparse_save_plan() {
+        let mut arena = SessionArena::new();
+        let live = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::cloud(true))
+            .unwrap();
+
+        // Read-only cloud font refuses direct mutation
+        assert!(matches!(
+            arena.set_drawing_width(live, "a", "a-reg", 600.0),
+            Err(CoreError::ReadOnly(_))
+        ));
+
+        // O(1) copy is editable even when parent is read-only
+        let trial = arena.copy_font(live, None).unwrap();
+        arena.set_drawing_width(trial, "a", "a-reg", 600.0).unwrap();
+        assert!((drawing_width(&arena, trial, "adieresis", "ad-reg") - 600.0).abs() < 0.05);
+        // Live font untouched
+        assert!((drawing_width(&arena, live, "a", "a-reg") - 500.0).abs() < 0.05);
+        assert!((drawing_width(&arena, live, "adieresis", "ad-reg") - 500.0).abs() < 0.05);
+
+        // Sparse save plan includes ONLY the dirty glyphs (`a` + cascaded dependents), not untouched `A`/`V`
+        let dirty = arena.dirty_report(trial).unwrap();
+        assert!(dirty.modified_glyphs.contains("a"));
+        assert!(dirty.modified_glyphs.contains("adieresis"));
+        assert!(!dirty.modified_glyphs.contains("A"));
+        assert!(!dirty.modified_glyphs.contains("V"));
+
+        let plan = plan_sparse_package_save(&dirty, PackageFormat::GlyphsPackage);
+        assert!(plan.write_glyphs.iter().any(|g| g == "a"));
+        assert!(!plan.write_glyphs.iter().any(|g| g == "V"));
+        assert!(plan
+            .write_metadata_files
+            .contains(&"order.plist".to_string()));
+        assert!(!plan
+            .write_metadata_files
+            .contains(&"fontinfo.plist".to_string()));
+
+        // Promote trial into an editable live font via apply_delta
+        let live_rw = arena
+            .open_json(
+                &contract_fixture_json(),
+                FontOpenOptions::live_editable(true),
+            )
+            .unwrap();
+        arena.apply_delta(live_rw, trial).unwrap();
+        assert!((drawing_width(&arena, live_rw, "adieresis", "ad-reg") - 600.0).abs() < 0.05);
+        assert!(arena.drop_font(trial));
+    }
+
+    #[cfg(all(feature = "compiler", feature = "shaping"))]
+    #[test]
+    fn speculative_compile_and_harfrust_shaping_end_to_end() {
+        let mut arena = SessionArena::new();
+        let live = arena
+            .open_json(
+                &contract_fixture_json(),
+                FontOpenOptions::live_editable(true),
+            )
+            .unwrap();
+
+        let trial = arena.copy_font(live, None).unwrap();
+        arena.set_drawing_width(trial, "a", "a-reg", 620.0).unwrap();
+
+        let req = crate::compile::CompileRequest {
+            subset_glyphs: Some(vec!["a".into(), "adieresis".into()]),
+            skip_features: true,
+            ..Default::default()
+        };
+        let live_ttf = crate::compile::compile_font_handle(&arena, live, &req).unwrap();
+        let trial_ttf = crate::compile::compile_font_handle(&arena, trial, &req).unwrap();
+
+        let live_shaped =
+            crate::shaping::shape_ttf_bytes(&live_ttf, "aä", &[("wght", 400.0)], &[]).unwrap();
+        let trial_shaped =
+            crate::shaping::shape_ttf_bytes(&trial_ttf, "aä", &[("wght", 400.0)], &[]).unwrap();
+
+        assert_eq!(live_shaped.len(), 2);
+        assert_eq!(trial_shaped.len(), 2);
+        assert_eq!(live_shaped[0].x_advance, 500);
+        assert_eq!(live_shaped[1].x_advance, 500);
+        assert_eq!(trial_shaped[0].x_advance, 620);
+        assert_eq!(trial_shaped[1].x_advance, 620);
+    }
+}

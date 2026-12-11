@@ -1,0 +1,10 @@
+[workspace]
+members = [
+    "babelfont-fontc-build",
+    "counterpunch-core",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = true

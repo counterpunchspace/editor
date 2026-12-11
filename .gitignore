@@ -42,6 +42,7 @@ webapp/playwright-report/
 webapp/test-results/
 babelfont-fontc-build/target/
 babelfont-fontc-build/.cargo/
+.cargo/
 
 # Playwright test artifacts
 test-results/

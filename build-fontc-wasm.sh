@@ -59,11 +59,11 @@ openstep-plist = { path = \"$LOCAL_GLYPHSLIB/openstep-plist\" }
 "
 fi
 if [ -n "$LOCAL_PATCHES" ]; then
-    mkdir -p "$WASM_DIR/.cargo"
-    printf '%s' "$LOCAL_PATCHES" > "$WASM_DIR/.cargo/config.toml"
+    mkdir -p "$SCRIPT_DIR/.cargo"
+    printf '%s' "$LOCAL_PATCHES" > "$SCRIPT_DIR/.cargo/config.toml"
     # A patch whose version differs from Cargo.lock is silently ignored, so
     # check that every local checkout is really in the build.
-    if cargo metadata --format-version 1 --manifest-path "$WASM_DIR/Cargo.toml" 2>&1 >/dev/null \
+    if cargo metadata --format-version 1 --manifest-path "$SCRIPT_DIR/Cargo.toml" 2>&1 >/dev/null \
         | grep "was not used in the crate graph"; then
         echo "❌ A local checkout is not used; update Cargo.lock, e.g. cargo update -p babelfont"
         exit 1
