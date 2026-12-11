@@ -339,6 +339,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "counterpunch-core"
+version = "0.1.0"
+dependencies = [
+ "babelfont",
+ "fea-rs",
+ "fea-rs-ast",
+ "fontbe",
+ "fontc",
+ "fontdrasil",
+ "fontir",
+ "kurbo",
+ "linesweeper",
+ "read-fonts 0.43.3",
+ "serde",
+ "serde_json",
+ "skrifa",
+ "smol_str",
+ "write-fonts",
+ "yrs",
+]
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"

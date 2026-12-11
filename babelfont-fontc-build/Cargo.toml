@@ -1,3 +1,10 @@
+[workspace]
+members = [
+    ".",
+    "crates/counterpunch-core",
+]
+resolver = "2"
+
 [package]
 name = "babelfont-fontc-web"
 version = "0.1.0"
