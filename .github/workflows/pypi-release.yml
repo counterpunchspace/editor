@@ -179,6 +179,9 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
+          # Disable PEP 740 Sigstore Rekor attestations so external
+          # rekor.sigstore.dev 500 outages cannot block PyPI releases.
+          attestations: false
 
   smoke-test-pypi:
     needs: [resolve-version, publish]
@@ -209,8 +212,8 @@ jobs:
           # Wait briefly for PyPI CDN propagation (up to 3 minutes)
           installed=0
           for attempt in $(seq 1 18); do
-            echo "Attempt $attempt: pip install --no-cache-dir $PRE_FLAG counterpunch==$PYPI_VERSION"
-            if pip install --no-cache-dir $PRE_FLAG "counterpunch==$PYPI_VERSION"; then
+            echo "Attempt $attempt: pip install --no-cache-dir --only-binary=counterpunch $PRE_FLAG counterpunch==$PYPI_VERSION"
+            if pip install --no-cache-dir --only-binary=counterpunch $PRE_FLAG "counterpunch==$PYPI_VERSION"; then
               installed=1
               break
             fi
