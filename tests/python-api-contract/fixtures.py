@@ -114,6 +114,7 @@ def make_contract_font_dict() -> dict:
     data = {
         "upm": 1000,
         "version": [1, 0],
+        "date": "2026-01-01T00:00:00Z",
         "axes": [
             {
                 "id": "axis-wght",
@@ -200,10 +201,10 @@ def make_contract_font_dict() -> dict:
             "kern2_V": ["V"],
         },
         "features": {
-            "classes": {"UPPER": ["A", "V"]},
-            "prefixes": {"languagesystems": "languagesystem DFLT dflt;"},
+            "classes": {"UPPER": {"code": "A V", "automatic": False}},
+            "prefixes": {"languagesystems": {"code": "languagesystem DFLT dflt;", "automatic": False}},
             "features": [
-                ["liga", "sub A V by A_V;"],
+                ["liga", {"code": "sub A V by A_V;", "automatic": False}],
             ],
             "include_paths": [],
         },

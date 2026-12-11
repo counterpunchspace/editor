@@ -1,0 +1,252 @@
+name: Publish counterpunch to PyPI
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Release tag (e.g. v0.5.1 or v0.0.79-pre.20261211)
+        required: true
+        type: string
+      commit_sha:
+        description: Editor commit SHA to build wheels from
+        required: false
+        type: string
+        default: ""
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional tag override for dry-run builds
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      pep440_version: ${{ steps.resolve.outputs.pep440_version }}
+      cargo_version: ${{ steps.resolve.outputs.cargo_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      commit_ref: ${{ steps.resolve.outputs.commit_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve PyPI PEP 440 and Cargo versions
+        id: resolve
+        run: |
+          TAG="${{ inputs.release_tag || github.ref_name }}"
+          REF="${{ inputs.commit_sha || github.sha }}"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit_ref=$REF" >> "$GITHUB_OUTPUT"
+          node scripts/stamp-pypi-version.mjs "$TAG" --github-output
+
+  build-linux:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.commit_ref }}
+          fetch-depth: 0
+      - name: Stamp package version
+        if: needs.resolve-version.outputs.should_publish == 'true'
+        run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: counterpunch-py
+          target: ${{ matrix.target }}
+          args: --release --out dist --compatibility manylinux_2_28
+          manylinux: 2_28
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: counterpunch-py/dist
+
+  build-macos:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-14
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.commit_ref }}
+          fetch-depth: 0
+      - name: Stamp package version
+        if: needs.resolve-version.outputs.should_publish == 'true'
+        run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: counterpunch-py
+          target: ${{ matrix.target }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: counterpunch-py/dist
+
+  build-windows:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.commit_ref }}
+          fetch-depth: 0
+      - name: Stamp package version
+        if: needs.resolve-version.outputs.should_publish == 'true'
+        run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: counterpunch-py
+          target: x64
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64
+          path: counterpunch-py/dist
+
+  build-sdist:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_publish == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.commit_ref }}
+          fetch-depth: 0
+      - name: Stamp package version
+        if: needs.resolve-version.outputs.should_publish == 'true'
+        run: node scripts/stamp-pypi-version.mjs "${{ needs.resolve-version.outputs.release_tag }}" --apply
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: counterpunch-py
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: counterpunch-py/dist
+
+  publish:
+    needs: [resolve-version, build-linux, build-macos, build-windows, build-sdist]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_call') && needs.resolve-version.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/counterpunch
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+  smoke-test-pypi:
+    needs: [resolve-version, publish]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_call') && needs.resolve-version.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-version.outputs.commit_ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install published counterpunch package from PyPI and verify CLI + FIP001 compile + shape
+        env:
+          PYPI_VERSION: ${{ needs.resolve-version.outputs.pep440_version }}
+          IS_PRERELEASE: ${{ needs.resolve-version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/cp-smoke-venv
+          source /tmp/cp-smoke-venv/bin/activate
+          pip install --upgrade pip
+
+          PRE_FLAG=""
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            PRE_FLAG="--pre"
+          fi
+
+          # Wait briefly for PyPI CDN propagation (up to 3 minutes)
+          installed=0
+          for attempt in $(seq 1 18); do
+            echo "Attempt $attempt: pip install --no-cache-dir $PRE_FLAG counterpunch==$PYPI_VERSION"
+            if pip install --no-cache-dir $PRE_FLAG "counterpunch==$PYPI_VERSION"; then
+              installed=1
+              break
+            fi
+            sleep 10
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "Failed to install counterpunch==$PYPI_VERSION from PyPI after retries"
+            exit 1
+          fi
+
+          # 1. Verify CLI commands
+          counterpunch --help > /dev/null
+          counterpunch info counterpunch-py/examples/fip001-subtraction.babelfont
+          counterpunch compile counterpunch-py/examples/fip001-subtraction.babelfont -o /tmp/smoke-fip001.ttf
+          counterpunch shape /tmp/smoke-fip001.ttf "C" --location wght=550
+
+          # 2. Verify Python API: open, O(1) copy(), FIP001 boolean subtraction in glyf, and harfrust shaping
+          python - <<'PYEOF'
+          import struct
+          import counterpunch
+          from counterpunch import Font
+
+          with Font.open("counterpunch-py/examples/fip001-subtraction.babelfont", automatics=True) as font:
+              assert "FIP001 Subtraction Example" in repr(font)
+              ttf = font.compile()
+              num_tables = struct.unpack_from(">H", ttf, 4)[0]
+              tables = {}
+              for i in range(num_tables):
+                  tag, _chk, off, length = struct.unpack_from(">4sIII", ttf, 12 + i * 16)
+                  tables[tag.decode("ascii")] = (off, length)
+              idx_fmt = struct.unpack_from(">h", ttf, tables["head"][0] + 50)[0]
+              g1_start = (
+                  struct.unpack_from(">H", ttf, tables["loca"][0] + 2)[0] * 2
+                  if idx_fmt == 0
+                  else struct.unpack_from(">I", ttf, tables["loca"][0] + 4)[0]
+              )
+              n_contours, xmin, ymin, xmax, ymax = struct.unpack_from(">hhhhh", ttf, tables["glyf"][0] + g1_start)
+              end_pts = [struct.unpack_from(">H", ttf, tables["glyf"][0] + g1_start + 10 + 2 * i)[0] for i in range(n_contours)]
+              assert n_contours == 1 and end_pts == [7] and xmax == 650, (
+                  f"FIP001 subtraction check failed: contours={n_contours}, end_pts={end_pts}, bbox={(xmin, ymin, xmax, ymax)}"
+              )
+
+              shaped = font.shape("C", location={"wght": 550})
+              assert len(shaped) == 1 and shaped[0].x_advance == 720, f"Unexpected shape: {shaped}"
+
+              with font.copy() as trial:
+                  trial.findGlyph("C").findDrawingByStationId("m-reg").width += 50
+                  assert trial.shape("C", location={"wght": 400})[0].x_advance == 750
+              assert font.shape("C", location={"wght": 400})[0].x_advance == 700
+          print("PyPI post-publish smoke test PASSED!")
+          PYEOF

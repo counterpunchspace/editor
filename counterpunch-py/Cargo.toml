@@ -1,0 +1,23 @@
+[package]
+name = "counterpunch-py"
+version = "0.1.0"
+edition = "2021"
+description = "Native Python bindings for Counterpunch's pure-Rust font object model, fontc compiler, and harfrust shaper"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/counterpunchspace/editor"
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+babelfont = { git = "https://github.com/yanone/babelfont-rs", rev = "35857efee51f0bf84aea6867c8ea9c8efccf6251" }
+counterpunch-core = { path = "../counterpunch-core", features = ["formats", "compiler", "shaping", "ydoc"] }
+indexmap = "2"
+pyo3 = { version = "0.23", features = ["abi3-py39"] }
+serde_json = "1.0"
+smol_str = "0.3"

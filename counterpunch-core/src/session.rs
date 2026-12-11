@@ -21,17 +21,23 @@ use crate::recomposition::{
     recompose_for_kerning_group_membership, recompose_for_kerning_pair, set_component_automatic,
     ManualConversionPreflight,
 };
+use crate::sparse_save::{save_package_sparse_in_place, PackageFormat, SparseSavePlan};
 use babelfont::{
-    Anchor, Component, Font, Glyph, GlyphCategory, Layer, LayerType, Node, NodeType, Path, Shape,
+    Anchor, Component, Font, Glyph, GlyphCategory, Layer, LayerType, MetricType, Node, NodeType,
+    Path, Shape,
 };
+use fontdrasil::coords::{DesignCoord, DesignLocation};
 use smol_str::SmolStr;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 struct FontSlot {
     layer: FontLayer,
     options: FontOpenOptions,
     pending_changes: Vec<ChangeOp>,
+    #[cfg(feature = "ydoc")]
+    cloud_state: Option<crate::ydoc::CloudRoomState>,
 }
 
 /// Central handle-based arena owning all open fonts (live and speculative clones).
@@ -62,6 +68,8 @@ impl SessionArena {
             layer: FontLayer::from_base(Arc::new(font)),
             options,
             pending_changes: Vec::new(),
+            #[cfg(feature = "ydoc")]
+            cloud_state: None,
         };
         self.fonts.insert(handle, slot);
         handle
@@ -76,6 +84,270 @@ impl SessionArena {
         let font: Font = serde_json::from_str(json_str)
             .map_err(|e| CoreError::Serialization(format!("Invalid Babelfont JSON: {e}")))?;
         Ok(self.open_font(font, options))
+    }
+
+    /// Open a local font file or package (`.babelfont`, `.glyphs`, `.glyphspackage`,
+    /// `.ufo`, `.designspace`, `.vfj`, `.ttf`/`.otf`) into the arena.
+    pub fn open_path(
+        &mut self,
+        path: &FsPath,
+        mut options: FontOpenOptions,
+    ) -> CoreResult<FontHandle> {
+        let font = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("babelfont"))
+        {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| CoreError::Io(format!("Failed to read {}: {e}", path.display())))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| CoreError::Serialization(format!("Invalid .babelfont JSON: {e}")))?
+        } else {
+            babelfont::load(path)
+                .map_err(|e| CoreError::Io(format!("Failed to load {}: {e:?}", path.display())))?
+        };
+        if options.source_path.is_none() {
+            options.source_path = Some(path.to_path_buf());
+        }
+        Ok(self.open_font(font, options))
+    }
+
+    /// Hydrate a Counterpunch cloud room document set (`font-core` + `glyph:*` +
+    /// optional Layout 2 `features`/`catalog:*`/`kerning:*` shards) into the arena
+    /// with mandatory `automatics = true` and live `yrs::Doc` sync state.
+    #[cfg(feature = "ydoc")]
+    pub fn open_cloud_document_set(
+        &mut self,
+        documents: &[(&str, &[u8])],
+        read_only: bool,
+    ) -> CoreResult<FontHandle> {
+        let (cloud_state, font) = crate::ydoc::CloudRoomState::from_document_set(documents)?;
+        let handle = self.alloc_handle();
+        let slot = FontSlot {
+            layer: FontLayer::from_base(Arc::new(font)),
+            options: FontOpenOptions::cloud(read_only),
+            pending_changes: Vec::new(),
+            cloud_state: Some(cloud_state),
+        };
+        self.fonts.insert(handle, slot);
+        Ok(handle)
+    }
+
+    /// Return all shard IDs loaded in a cloud font's `yrs` room state.
+    #[cfg(feature = "ydoc")]
+    pub fn cloud_shard_ids(&self, handle: FontHandle) -> CoreResult<Vec<String>> {
+        let slot = self.slot(handle)?;
+        let state = slot
+            .cloud_state
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidArgument("Font was not opened from cloud".into()))?;
+        Ok(state.shard_ids())
+    }
+
+    /// Return the shard IDs touched by pending local edits (used to pull remote
+    /// updates on those shards right before pushing).
+    #[cfg(feature = "ydoc")]
+    pub fn cloud_dirty_shard_ids(&self, handle: FontHandle) -> CoreResult<Vec<String>> {
+        let slot = self.slot(handle)?;
+        let state = slot
+            .cloud_state
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidArgument("Font was not opened from cloud".into()))?;
+        let report = slot.layer.dirty_report();
+        let mut shards: BTreeSet<String> = BTreeSet::new();
+        for gname in &report.modified_glyphs {
+            if let Some(sid) = state.shard_id_for_glyph(gname) {
+                shards.insert(sid);
+            } else {
+                shards.insert("font-core".to_string());
+            }
+        }
+        for gname in &report.deleted_glyphs {
+            if let Some(sid) = state.shard_id_for_glyph(gname) {
+                shards.insert(sid);
+            }
+            shards.insert("font-core".to_string());
+        }
+        if report.stations_dirty
+            || report.axes_dirty
+            || report.instances_dirty
+            || report.features_dirty
+            || report.names_dirty
+            || report.kerning_groups_dirty
+            || report.glyph_order_dirty
+            || report.format_specific_dirty
+            || report.font_info_dirty
+        {
+            shards.insert("font-core".to_string());
+            if let Some(layout) = &state.room_layout {
+                if report.features_dirty {
+                    shards.insert("features".to_string());
+                }
+                if report.stations_dirty {
+                    for i in 0..layout.kerning_buckets {
+                        shards.insert(format!("kerning:{}", layout.kerning_base + i));
+                    }
+                }
+            }
+        }
+        Ok(shards.into_iter().collect())
+    }
+
+    /// Merge remote binary Yjs v1 updates into a cloud font's live `yrs::Doc`
+    /// shards, re-hydrate the base font, preserve any unpushed local `FontDelta`
+    /// edits on top, and re-settle automatic composites.
+    #[cfg(feature = "ydoc")]
+    pub fn apply_cloud_remote_updates(
+        &mut self,
+        handle: FontHandle,
+        updates: &[(&str, &[u8])],
+    ) -> CoreResult<()> {
+        let (local_delta, dirty, automatics) = {
+            let slot = self.slot(handle)?;
+            if slot.cloud_state.is_none() {
+                return Err(CoreError::InvalidArgument(
+                    "Font was not opened from cloud".into(),
+                ));
+            }
+            (
+                slot.layer.flatten_delta(),
+                slot.layer.dirty_report(),
+                slot.options.automatics,
+            )
+        };
+
+        let merged_base = {
+            let slot = self.slot_mut_unchecked(handle)?;
+            let state = slot.cloud_state.as_mut().unwrap();
+            state.apply_remote_updates(updates)?
+        };
+
+        let slot = self.slot_mut_unchecked(handle)?;
+        let mut next_layer = FontLayer::from_base(Arc::new(merged_base));
+        if !dirty.is_empty() {
+            next_layer.apply_delta(&local_delta);
+        }
+        slot.layer = next_layer;
+
+        if automatics && !dirty.modified_glyphs.is_empty() {
+            let seeds: Vec<SmolStr> = dirty.modified_glyphs.iter().cloned().collect();
+            let slot = self.slot_mut_unchecked(handle)?;
+            let _ = recompose_cascade(&mut slot.layer, &seeds, None);
+        }
+        Ok(())
+    }
+
+    /// Encode minimal incremental Yjs v1 updates (`encode_diff_v1`) for every
+    /// shard modified by pending local edits. Does not clear local dirty state
+    /// until `commit_cloud_push()` is called after server confirmation.
+    #[cfg(feature = "ydoc")]
+    pub fn export_cloud_push_updates(
+        &mut self,
+        handle: FontHandle,
+    ) -> CoreResult<Vec<(String, Vec<u8>)>> {
+        let (report, font) = {
+            let slot = self.slot(handle)?;
+            if slot.options.read_only {
+                return Err(CoreError::ReadOnly(
+                    "Cannot push changes from a read-only cloud font".into(),
+                ));
+            }
+            if slot.cloud_state.is_none() {
+                return Err(CoreError::InvalidArgument(
+                    "Font was not opened from cloud".into(),
+                ));
+            }
+            let report = slot.layer.dirty_report();
+            let font = slot.layer.materialize_font(None);
+            (report, font)
+        };
+
+        if report.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let dirty_glyphs: Vec<String> = report
+            .modified_glyphs
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let removed_glyphs: Vec<String> = report
+            .deleted_glyphs
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let core_dirty = report.stations_dirty
+            || report.axes_dirty
+            || report.instances_dirty
+            || report.features_dirty
+            || report.names_dirty
+            || report.kerning_groups_dirty
+            || report.glyph_order_dirty
+            || report.format_specific_dirty
+            || report.font_info_dirty;
+
+        let slot = self.slot_mut_unchecked(handle)?;
+        let state = slot.cloud_state.as_mut().unwrap();
+        state.encode_push_updates(&font, &dirty_glyphs, &removed_glyphs, core_dirty)
+    }
+
+    /// Mark pending local cloud edits as pushed (re-bases the CoW layer so
+    /// `dirty_report()` is clean again).
+    #[cfg(feature = "ydoc")]
+    pub fn commit_cloud_push(&mut self, handle: FontHandle) -> CoreResult<()> {
+        let slot = self.slot_mut_unchecked(handle)?;
+        let font = slot.layer.materialize_font(None);
+        slot.layer = FontLayer::from_base(Arc::new(font));
+        slot.pending_changes.clear();
+        Ok(())
+    }
+
+    /// Save `handle` to `target_path` (full save) or in-place to its opened `source_path`
+    /// (performing a sparse package save for `.ufo` / `.designspace` / `.glyphspackage`
+    /// so untouched files preserve their bytes and mtimes).
+    pub fn save_font(
+        &mut self,
+        handle: FontHandle,
+        target_path: Option<&FsPath>,
+    ) -> CoreResult<Option<SparseSavePlan>> {
+        let (dest, is_in_place, dirty, font) = {
+            let slot = self.slot(handle)?;
+            let is_in_place = target_path.is_none();
+            let dest = match target_path {
+                Some(p) => p.to_path_buf(),
+                None => slot.options.source_path.clone().ok_or_else(|| {
+                    CoreError::Io("No target path specified and font has no source_path".into())
+                })?,
+            };
+            let dirty = slot.layer.dirty_report();
+            let font = slot.layer.materialize_font(None);
+            (dest, is_in_place, dirty, font)
+        };
+
+        let plan = if is_in_place && dest.is_dir() && PackageFormat::from_path(&dest).is_some() {
+            Some(save_package_sparse_in_place(&font, &dirty, &dest)?)
+        } else if dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("babelfont"))
+        {
+            let json = serde_json::to_string_pretty(&font)
+                .map_err(|e| CoreError::Serialization(e.to_string()))?;
+            std::fs::write(&dest, json)
+                .map_err(|e| CoreError::Io(format!("Failed to write {}: {e}", dest.display())))?;
+            None
+        } else {
+            font.save(&dest)
+                .map_err(|e| CoreError::Io(format!("Failed to save {}: {e:?}", dest.display())))?;
+            None
+        };
+
+        if is_in_place {
+            if let Ok(slot) = self.slot_mut_unchecked(handle) {
+                slot.layer = FontLayer::from_base(Arc::new(font));
+            }
+        }
+        Ok(plan)
     }
 
     /// O(1) copy-on-write clone (`font.copy()`).
@@ -101,6 +373,8 @@ impl SessionArena {
                 layer: live_cont,
                 options: slot.options,
                 pending_changes: slot.pending_changes,
+                #[cfg(feature = "ydoc")]
+                cloud_state: slot.cloud_state,
             },
         );
 
@@ -111,6 +385,8 @@ impl SessionArena {
                 layer: clone_layer,
                 options: FontOpenOptions::speculative_clone(automatics),
                 pending_changes: Vec::new(),
+                #[cfg(feature = "ydoc")]
+                cloud_state: None,
             },
         );
         Ok(clone_handle)
@@ -751,6 +1027,122 @@ impl SessionArena {
         Ok(())
     }
 
+    /// Set a glyph's Unicode codepoints list.
+    pub fn set_glyph_codepoints(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        codepoints: Vec<u32>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_glyph_codepoints")?;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            glyph.codepoints = codepoints;
+        }
+        Self::record_glyph_change(slot, glyph_name, None);
+        Ok(())
+    }
+
+    /// Set or clear FIP001 boolean subtraction (`format_specific["fip001-boolean"] = "subtraction"`)
+    /// on a `Path` shape.
+    pub fn set_path_is_subtraction(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        is_subtraction: bool,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_path_is_subtraction")?;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let drawing = glyph
+                .layers
+                .iter_mut()
+                .find(|d| d.id.as_deref() == Some(drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+            let shape = drawing
+                .shapes
+                .get_mut(shape_index)
+                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
+            let Shape::Path(path) = shape else {
+                return Err(CoreError::InvalidArgument(
+                    "Shape at index is not a Path".into(),
+                ));
+            };
+            if is_subtraction {
+                path.format_specific.insert(
+                    "fip001-boolean".to_string(),
+                    serde_json::Value::String("subtraction".to_string()),
+                );
+            } else {
+                path.format_specific.remove("fip001-boolean");
+            }
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
+        Ok(())
+    }
+
+    /// Update decomposed transform fields (`translation`, `scale`, `rotation`, `skew`)
+    /// on a `Component` shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_component_transform(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        shape_index: usize,
+        translation: Option<(f64, f64)>,
+        scale: Option<(f64, f64)>,
+        rotation: Option<f64>,
+        skew: Option<(f64, f64)>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_component_transform")?;
+        let station_id: Option<String>;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let drawing = glyph
+                .layers
+                .iter_mut()
+                .find(|d| d.id.as_deref() == Some(drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+            station_id = drawing_station_id(drawing).map(str::to_string);
+            let shape = drawing
+                .shapes
+                .get_mut(shape_index)
+                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
+            let Shape::Component(comp) = shape else {
+                return Err(CoreError::InvalidArgument(
+                    "Shape at index is not a Component".into(),
+                ));
+            };
+            if let Some((tx, ty)) = translation {
+                comp.transform.translation = (tx, ty);
+            }
+            if let Some((sx, sy)) = scale {
+                comp.transform.scale = (sx, sy);
+            }
+            if let Some(rot) = rotation {
+                comp.transform.rotation = rot;
+            }
+            if let Some((kx, ky)) = skew {
+                comp.transform.skew = (kx, ky);
+            }
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
+        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
+        Ok(())
+    }
+
     /// 4a. Swap a component's referenced glyph -> eager cascade when `automatics=True`.
     pub fn set_component_reference(
         &mut self,
@@ -1162,5 +1554,387 @@ impl SessionArena {
         }
         Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
         Ok(path_id)
+    }
+
+    /// Find the first glyph carrying Unicode `codepoint`.
+    pub fn find_glyph_by_codepoint(
+        &self,
+        handle: FontHandle,
+        codepoint: u32,
+    ) -> CoreResult<Option<SmolStr>> {
+        let layer = &self.slot(handle)?.layer;
+        for name in layer.glyph_order() {
+            if let Some(g) = layer.get_glyph(&name) {
+                if g.codepoints.contains(&codepoint) {
+                    return Ok(Some(name));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Add a drawing (station-linked or free-floating) to `glyph_name`.
+    pub fn add_drawing(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        width: f64,
+        master: LayerType,
+        requested_id: Option<String>,
+    ) -> CoreResult<String> {
+        let slot = self.slot_mut_writable(handle, "add_drawing")?;
+        let drawing_id = requested_id.unwrap_or_else(generate_stable_id);
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            glyph.layers.push(Layer {
+                id: Some(drawing_id.clone()),
+                width: round_metric(width),
+                master,
+                ..Default::default()
+            });
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(&drawing_id));
+        Ok(drawing_id)
+    }
+
+    /// Add a background drawing linked to `foreground_drawing_id`.
+    pub fn add_background_drawing(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        foreground_drawing_id: &str,
+    ) -> CoreResult<String> {
+        let slot = self.slot_mut_writable(handle, "add_background_drawing")?;
+        let bg_id = generate_stable_id();
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let fg_idx = glyph
+                .layers
+                .iter()
+                .position(|d| d.id.as_deref() == Some(foreground_drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(foreground_drawing_id.to_string()))?;
+            let fg_width = glyph.layers[fg_idx].width;
+            let fg_master = glyph.layers[fg_idx].master.clone();
+            glyph.layers[fg_idx].background_layer_id = Some(bg_id.clone());
+            glyph.layers.push(Layer {
+                id: Some(bg_id.clone()),
+                width: fg_width,
+                master: fg_master,
+                is_background: true,
+                ..Default::default()
+            });
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(&bg_id));
+        Ok(bg_id)
+    }
+
+    /// Remove a drawing by its ID from `glyph_name`.
+    pub fn remove_drawing_by_id(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_drawing_by_id")?;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let before = glyph.layers.len();
+            glyph.layers.retain(|d| d.id.as_deref() != Some(drawing_id));
+            if glyph.layers.len() == before {
+                return Err(CoreError::DrawingNotFound(drawing_id.to_string()));
+            }
+            for d in &mut glyph.layers {
+                if d.background_layer_id.as_deref() == Some(drawing_id) {
+                    d.background_layer_id = None;
+                }
+            }
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
+        Ok(())
+    }
+
+    /// Set a free drawing's designspace location map (`{ "wght": 550.0 }`).
+    pub fn set_drawing_location(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+        location: Vec<(String, f64)>,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_drawing_location")?;
+        let mut design_loc = DesignLocation::new();
+        for (tag_str, val) in location {
+            let tag: fontdrasil::types::Tag = tag_str
+                .parse()
+                .map_err(|_| CoreError::InvalidArgument(format!("Invalid axis tag '{tag_str}'")))?;
+            design_loc.insert(tag, DesignCoord::new(val));
+        }
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let drawing = glyph
+                .layers
+                .iter_mut()
+                .find(|d| d.id.as_deref() == Some(drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+            drawing.location = Some(design_loc);
+        }
+        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
+        Ok(())
+    }
+
+    /// Create a feature-variation (bracket) drawing family on `glyph_name`.
+    /// Returns the family ID string.
+    pub fn add_feature_variation(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        axis_rules: Vec<serde_json::Value>,
+    ) -> CoreResult<String> {
+        let slot = self.slot_mut_writable(handle, "add_feature_variation")?;
+        let family_id = serde_json::to_string(&axis_rules)
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        let station_ids: Vec<String> = slot.layer.stations().iter().map(|s| s.id.clone()).collect();
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            for sid in station_ids {
+                let width = find_station_drawing(glyph, &sid)
+                    .map(|d| d.width)
+                    .unwrap_or(600.0);
+                let mut fs = babelfont::FormatSpecific::default();
+                fs.insert(
+                    babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+                    serde_json::json!({ "axisRules": axis_rules }),
+                );
+                glyph.layers.push(Layer {
+                    id: Some(generate_stable_id()),
+                    width,
+                    master: LayerType::AssociatedWithMaster(sid),
+                    format_specific: fs,
+                    ..Default::default()
+                });
+            }
+        }
+        Self::record_glyph_change(slot, glyph_name, None);
+        Ok(family_id)
+    }
+
+    /// Update `axisRules` on every drawing belonging to feature-variation `family_id`.
+    /// Returns the new family ID.
+    pub fn set_feature_variation_axis_rules(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        family_id: &str,
+        new_axis_rules: Vec<serde_json::Value>,
+    ) -> CoreResult<String> {
+        let slot = self.slot_mut_writable(handle, "set_feature_variation_axis_rules")?;
+        let next_id = serde_json::to_string(&new_axis_rules)
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            for d in &mut glyph.layers {
+                let matches = d
+                    .feature_variation_rules()
+                    .and_then(|r| serde_json::to_string(r).ok())
+                    .as_deref()
+                    == Some(family_id);
+                if matches {
+                    d.format_specific.insert(
+                        babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
+                        serde_json::json!({ "axisRules": new_axis_rules }),
+                    );
+                }
+            }
+        }
+        Self::record_glyph_change(slot, glyph_name, None);
+        Ok(next_id)
+    }
+
+    /// Remove all drawings belonging to feature-variation `family_id`.
+    pub fn remove_feature_variation(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+        family_id: &str,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "remove_feature_variation")?;
+        {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            glyph.layers.retain(|d| {
+                d.feature_variation_rules()
+                    .and_then(|r| serde_json::to_string(r).ok())
+                    .as_deref()
+                    != Some(family_id)
+            });
+        }
+        Self::record_glyph_change(slot, glyph_name, None);
+        Ok(())
+    }
+
+    /// Set a station metric value (e.g. `"XHeight"`, `"Ascender"`).
+    pub fn set_station_metric(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        metric_name: &str,
+        value: i32,
+    ) -> CoreResult<()> {
+        let metric_type: MetricType = serde_json::from_value(serde_json::json!(metric_name))
+            .map_err(|_| CoreError::InvalidArgument(format!("Unknown metric '{metric_name}'")))?;
+        let slot = self.slot_mut_writable(handle, "set_station_metric")?;
+        let station = slot
+            .layer
+            .stations_mut()
+            .iter_mut()
+            .find(|s| s.id == station_id)
+            .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
+        station.metrics.insert(metric_type, value);
+        if slot.options.track_changes {
+            slot.pending_changes.push(ChangeOp::StationChanged {
+                station_id: station_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Set or delete an RTL kerning pair on `station_id`.
+    pub fn set_kerning_rtl_pair(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        pair_key: &str,
+        value: Option<i16>,
+    ) -> CoreResult<()> {
+        let (first, second) = parse_pair_key(pair_key).ok_or_else(|| {
+            CoreError::InvalidArgument(format!("Invalid RTL kerning pair '{pair_key}'"))
+        })?;
+        let slot = self.slot_mut_writable(handle, "set_kerning_rtl_pair")?;
+        let station = slot
+            .layer
+            .stations_mut()
+            .iter_mut()
+            .find(|s| s.id == station_id)
+            .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
+        match value {
+            Some(v) => {
+                station.kerning_rtl.insert((first, second), v);
+            }
+            None => {
+                station.kerning_rtl.shift_remove(&(first, second));
+            }
+        }
+        if slot.options.track_changes {
+            slot.pending_changes.push(ChangeOp::StationChanged {
+                station_id: station_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Set a localized font name entry (e.g. field `"family_name"`, lang `"dflt"`).
+    pub fn set_font_name(
+        &mut self,
+        handle: FontHandle,
+        field: &str,
+        lang: &str,
+        value: String,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_font_name")?;
+        let names = slot.layer.names_mut();
+        let dict = match field {
+            "family_name" => &mut names.family_name,
+            "designer" => &mut names.designer,
+            "manufacturer" => &mut names.manufacturer,
+            "copyright" => &mut names.copyright,
+            "description" => &mut names.description,
+            "version" => &mut names.version,
+            "trademark" => &mut names.trademark,
+            "license" => &mut names.license,
+            "style_name" => &mut names.typographic_subfamily,
+            _ => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Unknown font name field '{field}'"
+                )))
+            }
+        };
+        if lang == "dflt" {
+            dict.set_default(value);
+        } else {
+            dict.0.insert(lang.to_string(), value);
+        }
+        if slot.options.track_changes {
+            slot.pending_changes.push(ChangeOp::FontInfoChanged);
+        }
+        Ok(())
+    }
+
+    /// Read a plugin setting stored under `format_specific["com.counterpunch.plugin-settings"][plugin_id][setting_id]`.
+    pub fn get_plugin_setting(
+        &self,
+        handle: FontHandle,
+        plugin_id: &str,
+        setting_id: &str,
+    ) -> CoreResult<Option<serde_json::Value>> {
+        let fs = self.slot(handle)?.layer.format_specific();
+        Ok(fs
+            .get("com.counterpunch.plugin-settings")
+            .and_then(|v| v.get(plugin_id))
+            .and_then(|v| v.get(setting_id))
+            .cloned())
+    }
+
+    /// Write a plugin setting under `format_specific["com.counterpunch.plugin-settings"][plugin_id][setting_id]`.
+    pub fn set_plugin_setting(
+        &mut self,
+        handle: FontHandle,
+        plugin_id: &str,
+        setting_id: &str,
+        value: serde_json::Value,
+    ) -> CoreResult<()> {
+        let slot = self.slot_mut_writable(handle, "set_plugin_setting")?;
+        let fs = slot.layer.format_specific_mut();
+        let root = fs
+            .entry("com.counterpunch.plugin-settings".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !root.is_object() {
+            *root = serde_json::json!({});
+        }
+        let plugin_map = root
+            .as_object_mut()
+            .unwrap()
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !plugin_map.is_object() {
+            *plugin_map = serde_json::json!({});
+        }
+        plugin_map
+            .as_object_mut()
+            .unwrap()
+            .insert(setting_id.to_string(), value);
+        if slot.options.track_changes {
+            slot.pending_changes.push(ChangeOp::FontInfoChanged);
+        }
+        Ok(())
     }
 }

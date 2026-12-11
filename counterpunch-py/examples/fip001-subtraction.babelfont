@@ -1,0 +1,156 @@
+{
+  "upm": 1000,
+  "version": [1, 0],
+  "date": "2026-01-01T00:00:00Z",
+  "names": {
+    "family_name": { "dflt": "FIP001 Subtraction Example" }
+  },
+  "axes": [
+    {
+      "name": { "dflt": "Weight" },
+      "tag": "wght",
+      "min": 400,
+      "max": 700,
+      "default": 400
+    }
+  ],
+  "masters": [
+    {
+      "name": { "dflt": "Regular" },
+      "id": "m-reg",
+      "location": { "wght": 400 },
+      "metrics": {
+        "Ascender": 800,
+        "Descender": -200,
+        "XHeight": 500,
+        "CapHeight": 700
+      },
+      "kerning": {}
+    },
+    {
+      "name": { "dflt": "Bold" },
+      "id": "m-bold",
+      "location": { "wght": 700 },
+      "metrics": {
+        "Ascender": 820,
+        "Descender": -200,
+        "XHeight": 520,
+        "CapHeight": 700
+      },
+      "kerning": {}
+    }
+  ],
+  "instances": [
+    { "id": "inst-reg", "name": { "dflt": "Regular" }, "location": { "wght": 400 }, "custom_names": {} },
+    { "id": "inst-bold", "name": { "dflt": "Bold" }, "location": { "wght": 700 }, "custom_names": {} }
+  ],
+  "glyphs": [
+    {
+      "name": ".notdef",
+      "category": "Base",
+      "codepoints": [],
+      "layers": [
+        {
+          "id": "nd-reg",
+          "width": 500,
+          "master": { "type": "DefaultForMaster", "master": "m-reg" },
+          "shapes": [
+            {
+              "nodes": [
+                { "x": 50, "y": 0, "nodetype": "Line" },
+                { "x": 450, "y": 0, "nodetype": "Line" },
+                { "x": 450, "y": 700, "nodetype": "Line" },
+                { "x": 50, "y": 700, "nodetype": "Line" }
+              ],
+              "closed": true
+            }
+          ]
+        },
+        {
+          "id": "nd-bold",
+          "width": 540,
+          "master": { "type": "DefaultForMaster", "master": "m-bold" },
+          "shapes": [
+            {
+              "nodes": [
+                { "x": 40, "y": 0, "nodetype": "Line" },
+                { "x": 500, "y": 0, "nodetype": "Line" },
+                { "x": 500, "y": 700, "nodetype": "Line" },
+                { "x": 40, "y": 700, "nodetype": "Line" }
+              ],
+              "closed": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "C",
+      "category": "Base",
+      "codepoints": [67],
+      "layers": [
+        {
+          "id": "C-reg",
+          "width": 700,
+          "master": { "type": "DefaultForMaster", "master": "m-reg" },
+          "shapes": [
+            {
+              "nodes": [
+                { "x": 50, "y": 0, "nodetype": "Line" },
+                { "x": 650, "y": 0, "nodetype": "Line" },
+                { "x": 650, "y": 700, "nodetype": "Line" },
+                { "x": 50, "y": 700, "nodetype": "Line" }
+              ],
+              "closed": true
+            },
+            {
+              "nodes": [
+                { "x": 450, "y": 200, "nodetype": "Line" },
+                { "x": 700, "y": 200, "nodetype": "Line" },
+                { "x": 700, "y": 500, "nodetype": "Line" },
+                { "x": 450, "y": 500, "nodetype": "Line" }
+              ],
+              "closed": true,
+              "format_specific": {
+                "fip001-boolean": "subtraction"
+              }
+            }
+          ]
+        },
+        {
+          "id": "C-bold",
+          "width": 740,
+          "master": { "type": "DefaultForMaster", "master": "m-bold" },
+          "shapes": [
+            {
+              "nodes": [
+                { "x": 40, "y": 0, "nodetype": "Line" },
+                { "x": 700, "y": 0, "nodetype": "Line" },
+                { "x": 700, "y": 700, "nodetype": "Line" },
+                { "x": 40, "y": 700, "nodetype": "Line" }
+              ],
+              "closed": true
+            },
+            {
+              "nodes": [
+                { "x": 480, "y": 180, "nodetype": "Line" },
+                { "x": 760, "y": 180, "nodetype": "Line" },
+                { "x": 760, "y": 520, "nodetype": "Line" },
+                { "x": 480, "y": 520, "nodetype": "Line" }
+              ],
+              "closed": true,
+              "format_specific": {
+                "fip001-boolean": "subtraction"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "features": {
+    "classes": {},
+    "prefixes": {},
+    "features": []
+  }
+}

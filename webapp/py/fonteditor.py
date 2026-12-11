@@ -410,7 +410,12 @@ def _wrap_js_value(value, owner_class_name=None, attr_name=None):
         return LiveMapProxy(value)
 
     if force_dict_wrap or _is_plain_js_object(value):
-        return LiveDictProxy(value)
+        norm = (
+            _normalize_kerning_key
+            if owner == 'Station' and attr_name in ('kerning', 'kerning_rtl')
+            else None
+        )
+        return LiveDictProxy(value, normalize_key=norm)
 
     return value
 
@@ -435,21 +440,32 @@ def _unwrap_drawing_selection_value(value):
     )
 
 
+def _normalize_kerning_key(key):
+    if isinstance(key, tuple) and len(key) == 2:
+        return f'{key[0]}:{key[1]}'
+    return str(key)
+
+
 class LiveDictProxy(MutableMapping):
-    def __init__(self, js_obj):
+    def __init__(self, js_obj, normalize_key=None):
         object.__setattr__(self, '_js_obj', js_obj)
+        object.__setattr__(self, '_normalize_key', normalize_key)
+
+    def _norm(self, key):
+        norm = object.__getattribute__(self, '_normalize_key')
+        return norm(key) if norm is not None else str(key)
 
     def _is_attr_key(self, name):
         return isinstance(name, str) and name.isidentifier() and not iskeyword(name)
 
     def __getitem__(self, key):
-        key_string = str(key)
+        key_string = self._norm(key)
         if not _js_has_property(self._js_obj, key_string):
             raise KeyError(key)
         return _wrap_js_value(_js_get(self._js_obj, key_string))
 
     def __setitem__(self, key, value):
-        key_string = str(key)
+        key_string = self._norm(key)
 
         key_exists = bool(
             js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)
@@ -467,10 +483,27 @@ class LiveDictProxy(MutableMapping):
         _js_set(self._js_obj, key_string, _unwrap_py_value(value))
 
     def __delitem__(self, key):
-        key_string = str(key)
+        key_string = self._norm(key)
         if not bool(js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)):
             raise KeyError(key)
         js.Reflect.deleteProperty(self._js_obj, key_string)
+
+    def __contains__(self, key):
+        return _js_has_property(self._js_obj, self._norm(key))
+
+    def __or__(self, other):
+        if isinstance(other, (dict, MutableMapping)):
+            out = self.to_py()
+            out.update(other)
+            return out
+        return NotImplemented
+
+    def __ror__(self, other):
+        if isinstance(other, (dict, MutableMapping)):
+            out = dict(other)
+            out.update(self.to_py())
+            return out
+        return NotImplemented
 
     def __iter__(self):
         keys = js.Object.keys(self._js_obj).to_py()
@@ -635,6 +668,58 @@ class LiveListProxy(MutableSequence):
         return self.__repr__()
 
 
+class GlyphListProxy(LiveListProxy):
+    """Live glyph collection supporting `font.glyphs["a"]`, `"a" in font.glyphs`, and `.get()`."""
+
+    def __init__(self, js_array, font_js_obj):
+        super().__init__(js_array)
+        self._font_js_obj = font_js_obj
+
+    def __getitem__(self, index):
+        if isinstance(index, str):
+            found = self._font_js_obj.findGlyph(index)
+            if found is None or _is_js_null_or_undefined(found):
+                raise KeyError(index)
+            return _wrap_js_value(found)
+        return super().__getitem__(index)
+
+    def __contains__(self, item):
+        if isinstance(item, str):
+            found = self._font_js_obj.findGlyph(item)
+            return found is not None and not _is_js_null_or_undefined(found)
+        return any(g == item for g in self)
+
+    def get(self, name, default=None):
+        found = self._font_js_obj.findGlyph(str(name))
+        if found is None or _is_js_null_or_undefined(found):
+            return default
+        return _wrap_js_value(found)
+
+
+class DeletableListProxy(LiveListProxy):
+    """Live sequence routing `del seq[i]` and `seq.pop(i)` to an owner removal method."""
+
+    def __init__(self, js_array, delete_fn):
+        super().__init__(js_array)
+        self._delete_fn = delete_fn
+
+    def __delitem__(self, index):
+        n = len(self)
+        idx = index if index >= 0 else n + index
+        if idx < 0 or idx >= n:
+            raise IndexError(index)
+        self._delete_fn(idx)
+
+    def pop(self, index=-1):
+        n = len(self)
+        idx = index if index >= 0 else n + index
+        if idx < 0 or idx >= n:
+            raise IndexError(index)
+        item = self[idx]
+        self._delete_fn(idx)
+        return item
+
+
 class DrawingSelectionProxy:
     def __init__(self, drawing_js_obj):
         self._drawing_js_obj = drawing_js_obj
@@ -738,6 +823,27 @@ class ModelObjectProxy:
         if owner_class_name == 'Drawing' and name == 'selection':
             return DrawingSelectionProxy(self._js_obj)
 
+        if owner_class_name == 'Font' and name == 'glyphs':
+            return GlyphListProxy(getattr(self._js_obj, 'glyphs'), self._js_obj)
+
+        if owner_class_name == 'Path' and name == 'nodes':
+            return DeletableListProxy(
+                getattr(self._js_obj, 'nodes'),
+                lambda idx: self._js_obj.removeNode(idx),
+            )
+
+        if owner_class_name == 'Drawing' and name == 'anchors':
+            return DeletableListProxy(
+                getattr(self._js_obj, 'anchors'),
+                lambda idx: self._js_obj.removeAnchor(idx),
+            )
+
+        if owner_class_name == 'Drawing' and name == 'shapes':
+            return DeletableListProxy(
+                getattr(self._js_obj, 'shapes'),
+                lambda idx: self._js_obj.removeShape(idx),
+            )
+
         if owner_class_name == 'Glyph' and name == 'anchors':
             try:
                 raw_anchors = getattr(self._js_obj, 'anchors', None)
@@ -787,8 +893,57 @@ class ModelObjectProxy:
             )
         setattr(self._js_obj, name, _unwrap_py_value(value))
 
+    def _identity_key(self):
+        cls = _infer_model_class_name(self._js_obj)
+        if cls == 'Font':
+            return ('Font', id(self._js_obj))
+        if cls == 'Glyph':
+            return ('Glyph', str(getattr(self._js_obj, 'name', '')))
+        if cls in ('Station', 'Instance', 'Drawing'):
+            return (cls, str(getattr(self._js_obj, 'id', '')))
+        if cls == 'Axis':
+            return ('Axis', str(getattr(self._js_obj, 'tag', '')))
+        if cls == 'FeatureVariationGlyph':
+            return (
+                'FeatureVariationGlyph',
+                str(getattr(self._js_obj, 'name', '')),
+                str(getattr(self._js_obj, 'id', '')),
+            )
+        obj_id = getattr(self._js_obj, 'id', None)
+        if isinstance(obj_id, str) and obj_id:
+            return (cls, obj_id)
+        idx = getattr(self._js_obj, '_index', None)
+        return (cls, idx, self.__repr__())
+
+    def __eq__(self, other):
+        if not isinstance(other, ModelObjectProxy):
+            return False
+        if self._js_obj == other._js_obj:
+            return True
+        return self._identity_key() == other._identity_key()
+
+    def __hash__(self):
+        return hash(self._identity_key())
+
+    def __len__(self):
+        if _infer_model_class_name(self._js_obj) == 'Path':
+            return len(self.nodes)
+        raise TypeError(f"object of type '{_infer_model_class_name(self._js_obj)}' has no len()")
+
+    def __iter__(self):
+        if _infer_model_class_name(self._js_obj) == 'Path':
+            return iter(self.nodes)
+        raise TypeError(f"'{_infer_model_class_name(self._js_obj)}' object is not iterable")
+
+    def __contains__(self, item):
+        if _infer_model_class_name(self._js_obj) == 'Path':
+            return item in self.nodes
+        raise TypeError(f"argument of type '{_infer_model_class_name(self._js_obj)}' is not iterable")
+
     def __getitem__(self, key):
         owner_class_name = _infer_model_class_name(self._js_obj)
+        if owner_class_name == 'Path' and isinstance(key, (int, slice)):
+            return self.nodes[key]
         if owner_class_name == 'Drawing' and key == 'selection':
             return DrawingSelectionProxy(self._js_obj)
 

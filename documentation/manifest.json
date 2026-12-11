@@ -237,6 +237,12 @@
                     "title": "Installing plugins and packages",
                     "kind": "page",
                     "path": "python/07-installing-plugins-and-packages.md"
+                },
+                {
+                    "id": "python/standalone-python-and-cli",
+                    "title": "Standalone Python API & CLI",
+                    "kind": "page",
+                    "path": "python/08-standalone-python-and-cli.md"
                 }
             ]
         },

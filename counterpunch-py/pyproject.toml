@@ -1,0 +1,49 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "counterpunch"
+version = "0.1.0"
+description = "Counterpunch pure-Rust font object model, cascading automatic recomposition, fontc compiler, and harfrust shaper"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Yanone", email = "post@yanone.de" },
+]
+keywords = ["font", "typography", "variable-fonts", "fontc", "babelfont", "opentype", "harfrust", "counterpunch"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Text Processing :: Fonts",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://counterpunch.space"
+Documentation = "https://editor.counterpunch.space"
+Repository = "https://github.com/counterpunchspace/editor"
+Issues = "https://github.com/counterpunchspace/editor/issues"
+
+[project.scripts]
+counterpunch = "counterpunch.cli:main"
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "python"
+module-name = "counterpunch._core"
+features = ["extension-module"]
+include = ["LICENSE", "README.md", "python/counterpunch/py.typed", "python/counterpunch/__init__.pyi"]

@@ -29,6 +29,8 @@ TEST_MODULES = [
     "test_automatic_recomposition",
     "test_kerning_and_features",
     "test_cloning_and_serialization",
+    "test_repr_and_str",
+    "test_pythonic_parity",
 ]
 
 

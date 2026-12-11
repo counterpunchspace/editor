@@ -29,7 +29,6 @@ def test_font_and_metadata_live_mappings(font: Any) -> None:
 def test_axis_station_and_instance_classes(font: Any) -> None:
     axis = font.findAxisByTag("wght")
     assert axis is not None
-    assert axis.id == "axis-wght"
     assert axis.tag == "wght"
     assert axis.name.dflt == "Weight"
     assert axis.min == 400

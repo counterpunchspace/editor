@@ -19,4 +19,4 @@ Notification('Title', 'Optional body')  # OS notification
 
 ![Scripts view next to Konsole](images/python-views.png)
 
-The object model is documented in [Python API](06-python-api.md). Start writing in [Script editor](02-script-editor-workflow.md). Quick commands are in [Konsole](03-konsole-quick-tasks.md). Plugins and extra packages are in [Installing plugins and packages](07-installing-plugins-and-packages.md).
+The object model is documented in [Python API](06-python-api.md). Start writing in [Script editor](02-script-editor-workflow.md). Quick commands are in [Konsole](03-konsole-quick-tasks.md). Plugins and extra packages are in [Installing plugins and packages](07-installing-plugins-and-packages.md). For running the same API and compiler outside the browser, see [Standalone Python API & CLI](08-standalone-python-and-cli.md).

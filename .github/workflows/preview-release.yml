@@ -24,6 +24,7 @@ permissions:
     actions: read
     contents: write
     deployments: write
+    id-token: write
 
 jobs:
     prepare:
@@ -144,3 +145,11 @@ jobs:
                   echo "https://preview.editor.counterpunch.space"
                   echo "https://preview.counterpunch.space"
                   echo "https://preview.rooms.counterpunch.space"
+
+    pypi-prerelease:
+        needs: [prepare, cutover, github-prerelease]
+        if: ${{ !inputs.dry_run && !inputs.services }}
+        uses: ./.github/workflows/pypi-release.yml
+        with:
+            release_tag: ${{ needs.prepare.outputs.TAG }}
+            commit_sha: ${{ needs.prepare.outputs.COMMIT_SHA }}

@@ -2,6 +2,7 @@
 members = [
     "babelfont-fontc-build",
     "counterpunch-core",
+    "counterpunch-py",
 ]
 resolver = "2"
 

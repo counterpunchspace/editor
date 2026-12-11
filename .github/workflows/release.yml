@@ -31,6 +31,7 @@ permissions:
     actions: read
     contents: write
     deployments: write
+    id-token: write
 
 jobs:
     certify:
@@ -214,3 +215,11 @@ jobs:
               run: |
                   echo "Production ${{ needs.certify.outputs.VERSION }} cut over."
                   echo "https://editor.counterpunch.space"
+
+    pypi-release:
+        needs: [certify, cutover, github-release]
+        if: ${{ !inputs.dry_run && !inputs.services }}
+        uses: ./.github/workflows/pypi-release.yml
+        with:
+            release_tag: ${{ needs.certify.outputs.VERSION }}
+            commit_sha: ${{ needs.certify.outputs.COMMIT_SHA }}

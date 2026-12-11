@@ -64,3 +64,8 @@ build/
 target/
 .gitnexus
 .gitnexus-extension-outage
+
+# counterpunch-py native build artifacts
+/counterpunch-py/dist/
+/counterpunch-py/python/counterpunch/*.so
+/counterpunch-py/python/counterpunch/*.pyd
