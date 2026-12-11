@@ -153,3 +153,4 @@ jobs:
         with:
             release_tag: ${{ needs.prepare.outputs.TAG }}
             commit_sha: ${{ needs.prepare.outputs.COMMIT_SHA }}
+            publish: true

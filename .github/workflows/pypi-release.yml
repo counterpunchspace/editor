@@ -12,16 +12,26 @@ on:
         required: false
         type: string
         default: ""
+      publish:
+        description: Whether to publish to PyPI and run post-publish smoke test
+        required: false
+        type: boolean
+        default: true
   push:
     tags:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Optional tag override for dry-run builds
+        description: Tag to stamp and build (e.g. v0.0.80-pre.20261211)
         required: false
         type: string
         default: ""
+      publish:
+        description: Publish to PyPI and run post-publish smoke test
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -152,7 +162,7 @@ jobs:
 
   publish:
     needs: [resolve-version, build-linux, build-macos, build-windows, build-sdist]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_call') && needs.resolve-version.outputs.should_publish == 'true'
+    if: (github.event_name == 'push' || inputs.publish == true) && needs.resolve-version.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -172,7 +182,7 @@ jobs:
 
   smoke-test-pypi:
     needs: [resolve-version, publish]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_call') && needs.resolve-version.outputs.should_publish == 'true'
+    if: (github.event_name == 'push' || inputs.publish == true) && needs.resolve-version.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

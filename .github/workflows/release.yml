@@ -223,3 +223,4 @@ jobs:
         with:
             release_tag: ${{ needs.certify.outputs.VERSION }}
             commit_sha: ${{ needs.certify.outputs.COMMIT_SHA }}
+            publish: true
