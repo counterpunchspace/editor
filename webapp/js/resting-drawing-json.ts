@@ -319,10 +319,20 @@ export function applyRestingShapeGeometryToEditorDrawing(
                     `shapes[${index}] has no closed flag to copy to the editor drawing.`
                 );
             }
-            editorShape.nodes = restingShape.nodes;
+            // PM-9: Always detach `nodes` and `format_specific` so live
+            // `RustDoc` path Proxies can never alias onto an editor working copy.
+            editorShape.nodes = Array.isArray(restingShape.nodes)
+                ? JSON.parse(JSON.stringify(restingShape.nodes))
+                : restingShape.nodes;
             editorShape.closed = restingShape.closed;
             if ('format_specific' in restingShape) {
-                editorShape.format_specific = restingShape.format_specific;
+                editorShape.format_specific =
+                    restingShape.format_specific &&
+                    typeof restingShape.format_specific === 'object'
+                        ? JSON.parse(
+                              JSON.stringify(restingShape.format_specific)
+                          )
+                        : restingShape.format_specific;
             }
         }
     }

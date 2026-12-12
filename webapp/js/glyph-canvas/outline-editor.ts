@@ -4478,18 +4478,28 @@ export class OutlineEditor {
             }
         }
 
-        currentDrawingData.width = rawDrawing.width;
-        currentDrawingData.height = rawDrawing.height;
-        currentDrawingData.vertWidth = rawDrawing.vertWidth;
+        // PM-9: Materialize a detached snapshot of `rawDrawing` before copying
+        // fields onto `currentDrawingData`. `drawingModel.toJSON()` returns a
+        // live `RustDoc` path Proxy; assigning its arrays/objects directly onto
+        // `this.drawingData` would alias the editor working copy to live
+        // `RustDocStore` reads so a concurrent remote update mid-drag silently
+        // overwrites the dragged coordinates before `mouse.up()`.
+        const detachedRawDrawing = JSON.parse(
+            JSON.stringify(rawDrawing)
+        ) as Babelfont.Layer;
+
+        currentDrawingData.width = detachedRawDrawing.width;
+        currentDrawingData.height = detachedRawDrawing.height;
+        currentDrawingData.vertWidth = detachedRawDrawing.vertWidth;
         applyRestingShapeGeometryToEditorDrawing(
             currentDrawingData,
-            rawDrawing
+            detachedRawDrawing
         );
-        if (rawDrawing.anchors !== undefined) {
-            currentDrawingData.anchors = rawDrawing.anchors;
+        if (detachedRawDrawing.anchors !== undefined) {
+            currentDrawingData.anchors = detachedRawDrawing.anchors;
         }
-        if (rawDrawing.guides !== undefined) {
-            currentDrawingData.guides = rawDrawing.guides;
+        if (detachedRawDrawing.guides !== undefined) {
+            currentDrawingData.guides = detachedRawDrawing.guides;
         }
 
         const nextSidebearings =
