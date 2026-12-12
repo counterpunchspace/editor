@@ -616,6 +616,86 @@ export interface CloudRoomTraffic {
     sockets: { url: string; event: 'open' | 'close' }[];
     /** Running count of binary WebSocket frames (O(1) quiet signature). */
     binaryFrameCount: number;
+    /** Listeners notified on any binary frame, room HTTP request, or socket event. */
+    onActivity?: Set<() => void>;
+}
+
+/**
+ * Wait until any recorder observes a binary frame, room HTTP request, or
+ * socket event, or until `timeoutMs` elapses.
+ */
+export async function waitForNextRoomTrafficEvent(
+    recorders: CloudRoomTraffic[],
+    timeoutMs: number
+): Promise<void> {
+    if (timeoutMs <= 0) {
+        return;
+    }
+    await new Promise<void>((resolve) => {
+        let settled = false;
+        const onEvent = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            for (const recorder of recorders) {
+                recorder.onActivity?.delete(onEvent);
+            }
+            resolve();
+        };
+        const timer = setTimeout(onEvent, timeoutMs);
+        for (const recorder of recorders) {
+            recorder.onActivity?.add(onEvent);
+        }
+    });
+}
+
+/**
+ * Wait until `quietMs` of continuous silence passes across `recorders`
+ * (resetting on every binary frame, room HTTP request, or socket event),
+ * bounded by `maxWaitMs`.
+ */
+export async function waitForRoomTrafficQuietWindow(
+    recorders: CloudRoomTraffic[],
+    quietMs: number,
+    maxWaitMs: number
+): Promise<void> {
+    if (quietMs <= 0) {
+        return;
+    }
+    await new Promise<void>((resolve) => {
+        let settled = false;
+        let quietTimer: ReturnType<typeof setTimeout> | null = null;
+        const finish = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            if (quietTimer !== null) {
+                clearTimeout(quietTimer);
+            }
+            clearTimeout(maxTimer);
+            for (const recorder of recorders) {
+                recorder.onActivity?.delete(resetQuiet);
+            }
+            resolve();
+        };
+        const resetQuiet = () => {
+            if (settled) {
+                return;
+            }
+            if (quietTimer !== null) {
+                clearTimeout(quietTimer);
+            }
+            quietTimer = setTimeout(finish, quietMs);
+        };
+        const maxTimer = setTimeout(finish, Math.max(quietMs, maxWaitMs));
+        for (const recorder of recorders) {
+            recorder.onActivity?.add(resetQuiet);
+        }
+        resetQuiet();
+    });
 }
 
 /**
@@ -630,7 +710,16 @@ export function recordCloudRoomTraffic(
         frames: [],
         requests: [],
         sockets: [],
-        binaryFrameCount: 0
+        binaryFrameCount: 0,
+        onActivity: new Set()
+    };
+    const notifyActivity = () => {
+        if (!traffic.onActivity || traffic.onActivity.size === 0) {
+            return;
+        }
+        for (const listener of [...traffic.onActivity]) {
+            listener();
+        }
     };
     const frameBytes = (payload: string | Buffer) =>
         typeof payload === 'string'
@@ -640,8 +729,10 @@ export function recordCloudRoomTraffic(
         page.on('websocket', (socket) => {
             const url = socket.url();
             traffic.sockets.push({ url, event: 'open' });
+            notifyActivity();
             socket.on('close', () => {
                 traffic.sockets.push({ url, event: 'close' });
+                notifyActivity();
             });
             socket.on('framesent', (frame) => {
                 const binary = typeof frame.payload !== 'string';
@@ -655,6 +746,9 @@ export function recordCloudRoomTraffic(
                     bytes: frameBytes(frame.payload),
                     page
                 });
+                if (binary) {
+                    notifyActivity();
+                }
             });
             socket.on('framereceived', (frame) => {
                 const binary = typeof frame.payload !== 'string';
@@ -668,6 +762,9 @@ export function recordCloudRoomTraffic(
                     bytes: frameBytes(frame.payload),
                     page
                 });
+                if (binary) {
+                    notifyActivity();
+                }
             });
         });
     };
@@ -691,6 +788,7 @@ export function recordCloudRoomTraffic(
         };
         traffic.requests.push(record);
         pendingSizes.set(request, record);
+        notifyActivity();
     });
     const pendingSizes = new Map<
         import('@playwright/test').Request,
@@ -1307,12 +1405,16 @@ export async function settledRoomTrafficStart(
         quietMs = 2000,
         attempts = 10,
         settlePages = [],
-        session = null
+        session = null,
+        eventDriven = false,
+        scopedDocIds = null
     }: {
         quietMs?: number;
         attempts?: number;
         settlePages?: Page[];
         session?: RoomStatusSession | null;
+        eventDriven?: boolean;
+        scopedDocIds?: string[] | null;
     } = {}
 ): Promise<{ rooms: Record<string, RoomCounters>; mark: number[][] }> {
     if (settlePages.length) {
@@ -1330,9 +1432,27 @@ export async function settledRoomTrafficStart(
     let prevTraffic = quietTraffic();
     let rooms = await readRoomCounters(page, documentIds, session);
     for (let attempt = 0; attempt < attempts; attempt++) {
-        await page.waitForTimeout(quietMs);
+        if (eventDriven) {
+            await waitForRoomTrafficQuietWindow(
+                recorders,
+                quietMs,
+                Math.max(quietMs * 4, 1500)
+            );
+        } else {
+            await page.waitForTimeout(quietMs);
+        }
         const beforeRead = quietTraffic();
-        const nextRooms = await readRoomCounters(page, documentIds, session);
+        const docsToRead =
+            beforeRead === prevTraffic &&
+            scopedDocIds &&
+            scopedDocIds.length > 0
+                ? scopedDocIds
+                : documentIds;
+        const polledRooms = await readRoomCounters(page, docsToRead, session);
+        const nextRooms =
+            docsToRead === documentIds
+                ? polledRooms
+                : { ...rooms, ...polledRooms };
         const nextTraffic = quietTraffic();
         const nextMark = markCloudRoomTraffic(...recorders);
         const quiet =

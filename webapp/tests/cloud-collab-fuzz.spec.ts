@@ -75,10 +75,12 @@ import {
     expectMinimalRoomTraffic,
     liveGlyphNames,
     unsettledCollabWork,
+    waitForNextRoomTrafficEvent,
     type CloudRoomTraffic,
     type RoomCounters,
     type WindowCollabWorkAndMeta
 } from './helpers/cloud-collab-three-window';
+import { CloudCollabPyPeer } from './helpers/cloud-collab-py-peer';
 import {
     acceptCloudInviteAndGetEditorHref,
     requestDebugRoomControl
@@ -550,6 +552,7 @@ test.describe('cloud collaboration fuzz', () => {
         let preCloseO2Trace: Awaited<
             ReturnType<typeof readCollabTrace>
         > | null = null;
+        let pyPeer: CloudCollabPyPeer | null = null;
 
         try {
             // ── Setup: owner saves the fixture font, invitee joins ───────
@@ -588,6 +591,14 @@ test.describe('cloud collaboration fuzz', () => {
             await installEditingFontCompileTracker(mainPage);
             await waitForEditingCompile(mainPage);
             await waitForCloudLiveIdle(mainPage);
+            record('setup: start counterpunch-py peer');
+            pyPeer = await CloudCollabPyPeer.start({
+                request,
+                ownerSession,
+                roomId: assetId,
+                glyphNames: FUZZ_GLYPHS,
+                newPrefix: FUZZ_NEW_GLYPH_PREFIX
+            });
 
             const openEditor = async (page: Page) => {
                 await focusView(page, 'ControlOrMeta+Shift+E', 'view-editor');
@@ -874,6 +885,8 @@ test.describe('cloud collaboration fuzz', () => {
                 );
             };
             let lastConvergedAt = 0;
+            let lastConvergedPolls = 0;
+            let lastCheckAllCleanAndNoPoll = false;
             let lastConvergedTrafficSig: string | null = null;
             let lastConvergedMainHash: string | undefined;
             let lastConvergedMainSnapshot: FuzzSnapshot | null = null;
@@ -966,6 +979,13 @@ test.describe('cloud collaboration fuzz', () => {
                     let usedEventWait = false;
                     if (isPartialPoll && laggingIndices) {
                         usedEventWait = true;
+                        const prePartialSig =
+                            roomTrafficQuietSignature(roomTraffic);
+                        const prePartialCounts = roomTraffic.map((t) => ({
+                            frames: t.frames.length,
+                            requests: t.requests.length,
+                            sockets: t.sockets.length
+                        }));
                         const awaitOpt = targetHashForLagging
                             ? {
                                   expectedHash: targetHashForLagging,
@@ -985,7 +1005,75 @@ test.describe('cloud collaboration fuzz', () => {
                         for (let i = 0; i < laggingIndices.length; i += 1) {
                             states[laggingIndices[i]] = updated[i];
                         }
-                        needFinalFullVerify = true;
+                        const laggingSet = new Set(laggingIndices);
+                        const laggingPages = new Set(
+                            laggingIndices.map((idx) => windows[idx].page)
+                        );
+                        const nonLaggingLinkedToLaggingMain = windows.some(
+                            (w, idx) => {
+                                if (laggingSet.has(idx)) {
+                                    return false;
+                                }
+                                if (w.name !== 'L1' && w.name !== 'L2') {
+                                    return false;
+                                }
+                                const mainWin = windows.find(
+                                    (m) => m.name === mainOf(w)
+                                );
+                                return mainWin
+                                    ? laggingPages.has(mainWin.page)
+                                    : true;
+                            }
+                        );
+                        const nonLaggingQuiet =
+                            roomTrafficQuietSignature(roomTraffic) ===
+                                prePartialSig ||
+                            (!nonLaggingLinkedToLaggingMain &&
+                                roomTraffic.every(
+                                    (t, i) =>
+                                        t.sockets.length ===
+                                            prePartialCounts[i].sockets &&
+                                        t.frames
+                                            .slice(prePartialCounts[i].frames)
+                                            .every(
+                                                (f) =>
+                                                    !f.binary ||
+                                                    laggingPages.has(f.page)
+                                            ) &&
+                                        t.requests
+                                            .slice(prePartialCounts[i].requests)
+                                            .every(
+                                                (r) =>
+                                                    r.page !== null &&
+                                                    laggingPages.has(r.page)
+                                            )
+                                ));
+                        const laggingClean =
+                            targetHashForLagging !== null &&
+                            updated.every(
+                                (s) =>
+                                    s.broken.length === 0 &&
+                                    s.pendingTargets.length === 0 &&
+                                    s.pendingChecks.length === 0 &&
+                                    !s.hasCatchUpInFlight &&
+                                    s.snapshotHash === targetHashForLagging
+                            );
+                        const nonLaggingClean =
+                            targetHashForLagging !== null &&
+                            states.every(
+                                (s, idx) =>
+                                    laggingSet.has(idx) ||
+                                    (s.broken.length === 0 &&
+                                        s.pendingTargets.length === 0 &&
+                                        s.pendingChecks.length === 0 &&
+                                        !s.hasCatchUpInFlight &&
+                                        s.snapshotHash === targetHashForLagging)
+                            );
+                        needFinalFullVerify = !(
+                            nonLaggingQuiet &&
+                            laggingClean &&
+                            nonLaggingClean
+                        );
                     } else {
                         const initialExpectedHash =
                             attempt === 0 && convergeOptions?.expectedHash
@@ -1144,6 +1232,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 )
                             ).snapshot;
                         lastConvergedAt = Date.now();
+                        lastConvergedPolls = attempt;
                         lastConvergedTrafficSig =
                             roomTrafficQuietSignature(roomTraffic);
                         lastConvergedMainHash = referenceHash ?? undefined;
@@ -1583,7 +1672,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: false,
+                                            deferFixedOutlinesUntilClean: true,
                                             awaitCleanMs: 1200
                                         },
                                         checkStateMachines: { expectLinked }
@@ -1616,7 +1705,7 @@ test.describe('cloud collaboration fuzz', () => {
                                             glyphNames: FUZZ_GLYPHS,
                                             fixedLocation:
                                                 FUZZ_COMPARE_LOCATION,
-                                            deferFixedOutlinesUntilClean: false,
+                                            deferFixedOutlinesUntilClean: true,
                                             awaitCleanMs: 1200
                                         },
                                         checkStateMachines: { expectLinked }
@@ -1654,7 +1743,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                 glyphNames: FUZZ_GLYPHS,
                                                 fixedLocation:
                                                     FUZZ_COMPARE_LOCATION,
-                                                deferFixedOutlinesUntilClean: false,
+                                                deferFixedOutlinesUntilClean: true,
                                                 awaitCleanMs: 1200
                                             },
                                             checkStateMachines: { expectLinked }
@@ -1686,7 +1775,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                     glyphNames: FUZZ_GLYPHS,
                                                     fixedLocation:
                                                         FUZZ_COMPARE_LOCATION,
-                                                    deferFixedOutlinesUntilClean: false,
+                                                    deferFixedOutlinesUntilClean: true,
                                                     awaitCleanMs: 1200
                                                 },
                                                 checkStateMachines: {
@@ -1709,7 +1798,7 @@ test.describe('cloud collaboration fuzz', () => {
                                                 glyphNames: FUZZ_GLYPHS,
                                                 fixedLocation:
                                                     FUZZ_COMPARE_LOCATION,
-                                                deferFixedOutlinesUntilClean: false,
+                                                deferFixedOutlinesUntilClean: true,
                                                 awaitCleanMs: 1200
                                             },
                                             checkStateMachines: { expectLinked }
@@ -2273,6 +2362,14 @@ test.describe('cloud collaboration fuzz', () => {
                         ).toEqual([]);
                     }
                 }
+                lastCheckAllCleanAndNoPoll =
+                    lastConvergedPolls === 0 &&
+                    allFusedStateMachines &&
+                    stateMachineIssues.length === 0 &&
+                    results.every(
+                        (entry) =>
+                            entry.outlinePolls === 0 && entry.tilePolls === 0
+                    );
                 return snapshot;
             };
             const paintTiles = async () => {
@@ -2285,6 +2382,9 @@ test.describe('cloud collaboration fuzz', () => {
 
             record('setup: baseline');
             let snapshot = await checkAll('baseline');
+            if (pyPeer) {
+                await pyPeer.pullAndVerify(snapshot, 'baseline');
+            }
 
             // ── Edit generators ──────────────────────────────────────────
             const outlineEdit = (glyph: string): FuzzEdit => {
@@ -4122,7 +4222,15 @@ test.describe('cloud collaboration fuzz', () => {
                             mainPage,
                             roomDocs,
                             roomTraffic,
-                            { quietMs: 500, session: cachedMainRoomSession }
+                            {
+                                quietMs: 150,
+                                eventDriven: true,
+                                session: cachedMainRoomSession,
+                                scopedDocIds:
+                                    allPrepUrlsMapped && touchedDocIds.size > 0
+                                        ? [...touchedDocIds]
+                                        : null
+                            }
                         ));
                     }
                 } else {
@@ -4130,7 +4238,11 @@ test.describe('cloud collaboration fuzz', () => {
                         mainPage,
                         roomDocs,
                         roomTraffic,
-                        { quietMs: 500, session: cachedMainRoomSession }
+                        {
+                            quietMs: 150,
+                            eventDriven: true,
+                            session: cachedMainRoomSession
+                        }
                     ));
                 }
                 if (activeProfile) {
@@ -4152,7 +4264,11 @@ test.describe('cloud collaboration fuzz', () => {
                 label: string,
                 sender: FuzzWindow,
                 measured: Awaited<ReturnType<typeof beginTrafficMeasure>>,
-                options?: { fullSweep?: boolean }
+                options?: {
+                    fullSweep?: boolean;
+                    step?: number;
+                    pySnapshot?: FuzzSnapshot | null;
+                }
             ) => {
                 // A room closes a socket whose token expired, and the window
                 // reconnects and syncs again: a long run outlives its room
@@ -4179,33 +4295,61 @@ test.describe('cloud collaboration fuzz', () => {
                             : 0;
                     });
                 };
-                // Late catch-ups or retries would land in this 1000ms post-
-                // convergence window; checkAll already elapsed part of it.
-                // Overlap `readSenderPending()` with `remainingWaitMs` so the
-                // sender pending-sync CDP round-trip does not add serially
-                // after the sleep; if any traffic lands during the sleep, we
-                // re-read after the sleep.
+                // Late catch-ups or retries would land in this post-convergence
+                // quiet window; checkAll already elapsed part of it. On clean
+                // no-poll normal steps with zero post-converge traffic, use a
+                // 300ms quiet floor while keeping the full 1000ms window on
+                // every 10th step (step % 10 === 0), fullSweep, or any step
+                // with polling or post-converge traffic. Overlap both
+                // `readSenderPending()` and `pyPeer.pullAndVerify()` with
+                // `remainingWaitMs` so neither adds serially on top of the wait.
                 const tSleep = performance.now();
                 const preSleepTrafficSig =
                     roomTrafficQuietSignature(roomTraffic);
+                const useShortQuietWindow =
+                    !options?.fullSweep &&
+                    options?.step !== undefined &&
+                    options.step % 10 !== 0 &&
+                    lastCheckAllCleanAndNoPoll &&
+                    preSleepTrafficSig === lastConvergedTrafficSig;
+                const quietWindowMs = useShortQuietWindow ? 300 : 1000;
                 const remainingWaitMs = Math.max(
                     0,
-                    1000 - (Date.now() - lastConvergedAt)
+                    quietWindowMs - (Date.now() - lastConvergedAt)
                 );
+                const pyVerifyPromise =
+                    pyPeer && options?.pySnapshot
+                        ? pyPeer.pullAndVerify(options.pySnapshot, label)
+                        : null;
                 let overlappedPending: number | null = null;
                 if (remainingWaitMs > 0) {
                     const [pendingResult] = await Promise.all([
                         readSenderPending(),
                         new Promise<void>((resolve) =>
                             setTimeout(resolve, remainingWaitMs)
-                        )
+                        ),
+                        pyVerifyPromise ?? Promise.resolve()
                     ]);
                     if (
                         roomTrafficQuietSignature(roomTraffic) ===
                         preSleepTrafficSig
                     ) {
                         overlappedPending = pendingResult;
+                    } else if (useShortQuietWindow) {
+                        // Traffic arrived during the shortened quiet floor:
+                        // finish the full 1000ms quiet window.
+                        const extraWaitMs = Math.max(
+                            0,
+                            1000 - (Date.now() - lastConvergedAt)
+                        );
+                        if (extraWaitMs > 0) {
+                            await new Promise<void>((resolve) =>
+                                setTimeout(resolve, extraWaitMs)
+                            );
+                        }
                     }
+                } else if (pyVerifyPromise) {
+                    await pyVerifyPromise;
                 }
                 if (activeProfile) {
                     activeProfile.expectTrafficSleepMs = Math.round(
@@ -4393,6 +4537,7 @@ test.describe('cloud collaboration fuzz', () => {
                     .map(([room]) => room);
                 if (changedRoomNames.length) {
                     const fanoutDeadline = Date.now() + 2000;
+                    let fanoutPoll = 0;
                     while (Date.now() < fanoutDeadline) {
                         const missingSocketFrame = downloaders.some(
                             (downloader) =>
@@ -4415,8 +4560,14 @@ test.describe('cloud collaboration fuzz', () => {
                         if (!missingSocketFrame) {
                             break;
                         }
-                        await new Promise<void>((resolve) =>
-                            setTimeout(resolve, 50)
+                        const backoffMs = [10, 20, 40][Math.min(fanoutPoll, 2)];
+                        fanoutPoll += 1;
+                        await waitForNextRoomTrafficEvent(
+                            roomTraffic,
+                            Math.min(
+                                backoffMs,
+                                Math.max(1, fanoutDeadline - Date.now())
+                            )
                         );
                         traffic = summarizeRoomTraffic(
                             roomTraffic,
@@ -4706,7 +4857,11 @@ test.describe('cloud collaboration fuzz', () => {
                     `step ${step} (${description})`,
                     window,
                     measured,
-                    { fullSweep: step % 50 === 0 || step === STEPS - 1 }
+                    {
+                        fullSweep: step % 50 === 0 || step === STEPS - 1,
+                        step,
+                        pySnapshot: snapshot
+                    }
                 );
                 if (prof)
                     prof.expectTrafficMs = Math.round(
@@ -9397,6 +9552,326 @@ test.describe('cloud collaboration fuzz', () => {
                             `Phase 2e-gc-gap (FG-1): guide ${name} survived across all 5 windows`
                         ).toBe(true);
                     }
+                    step++;
+                }
+            }
+
+            // ── Phase 2f-py: counterpunch-py bidirectional sync ──────────
+            if (pyPeer) {
+                const recordPyChange = (
+                    beforeFlat: Record<string, string>,
+                    afterSnap: FuzzSnapshot
+                ) => {
+                    const pyChanged = changedKeys(
+                        beforeFlat,
+                        flatten(afterSnap)
+                    );
+                    if (pyChanged.length) {
+                        changeLog.push({ step, keys: pyChanged, by: null });
+                    }
+                };
+                // Ensure Python matches all 5 browsers entering Phase 2f-py.
+                await pyPeer.pullAndVerify(snapshot, 'Phase 2f-py: pre-check');
+
+                // 1. Outline/node mutation (nodes[0].x += 12 + insert/remove node)
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record('Phase 2f-py (1/7): outline/node mutation');
+                    const editRes = await pyPeer.applyBidirectionalEdit(
+                        'outline_node',
+                        {
+                            glyph: 'a',
+                            drawing: 'M1',
+                            dx: 12,
+                            dy: 0,
+                            insert_and_remove_node: true
+                        }
+                    );
+                    expect(
+                        editRes.push.pushed_shards.length,
+                        'Phase 2f-py (1/7): Python pushed outline shard'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (1/7): outline/node mutation',
+                        { expectChange: true }
+                    );
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (1/7): outline/node parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
+                    step++;
+                }
+
+                // 2. Anchor + composite cascade (top anchor on `a` → `adieresis` cascades)
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record('Phase 2f-py (2/7): anchor + composite cascade');
+                    const editRes = await pyPeer.applyBidirectionalEdit(
+                        'anchor_cascade',
+                        {
+                            glyph: 'a',
+                            drawing: 'M1',
+                            anchor: 'top',
+                            dx: 14,
+                            dy: 8,
+                            dependent_glyph: 'adieresis'
+                        }
+                    );
+                    expect(
+                        editRes.push.pushed_shards.length,
+                        'Phase 2f-py (2/7): Python pushed anchor + composite cascade'
+                    ).toBeGreaterThan(0);
+                    // Verify Python itself cascaded adieresis before push.
+                    expect(
+                        JSON.stringify(editRes.detail.dependentAfter),
+                        'Phase 2f-py (2/7): Python cascaded adieresis on top anchor move'
+                    ).not.toBe(JSON.stringify(editRes.detail.dependentBefore));
+                    snapshot = await checkAll(
+                        'Phase 2f-py (2/7): anchor + composite cascade',
+                        { expectChange: true }
+                    );
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (2/7): anchor + composite cascade parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
+                    step++;
+                }
+
+                // 3. Width/LSB + metrics-key cascade
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record(
+                        'Phase 2f-py (3/7): width/LSB + metrics-key cascade'
+                    );
+                    const editRes = await pyPeer.applyBidirectionalEdit(
+                        'width_lsb_cascade',
+                        {
+                            glyph: 'n',
+                            drawing: 'M1',
+                            delta_width: 15,
+                            delta_lsb: 6
+                        }
+                    );
+                    expect(
+                        editRes.push.pushed_shards.length,
+                        'Phase 2f-py (3/7): Python pushed width/LSB cascade'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (3/7): width/LSB + metrics-key cascade',
+                        { expectChange: true }
+                    );
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (3/7): width/LSB parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
+                    step++;
+                }
+
+                // 4. Kerning (LTR + RTL)
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record('Phase 2f-py (4/7): LTR + RTL kerning');
+                    const nextLtr =
+                        ((snapshot.kerning?.M1?.['a:o'] as
+                            number | undefined) ?? 0) - 25;
+                    const nextRtl =
+                        ((snapshot.kerningRtl?.M1?.['beh-ar:alef-ar'] as
+                            number | undefined) ?? 0) - 30;
+                    const editRes = await pyPeer.applyBidirectionalEdit(
+                        'kerning',
+                        {
+                            station: 'M1',
+                            ltr: ['a', 'o', nextLtr],
+                            rtl: ['beh-ar', 'alef-ar', nextRtl]
+                        }
+                    );
+                    expect(
+                        editRes.push.pushed_shards.length,
+                        'Phase 2f-py (4/7): Python pushed kerning shard'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (4/7): LTR + RTL kerning',
+                        { expectChange: true }
+                    );
+                    expect(
+                        snapshot.kerning?.M1?.['a:o'],
+                        'Phase 2f-py (4/7): LTR kerning synced to browsers'
+                    ).toBe(nextLtr);
+                    expect(
+                        snapshot.kerningRtl?.M1?.['beh-ar:alef-ar'],
+                        'Phase 2f-py (4/7): RTL kerning synced to browsers'
+                    ).toBe(nextRtl);
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (4/7): kerning parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
+                    step++;
+                }
+
+                // 5. Catalog (addGlyph + addPath, then deleteGlyphs)
+                {
+                    const pyGlyphName = `${FUZZ_NEW_GLYPH_PREFIX}py_added`;
+                    const beforeAddFlat = flatten(snapshot);
+                    record('Phase 2f-py (5a/7): catalog addGlyph + addPath');
+                    const addRes = await pyPeer.applyBidirectionalEdit(
+                        'catalog_add_delete',
+                        {
+                            action: 'add',
+                            name: pyGlyphName,
+                            width: 520,
+                            codepoints: []
+                        }
+                    );
+                    expect(
+                        addRes.push.pushed_shards.length,
+                        'Phase 2f-py (5a/7): Python pushed catalog + new glyph shard'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (5a/7): catalog addGlyph',
+                        { expectChange: true }
+                    );
+                    expect(
+                        snapshot.glyphs[pyGlyphName],
+                        'Phase 2f-py (5a/7): added glyph present in all browsers'
+                    ).not.toBeNull();
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (5a/7): catalog addGlyph parity'
+                    );
+                    recordPyChange(beforeAddFlat, snapshot);
+                    step++;
+
+                    const beforeDelFlat = flatten(snapshot);
+                    record('Phase 2f-py (5b/7): catalog deleteGlyphs');
+                    const delRes = await pyPeer.applyBidirectionalEdit(
+                        'catalog_add_delete',
+                        {
+                            action: 'delete',
+                            name: pyGlyphName
+                        }
+                    );
+                    expect(
+                        delRes.push.pushed_shards.length,
+                        'Phase 2f-py (5b/7): Python pushed catalog delete'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (5b/7): catalog deleteGlyphs',
+                        { expectChange: true }
+                    );
+                    expect(
+                        snapshot.glyphs[pyGlyphName] ?? null,
+                        'Phase 2f-py (5b/7): deleted glyph removed from all browsers'
+                    ).toBeNull();
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (5b/7): catalog deleteGlyphs parity'
+                    );
+                    recordPyChange(beforeDelFlat, snapshot);
+                    step++;
+                }
+
+                // 6. Station/metadata (metrics + names)
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record('Phase 2f-py (6/7): station metrics + names');
+                    const stationsList = (snapshot.font?.stations ??
+                        []) as Array<{
+                        id?: string;
+                        metrics?: Record<string, number>;
+                    }>;
+                    const m1Metrics =
+                        stationsList.find((s) => s.id === 'M1')?.metrics ?? {};
+                    const nextCapHeight = (m1Metrics.CapHeight ?? 700) + 12;
+                    const nextDesigner = `Counterpunch Py Fuzz ${runId}`;
+                    const editRes = await pyPeer.applyBidirectionalEdit(
+                        'station_metadata',
+                        {
+                            station: 'M1',
+                            metric_key: 'CapHeight',
+                            metric_value: nextCapHeight,
+                            designer: nextDesigner
+                        }
+                    );
+                    expect(
+                        editRes.push.pushed_shards.length,
+                        'Phase 2f-py (6/7): Python pushed font-core metadata'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (6/7): station metrics + names',
+                        { expectChange: true }
+                    );
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (6/7): station metrics + names parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
+                    step++;
+                }
+
+                // 7. Concurrent browser-vs-Python CRDT conflict merge:
+                // Browser M edits `o` width while Python edits `o` anchor
+                // without pulling first -> font.push() -> both edits survive!
+                {
+                    const beforeFlat = flatten(snapshot);
+                    record(
+                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge on o'
+                    );
+                    const prevWidth = (snapshot.glyphs.o as any)?.M1?.width;
+                    const nextWidth = Math.round(Number(prevWidth ?? 500) + 17);
+                    await mainPage.evaluate((targetWidth) => {
+                        const w = window as any;
+                        const glyph = w.currentFontModel?.findGlyph?.('o');
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        if (!drawing) {
+                            throw new Error('Phase 2f-py (7/7): o/M1 missing');
+                        }
+                        drawing.width = targetWidth;
+                    }, nextWidth);
+                    await waitForCloudLiveIdle(mainPage);
+                    // Python edits `o` anchor on its pre-M-edit local state
+                    // (skipPull: true) and pushes; CRDT merge keeps both!
+                    const pyMergeRes = await pyPeer.applyBidirectionalEdit(
+                        'concurrent_anchor_only',
+                        {
+                            glyph: 'o',
+                            drawing: 'M1',
+                            anchor: 'fuzz_py_concurrent',
+                            x: 265,
+                            y: 545
+                        },
+                        { skipPull: true }
+                    );
+                    expect(
+                        pyMergeRes.push.pushed_shards.length,
+                        'Phase 2f-py (7/7): Python pushed concurrent anchor edit'
+                    ).toBeGreaterThan(0);
+                    snapshot = await checkAll(
+                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge',
+                        { expectChange: true }
+                    );
+                    const mergedO = (snapshot.glyphs.o as any)?.M1;
+                    expect(
+                        mergedO?.width,
+                        'Phase 2f-py (7/7): Browser M width edit survived CRDT merge'
+                    ).toBe(nextWidth);
+                    expect(
+                        (mergedO?.anchors ?? []).some(
+                            (a: any) =>
+                                a[0] === 'fuzz_py_concurrent' &&
+                                a[1] === 265 &&
+                                a[2] === 545
+                        ),
+                        'Phase 2f-py (7/7): Python anchor edit survived CRDT merge'
+                    ).toBe(true);
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py (7/7): concurrent CRDT merge parity'
+                    );
+                    recordPyChange(beforeFlat, snapshot);
                     step++;
                 }
             }
@@ -35249,6 +35724,31 @@ test.describe('cloud collaboration fuzz', () => {
                 freshBabelfont,
                 '.babelfont export: fresh window toJSONString() matches M'
             ).toEqual(mainBabelfont);
+            if (pyPeer) {
+                record(
+                    'Phase 5: fresh counterpunch-py open_cloud parity & compile/shape'
+                );
+                const pyFresh = await pyPeer.freshVerify(
+                    snapshot,
+                    'Phase 5: fresh counterpunch-py open_cloud',
+                    {
+                        shapeText: FUZZ_TEXT,
+                        shapeLocation: FUZZ_COMPARE_LOCATION
+                    }
+                );
+                expect(
+                    pyFresh.sfnt.valid && pyFresh.sfnt.byteLength > 0,
+                    'Phase 5: counterpunch-py fresh compile() produced valid SFNT'
+                ).toBe(true);
+                expect(
+                    (pyFresh.shaped ?? []).map((g) => Math.round(g.x_advance)),
+                    'Phase 5: counterpunch-py fresh shape() advances match M editing compile'
+                ).toEqual(
+                    (mainCompiled.editing ?? []).map((g) =>
+                        Math.round(g.advance)
+                    )
+                );
+            }
             expect(freshErrors).toEqual([]);
             record(`done: ${items.length} edits, seed ${SEED}`);
         } catch (error) {
@@ -35317,6 +35817,10 @@ test.describe('cloud collaboration fuzz', () => {
             );
             throw error;
         } finally {
+            if (pyPeer) {
+                await pyPeer.close().catch(() => {});
+                pyPeer = null;
+            }
             for (const context of contexts) {
                 await context.close().catch(() => {});
             }

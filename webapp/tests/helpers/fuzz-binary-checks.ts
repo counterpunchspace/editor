@@ -2335,7 +2335,9 @@ export async function collectBinaryFacts(
                         atFixedRawOrNull ??
                         (sameLocation && atTileRawOrNull !== null
                             ? atTileRawOrNull
-                            : '[]');
+                            : skipFixedOutlines
+                              ? '[]'
+                              : await outlinesRawAt(fixedLocation));
                     const atFixed = JSON.parse(rawFixed) as Array<{
                         name: string;
                         shapes: unknown;
