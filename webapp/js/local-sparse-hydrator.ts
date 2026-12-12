@@ -489,9 +489,14 @@ export class LocalSparseHydrator {
                         update: bytes.slice()
                     })
                 );
-                await fontCompilation.replaceWorkerDocuments(encodedShards, {
-                    preserveLocalFont: true
-                });
+                if (!fontCompilation.isSharedMemoryUnifiedMode?.()) {
+                    await fontCompilation.replaceWorkerDocuments(
+                        encodedShards,
+                        {
+                            preserveLocalFont: true
+                        }
+                    );
+                }
                 window.windowSync?.broadcastDocumentCatchUpBatch?.(
                     catchUpBatch
                 );

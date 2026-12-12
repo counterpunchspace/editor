@@ -20,7 +20,13 @@
 import { fontInterpolation } from './font-interpolation';
 import { editorHealth } from './editor-health-monitor';
 import { Logger } from './logger';
-import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
+import {
+    getRustDocHandle,
+    getRustDocMemoryDiagnostics,
+    isSharedMemoryUnifiedMode as isWasmSharedMemoryUnifiedMode,
+    publishRustDocToSharedActiveFont,
+    unwrapRustDocProxiesForStructuredClone
+} from './rust-doc-store';
 import {
     timelineMark,
     timelineSpanEnd,
@@ -749,6 +755,7 @@ export type QueuedWorkerDocumentReplace = {
 type WorkerDocumentMutationType =
     | 'storeFontJson'
     | 'seedYdoc'
+    | 'syncSharedFont'
     | 'replaceYdocDocuments'
     | 'unloadYdocDocuments'
     | 'applyYjsUpdate';
@@ -757,6 +764,7 @@ export class FontCompilation {
     private _workerRuntimeState: WorkerRuntimeState;
     connectInterpolation: boolean;
     private _ownsLocalSparseFontCache: boolean;
+    private _sharedMemoryUnifiedMode = false;
     pendingCompilations: Map<
         number,
         {
@@ -1126,6 +1134,7 @@ export class FontCompilation {
             }
         } else if (
             messageType === 'seedYdoc' ||
+            messageType === 'syncSharedFont' ||
             messageType === 'replaceYdocDocuments'
         ) {
             this.clearLastStoredFontJsonFingerprint();
@@ -1680,6 +1689,80 @@ export class FontCompilation {
         await seedWork;
     }
 
+    /** Return runtime 1-copy memory diagnostics from Rust WASM. */
+    getMemoryDiagnostics(): Record<string, unknown> | null {
+        const handle = this.getActiveRustDocHandle();
+        if (handle === null) return null;
+        return getRustDocMemoryDiagnostics(handle);
+    }
+
+    /** Return whether main thread and compile worker share 1 unified Rust font in SharedArrayBuffer memory. */
+    isSharedMemoryUnifiedMode(): boolean {
+        return Boolean(this.worker) && isWasmSharedMemoryUnifiedMode();
+    }
+
+    private getActiveRustDocHandle(): number | null {
+        if (typeof window === 'undefined') return null;
+        const snapshot =
+            window.patchSyncEngine?.getFontJsonSnapshot?.() ??
+            window.currentFontModel?.getRustDocView?.() ??
+            window.fontManager?.currentFont?.fontModel?.getRustDocView?.();
+        return getRustDocHandle(snapshot);
+    }
+
+    /**
+     * Publish the main thread's `DOC_STORE` `Arc<babelfont::Glyph>` pointers into
+     * `SHARED_ACTIVE_FONT` (~2 µs for glyph edits) and notify `fontc-worker` to
+     * invalidate derived caches — zero Yjs bytes sent, zero worker Y.Doc or
+     * `FONT_CACHE` allocation.
+     */
+    async syncSharedFont(options?: {
+        changedGlyphs?: string[];
+        metaChanged?: boolean;
+        mergeIntoExisting?: boolean;
+        skipSyncTracking?: boolean;
+    }): Promise<boolean> {
+        const handle = this.getActiveRustDocHandle();
+        if (handle === null || !this.isSharedMemoryUnifiedMode()) {
+            return false;
+        }
+        const mergeIntoExisting =
+            options?.mergeIntoExisting ??
+            (this._ownsLocalSparseFontCache &&
+                window.fontManager?.isLocalSparseFont?.() === true);
+        publishRustDocToSharedActiveFont(
+            handle,
+            mergeIntoExisting,
+            options?.metaChanged ? undefined : options?.changedGlyphs
+        );
+        const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
+        const syncWork = (async () => {
+            await this.ensureInitialized();
+            if (!this.isWorkerDocCacheEpochCurrent(epoch, rep)) {
+                return;
+            }
+            const result = await this.sendMessage(
+                {
+                    type: 'syncSharedFont',
+                    changedGlyphs: options?.changedGlyphs ?? [],
+                    metaChanged: options?.metaChanged ?? false
+                },
+                undefined,
+                { skipSyncTracking: true }
+            );
+            if (result?.error) {
+                throw new Error(
+                    `Failed to sync shared font on worker: ${result.error}`
+                );
+            }
+        })();
+        if (!options?.skipSyncTracking) {
+            this.trackWorkerDocumentSync(syncWork);
+        }
+        await syncWork;
+        return true;
+    }
+
     async seedWorkerYDocFromState(
         state: Uint8Array | ArrayBufferLike | null | undefined,
         _options?: { skipInitAwait?: boolean }
@@ -1691,10 +1774,22 @@ export class FontCompilation {
             throw new Error('Cannot seed worker Yjs document without state');
         }
 
-        await this.runSeedWorkerMutation(() => ({
-            type: 'seedYdoc',
-            state: state instanceof Uint8Array ? state : new Uint8Array(state)
-        }));
+        await this.runSeedWorkerMutation(() => {
+            const handle = this.getActiveRustDocHandle();
+            if (handle !== null && this.isSharedMemoryUnifiedMode()) {
+                publishRustDocToSharedActiveFont(handle, false);
+                return {
+                    type: 'syncSharedFont',
+                    changedGlyphs: [],
+                    metaChanged: true
+                };
+            }
+            return {
+                type: 'seedYdoc',
+                state:
+                    state instanceof Uint8Array ? state : new Uint8Array(state)
+            };
+        });
     }
 
     private buildWorkerDocumentPayload(
@@ -1727,9 +1822,26 @@ export class FontCompilation {
             throw new Error('Cannot seed worker document set without shards');
         }
 
-        await this.runSeedWorkerMutation(() =>
-            this.buildWorkerDocumentPayload('seedYdoc', documents, options)
-        );
+        await this.runSeedWorkerMutation(() => {
+            const handle = this.getActiveRustDocHandle();
+            if (handle !== null && this.isSharedMemoryUnifiedMode()) {
+                const preserveLocalFont =
+                    options?.preserveLocalFont ??
+                    (this._ownsLocalSparseFontCache &&
+                        window.fontManager?.isLocalSparseFont?.() === true);
+                publishRustDocToSharedActiveFont(handle, preserveLocalFont);
+                return {
+                    type: 'syncSharedFont',
+                    changedGlyphs: [],
+                    metaChanged: true
+                };
+            }
+            return this.buildWorkerDocumentPayload(
+                'seedYdoc',
+                documents,
+                options
+            );
+        });
     }
 
     /**
@@ -1741,6 +1853,20 @@ export class FontCompilation {
         options?: { preserveLocalFont?: boolean; skipSyncTracking?: boolean }
     ): Promise<void> {
         if (!documents.length) {
+            return;
+        }
+        const handle = this.getActiveRustDocHandle();
+        if (handle !== null && this.isSharedMemoryUnifiedMode()) {
+            const preserveLocalFont =
+                options?.preserveLocalFont ??
+                (this._ownsLocalSparseFontCache &&
+                    window.fontManager?.isLocalSparseFont?.() === true);
+            await this.syncSharedFont({
+                changedGlyphs: [],
+                metaChanged: !preserveLocalFont,
+                mergeIntoExisting: preserveLocalFont,
+                skipSyncTracking: options?.skipSyncTracking
+            });
             return;
         }
         for (const document of documents) {
@@ -1795,6 +1921,13 @@ export class FontCompilation {
             )
         );
         if (!ids.length) {
+            return;
+        }
+        if (this.isSharedMemoryUnifiedMode()) {
+            for (const id of ids) {
+                this.deleteWorkerLoadedDocumentId(id);
+                this.dropQueuedWorkerDocumentReplace(id);
+            }
             return;
         }
         if (!this.worker || !this.hasSeededWorkerDocuments()) {
@@ -2223,12 +2356,16 @@ export class FontCompilation {
                 );
                 ensureRustKernelReady()
                     .then((kernel) => {
+                        this._sharedMemoryUnifiedMode = Boolean(
+                            kernel.module && kernel.memory
+                        );
                         activeWorker.postMessage({
                             module: kernel.module,
                             memory: kernel.memory
                         });
                     })
                     .catch(() => {
+                        this._sharedMemoryUnifiedMode = false;
                         activeWorker.postMessage({});
                     });
             });
@@ -2558,6 +2695,43 @@ export class FontCompilation {
         }
 
         const messageType = data.type || 'unknown';
+        // Rare batch station/axis/reinterpolation Yjs ops read worker Y_DOC.
+        // In unified 1-copy mode, worker Y_DOC is kept empty (0 bytes) at rest,
+        // so transiently hydrate it for the op and immediately clear it after.
+        const needsTransientWorkerYdoc =
+            this.isSharedMemoryUnifiedMode() &&
+            !options?.skipSyncTracking &&
+            (messageType === 'reinterpolateDrawingYjs' ||
+                messageType === 'reinterpolateStationDrawingsYjs' ||
+                messageType === 'addStationWithInterpolatedDrawingsYjs' ||
+                messageType === 'addAxisWithStationCopiesYjs' ||
+                messageType === 'refineDrawingSnapshotsYjs' ||
+                messageType === 'removeStationsYjs');
+        if (needsTransientWorkerYdoc && typeof window !== 'undefined') {
+            const bridge = window.patchSyncEngine;
+            const docs = bridge?.encodeDocumentSetForSeed?.();
+            if (docs?.length) {
+                await this.sendMessage(
+                    this.buildWorkerDocumentPayload('seedYdoc', docs, {
+                        preserveLocalFont: true
+                    }),
+                    undefined,
+                    { skipSyncTracking: true, mutationStarted: true }
+                );
+                try {
+                    return await this.sendMessage(data, transfer, {
+                        ...options,
+                        skipSyncTracking: true
+                    });
+                } finally {
+                    await this.sendMessage(
+                        { type: 'clearWorkerYdocTransient' },
+                        undefined,
+                        { skipSyncTracking: true }
+                    ).catch(() => undefined);
+                }
+            }
+        }
         if (
             messageType === 'applyYjsUpdate' &&
             typeof data.documentId === 'string' &&
@@ -2642,6 +2816,7 @@ export class FontCompilation {
         const documentMutationType: WorkerDocumentMutationType | null =
             messageType === 'storeFontJson' ||
             messageType === 'seedYdoc' ||
+            messageType === 'syncSharedFont' ||
             messageType === 'replaceYdocDocuments' ||
             messageType === 'unloadYdocDocuments' ||
             messageType === 'applyYjsUpdate'

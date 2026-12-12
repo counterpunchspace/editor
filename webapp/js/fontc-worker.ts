@@ -58,6 +58,8 @@ import init, {
     designspace_source_files,
     ufo_glyph_files_for_paths,
     load_ufo_glyphs,
+    set_shared_memory_unified_mode,
+    sync_shared_font_on_worker,
     load_glyphspackage_glyphs,
     designspace_glyph_files_for_paths,
     load_designspace_glyphs,
@@ -967,8 +969,14 @@ async function initializeWasm(
                 module_or_path: sharedInit.module,
                 memory: sharedInit.memory
             });
+            if (typeof set_shared_memory_unified_mode === 'function') {
+                set_shared_memory_unified_mode(true);
+            }
         } else if (sharedInit?.memory) {
             await init({ memory: sharedInit.memory });
+            if (typeof set_shared_memory_unified_mode === 'function') {
+                set_shared_memory_unified_mode(true);
+            }
         } else {
             await init();
         }
@@ -2036,10 +2044,50 @@ function handleGetMemoryStatsMessage(ctx: WorkerMessageContext): void {
     }
 }
 
+const handleSyncSharedFontMessage = typedWorkerHandler(
+    'syncSharedFont',
+    ({ changedGlyphs, metaChanged }) => {
+        if (!isWasmInitialized()) {
+            return { success: false, error: 'WASM not initialized' };
+        }
+        const glyphsArr = Array.isArray(changedGlyphs) ? changedGlyphs : [];
+        const raw = sync_shared_font_on_worker(
+            JSON.stringify(glyphsArr),
+            Boolean(metaChanged)
+        );
+        const parsed = JSON.parse(raw);
+        if (metaChanged || glyphsArr.length === 0) {
+            resetWorkerClosureSentinels('bump');
+        }
+        return {
+            success: true,
+            epoch: parsed.epoch,
+            changedGlyphs: parsed.changedGlyphs,
+            workerCacheStatus: {
+                coherent: true,
+                filterEpoch: parsed.epoch,
+                subsetCacheEpoch: parsed.epoch
+            }
+        };
+    },
+    { errorExtra: { success: false } }
+);
+
 const PRE_INIT_HANDLERS: Record<string, WorkerMessageHandler> = {
     ...COMPILE_AND_DEBUG_HANDLERS,
     storeFontJson: handleStoreFontJsonMessage,
     seedYdoc: handleSeedYdocMessage,
+    syncSharedFont: handleSyncSharedFontMessage,
+    clearWorkerYdocTransient: typedWorkerHandler(
+        'clearWorkerYdocTransient',
+        () => {
+            if (isWasmInitialized()) {
+                reset_ydoc_set_preserving_font_cache();
+            }
+            return { success: true };
+        },
+        { errorExtra: { success: false } }
+    ),
     replaceYdocDocuments: handleReplaceYdocDocumentsMessage,
     unloadYdocDocuments: handleUnloadYdocDocumentsMessage,
     applyYjsUpdate: handleApplyYjsUpdateMessage,

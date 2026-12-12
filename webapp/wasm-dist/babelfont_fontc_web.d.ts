@@ -151,6 +151,13 @@ export function doc_glyph_names_json(handle: number): string;
 
 export function doc_has_path(handle: number, path_json: string): boolean;
 
+/**
+ * Runtime memory diagnostic proving 1-copy unification: reports glyph counts,
+ * exact `Arc::ptr_eq` pointer overlap between `DOC_STORE` and `SHARED_ACTIVE_FONT`,
+ * and whether worker `FONT_CACHE` / `Y_DOC` / `DORMANT_GLYPH_STATES` are empty.
+ */
+export function doc_memory_diagnostics(handle: number): string;
+
 export function doc_node_count(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number): number;
 
 export function doc_node_get_x(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, node_idx: number): number;
@@ -161,9 +168,34 @@ export function doc_node_set_xy(handle: number, glyph_idx: number, layer_idx: nu
 
 export function doc_object_keys_json(handle: number, path_json: string): string;
 
+/**
+ * Open a `RustDoc` on the main thread directly from `SHARED_ACTIVE_FONT`
+ * (populated by `fontc-worker` during `open_source_font_sparse` / `open_source_font`),
+ * sharing every `Arc<babelfont::Glyph>` pointer zero-copy!
+ */
+export function doc_open_from_shared_active_font(meta_json: string, glyph_ids_json: string): number;
+
 export function doc_open_json(json: string): number;
 
 export function doc_publish_shared(handle: number): void;
+
+/**
+ * Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
+ * cached header `Arc` to `SHARED_ACTIVE_FONT` lock-free (~2 µs on glyph edits).
+ * When `merge_into_existing` is true (sparse local open where `SHARED_ACTIVE_FONT`
+ * still holds unhydrated glyphs), patches `DOC_STORE`'s glyphs into the existing
+ * `SHARED_ACTIVE_FONT` without dropping unhydrated glyphs.
+ */
+export function doc_publish_shared_active_font(handle: number, merge_into_existing: boolean): number;
+
+/**
+ * O(1) incremental publish for glyph-only edits (`!meta_changed`): clones only
+ * the `Vec<Arc<Glyph>>` pointer array (~8 KB) of `SHARED_ACTIVE_FONT` and swaps
+ * in the updated `Arc<babelfont::Glyph>` pointers for `changed_glyphs_json`.
+ * Falls back to full `doc_publish_shared_active_font` if `SHARED_ACTIVE_FONT`
+ * is empty or any changed glyph is missing/untyped.
+ */
+export function doc_publish_shared_active_font_delta(handle: number, changed_glyphs_json: string, merge_into_existing: boolean): number;
 
 export function doc_revision(handle: number): number;
 
@@ -401,6 +433,8 @@ export function inspect_debug_cached_font(font_hash: string, request_json: strin
  * * `String` - JSON representation of the interpolated Layer
  */
 export function interpolate_glyph(glyph_name: string, location_json: string, extrapolate: boolean, root_layer_ids_json: string): string;
+
+export function is_shared_memory_unified_mode(): boolean;
 
 /**
  * List the immediate children beneath a supported binary-font collection path.
@@ -664,6 +698,8 @@ export function set_debug_font_cache_max_bytes(max_bytes: number): void;
  */
 export function set_preview_kerning_overlay(entries_json: string): string;
 
+export function set_shared_memory_unified_mode(enabled: boolean): void;
+
 /**
  * Store a font in memory from babelfont JSON.
  *
@@ -677,6 +713,13 @@ export function set_preview_kerning_overlay(entries_json: string): string;
  * * `Result<(), JsValue>` - Success or error
  */
 export function store_font(babelfont_json: string): void;
+
+/**
+ * Synchronize worker derived caches after main-thread `DOC_STORE` updated
+ * `SHARED_ACTIVE_FONT` in unified 1-copy shared-memory mode.
+ * Leaves `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty.
+ */
+export function sync_shared_font_on_worker(changed_glyphs_json: string, meta_changed: boolean): string;
 
 /**
  * The glyphs that changed `.glif` files of a UFO belong to, with every
@@ -782,6 +825,7 @@ export interface InitOutput {
     readonly set_debug_font_cache_max_bytes: (a: number) => void;
     readonly set_preview_kerning_overlay: (a: number, b: number) => [number, number, number, number];
     readonly store_font: (a: number, b: number) => [number, number];
+    readonly sync_shared_font_on_worker: (a: number, b: number, c: number) => [number, number, number, number];
     readonly ufo_glyph_files_for_paths: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
@@ -792,6 +836,12 @@ export interface InitOutput {
     readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
     readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
+    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
+    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly doc_array_len: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_array_push_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly doc_array_splice_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
@@ -813,13 +863,17 @@ export interface InitOutput {
     readonly doc_glyph_index_by_name: (a: number, b: number, c: number) => number;
     readonly doc_glyph_names_json: (a: number) => [number, number, number, number];
     readonly doc_has_path: (a: number, b: number, c: number) => [number, number, number];
+    readonly doc_memory_diagnostics: (a: number) => [number, number, number, number];
     readonly doc_node_count: (a: number, b: number, c: number, d: number) => number;
     readonly doc_node_get_x: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly doc_node_get_y: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly doc_node_set_xy: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
     readonly doc_object_keys_json: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly doc_open_from_shared_active_font: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_open_json: (a: number, b: number) => [number, number, number];
     readonly doc_publish_shared: (a: number) => [number, number];
+    readonly doc_publish_shared_active_font: (a: number, b: number) => [number, number, number];
+    readonly doc_publish_shared_active_font_delta: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_revision: (a: number) => number;
     readonly doc_set_f64: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_set_path_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
@@ -828,18 +882,13 @@ export interface InitOutput {
     readonly doc_shape_is_path: (a: number, b: number, c: number, d: number) => number;
     readonly doc_to_json: (a: number) => [number, number, number, number];
     readonly doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
-    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
-    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly harfrust_create_font: (a: number, b: number) => [number, number, number];
     readonly harfrust_destroy_font: (a: number) => void;
     readonly harfrust_glyph_h_advance: (a: number, b: number) => number;
     readonly harfrust_glyph_to_path: (a: number, b: number) => [number, number];
     readonly harfrust_set_variations: (a: number, b: number, c: number) => [number, number];
     readonly harfrust_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly is_shared_memory_unified_mode: () => number;
     readonly model_add_anchor: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly model_apply_delta: (a: number, b: number) => [number, number, number, number];
     readonly model_apply_remote_patch: (a: number, b: number, c: number) => [number, number, number];
@@ -873,6 +922,7 @@ export interface InitOutput {
     readonly model_to_json: (a: number) => [number, number, number, number];
     readonly model_update_anchor: (a: number, b: number, c: number, d: number, e: number, f: number, g: any, h: any, i: any) => [number, number];
     readonly model_upsert_glyph_json: (a: number, b: number, c: number) => [number, number];
+    readonly set_shared_memory_unified_mode: (a: number) => void;
     readonly ydoc_hydrate_local_glyphs_batch: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_from_shared_worker: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly memory: WebAssembly.Memory;

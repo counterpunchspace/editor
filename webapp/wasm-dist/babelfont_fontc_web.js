@@ -702,6 +702,32 @@ export function doc_has_path(handle, path_json) {
 }
 
 /**
+ * Runtime memory diagnostic proving 1-copy unification: reports glyph counts,
+ * exact `Arc::ptr_eq` pointer overlap between `DOC_STORE` and `SHARED_ACTIVE_FONT`,
+ * and whether worker `FONT_CACHE` / `Y_DOC` / `DORMANT_GLYPH_STATES` are empty.
+ * @param {number} handle
+ * @returns {string}
+ */
+export function doc_memory_diagnostics(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.doc_memory_diagnostics(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
  * @param {number} handle
  * @param {number} glyph_idx
  * @param {number} layer_idx
@@ -781,6 +807,26 @@ export function doc_object_keys_json(handle, path_json) {
 }
 
 /**
+ * Open a `RustDoc` on the main thread directly from `SHARED_ACTIVE_FONT`
+ * (populated by `fontc-worker` during `open_source_font_sparse` / `open_source_font`),
+ * sharing every `Arc<babelfont::Glyph>` pointer zero-copy!
+ * @param {string} meta_json
+ * @param {string} glyph_ids_json
+ * @returns {number}
+ */
+export function doc_open_from_shared_active_font(meta_json, glyph_ids_json) {
+    const ptr0 = passStringToWasm0(meta_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(glyph_ids_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.doc_open_from_shared_active_font(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
  * @param {string} json
  * @returns {number}
  */
@@ -802,6 +848,45 @@ export function doc_publish_shared(handle) {
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
+}
+
+/**
+ * Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
+ * cached header `Arc` to `SHARED_ACTIVE_FONT` lock-free (~2 µs on glyph edits).
+ * When `merge_into_existing` is true (sparse local open where `SHARED_ACTIVE_FONT`
+ * still holds unhydrated glyphs), patches `DOC_STORE`'s glyphs into the existing
+ * `SHARED_ACTIVE_FONT` without dropping unhydrated glyphs.
+ * @param {number} handle
+ * @param {boolean} merge_into_existing
+ * @returns {number}
+ */
+export function doc_publish_shared_active_font(handle, merge_into_existing) {
+    const ret = wasm.doc_publish_shared_active_font(handle, merge_into_existing);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * O(1) incremental publish for glyph-only edits (`!meta_changed`): clones only
+ * the `Vec<Arc<Glyph>>` pointer array (~8 KB) of `SHARED_ACTIVE_FONT` and swaps
+ * in the updated `Arc<babelfont::Glyph>` pointers for `changed_glyphs_json`.
+ * Falls back to full `doc_publish_shared_active_font` if `SHARED_ACTIVE_FONT`
+ * is empty or any changed glyph is missing/untyped.
+ * @param {number} handle
+ * @param {string} changed_glyphs_json
+ * @param {boolean} merge_into_existing
+ * @returns {number}
+ */
+export function doc_publish_shared_active_font_delta(handle, changed_glyphs_json, merge_into_existing) {
+    const ptr0 = passStringToWasm0(changed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.doc_publish_shared_active_font_delta(handle, ptr0, len0, merge_into_existing);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
 }
 
 /**
@@ -1624,6 +1709,14 @@ export function interpolate_glyph(glyph_name, location_json, extrapolate, root_l
     } finally {
         wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
     }
+}
+
+/**
+ * @returns {boolean}
+ */
+export function is_shared_memory_unified_mode() {
+    const ret = wasm.is_shared_memory_unified_mode();
+    return ret !== 0;
 }
 
 /**
@@ -2865,6 +2958,13 @@ export function set_preview_kerning_overlay(entries_json) {
 }
 
 /**
+ * @param {boolean} enabled
+ */
+export function set_shared_memory_unified_mode(enabled) {
+    wasm.set_shared_memory_unified_mode(enabled);
+}
+
+/**
  * Store a font in memory from babelfont JSON.
  *
  * Populates both the canonical serde_json::Value cache and the
@@ -2883,6 +2983,35 @@ export function store_font(babelfont_json) {
     const ret = wasm.store_font(ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Synchronize worker derived caches after main-thread `DOC_STORE` updated
+ * `SHARED_ACTIVE_FONT` in unified 1-copy shared-memory mode.
+ * Leaves `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty.
+ * @param {string} changed_glyphs_json
+ * @param {boolean} meta_changed
+ * @returns {string}
+ */
+export function sync_shared_font_on_worker(changed_glyphs_json, meta_changed) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(changed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.sync_shared_font_on_worker(ptr0, len0, meta_changed);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 

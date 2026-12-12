@@ -2248,9 +2248,80 @@ fn prune_layout_closure_cache_for_subset(
     });
 }
 
+/// Snapshot of worker-side font & Yjs cache residency for runtime 1-copy diagnostics.
+pub(crate) struct WorkerMemoryCacheStats {
+    pub font_cache_present: bool,
+    pub ydoc_present: bool,
+    pub live_glyph_doc_count: usize,
+    pub dormant_shard_count: usize,
+}
+
+pub(crate) fn worker_memory_cache_stats() -> WorkerMemoryCacheStats {
+    let font_cache_present = lock_unpoisoned(&FONT_CACHE).is_some();
+    let ydoc_present = lock_unpoisoned(&Y_DOC).is_some();
+    let live_glyph_doc_count = lock_unpoisoned(&GLYPH_DOCS).len();
+    let dormant_shard_count = lock_unpoisoned(&DORMANT_GLYPH_STATES).len();
+    WorkerMemoryCacheStats {
+        font_cache_present,
+        ydoc_present,
+        live_glyph_doc_count,
+        dormant_shard_count,
+    }
+}
+
+/// Synchronize worker derived caches after main-thread `DOC_STORE` updated
+/// `SHARED_ACTIVE_FONT` in unified 1-copy shared-memory mode.
+/// Leaves `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty.
+#[wasm_bindgen]
+pub fn sync_shared_font_on_worker(
+    changed_glyphs_json: &str,
+    meta_changed: bool,
+) -> Result<String, JsValue> {
+    let changed_glyphs: Vec<String> = if changed_glyphs_json.is_empty()
+        || changed_glyphs_json == "[]"
+        || changed_glyphs_json == "null"
+    {
+        Vec::new()
+    } else {
+        serde_json::from_str(changed_glyphs_json)
+            .map_err(|e| JsValue::from_str(&format!("sync_shared_font_on_worker: {e}")))?
+    };
+
+    // Ensure duplicate worker caches stay empty in unified mode.
+    *lock_unpoisoned(&FONT_CACHE) = None;
+    *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
+    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+    invalidate_last_compiled_ttf();
+    if meta_changed || changed_glyphs.is_empty() {
+        invalidate_feature_and_closure_caches();
+        glyph_outlines::clear_outline_cache();
+    } else {
+        glyph_outlines::clear_outline_cache_for_glyphs(
+            changed_glyphs.iter().map(String::as_str),
+        );
+    }
+    let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+    FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+    rotate_debug_font_caches_for_document_epoch(next_epoch);
+    clear_preview_overlay_internal();
+
+    Ok(format!(
+        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{}}}"#,
+        changed_glyphs.len()
+    ))
+}
+
 /// Rebuild babelfont::Font from the Y.Doc set if the epoch has advanced
 /// since the last build. Returns a clone of the cached font `Arc`.
 fn get_or_rebuild_font_cache() -> Result<Arc<babelfont::Font>, JsValue> {
+    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            return Ok(Arc::new(shared.materialize_full()));
+        }
+    }
     let current_epoch = FONT_CACHE_EPOCH.load(Ordering::Relaxed);
     let built_epoch = FONT_CACHE_BUILT_AT_EPOCH.load(Ordering::Relaxed);
 
@@ -2365,6 +2436,56 @@ fn collect_component_closure<'a, S: AsRef<str>>(
 /// decomposed from), every other glyph by name only. Those are dropped, and
 /// feature subsetting reads only their names, so copying them is wasted work.
 fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsValue> {
+    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            let needed = shared.collect_component_closure(closure_subset, true);
+            let glyphs = babelfont::GlyphList(
+                shared
+                    .glyphs
+                    .iter()
+                    .map(|glyph| {
+                        if needed.contains(glyph.name.as_str()) {
+                            (**glyph).clone()
+                        } else {
+                            babelfont::Glyph::new(glyph.name.as_str())
+                        }
+                    })
+                    .collect(),
+            );
+            let mut retained: HashSet<SmolStr> = closure_subset
+                .iter()
+                .map(|name| SmolStr::from(name.as_str()))
+                .collect();
+            retained.insert(SmolStr::from(".notdef"));
+            let cached = shared.header.as_ref();
+            let mut font = babelfont::Font {
+                upm: cached.upm,
+                version: cached.version,
+                axes: cached.axes.clone(),
+                cross_axis_mappings: cached.cross_axis_mappings.clone(),
+                instances: cached.instances.clone(),
+                masters: Vec::with_capacity(cached.masters.len()),
+                glyphs,
+                note: cached.note.clone(),
+                date: cached.date,
+                names: cached.names.clone(),
+                custom_ot_values: cached.custom_ot_values.clone(),
+                variation_sequences: cached.variation_sequences.clone(),
+                features: cached.features.clone(),
+                first_kern_groups: prune_kern_groups(&cached.first_kern_groups, &retained),
+                second_kern_groups: prune_kern_groups(&cached.second_kern_groups, &retained),
+                format_specific: cached.format_specific.clone(),
+                source: cached.source.clone(),
+            };
+            font.masters = clone_pruned_masters_with_retained(
+                &cached.masters,
+                &retained,
+                |name| font.first_kern_groups.contains_key(name),
+                |name| font.second_kern_groups.contains_key(name),
+            );
+            return Ok(font);
+        }
+    }
     let cached = get_or_rebuild_font_cache()?;
     let needed = collect_component_closure(&cached.glyphs, closure_subset, true);
     let glyphs = babelfont::GlyphList(
@@ -2670,6 +2791,11 @@ fn collect_fea_parse_universe_names_from_caches(font: &babelfont::Font) -> Vec<S
         .iter()
         .map(|glyph| glyph.name.to_string())
         .collect();
+    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
+        for name in &shared.glyph_universe {
+            names.insert(name.to_string());
+        }
+    }
     collect_fea_parse_universe_names_from_ydoc(&mut names);
     finalize_fea_parse_universe_names(font, names)
 }
@@ -2794,6 +2920,37 @@ pub(crate) fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::
 /// kerning-free `masters`, and these glyphs, so copying the rest of the font is
 /// wasted work.
 fn generation_font_for_glyphs<S: AsRef<str>>(roots: &[S]) -> Result<babelfont::Font, JsValue> {
+    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            let wanted = shared.collect_component_closure(roots, false);
+            let cached = shared.header.as_ref();
+            let mut copy = babelfont::Font::new();
+            copy.upm = cached.upm;
+            copy.version = cached.version;
+            copy.axes = cached.axes.clone();
+            copy.cross_axis_mappings = cached.cross_axis_mappings.clone();
+            copy.format_specific = cached.format_specific.clone();
+            copy.source = cached.source.clone();
+            copy.masters = cached
+                .masters
+                .iter()
+                .map(clone_master_without_kerning)
+                .collect();
+            copy.glyphs = babelfont::GlyphList(
+                shared
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| wanted.contains(glyph.name.as_str()))
+                    .map(|glyph| {
+                        let mut glyph = (**glyph).clone();
+                        glyph.layers.retain(|layer| !layer.is_background);
+                        glyph
+                    })
+                    .collect(),
+            );
+            return Ok(copy);
+        }
+    }
     let cached = get_or_rebuild_font_cache()?;
     let wanted = collect_component_closure(&cached.glyphs, roots, false);
     let mut copy = babelfont::Font::new();
@@ -7324,9 +7481,16 @@ fn deserialize_glyph_from_shard(
 }
 
 fn install_font_and_feature_caches(font: babelfont::Font) {
-    let arc_font = Arc::new(font);
-    crate::model_bridge::SHARED_WORKER_FONT.store(Some(Arc::clone(&arc_font)));
-    *lock_unpoisoned(&FONT_CACHE) = Some(arc_font);
+    if crate::model_bridge::SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed) {
+        let unified = Arc::new(counterpunch_core::doc_store::SharedUnifiedFont::from_font(font));
+        crate::model_bridge::SHARED_ACTIVE_FONT.store(Some(unified));
+        crate::model_bridge::SHARED_WORKER_FONT.store(None);
+        *lock_unpoisoned(&FONT_CACHE) = None;
+    } else {
+        let arc_font = Arc::new(font);
+        crate::model_bridge::SHARED_WORKER_FONT.store(None);
+        *lock_unpoisoned(&FONT_CACHE) = Some(arc_font);
+    }
     *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
     invalidate_last_compiled_ttf();
 
@@ -10178,6 +10342,8 @@ pub fn apply_yjs_update(update: &[u8], update_metadata_json: &str) -> Result<Str
 #[wasm_bindgen]
 pub fn clear_font_cache() {
     LOCAL_SPARSE_BACKED_FONT.store(false, Ordering::Relaxed);
+    crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
+    crate::model_bridge::SHARED_WORKER_FONT.store(None);
     *lock_unpoisoned(&FONT_CACHE) = None;
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
     lock_unpoisoned(&PENDING_SHARD_PREV_NAMES).clear();
@@ -10572,6 +10738,17 @@ pub fn get_glyphs_json_batch(glyph_names_json: &str) -> Result<String, JsValue> 
     if glyph_names.is_empty() {
         return Ok("[]".to_string());
     }
+    if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            let matched: Vec<&babelfont::Glyph> = glyph_names
+                .iter()
+                .filter_map(|name| shared.get_glyph(name.as_str()))
+                .collect();
+            return serde_json::to_string(&matched).map_err(|e| {
+                JsValue::from_str(&format!("Failed to serialize glyph batch: {}", e))
+            });
+        }
+    }
     let font = get_or_rebuild_font_cache()?;
     let matched: Vec<&babelfont::Glyph> = {
         let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
@@ -10718,7 +10895,15 @@ pub fn get_glyphs_outlines(
         &glyph_names,
         location_json,
         flatten_components,
-        |_| get_or_rebuild_font_cache(),
+        |missing| {
+            if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
+                && lock_unpoisoned(&FONT_CACHE).is_none()
+            {
+                generation_font_for_glyphs(missing).map(Arc::new)
+            } else {
+                get_or_rebuild_font_cache()
+            }
+        },
     )
 }
 
@@ -10731,8 +10916,14 @@ pub fn get_glyphs_overview_binary(
 ) -> Result<Vec<u8>, JsValue> {
     let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse glyph names: {}", e)))?;
-    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |_| {
-        get_or_rebuild_font_cache()
+    glyph_outlines::get_glyphs_overview_binary_lazy(&glyph_names, location_json, |missing| {
+        if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
+            && lock_unpoisoned(&FONT_CACHE).is_none()
+        {
+            generation_font_for_glyphs(missing).map(Arc::new)
+        } else {
+            get_or_rebuild_font_cache()
+        }
     })
 }
 
@@ -10893,16 +11084,35 @@ pub fn dump_layer_state_json(layer_targets_json: &str) -> Result<String, JsValue
     };
 
     let font_cache_arc = lock_unpoisoned(&FONT_CACHE).as_ref().map(Arc::clone);
-    let has_font_cache = font_cache_arc.is_some();
+    let shared_active_guard = if font_cache_arc.is_none() {
+        Some(crate::model_bridge::SHARED_ACTIVE_FONT.load())
+    } else {
+        None
+    };
+    let shared_active_ref = shared_active_guard.as_ref().and_then(|g| g.as_deref());
+    let has_font_cache = font_cache_arc.is_some() || shared_active_ref.is_some();
     let font_cache_layers: Vec<Option<serde_json::Value>> = targets
         .iter()
         .map(|target| {
-            font_cache_arc
-                .as_deref()
-                .and_then(|font| find_layer_in_font(font, &target.glyph_name, &target.layer_id))
-                .and_then(|layer| serde_json::to_value(layer).ok())
+            let layer_opt = if let Some(font) = font_cache_arc.as_deref() {
+                find_layer_in_font(font, &target.glyph_name, &target.layer_id)
+            } else if let Some(shared) = shared_active_ref {
+                shared.get_glyph(&target.glyph_name).and_then(|g| {
+                    g.layers
+                        .iter()
+                        .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+                })
+            } else {
+                None
+            };
+            layer_opt.and_then(|layer| serde_json::to_value(layer).ok())
         })
         .collect();
+    let (has_ydoc, ydoc_layers) = if !has_ydoc && shared_active_ref.is_some() {
+        (true, font_cache_layers.clone())
+    } else {
+        (has_ydoc, ydoc_layers)
+    };
 
     // CW-05: snapshot only the matching subset layers under SUBSET_FONT_CACHE
     // and drop the lock before running fallible `serde_json::to_value`.
@@ -11041,18 +11251,42 @@ pub fn dump_worker_cache_state_json() -> Result<String, JsValue> {
     };
 
     let font_cache_arc = lock_unpoisoned(&FONT_CACHE).as_ref().map(Arc::clone);
-    let canonical_glyph_names = font_cache_arc
-        .as_deref()
-        .map(native_font_glyph_names)
-        .unwrap_or_default();
-    let canonical_features = font_cache_arc
-        .as_deref()
-        .and_then(|font| serde_json::to_value(&font.features).ok());
-    let font_cache_summary = font_cache_arc.as_deref().map(|_| {
-        serde_json::json!({
+    let shared_active_guard = if font_cache_arc.is_none() {
+        Some(crate::model_bridge::SHARED_ACTIVE_FONT.load())
+    } else {
+        None
+    };
+    let shared_active_ref = shared_active_guard.as_ref().and_then(|g| g.as_deref());
+    let canonical_glyph_names: Vec<String> = if let Some(font) = font_cache_arc.as_deref() {
+        native_font_glyph_names(font)
+    } else if let Some(shared) = shared_active_ref {
+        let mut names: Vec<String> = shared.glyphs.iter().map(|g| g.name.to_string()).collect();
+        names.sort();
+        names.dedup();
+        names
+    } else {
+        Vec::new()
+    };
+    let canonical_features = if let Some(font) = font_cache_arc.as_deref() {
+        serde_json::to_value(&font.features).ok()
+    } else if let Some(shared) = shared_active_ref {
+        serde_json::to_value(&shared.header.features).ok()
+    } else {
+        None
+    };
+    let font_cache_summary = if font_cache_arc.is_some() || shared_active_ref.is_some() {
+        Some(serde_json::json!({
             "glyphNames": &canonical_glyph_names,
-        })
-    });
+        }))
+    } else {
+        None
+    };
+    let (ydoc_present, ydoc_glyph_names, ydoc_features) =
+        if !ydoc_present && shared_active_ref.is_some() {
+            (true, canonical_glyph_names.clone(), canonical_features.clone())
+        } else {
+            (ydoc_present, ydoc_glyph_names, ydoc_features)
+        };
 
     let (
         subset_present,

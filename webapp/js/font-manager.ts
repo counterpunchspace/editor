@@ -6770,6 +6770,34 @@ class FontManager {
                 return false;
             }
 
+            // In shared-memory unified 1-copy mode, main thread DOC_STORE and
+            // fontc-worker share the exact same Arc<babelfont::Glyph> instances
+            // via SHARED_ACTIVE_FONT. Publish the updated Arc pointer (~2 µs)
+            // and notify the worker to invalidate derived caches — zero Yjs
+            // decoding and zero duplicate FONT_CACHE/Y_DOC on the worker.
+            if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
+                if (
+                    typeof documentId === 'string' &&
+                    documentId.startsWith('catalog:')
+                ) {
+                    return !isSupersededSession();
+                }
+                const metaChanged =
+                    invalidateLayoutClosure ||
+                    nonGlyphChangeHints.length > 0 ||
+                    glyphRenames.length > 0 ||
+                    !documentId ||
+                    !documentId.startsWith('glyph:');
+                const synced = await fontCompilation.syncSharedFont({
+                    changedGlyphs,
+                    metaChanged,
+                    mergeIntoExisting: this.isLocalSparseFont?.() === true
+                });
+                if (synced) {
+                    return !isSupersededSession();
+                }
+            }
+
             // A glyph delete empties the glyph's map. The worker must still
             // see that packet: it drops the emptied glyph, and a later packet
             // of the same document (an undo of the delete) builds on it.

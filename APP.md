@@ -242,12 +242,15 @@ Live drags and committed edits share one cascade mutator:
 matched per-glyph drawing ids via `resolveDependentDrawingTarget` / designspace
 matching — never reuse the source drawing UUID as a dependent id.
 
-**Automatic `=+/-=` bake boundary:** resting model, JS worker mirror, and
+**Automatic `=+/-=` bake boundary:** resting model (`DOC_STORE` / `SharedUnifiedFont`), JS worker mirror, and
 Rust Y.Doc always store logical composition (`Drawing.toJSON`). They must never
 receive a second baked Yjs update. Live preview stages `Drawing.toCompileJSON`
 into the worker-only overlay (already physical). At compile-read, Rust merges
 any overlay drawings, then bakes remaining logical automatic `=+/-=` drawings into
-a local font clone only — never into `Y_DOC` / canonical / subset caches.
+a local font clone only — never into `SHARED_ACTIVE_FONT` / `Y_DOC` / canonical / subset caches.
+In unified shared-memory mode (`SharedArrayBuffer`), `DOC_STORE` and `fontc-worker.ts`
+read the same `Arc<babelfont::Glyph>` instances via `SHARED_ACTIVE_FONT`, leaving
+worker `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty (`0` bytes).
 `apply_yjs_update` clears the overlay (correct CRDT hygiene); post-commit
 compiles stay physically correct via the bake, not via overlay retention.
 Each overlay stage replaces the prior physical overlay atomically, preventing

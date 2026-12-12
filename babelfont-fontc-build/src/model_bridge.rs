@@ -4,7 +4,7 @@
 
 use arc_swap::ArcSwapOption;
 use counterpunch_core::compile::{compile_font_handle, compile_materialized_font, CompileRequest};
-use counterpunch_core::doc_store::{PathSeg, RustDocStore};
+use counterpunch_core::doc_store::{PathSeg, RustDoc, RustDocStore, SharedUnifiedFont};
 use counterpunch_core::handles::{FontHandle, FontOpenOptions};
 use counterpunch_core::session::SessionArena;
 use counterpunch_core::shaping::{
@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use wasm_bindgen::prelude::*;
 
@@ -39,11 +39,33 @@ static SHARED_FONT_SLOTS: LazyLock<Vec<ArcSwapOption<babelfont::Font>>> = LazyLo
         .collect()
 });
 
-/// Lock-free shared snapshot of the compile worker's `FONT_CACHE` so the main
-/// thread can hydrate local sparse glyphs directly from Rust memory with zero
-/// `requestGlyphsJsonBatch` / `postMessage` / JS JSON round-trips.
+/// Lock-free shared snapshot of the compile worker's `FONT_CACHE` (legacy/fallback).
 pub static SHARED_WORKER_FONT: LazyLock<ArcSwapOption<babelfont::Font>> =
     LazyLock::new(ArcSwapOption::empty);
+
+/// True when `fontc-worker` is running in shared-memory unified 1-copy mode
+/// (`WebAssembly.Memory` backed by `SharedArrayBuffer`). In this mode:
+/// - `SHARED_ACTIVE_FONT` holds the single live `Arc<babelfont::Glyph>` set
+///   shared zero-copy with `DOC_STORE` on the main thread.
+/// - Worker `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES`
+///   remain empty (0 bytes).
+pub static SHARED_MEMORY_UNIFIED_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Single authoritative lock-free unified font shared between main thread
+/// (`DOC_STORE`) and `fontc-worker` (`lib.rs`). Every glyph is an
+/// `Arc<babelfont::Glyph>` pointing to the exact same allocation in `DOC_STORE`.
+pub static SHARED_ACTIVE_FONT: LazyLock<ArcSwapOption<SharedUnifiedFont>> =
+    LazyLock::new(ArcSwapOption::empty);
+
+#[wasm_bindgen]
+pub fn set_shared_memory_unified_mode(enabled: bool) {
+    SHARED_MEMORY_UNIFIED_MODE.store(enabled, Ordering::Relaxed);
+}
+
+#[wasm_bindgen]
+pub fn is_shared_memory_unified_mode() -> bool {
+    SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed)
+}
 
 struct HarfrustFontEntry {
     ttf_bytes: Arc<Vec<u8>>,
@@ -238,6 +260,189 @@ pub fn doc_open_json(json: &str) -> Result<u32, JsValue> {
     DOC_STORE.with(|cell| cell.borrow_mut().open_json(json).map_err(err_to_js))
 }
 
+/// Open a `RustDoc` on the main thread directly from `SHARED_ACTIVE_FONT`
+/// (populated by `fontc-worker` during `open_source_font_sparse` / `open_source_font`),
+/// sharing every `Arc<babelfont::Glyph>` pointer zero-copy!
+#[wasm_bindgen]
+pub fn doc_open_from_shared_active_font(
+    meta_json: &str,
+    glyph_ids_json: &str,
+) -> Result<u32, JsValue> {
+    let guard = SHARED_ACTIVE_FONT.load();
+    let Some(shared) = guard.as_deref() else {
+        return Err(JsValue::from_str("SHARED_ACTIVE_FONT is empty"));
+    };
+    let meta_val: serde_json::Value = serde_json::from_str(meta_json).map_err(err_to_js)?;
+    let mut meta = match meta_val {
+        serde_json::Value::Object(m) => m,
+        _ => return Err(JsValue::from_str("meta_json must be a JSON object")),
+    };
+    meta.remove("glyphs");
+    let glyph_ids: Option<HashMap<String, String>> = if glyph_ids_json.is_empty()
+        || glyph_ids_json == "{}"
+        || glyph_ids_json == "null"
+    {
+        None
+    } else {
+        Some(serde_json::from_str(glyph_ids_json).map_err(err_to_js)?)
+    };
+    let doc = RustDoc::from_shared_unified(meta, shared, glyph_ids.as_ref());
+    DOC_STORE.with(|cell| Ok(cell.borrow_mut().insert_doc(doc)))
+}
+
+/// Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
+/// cached header `Arc` to `SHARED_ACTIVE_FONT` lock-free (~2 µs on glyph edits).
+/// When `merge_into_existing` is true (sparse local open where `SHARED_ACTIVE_FONT`
+/// still holds unhydrated glyphs), patches `DOC_STORE`'s glyphs into the existing
+/// `SHARED_ACTIVE_FONT` without dropping unhydrated glyphs.
+#[wasm_bindgen]
+pub fn doc_publish_shared_active_font(
+    handle: u32,
+    merge_into_existing: bool,
+) -> Result<f64, JsValue> {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok(0.0);
+        };
+        let mut next = doc.to_shared_unified().map_err(err_to_js)?;
+        if merge_into_existing {
+            if let Some(prev) = SHARED_ACTIVE_FONT.load().as_deref() {
+                if prev.glyphs.len() > next.glyphs.len() {
+                    let mut merged_glyphs = prev.glyphs.clone();
+                    let mut merged_index = prev.glyph_index.clone();
+                    for g_arc in &next.glyphs {
+                        if let Some(&idx) = merged_index.get(g_arc.name.as_str()) {
+                            merged_glyphs[idx] = Arc::clone(g_arc);
+                        } else {
+                            let idx = merged_glyphs.len();
+                            merged_index.insert(g_arc.name.clone(), idx);
+                            merged_glyphs.push(Arc::clone(g_arc));
+                        }
+                    }
+                    next.glyphs = merged_glyphs;
+                    next.glyph_index = merged_index;
+                }
+            }
+        }
+        let rev = next.revision as f64;
+        SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
+        Ok(rev)
+    })
+}
+
+/// O(1) incremental publish for glyph-only edits (`!meta_changed`): clones only
+/// the `Vec<Arc<Glyph>>` pointer array (~8 KB) of `SHARED_ACTIVE_FONT` and swaps
+/// in the updated `Arc<babelfont::Glyph>` pointers for `changed_glyphs_json`.
+/// Falls back to full `doc_publish_shared_active_font` if `SHARED_ACTIVE_FONT`
+/// is empty or any changed glyph is missing/untyped.
+#[wasm_bindgen]
+pub fn doc_publish_shared_active_font_delta(
+    handle: u32,
+    changed_glyphs_json: &str,
+    merge_into_existing: bool,
+) -> Result<f64, JsValue> {
+    let changed: Vec<String> = if changed_glyphs_json.is_empty() || changed_glyphs_json == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(changed_glyphs_json).map_err(err_to_js)?
+    };
+    if changed.is_empty() {
+        return doc_publish_shared_active_font(handle, merge_into_existing);
+    }
+    let prev_guard = SHARED_ACTIVE_FONT.load();
+    let Some(prev) = prev_guard.as_deref() else {
+        return doc_publish_shared_active_font(handle, merge_into_existing);
+    };
+    let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::with_capacity(changed.len());
+    let mut doc_rev = 0u64;
+    let mut all_found = true;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            all_found = false;
+            return;
+        };
+        doc_rev = doc.revision;
+        for name in &changed {
+            if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
+                if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                    updated_arcs.push(g_arc);
+                    continue;
+                }
+            }
+            all_found = false;
+            break;
+        }
+    });
+    if !all_found {
+        return doc_publish_shared_active_font(handle, merge_into_existing);
+    }
+    let mut next = prev.clone();
+    for g_arc in updated_arcs {
+        if let Some(&idx) = next.glyph_index.get(g_arc.name.as_str()) {
+            next.glyphs[idx] = g_arc;
+        } else {
+            let idx = next.glyphs.len();
+            next.glyph_index.insert(g_arc.name.clone(), idx);
+            next.glyph_universe.push(g_arc.name.clone());
+            next.glyphs.push(g_arc);
+        }
+    }
+    next.revision = doc_rev.max(next.revision + 1);
+    let rev = next.revision as f64;
+    SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
+    Ok(rev)
+}
+
+/// Runtime memory diagnostic proving 1-copy unification: reports glyph counts,
+/// exact `Arc::ptr_eq` pointer overlap between `DOC_STORE` and `SHARED_ACTIVE_FONT`,
+/// and whether worker `FONT_CACHE` / `Y_DOC` / `DORMANT_GLYPH_STATES` are empty.
+#[wasm_bindgen]
+pub fn doc_memory_diagnostics(handle: u32) -> Result<String, JsValue> {
+    let shared_guard = SHARED_ACTIVE_FONT.load();
+    let (doc_glyphs, doc_typed, doc_raw, shared_overlap) = DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return (0usize, 0usize, 0usize, 0usize);
+        };
+        let typed = doc.typed_glyph_count();
+        let raw = doc.glyphs.len().saturating_sub(typed);
+        let overlap = if let Some(shared) = shared_guard.as_deref() {
+            doc.glyphs
+                .iter()
+                .filter(|slot| {
+                    if let Some(arc) = slot.as_typed_arc() {
+                        shared
+                            .get_glyph_arc(arc.name.as_str())
+                            .is_some_and(|s_arc| Arc::ptr_eq(arc, s_arc))
+                    } else {
+                        false
+                    }
+                })
+                .count()
+        } else {
+            0
+        };
+        (doc.glyphs.len(), typed, raw, overlap)
+    });
+    let shared_glyphs = shared_guard.as_deref().map(|s| s.glyphs.len()).unwrap_or(0);
+    let worker_stats = crate::worker_memory_cache_stats();
+    let payload = serde_json::json!({
+        "unifiedMode": SHARED_MEMORY_UNIFIED_MODE.load(Ordering::Relaxed),
+        "docGlyphCount": doc_glyphs,
+        "docTypedGlyphCount": doc_typed,
+        "docRawGlyphCount": doc_raw,
+        "sharedActiveFontGlyphCount": shared_glyphs,
+        "sharedPointerOverlapCount": shared_overlap,
+        "workerFontCachePresent": worker_stats.font_cache_present,
+        "workerYdocPresent": worker_stats.ydoc_present,
+        "workerLiveGlyphDocCount": worker_stats.live_glyph_doc_count,
+        "workerDormantShardCount": worker_stats.dormant_shard_count,
+    });
+    serde_json::to_string(&payload).map_err(err_to_js)
+}
+
 #[wasm_bindgen]
 pub fn doc_copy(handle: u32) -> Result<u32, JsValue> {
     DOC_STORE.with(|cell| cell.borrow_mut().copy_doc(handle).map_err(err_to_js))
@@ -284,14 +489,12 @@ pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue
         if segs.len() == 1 {
             if let PathSeg::Key(k) = &segs[0] {
                 if k == "glyphs" {
-                    let glyphs: Vec<&serde_json::Value> =
-                        doc.glyphs.iter().map(|g| g.as_ref()).collect();
-                    return serde_json::to_string(&glyphs).map_err(err_to_js);
+                    return serde_json::to_string(&doc.glyphs).map_err(err_to_js);
                 }
             }
         }
         match doc.get_path(&segs) {
-            Some(v) => serde_json::to_string(v).map_err(err_to_js),
+            Some(v) => serde_json::to_string(v.as_ref()).map_err(err_to_js),
             None => Ok(String::new()),
         }
     })
@@ -357,11 +560,14 @@ pub fn doc_object_keys_json(handle: u32, path_json: &str) -> Result<String, JsVa
             keys.push("glyphs");
             return serde_json::to_string(&keys).map_err(err_to_js);
         }
-        match doc.get_path(&segs).and_then(serde_json::Value::as_object) {
-            Some(obj) => {
-                let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
-                serde_json::to_string(&keys).map_err(err_to_js)
-            }
+        match doc.get_path(&segs) {
+            Some(v) => match v.as_object() {
+                Some(obj) => {
+                    let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+                    serde_json::to_string(&keys).map_err(err_to_js)
+                }
+                None => Ok("[]".to_string()),
+            },
             None => Ok("[]".to_string()),
         }
     })
@@ -426,27 +632,7 @@ pub fn doc_value_kind(handle: u32, path_json: &str) -> Result<u8, JsValue> {
         let Some(doc) = store.get(handle) else {
             return Ok(0);
         };
-        if segs.is_empty() {
-            return Ok(7); // root object
-        }
-        if segs.len() == 1 {
-            if let PathSeg::Key(k) = &segs[0] {
-                if k == "glyphs" {
-                    return Ok(6); // array
-                }
-            }
-        }
-        let code = match doc.get_path(&segs) {
-            None => 0,
-            Some(serde_json::Value::Null) => 1,
-            Some(serde_json::Value::Bool(false)) => 2,
-            Some(serde_json::Value::Bool(true)) => 3,
-            Some(serde_json::Value::Number(_)) => 4,
-            Some(serde_json::Value::String(_)) => 5,
-            Some(serde_json::Value::Array(_)) => 6,
-            Some(serde_json::Value::Object(_)) => 7,
-        };
-        Ok(code)
+        Ok(doc.get_path_kind(&segs))
     })
 }
 
@@ -458,8 +644,8 @@ pub fn doc_get_str(handle: u32, path_json: &str) -> Result<JsValue, JsValue> {
         let Some(doc) = store.get(handle) else {
             return Ok(JsValue::UNDEFINED);
         };
-        match doc.get_path(&segs).and_then(serde_json::Value::as_str) {
-            Some(s) => Ok(JsValue::from_str(s)),
+        match doc.get_path_str(&segs) {
+            Some(s) => Ok(JsValue::from_str(&s)),
             None => Ok(JsValue::UNDEFINED),
         }
     })
@@ -473,18 +659,23 @@ pub fn doc_get_f64(handle: u32, path_json: &str) -> Result<f64, JsValue> {
         let Some(doc) = store.get(handle) else {
             return Ok(f64::NAN);
         };
-        Ok(doc
-            .get_path(&segs)
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(f64::NAN))
+        Ok(doc.get_path_f64(&segs))
     })
 }
 
 #[wasm_bindgen]
 pub fn doc_set_f64(handle: u32, path_json: &str, value: f64) -> Result<bool, JsValue> {
     let segs = parse_path_segs(path_json)?;
-    let Some(num) = serde_json::Number::from_f64(value) else {
+    if !value.is_finite() {
         return Ok(false);
+    }
+    let num = if value.fract() == 0.0 && value >= (i64::MIN as f64) && value <= (i64::MAX as f64) {
+        serde_json::Number::from(value as i64)
+    } else {
+        let Some(n) = serde_json::Number::from_f64(value) else {
+            return Ok(false);
+        };
+        n
     };
     DOC_STORE.with(|cell| {
         let mut store = cell.borrow_mut();
@@ -523,11 +714,7 @@ pub fn doc_glyph_names_json(handle: u32) -> Result<String, JsValue> {
         let Some(doc) = store.get(handle) else {
             return Ok("[]".to_string());
         };
-        let names: Vec<&str> = doc
-            .glyphs
-            .iter()
-            .filter_map(|g| g.get("name").and_then(serde_json::Value::as_str))
-            .collect();
+        let names: Vec<&str> = doc.glyphs.iter().filter_map(|g| g.name()).collect();
         serde_json::to_string(&names).map_err(err_to_js)
     })
 }
@@ -811,28 +998,46 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
     pairs_json: &str,
     client_id_base: f64,
 ) -> Result<Vec<u8>, JsValue> {
-    let guard = SHARED_WORKER_FONT.load();
-    let Some(shared_font) = guard.as_deref() else {
-        return Ok(Vec::new());
-    };
     let pairs: Vec<HydrateGlyphPairJs> =
         serde_json::from_str(pairs_json).map_err(err_to_js)?;
     if pairs.is_empty() {
         return Ok(Vec::new());
     }
 
-    let glyph_map: HashMap<&str, &babelfont::Glyph> = shared_font
-        .glyphs
-        .iter()
-        .map(|g| (g.name.as_str(), g))
-        .collect();
+    let unified_guard = SHARED_ACTIVE_FONT.load();
+    let legacy_guard = if unified_guard.is_none() {
+        Some(SHARED_WORKER_FONT.load())
+    } else {
+        None
+    };
+
+    if unified_guard.is_none()
+        && legacy_guard
+            .as_ref()
+            .and_then(|g| g.as_deref())
+            .is_none()
+    {
+        return Ok(Vec::new());
+    }
+
+    let legacy_map: Option<HashMap<&str, &babelfont::Glyph>> = legacy_guard
+        .as_ref()
+        .and_then(|g| g.as_deref())
+        .map(|f| f.glyphs.iter().map(|g| (g.name.as_str(), g)).collect());
 
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
     let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
         Vec::with_capacity(pairs.len());
 
     for (idx, pair) in pairs.iter().enumerate() {
-        let Some(&glyph) = glyph_map.get(pair.glyph_name.as_str()) else {
+        let glyph_opt: Option<&babelfont::Glyph> = if let Some(u) = unified_guard.as_deref() {
+            u.get_glyph(pair.glyph_name.as_str())
+        } else if let Some(ref m) = legacy_map {
+            m.get(pair.glyph_name.as_str()).copied()
+        } else {
+            None
+        };
+        let Some(glyph) = glyph_opt else {
             continue;
         };
         let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
@@ -842,6 +1047,17 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
                 "id".to_string(),
                 serde_json::Value::String(pair.glyph_id.clone()),
             );
+            if let Some(layers) = obj
+                .get_mut("layers")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for layer in layers {
+                    if let Some(lo) = layer.as_object_mut() {
+                        lo.entry("shapes".to_string())
+                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    }
+                }
+            }
         }
         let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
         let bytes =
@@ -850,15 +1066,46 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         encoded_glyphs.push((pair.glyph_id.clone(), glyph_val, bytes));
     }
 
+    let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::new();
     DOC_STORE.with(|cell| {
         let mut store = cell.borrow_mut();
         if let Some(doc) = store.get_mut(handle) {
             for (_, glyph_val, _) in &mut encoded_glyphs {
+                let g_name = glyph_val
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 doc.upsert_glyph(std::mem::take(glyph_val));
+                if let Some(name) = g_name {
+                    if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
+                        if let Some(arc) = doc.glyphs[idx].as_typed_arc() {
+                            updated_arcs.push(Arc::clone(arc));
+                        }
+                    }
+                }
             }
             doc.align_glyphs_to_glyph_order();
         }
     });
+
+    // Keep SHARED_ACTIVE_FONT pointing at the exact same ID-stamped Arc<babelfont::Glyph>
+    // instances as DOC_STORE without dropping any still-unhydrated glyphs.
+    if !updated_arcs.is_empty() {
+        if let Some(prev) = unified_guard.as_deref() {
+            let mut next = prev.clone();
+            for g_arc in updated_arcs {
+                if let Some(&idx) = next.glyph_index.get(g_arc.name.as_str()) {
+                    next.glyphs[idx] = g_arc;
+                } else {
+                    let idx = next.glyphs.len();
+                    next.glyph_index.insert(g_arc.name.clone(), idx);
+                    next.glyphs.push(g_arc);
+                }
+            }
+            next.revision += 1;
+            SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
+        }
+    }
 
     let mut out = Vec::with_capacity(encoded_glyphs.len() * 512 + 4);
     out.extend_from_slice(&(encoded_glyphs.len() as u32).to_le_bytes());

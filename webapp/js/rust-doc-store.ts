@@ -114,6 +114,22 @@ export interface RustDocBackend {
         layerIdx: number,
         includeAnchors: boolean
     ): Float64Array;
+    set_shared_memory_unified_mode?(enabled: boolean): void;
+    is_shared_memory_unified_mode?(): boolean;
+    doc_open_from_shared_active_font?(
+        metaJson: string,
+        glyphIdsJson: string
+    ): number;
+    doc_publish_shared_active_font?(
+        handle: number,
+        mergeIntoExisting: boolean
+    ): number;
+    doc_publish_shared_active_font_delta?(
+        handle: number,
+        changedGlyphsJson: string,
+        mergeIntoExisting: boolean
+    ): number;
+    doc_memory_diagnostics?(handle: number): string;
     ydoc_hydrate_local_glyphs_batch(
         handle: number,
         itemsJson: string,
@@ -376,6 +392,52 @@ export function getRustDocPath(value: unknown): (string | number)[] | null {
         if (Array.isArray(p)) return p as (string | number)[];
     }
     return null;
+}
+
+export function isSharedMemoryUnifiedMode(): boolean {
+    try {
+        const backend = getRustDocBackend();
+        return backend.is_shared_memory_unified_mode?.() === true;
+    } catch {
+        return false;
+    }
+}
+
+export function publishRustDocToSharedActiveFont(
+    handle: number,
+    mergeIntoExisting = false,
+    changedGlyphs?: string[]
+): number {
+    const backend = getRustDocBackend();
+    if (
+        changedGlyphs &&
+        changedGlyphs.length > 0 &&
+        typeof backend.doc_publish_shared_active_font_delta === 'function'
+    ) {
+        return backend.doc_publish_shared_active_font_delta(
+            handle,
+            JSON.stringify(changedGlyphs),
+            mergeIntoExisting
+        );
+    }
+    if (typeof backend.doc_publish_shared_active_font !== 'function') {
+        return 0;
+    }
+    return backend.doc_publish_shared_active_font(handle, mergeIntoExisting);
+}
+
+export function getRustDocMemoryDiagnostics(
+    handle: number
+): Record<string, unknown> | null {
+    try {
+        const backend = getRustDocBackend();
+        if (typeof backend.doc_memory_diagnostics !== 'function') {
+            return null;
+        }
+        return JSON.parse(backend.doc_memory_diagnostics(handle));
+    } catch {
+        return null;
+    }
 }
 
 function encodePath(path: (string | number)[]): string {

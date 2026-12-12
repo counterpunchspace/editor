@@ -339,6 +339,7 @@ async function installEditingWorkerPipelineTracker(page: Page): Promise<void> {
         compiler.sendMessage = async (message: any) => {
             const isTrackedMessage =
                 message?.type === 'applyYjsUpdate' ||
+                message?.type === 'syncSharedFont' ||
                 message?.type === 'compileEditingCached';
             const event = isTrackedMessage
                 ? {
@@ -1850,13 +1851,17 @@ test.describe('automatic adieresis anchor browser commit', () => {
             await getEditingWorkerPipelineTracker(page);
         const applyEvents = workerPipelineAfterDrag.events.filter(
             (event) =>
-                event.type === 'applyYjsUpdate' &&
+                (event.type === 'applyYjsUpdate' ||
+                    event.type === 'syncSharedFont') &&
                 event.workerCacheStatus !== null
         );
         const sourceWorkerUpdate = applyEvents.find(
             (event) =>
                 event.changedGlyphs.includes('a') &&
-                event.layerTargets.some((target) => target.glyphName === 'a')
+                (event.type === 'syncSharedFont' ||
+                    event.layerTargets.some(
+                        (target) => target.glyphName === 'a'
+                    ))
         );
         const dependentWorkerUpdate = applyEvents.find(
             (event) =>
@@ -1873,8 +1878,12 @@ test.describe('automatic adieresis anchor browser commit', () => {
             dependentWorkerUpdate,
             JSON.stringify(workerPipelineAfterDrag)
         ).toBeTruthy();
-        expect(sourceWorkerUpdate?.invalidateLayoutClosure).toBe(false);
-        expect(dependentWorkerUpdate?.invalidateLayoutClosure).toBe(false);
+        if (sourceWorkerUpdate?.type === 'applyYjsUpdate') {
+            expect(sourceWorkerUpdate.invalidateLayoutClosure).toBe(false);
+        }
+        if (dependentWorkerUpdate?.type === 'applyYjsUpdate') {
+            expect(dependentWorkerUpdate.invalidateLayoutClosure).toBe(false);
+        }
         const maxFilterEpoch = Math.max(
             sourceWorkerUpdate?.workerCacheStatus?.filterEpoch ?? -1,
             dependentWorkerUpdate?.workerCacheStatus?.filterEpoch ?? -1
