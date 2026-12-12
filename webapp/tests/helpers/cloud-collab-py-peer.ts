@@ -357,6 +357,7 @@ export class CloudCollabPyPeer {
             headers: {
                 'Cookie': `session=${this.ownerSession.sessionToken}`,
                 'Content-Type': 'application/json',
+                'Origin': this.apiUrl,
                 ...cloudCollabOperatorBrowserHeaders()
             },
             failOnStatusCode: false
@@ -388,6 +389,7 @@ export class CloudCollabPyPeer {
                 {
                     headers: {
                         Cookie: `session=${this.ownerSession.sessionToken}`,
+                        Origin: this.apiUrl,
                         ...cloudCollabOperatorBrowserHeaders()
                     },
                     failOnStatusCode: false
