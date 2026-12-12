@@ -87,12 +87,7 @@ function getCurrentFontGlyphs(): FindableGlyph[] {
         | null
         | undefined;
     const hydratedGlyphs = fontModel?.glyphs
-        ? Array.from(fontModel.glyphs, (glyph) => ({
-              name: glyph.name,
-              codepoints: glyph.codepoints
-                  ? Array.from(glyph.codepoints)
-                  : undefined
-          }))
+        ? Array.from(fontModel.glyphs)
         : [];
     const fontJson =
         (window.fontManager?.currentFont?.babelfontData as

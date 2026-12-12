@@ -1059,6 +1059,7 @@ export async function prepareCompileFilters(
         !hasUncommittedPreview &&
         !needsDrawingData &&
         compileFilterCacheState.kind === 'warm' &&
+        compileFilterCacheState.fontRef?.deref() === font &&
         compileFilterCacheState.featureKeyHash === featureKeyHash
     ) {
         if (fastPathMeta) {
@@ -1083,13 +1084,18 @@ export async function prepareCompileFilters(
     });
     const parsed = await runCompileFiltersPython(payloadJson);
     const features = parsed.features || '';
-    if (compileFilterCacheState.epoch === startEpoch && !needsDrawingData) {
+    if (
+        !hasUncommittedPreview &&
+        compileFilterCacheState.epoch === startEpoch &&
+        !needsDrawingData
+    ) {
         compileFilterCacheState = {
             kind: 'warm',
             epoch: startEpoch,
             featureKeyHash,
             features,
             anchorShifts: parsed.anchorShifts,
+            fontRef: new WeakRef(font),
             ...fastPathMeta
         };
     }

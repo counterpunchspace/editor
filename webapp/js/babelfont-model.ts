@@ -15,12 +15,7 @@ import {
     sparseRenameBlockedMessage,
     sparseRenameBlockers
 } from './sparse-rename';
-import {
-    getRustKernelIfReady,
-    registerRustHandleForGC,
-    unregisterRustHandleForGC,
-    type RustCompileOptions
-} from './rust-kernel';
+import { type RustCompileOptions } from './rust-kernel';
 import {
     closeRustDoc,
     copyRustDoc,
@@ -14628,16 +14623,8 @@ const glyphCodepointIndexCache = new WeakMap<Font, GlyphCodepointIndexEntry>();
 
 export class Font extends ModelBase {
     private _glyphWrappers: Glyph[] | null = null;
-    /** The `_data.glyphs` array `_glyphWrappers` index into. Glyph
-     *  wrappers never rebind, so array identity is their binding. */
-    private _glyphWrappersSource: Unsafe[] | null = null;
     private _glyphsReadOnlySource: Glyph[] | null = null;
     private _glyphsReadOnly: Glyph[] | null = null;
-    /** First index of each glyph name in `_glyphNameIndexSource`. Hits are
-     *  re-checked against the live array, so a stale index only costs a
-     *  rebuild. */
-    private _glyphNameIndex: Map<string, number> | null = null;
-    private _glyphNameIndexSource: Unsafe[] | null = null;
     private _axisWrappers: Axis[] | null = null;
     private _stationWrappers: Station[] | null = null;
     private _stationsReadOnlySource: Station[] | null = null;
@@ -16114,33 +16101,9 @@ export class Font extends ModelBase {
         );
     }
 
-    /** Drop the name index; structural glyph edits and renames call this. */
+    /** Drop the codepoint index; structural glyph edits and renames call this. */
     private invalidateGlyphNameIndex(): void {
-        this._glyphNameIndex = null;
-        this._glyphNameIndexSource = null;
-        this._glyphNameIndexDuplicates = null;
         glyphCodepointIndexCache.delete(this);
-    }
-
-    /** Names that occurred more than once at the last rebuild. They always
-     *  take the findIndex path so the first occurrence wins. */
-    private _glyphNameIndexDuplicates: Set<string> | null = null;
-
-    private _rebuildGlyphNameIndex(glyphsData: Unsafe[]): void {
-        const index = new Map<string, number>();
-        let duplicates: Set<string> | null = null;
-        for (let i = 0; i < glyphsData.length; i++) {
-            const glyphName = glyphsData[i]?.name;
-            if (typeof glyphName !== 'string') continue;
-            if (index.has(glyphName)) {
-                (duplicates ??= new Set()).add(glyphName);
-                continue;
-            }
-            index.set(glyphName, i);
-        }
-        this._glyphNameIndex = index;
-        this._glyphNameIndexSource = glyphsData;
-        this._glyphNameIndexDuplicates = duplicates;
     }
 
     /**
@@ -19293,88 +19256,6 @@ export class Font extends ModelBase {
      * `true` for live editor fonts; `false` for speculative `copy()` clones.
      */
     _trackChanges = true;
-    private _rustHandle: number | null = null;
-
-    /**
-     * Active Rust `SessionArena` handle for this font, or `null` if not yet
-     * attached to the shared-memory WASM kernel.
-     */
-    get rustHandle(): number | null {
-        return this._rustHandle;
-    }
-
-    /**
-     * Ensure this font has a live `FontHandle` in the shared-memory Rust
-     * `SessionArena`, returning the handle ID or `null` if the kernel is not
-     * initialized.
-     */
-    ensureRustHandle(): number | null {
-        const kernel = getRustKernelIfReady();
-        if (!kernel) {
-            return null;
-        }
-        if (this._rustHandle === null) {
-            this._rustHandle = kernel.openFontJson(
-                JSON.stringify(this.toJSON()),
-                true
-            );
-            registerRustHandleForGC(this, this._rustHandle);
-        }
-        return this._rustHandle;
-    }
-
-    /**
-     * Incrementally sync a single glyph from this model into the attached Rust
-     * `SessionArena` handle (zero full-font JSON round-trip).
-     */
-    syncGlyphToRust(glyphName: string): void {
-        if (this._rustHandle === null) return;
-        const kernel = getRustKernelIfReady();
-        if (!kernel) return;
-        const glyph = this.findGlyph(glyphName);
-        if (!glyph) {
-            kernel.removeGlyphRemote(this._rustHandle, glyphName);
-            return;
-        }
-        kernel.upsertGlyphJson(
-            this._rustHandle,
-            JSON.stringify(glyph.toJSON())
-        );
-    }
-
-    /**
-     * Remove a glyph from the attached Rust `SessionArena` handle without
-     * emitting local `ChangeOp`s (used on remote Y.Doc deletions).
-     */
-    removeGlyphFromRust(glyphName: string): void {
-        if (this._rustHandle === null) return;
-        const kernel = getRustKernelIfReady();
-        if (!kernel) return;
-        kernel.removeGlyphRemote(this._rustHandle, glyphName);
-    }
-
-    /**
-     * Apply a batch of remote Y.Doc glyph upserts/removals directly into the
-     * attached Rust `SessionArena` handle and republish the shared worker slot.
-     */
-    applyRemotePatchToRust(patch: {
-        upsertGlyphs?: unknown[];
-        removeGlyphs?: string[];
-    }): number {
-        if (this._rustHandle === null) return 0;
-        const kernel = getRustKernelIfReady();
-        if (!kernel) return 0;
-        return kernel.applyRemotePatch(this._rustHandle, patch);
-    }
-
-    /**
-     * Publish the latest Rust `FontLayer` snapshot to `SHARED_FONT_SLOTS` so
-     * `fontc-worker.ts` can compile directly from shared memory.
-     */
-    publishRustSharedSnapshot(): number | null {
-        getRustDocBackend().doc_publish_shared(this._docHandle);
-        return this._docHandle;
-    }
 
     /**
      * Fast main-thread subset TTF compile directly from Rust `RustDocStore`
@@ -19406,19 +19287,19 @@ export class Font extends ModelBase {
                     trialGlyphs.set(g.name, g);
                 }
             }
-            const liveByName = new Map<string, number>();
-            for (let i = 0; i < (liveDoc.glyphs || []).length; i++) {
-                const name = liveDoc.glyphs[i]?.name;
-                if (name) {
-                    liveByName.set(name, i);
-                }
-            }
-            // Remove glyphs deleted in trial
+            // Remove glyphs deleted in trial first so indices are final before updates
             for (let i = (liveDoc.glyphs || []).length - 1; i >= 0; i--) {
                 const name = liveDoc.glyphs[i]?.name;
                 if (name && !trialGlyphs.has(name)) {
                     this.removeGlyph(name);
                     changedGlyphs.push(name);
+                }
+            }
+            const liveByName = new Map<string, number>();
+            for (let i = 0; i < (liveDoc.glyphs || []).length; i++) {
+                const name = liveDoc.glyphs[i]?.name;
+                if (name) {
+                    liveByName.set(name, i);
                 }
             }
             // Update modified glyphs and add new glyphs
@@ -19502,13 +19383,6 @@ export class Font extends ModelBase {
      * Release the associated Rust `RustDocStore` handle immediately.
      */
     close(): void {
-        if (this._rustHandle !== null) {
-            const handle = this._rustHandle;
-            this._rustHandle = null;
-            unregisterRustHandleForGC(this);
-            const kernel = getRustKernelIfReady();
-            kernel?.closeFont(handle);
-        }
         if (this._docHandle > 0) {
             const h = this._docHandle;
             this._docHandle = 0;

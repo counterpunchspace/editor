@@ -63,7 +63,6 @@ import init, {
     load_glyphspackage_glyphs,
     designspace_glyph_files_for_paths,
     load_designspace_glyphs,
-    model_compile_shared_handle,
     version
 } from '../wasm-dist/babelfont_fontc_web.js';
 import {
@@ -1603,23 +1602,6 @@ const handleCompileDebugCachedMessage = compileWorkerHandler(
 
 const COMPILE_AND_DEBUG_HANDLERS: Record<string, WorkerMessageHandler> = {
     init: handleInitMessage,
-    compileSharedHandle: compileWorkerHandler('compileSharedHandle', (data) => {
-        const startTime = performance.now();
-        const compiledBytes = model_compile_shared_handle(
-            Number(data.fontHandle),
-            JSON.stringify(data.options || {})
-        );
-        const endTime = performance.now();
-        const compileTime = (endTime - startTime).toFixed(2);
-        postCompiledResult(
-            {
-                id: data.id,
-                time_taken: endTime - startTime,
-                filename: data.filename || 'font.ttf'
-            },
-            compiledBytes
-        );
-    }),
     compileEditingCached: handleCompileEditingCachedMessage,
     previewOverlayAndCompile: handleCompileEditingCachedMessage,
     compileDebugCached: handleCompileDebugCachedMessage,

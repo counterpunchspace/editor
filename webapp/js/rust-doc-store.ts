@@ -49,7 +49,6 @@ export interface RustDocBackend {
     doc_glyph_count(handle: number): number;
     doc_glyph_index_by_name(handle: number, name: string): number;
     doc_glyph_names_json(handle: number): string;
-    doc_drawing_count(handle: number, glyphIdx: number): number;
     doc_drawing_get_width(
         handle: number,
         glyphIdx: number,
@@ -60,13 +59,6 @@ export interface RustDocBackend {
         glyphIdx: number,
         layerIdx: number,
         width: number
-    ): boolean;
-    doc_shape_count(handle: number, glyphIdx: number, layerIdx: number): number;
-    doc_shape_is_path(
-        handle: number,
-        glyphIdx: number,
-        layerIdx: number,
-        shapeIdx: number
     ): boolean;
     doc_node_count(
         handle: number,
@@ -140,7 +132,6 @@ export interface RustDocBackend {
         pairsJson: string,
         clientIdBase: number
     ): Uint8Array;
-    doc_publish_shared(handle: number): void;
     doc_compile(handle: number, optionsJson: string): Uint8Array;
     doc_shape(
         handle: number,
@@ -473,6 +464,8 @@ const glyphReadWindows = new Map<
         glyphs: Map<number, Record<string, unknown>>;
         metaFields: Map<string, unknown>;
         glyphNames: string[] | null;
+        glyphCodepoints: Map<number, number[] | undefined>;
+        catalogCodepointsByName: Map<string, number[]> | null | undefined;
     }
 >();
 
@@ -484,7 +477,9 @@ function getDocReadWindow(backend: RustDocBackend, handle: number) {
             rev,
             glyphs: new Map(),
             metaFields: new Map(),
-            glyphNames: null
+            glyphNames: null,
+            glyphCodepoints: new Map(),
+            catalogCodepointsByName: undefined
         };
         glyphReadWindows.set(handle, win);
     }
@@ -583,11 +578,75 @@ function stepPlainValue(
     return cur;
 }
 
+function readCachedGlyphCodepoints(
+    backend: RustDocBackend,
+    handle: number,
+    glyphIdx: number
+): number[] | undefined {
+    const win = getDocReadWindow(backend, handle);
+    const cachedGlyph = win.glyphs.get(glyphIdx);
+    if (cachedGlyph !== undefined) {
+        return cachedGlyph.codepoints as number[] | undefined;
+    }
+    if (win.glyphCodepoints.has(glyphIdx)) {
+        return win.glyphCodepoints.get(glyphIdx);
+    }
+    if (win.catalogCodepointsByName === undefined) {
+        const catMeta = readCachedMetaField(backend, handle, 'glyphCatalog');
+        if (catMeta.hit && catMeta.value && typeof catMeta.value === 'object') {
+            const byName = new Map<string, number[]>();
+            for (const entry of Object.values(
+                catMeta.value as Record<string, unknown>
+            )) {
+                if (!entry || typeof entry !== 'object') continue;
+                const rec = entry as Record<string, unknown>;
+                if (
+                    rec.deleted === true ||
+                    typeof rec.name !== 'string' ||
+                    !rec.name ||
+                    !Array.isArray(rec.codepoints)
+                ) {
+                    continue;
+                }
+                byName.set(rec.name, rec.codepoints as number[]);
+            }
+            win.catalogCodepointsByName = byName.size > 0 ? byName : null;
+        } else {
+            win.catalogCodepointsByName = null;
+        }
+    }
+    if (win.catalogCodepointsByName !== null) {
+        const name = readCachedGlyphName(backend, handle, glyphIdx);
+        if (name && win.catalogCodepointsByName.has(name)) {
+            const cps = win.catalogCodepointsByName.get(name)!;
+            win.glyphCodepoints.set(glyphIdx, cps);
+            return cps;
+        }
+    }
+    const raw = backend.doc_get_path_json(
+        handle,
+        encodePath(['glyphs', glyphIdx, 'codepoints'])
+    );
+    const parsed = raw ? (JSON.parse(raw) as number[]) : undefined;
+    win.glyphCodepoints.set(glyphIdx, parsed);
+    return parsed;
+}
+
 function readCachedPlainAtPath(
     backend: RustDocBackend,
     handle: number,
     path: (string | number)[]
 ): { hit: true; value: unknown } | { hit: false } {
+    if (
+        path.length >= 3 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number' &&
+        path[2] === 'codepoints'
+    ) {
+        const cps = readCachedGlyphCodepoints(backend, handle, path[1]);
+        const val = path.length === 3 ? cps : stepPlainValue(cps, path, 3);
+        return { hit: true, value: val };
+    }
     if (
         path.length >= 2 &&
         path[0] === 'glyphs' &&
@@ -765,6 +824,17 @@ function patchReadWindowAfterGlyphWrite(
                 win.glyphNames = null;
             }
         }
+        if (path[2] === 'codepoints') {
+            win.glyphCodepoints.delete(gIdx);
+            if (win.catalogCodepointsByName) {
+                const gName = win.glyphNames?.[gIdx];
+                if (gName) {
+                    win.catalogCodepointsByName.delete(gName);
+                } else {
+                    win.catalogCodepointsByName = undefined;
+                }
+            }
+        }
         win.rev = nextRev;
     } else if (
         path.length === 2 &&
@@ -773,6 +843,10 @@ function patchReadWindowAfterGlyphWrite(
     ) {
         const gIdx = path[1];
         win.glyphs.delete(gIdx);
+        win.glyphCodepoints.delete(gIdx);
+        if (win.catalogCodepointsByName) {
+            win.catalogCodepointsByName = undefined;
+        }
         if (win.glyphNames) {
             const newName =
                 !isDelete &&
@@ -789,11 +863,117 @@ function patchReadWindowAfterGlyphWrite(
         }
         win.rev = nextRev;
     } else if (
+        path.length >= 3 &&
+        path[0] === 'masters' &&
+        typeof path[1] === 'number' &&
+        (path[2] === 'kerning' || path[2] === 'kerning_rtl')
+    ) {
+        const cachedMasters = win.metaFields.get('masters');
+        if (win.metaFields.has('masters')) {
+            const master =
+                Array.isArray(cachedMasters) &&
+                cachedMasters[path[1]] &&
+                typeof cachedMasters[path[1]] === 'object'
+                    ? (cachedMasters[path[1]] as Record<string, unknown>)
+                    : null;
+            if (master && path.length === 4) {
+                const kernField = path[2];
+                const pairKey = path[3];
+                let kernObj = master[kernField] as
+                    Record<string | number, unknown> | undefined;
+                if (isDelete) {
+                    if (kernObj && typeof kernObj === 'object') {
+                        delete kernObj[pairKey];
+                    }
+                } else if (value === null || typeof value !== 'object') {
+                    if (!kernObj || typeof kernObj !== 'object') {
+                        kernObj = {};
+                        master[kernField] = kernObj;
+                    }
+                    kernObj[pairKey] = value;
+                } else {
+                    win.metaFields.delete('masters');
+                }
+            } else if (master && path.length === 3) {
+                if (isDelete) {
+                    delete master[path[2]];
+                } else if (
+                    value &&
+                    typeof value === 'object' &&
+                    getRustDocHandle(value) === null
+                ) {
+                    try {
+                        master[path[2]] = JSON.parse(JSON.stringify(value));
+                    } catch {
+                        win.metaFields.delete('masters');
+                    }
+                } else {
+                    win.metaFields.delete('masters');
+                }
+            } else {
+                win.metaFields.delete('masters');
+            }
+        }
+        win.rev = nextRev;
+    } else if (
         path.length >= 1 &&
         typeof path[0] === 'string' &&
         CACHED_SMALL_META_KEYS.has(path[0])
     ) {
         win.metaFields.delete(path[0]);
+        if (path[0] === 'glyphCatalog') {
+            win.catalogCodepointsByName = undefined;
+            win.glyphCodepoints.clear();
+        }
+        win.rev = nextRev;
+    }
+}
+
+function patchReadWindowAfterSubArrayMutation(
+    backend: RustDocBackend,
+    handle: number,
+    prevRev: number,
+    basePath: (string | number)[]
+): void {
+    const win = glyphReadWindows.get(handle);
+    if (!win || win.rev !== prevRev) {
+        return;
+    }
+    const nextRev = backend.doc_revision(handle);
+    if (
+        basePath.length >= 2 &&
+        basePath[0] === 'glyphs' &&
+        typeof basePath[1] === 'number'
+    ) {
+        const gIdx = basePath[1];
+        win.glyphs.delete(gIdx);
+        if (basePath.length >= 3 && basePath[2] === 'codepoints') {
+            win.glyphCodepoints.delete(gIdx);
+            if (win.catalogCodepointsByName) {
+                const gName = win.glyphNames?.[gIdx];
+                if (gName) {
+                    win.catalogCodepointsByName.delete(gName);
+                } else {
+                    win.catalogCodepointsByName = undefined;
+                }
+            }
+        }
+        win.rev = nextRev;
+    } else if (basePath.length === 1 && basePath[0] === 'glyphs') {
+        win.glyphs.clear();
+        win.glyphCodepoints.clear();
+        win.glyphNames = null;
+        win.rev = nextRev;
+    } else if (
+        basePath.length >= 1 &&
+        typeof basePath[0] === 'string' &&
+        CACHED_SMALL_META_KEYS.has(basePath[0])
+    ) {
+        win.metaFields.delete(basePath[0]);
+        if (basePath[0] === 'glyphCatalog') {
+            win.catalogCodepointsByName = undefined;
+            win.glyphCodepoints.clear();
+        }
         win.rev = nextRev;
     }
 }
@@ -1016,6 +1196,13 @@ function createRustDocArrayProxy(
                             }
                         }
                         win.rev = backend.doc_revision(handle);
+                    } else {
+                        patchReadWindowAfterSubArrayMutation(
+                            backend,
+                            handle,
+                            prevRev,
+                            basePath
+                        );
                     }
                     return newLen;
                 };
@@ -1024,6 +1211,7 @@ function createRustDocArrayProxy(
                 return () => {
                     const len = getArrayLengthFast(backend, handle, basePath);
                     if (len === 0) return undefined;
+                    const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(
                         handle,
                         [...basePath, len - 1],
@@ -1038,6 +1226,12 @@ function createRustDocArrayProxy(
                             '[]'
                         )
                     ) as unknown[];
+                    patchReadWindowAfterSubArrayMutation(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath
+                    );
                     return removed[0];
                 };
             }
@@ -1045,15 +1239,23 @@ function createRustDocArrayProxy(
                 return () => {
                     const len = getArrayLengthFast(backend, handle, basePath);
                     if (len === 0) return undefined;
+                    const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(handle, basePath, false);
                     const removed = JSON.parse(
                         backend.doc_array_splice_json(handle, pJson, 0, 1, '[]')
                     ) as unknown[];
+                    patchReadWindowAfterSubArrayMutation(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath
+                    );
                     return removed[0];
                 };
             }
             if (prop === 'unshift') {
                 return (...items: unknown[]) => {
+                    const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(handle, basePath, false);
                     backend.doc_array_splice_json(
                         handle,
@@ -1061,6 +1263,12 @@ function createRustDocArrayProxy(
                         0,
                         0,
                         JSON.stringify(items)
+                    );
+                    patchReadWindowAfterSubArrayMutation(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath
                     );
                     return getArrayLengthFast(backend, handle, basePath);
                 };
@@ -1097,6 +1305,7 @@ function createRustDocArrayProxy(
                         basePath[0] === 'glyphs'
                     ) {
                         win.glyphs.clear();
+                        win.glyphCodepoints.clear();
                         if (win.glyphNames) {
                             const insertedNames = items.map((item) =>
                                 item &&
@@ -1110,12 +1319,20 @@ function createRustDocArrayProxy(
                             win.glyphNames.splice(s, dc, ...insertedNames);
                         }
                         win.rev = backend.doc_revision(handle);
+                    } else {
+                        patchReadWindowAfterSubArrayMutation(
+                            backend,
+                            handle,
+                            prevRev,
+                            basePath
+                        );
                     }
                     return JSON.parse(rawRemoved) as unknown[];
                 };
             }
             if (prop === 'reverse' || prop === 'sort') {
                 return (compareFn?: (a: unknown, b: unknown) => number) => {
+                    const prevRev = backend.doc_revision(handle);
                     const materialized = (parseJsonOrUndefined(
                         backend.doc_get_path_json(handle, pJson)
                     ) ?? []) as unknown[];
@@ -1129,6 +1346,12 @@ function createRustDocArrayProxy(
                         handle,
                         pJson,
                         JSON.stringify(materialized)
+                    );
+                    patchReadWindowAfterSubArrayMutation(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath
                     );
                     return receiver;
                 };
@@ -1152,12 +1375,20 @@ function createRustDocArrayProxy(
                 const targetLen = Math.max(0, Number(value) | 0);
                 const curLen = getArrayLengthFast(backend, handle, basePath);
                 if (targetLen < curLen) {
+                    const prevRev = backend.doc_revision(handle);
+                    invalidateProxySubtree(handle, basePath, false);
                     backend.doc_array_splice_json(
                         handle,
                         pJson,
                         targetLen,
                         curLen - targetLen,
                         '[]'
+                    );
+                    patchReadWindowAfterSubArrayMutation(
+                        backend,
+                        handle,
+                        prevRev,
+                        basePath
                     );
                 }
                 return true;
@@ -1282,8 +1513,19 @@ function createRustDocObjectProxy(
         deleteProperty(_t, prop) {
             if (typeof prop === 'symbol') return true;
             const childPath = [...basePath, prop];
+            const prevRev = backend.doc_revision(handle);
             invalidateProxySubtree(handle, childPath, true);
-            backend.doc_delete_path(handle, encodePath(childPath));
+            const ok = backend.doc_delete_path(handle, encodePath(childPath));
+            if (ok) {
+                patchReadWindowAfterGlyphWrite(
+                    backend,
+                    handle,
+                    prevRev,
+                    childPath,
+                    undefined,
+                    true
+                );
+            }
             return true;
         },
         has(_t, prop) {
@@ -1363,14 +1605,6 @@ export function createRustDocRootView<T = Record<string, unknown>>(
 ): T {
     const backend = getRustDocBackend();
     return createRustDocObjectProxy(backend, handle, []) as unknown as T;
-}
-
-export function createRustDocSubView<T = unknown>(
-    handle: number,
-    path: (string | number)[]
-): T {
-    const backend = getRustDocBackend();
-    return readValueOrProxy(backend, handle, path) as T;
 }
 
 /**

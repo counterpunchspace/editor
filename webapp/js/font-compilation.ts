@@ -3143,34 +3143,6 @@ export class FontCompilation {
         }
     }
 
-    /**
-     * Compile a font directly from `SHARED_FONT_SLOTS[fontHandle]` in shared
-     * `WebAssembly.Memory` on the worker thread with zero JS/JSON serialization.
-     */
-    async compileFromSharedHandle(
-        fontHandle: number,
-        options?: {
-            subsetGlyphs?: string[];
-            skipFeatures?: boolean;
-            produceVarcTable?: boolean;
-            featureOverlay?: string;
-        },
-        filename: string = 'font.ttf'
-    ): Promise<{ result: Uint8Array; filename: string; time_taken: number }> {
-        await this.ensureInitialized();
-        const result = await this.sendMessage({
-            type: 'compileSharedHandle',
-            fontHandle,
-            options: options || {},
-            filename
-        });
-        return {
-            result: result.result,
-            filename: result.filename || filename,
-            time_taken: result.time_taken || 0
-        };
-    }
-
     async compileBinaryFont(
         target: string | CompilationOptions = 'full',
         filename: string = 'analysis-font.ttf',

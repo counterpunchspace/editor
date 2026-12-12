@@ -94,6 +94,7 @@ import {
 import type { Babelfont } from './babelfont';
 import { Logger } from './logger';
 import {
+    closeRustDoc,
     copyRustDoc,
     createRustDocRootView,
     getRustDocHandle,
@@ -1909,7 +1910,23 @@ export class PatchSyncEngine {
     readonly windowId: string;
     /** Reference to the raw babelfont JSON (the one babelfont-model.ts wraps) */
     private _docHandle: number | null = null;
+    private _ownsDocHandle = false;
     private _docRootView: Record<string, Unsafe> | null = null;
+
+    private _releaseOwnedDocHandle(): void {
+        const handle = this._docHandle;
+        const owned = this._ownsDocHandle;
+        this._docHandle = null;
+        this._ownsDocHandle = false;
+        this._docRootView = null;
+        if (owned && handle !== null && handle > 0) {
+            try {
+                closeRustDoc(handle);
+            } catch {
+                // Best-effort cleanup
+            }
+        }
+    }
 
     /**
      * Stateless Rust-backed Proxy view over the live font document (no JS `_fontJson` copy).
@@ -1937,16 +1954,17 @@ export class PatchSyncEngine {
     private _attachDoc(
         fontJson: Record<string, Unsafe> | null | undefined
     ): void {
-        this._docHandle = null;
-        this._docRootView = null;
+        this._releaseOwnedDocHandle();
         if (!fontJson) {
             return;
         }
         const existingHandle = getRustDocHandle(fontJson);
         if (existingHandle !== null) {
             this._docHandle = existingHandle;
+            this._ownsDocHandle = false;
         } else {
             this._docHandle = openRustDoc(fontJson);
+            this._ownsDocHandle = true;
         }
         this._docRootView = createRustDocRootView<Record<string, Unsafe>>(
             this._docHandle
@@ -1956,6 +1974,7 @@ export class PatchSyncEngine {
     private _ensureDoc(): Record<string, Unsafe> {
         if (this._docHandle === null) {
             this._docHandle = openRustDoc({});
+            this._ownsDocHandle = true;
             this._docRootView = createRustDocRootView<Record<string, Unsafe>>(
                 this._docHandle
             );
@@ -4061,6 +4080,7 @@ export class PatchSyncEngine {
             const existingOptHandle = getRustDocHandle(options.fontJson);
             if (existingOptHandle !== null) {
                 clone._docHandle = copyRustDoc(existingOptHandle);
+                clone._ownsDocHandle = true;
                 clone._docRootView = createRustDocRootView<
                     Record<string, Unsafe>
                 >(clone._docHandle);
@@ -11093,6 +11113,7 @@ export class PatchSyncEngine {
         this.dropRetiredLayoutDocs();
         this.depsDoc.destroy();
         this.yDoc.destroy();
+        this._releaseOwnedDocHandle();
         clearBrokenDocumentScope(this._brokenScope);
         // A destroyed font is no longer read-only: listeners hear it end, so
         // a later read-only period (another font, a reload) is shown again.
@@ -22750,86 +22771,6 @@ export class PatchSyncEngine {
         }
         const base64 = btoa(binary);
         return update.length > previewLength ? `${base64}...` : base64;
-    }
-
-    /**
-     * Commit a batch of structured `ChangeOp` records drained from the Rust
-     * `counterpunch-core` `SessionArena` (`model_take_change_ops_json`) into a
-     * single atomic Y.Doc transaction so undo, collab, and linked windows stay
-     * in lockstep with Rust-initiated mutations.
-     */
-    applyRustChangeOps(
-        ops: Array<Record<string, unknown>>,
-        getGlyphJson: (glyphName: string) => Record<string, unknown> | null,
-        label = 'Rust model edit'
-    ): string[] {
-        if (!Array.isArray(ops) || ops.length === 0) {
-            return [];
-        }
-        const touchedGlyphs = new Set<string>();
-        const removedGlyphs = new Set<string>();
-        for (const op of ops) {
-            if (!op || typeof op !== 'object') continue;
-            const changed = op.GlyphChanged as
-                { glyph_name?: string } | undefined;
-            if (changed?.glyph_name) {
-                touchedGlyphs.add(changed.glyph_name);
-            }
-            const added = op.GlyphAdded as { glyph_name?: string } | undefined;
-            if (added?.glyph_name) {
-                touchedGlyphs.add(added.glyph_name);
-            }
-            const removed = op.GlyphRemoved as
-                { glyph_name?: string } | undefined;
-            if (removed?.glyph_name) {
-                removedGlyphs.add(removed.glyph_name);
-            }
-        }
-        const applied: string[] = [];
-        this.beginTransaction(label, null, {
-            compileChangeSource: 'rust-kernel',
-            compileEditType: null
-        });
-        try {
-            const fontGlyphs = Array.isArray(
-                (this._docView() as { glyphs?: unknown[] } | null)?.glyphs
-            )
-                ? (
-                      this._docView() as {
-                          glyphs: Array<Record<string, unknown>>;
-                      }
-                  ).glyphs
-                : null;
-            for (const name of removedGlyphs) {
-                if (fontGlyphs) {
-                    const idx = fontGlyphs.findIndex((g) => g?.name === name);
-                    if (idx >= 0) {
-                        const prev = fontGlyphs[idx];
-                        fontGlyphs.splice(idx, 1);
-                        this.recordRemove(['glyphs', name], prev);
-                        applied.push(name);
-                    }
-                }
-            }
-            for (const name of touchedGlyphs) {
-                if (removedGlyphs.has(name)) continue;
-                const nextGlyph = getGlyphJson(name);
-                if (!nextGlyph || !fontGlyphs) continue;
-                const idx = fontGlyphs.findIndex((g) => g?.name === name);
-                if (idx >= 0) {
-                    const prev = fontGlyphs[idx];
-                    fontGlyphs[idx] = nextGlyph;
-                    this.recordChange(['glyphs'], name, prev, nextGlyph);
-                } else {
-                    fontGlyphs.push(nextGlyph);
-                    this.recordAdd(['glyphs', name], nextGlyph);
-                }
-                applied.push(name);
-            }
-        } finally {
-            this.endTransaction();
-        }
-        return applied;
     }
 
     private _notifyChangeLogListeners(): void {
