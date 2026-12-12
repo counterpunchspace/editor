@@ -38,10 +38,15 @@ impl RoomLayout {
         format!("catalog:{bucket}")
     }
 
-    pub fn kerning_doc_id(&self, master_id: &str, rtl: bool, pair_key: &str) -> String {
-        let dir = if rtl { "r" } else { "l" };
-        let key = format!("{master_id}|{dir}|{pair_key}");
-        let bucket = self.kerning_base + bucket_for(&key, self.kerning_buckets);
+    pub fn kerning_doc_id(&self, pair_key: &str) -> String {
+        // Must match `kerningRoomFor` / `kerningPairFirstSide` in `cloud-room-layout.ts`:
+        // hash only the first side of `left:right` so browser and Python always
+        // agree on the canonical kerning bucket.
+        let first_side = match pair_key.find(':') {
+            Some(idx) => &pair_key[..idx],
+            None => pair_key,
+        };
+        let bucket = self.kerning_base + bucket_for(first_side, self.kerning_buckets);
         format!("kerning:{bucket}")
     }
 
@@ -615,7 +620,7 @@ impl CloudRoomState {
                                 let dir = if is_rtl { "r" } else { "l" };
                                 for (pair, val) in kmap {
                                     if let Some(v) = val.as_i64() {
-                                        let kdoc_id = layout.kerning_doc_id(mid, is_rtl, pair);
+                                        let kdoc_id = layout.kerning_doc_id(pair);
                                         let full_key = format!("{mid}|{dir}|{pair}");
                                         kern_by_bucket
                                             .entry(kdoc_id)
