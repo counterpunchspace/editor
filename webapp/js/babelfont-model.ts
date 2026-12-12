@@ -15,6 +15,12 @@ import {
     sparseRenameBlockedMessage,
     sparseRenameBlockers
 } from './sparse-rename';
+import {
+    getRustKernelIfReady,
+    registerRustHandleForGC,
+    unregisterRustHandleForGC,
+    type RustCompileOptions
+} from './rust-kernel';
 import type { Babelfont } from './babelfont';
 import type { RustBatchResult } from './font-manager';
 import {
@@ -4218,12 +4224,32 @@ function collectChangedKerningGroupMembers(
     return changed;
 }
 
+function isModelTrackChangesEnabled(
+    modelObj: ModelBase | null | undefined
+): boolean {
+    let cur: unknown = modelObj;
+    while (cur && typeof cur === 'object') {
+        const record = cur as {
+            _trackChanges?: boolean;
+            parent?: () => unknown;
+        };
+        if (typeof record._trackChanges === 'boolean') {
+            return record._trackChanges;
+        }
+        cur = typeof record.parent === 'function' ? record.parent() : null;
+    }
+    return true;
+}
+
 function recordAndMarkDirty(
     modelObj: ModelBase,
     prop: string,
     oldVal: unknown,
     newVal: unknown
 ): void {
+    if (!isModelTrackChangesEnabled(modelObj)) {
+        return;
+    }
     recordPathChangeAndMarkDirty([...modelObj.getPath(), prop], oldVal, newVal);
 }
 
@@ -5624,7 +5650,10 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
         }
         const path = this.parent();
         if (path instanceof Path) {
-            if (suppressModelRecordingDepth > 0) {
+            if (
+                suppressModelRecordingDepth > 0 ||
+                !isModelTrackChangesEnabled(this)
+            ) {
                 this.data[axis] = value;
                 recomputeMetricsKeysForSelectableObject(this);
                 return;
@@ -7786,16 +7815,6 @@ export class Drawing extends ArrayElementBase {
             | undefined
     ): void {
         this.applySelectionToOutlineEditor(this.normalizeSelectionInput(value));
-    }
-
-    private getFilteredShapes<T extends Path | Component>(
-        predicate: (shape: Shape) => boolean,
-        mapper: (shape: Shape) => T,
-        errorMessage: string
-    ): T[] {
-        const shapes = this.shapes || [];
-        const filteredShapes = shapes.filter(predicate).map(mapper);
-        return getReadOnlyCollectionValue(filteredShapes, errorMessage);
     }
 
     private getFont(): Font | undefined {
@@ -10035,6 +10054,33 @@ export class Drawing extends ArrayElementBase {
         this._setSelectionFromPython(value);
     }
 
+    /**
+     * Return a packed `Float64Array` contour/node geometry buffer directly from
+     * the shared Rust `counterpunch-core` kernel when a live `FontHandle` is
+     * attached, or `null` if the kernel is not active.
+     */
+    getRenderBuffer(): Float64Array | null {
+        const font = this.getFont();
+        const glyphName = this.getGlyphName();
+        const drawingId = this.id;
+        if (!font || !glyphName || !drawingId) {
+            return null;
+        }
+        const handle = font.rustHandle;
+        if (handle === null) {
+            return null;
+        }
+        const kernel = getRustKernelIfReady();
+        if (!kernel) {
+            return null;
+        }
+        try {
+            return kernel.getDrawingRenderBuffer(handle, glyphName, drawingId);
+        } catch {
+            return null;
+        }
+    }
+
     get shapes(): Shape[] | undefined {
         const shapes = this.data?.shapes;
         if (!shapes) return undefined;
@@ -10060,9 +10106,16 @@ export class Drawing extends ArrayElementBase {
      * path = drawing.paths[0]
      */
     get paths(): Path[] {
-        return this.getFilteredShapes(
-            (shape) => shape.isPath(),
-            (shape) => shape.asPath(),
+        const shapes = this.shapes || [];
+        const filtered: Path[] = [];
+        for (let i = 0; i < shapes.length; i++) {
+            const shape = shapes[i];
+            if (shape.isPath()) {
+                filtered.push(shape.asPath());
+            }
+        }
+        return getReadOnlyCollectionValue(
+            filtered,
             'Drawing.paths is a read-only collection view. Use addPath() or removeShape() for structural edits.'
         );
     }
@@ -10073,9 +10126,16 @@ export class Drawing extends ArrayElementBase {
      * component = drawing.components[0]
      */
     get components(): Component[] {
-        return this.getFilteredShapes(
-            (shape) => shape.isComponent(),
-            (shape) => shape.asComponent(),
+        const shapes = this.shapes || [];
+        const filtered: Component[] = [];
+        for (let i = 0; i < shapes.length; i++) {
+            const shape = shapes[i];
+            if (shape.isComponent()) {
+                filtered.push(shape.asComponent());
+            }
+        }
+        return getReadOnlyCollectionValue(
+            filtered,
             'Drawing.components is a read-only collection view. Use addComponent() or removeShape() for structural edits.'
         );
     }
@@ -14157,6 +14217,8 @@ export class Font extends ModelBase {
     /** The `_data.glyphs` array `_glyphWrappers` index into. Glyph
      *  wrappers never rebind, so array identity is their binding. */
     private _glyphWrappersSource: Unsafe[] | null = null;
+    private _glyphsReadOnlySource: Glyph[] | null = null;
+    private _glyphsReadOnly: Glyph[] | null = null;
     /** First index of each glyph name in `_glyphNameIndexSource`. Hits are
      *  re-checked against the live array, so a stale index only costs a
      *  rebuild. */
@@ -14164,6 +14226,8 @@ export class Font extends ModelBase {
     private _glyphNameIndexSource: Unsafe[] | null = null;
     private _axisWrappers: Axis[] | null = null;
     private _stationWrappers: Station[] | null = null;
+    private _stationsReadOnlySource: Station[] | null = null;
+    private _stationsReadOnly: Station[] | null = null;
     private _instanceWrappers: Instance[] | null = null;
     private _isRecomputingMetricsKeys = false;
     /** Reverse index: componentGlyphName → Set of glyph names that use it */
@@ -14258,23 +14322,29 @@ export class Font extends ModelBase {
     }
 
     get stations(): Station[] | undefined {
-        if (!this._data.masters) return undefined;
+        const masters = this._data.masters;
+        if (!masters) return undefined;
         if (
             !this._stationWrappers ||
-            this._stationWrappers.length !== this._data.masters.length ||
-            !this._stationWrappers.every((wrapper) =>
-                wrapper.isBoundToArray(this._data.masters!)
-            )
+            this._stationWrappers.length !== masters.length ||
+            (this._stationWrappers.length > 0 &&
+                !this._stationWrappers[0].isBoundToArray(masters))
         ) {
-            this._stationWrappers = this._data.masters.map(
-                (_: Unsafe, i: number) =>
-                    new Station(this._data.masters, i, this)
+            this._stationWrappers = masters.map(
+                (_: Unsafe, i: number) => new Station(masters, i, this)
             );
         }
-        return getReadOnlyCollectionValue(
-            this._stationWrappers!,
-            'Font.stations is a read-only collection view. Direct structural mutation is not supported.'
-        );
+        if (
+            this._stationsReadOnlySource !== this._stationWrappers ||
+            !this._stationsReadOnly
+        ) {
+            this._stationsReadOnlySource = this._stationWrappers;
+            this._stationsReadOnly = getReadOnlyCollectionValue(
+                this._stationWrappers!,
+                'Font.stations is a read-only collection view. Direct structural mutation is not supported.'
+            );
+        }
+        return this._stationsReadOnly;
     }
 
     set stations(value: Babelfont.Master[] | Babelfont.Master) {
@@ -14295,10 +14365,17 @@ export class Font extends ModelBase {
             );
             this._glyphWrappersSource = glyphsData;
         }
-        return getReadOnlyCollectionValue(
-            this._glyphWrappers!,
-            'Font.glyphs is a read-only collection view. Use addGlyph(), removeGlyph(), deleteGlyphs(), or duplicateGlyph() for structural edits.'
-        );
+        if (
+            this._glyphsReadOnlySource !== this._glyphWrappers ||
+            !this._glyphsReadOnly
+        ) {
+            this._glyphsReadOnlySource = this._glyphWrappers;
+            this._glyphsReadOnly = getReadOnlyCollectionValue(
+                this._glyphWrappers!,
+                'Font.glyphs is a read-only collection view. Use addGlyph(), removeGlyph(), deleteGlyphs(), or duplicateGlyph() for structural edits.'
+            );
+        }
+        return this._glyphsReadOnly;
     }
 
     private rebuildAutomaticComposites(
@@ -15057,13 +15134,37 @@ export class Font extends ModelBase {
                     ? filterGlyphNames(changedGlyphNames)
                     : filterGlyphNames(this.glyphs.map((glyph) => glyph.name));
 
-            const dependencyEntries = this.collectMetricsKeyDependencyEntries({
-                allowedGlyphNames
-            });
             const dependencyLookup = allowedGlyphNames
-                ? this.buildMetricsKeyDependencyLookup(dependencyEntries)
-                : this._getFullMetricsKeyDependencyLookup(dependencyEntries);
+                ? this.buildMetricsKeyDependencyLookup(
+                      this.collectMetricsKeyDependencyEntries({
+                          allowedGlyphNames
+                      })
+                  )
+                : this._getFullMetricsKeyDependencyLookup();
             const reverseComponentIndex = this._ensureReverseComponentIndex();
+            // Fast O(1) exit when the edited glyph(s) have no metrics keys,
+            // no metrics-key dependents, no component dependents, and are not
+            // themselves automatic-aligned composite glyphs (clearing an
+            // override key on a composite still needs rebuildAutomaticComposites).
+            if (changedGlyphNames && changedGlyphNames.size > 0) {
+                let anyWork = false;
+                for (const name of initialGlyphNames) {
+                    if (
+                        dependencyLookup.keyedEntriesByGlyph.has(name) ||
+                        dependencyLookup.referencedEntriesByGlyph.has(name) ||
+                        (reverseComponentIndex.get(name)?.size ?? 0) > 0 ||
+                        this.findGlyph(name)?.drawings?.some((d) =>
+                            d.isAutomaticAlignedDrawing()
+                        )
+                    ) {
+                        anyWork = true;
+                        break;
+                    }
+                }
+                if (!anyWork) {
+                    return recomputedGlyphNames;
+                }
+            }
             const getDirectComponentDependents = (
                 glyphName: string
             ): string[] => {
@@ -15166,7 +15267,7 @@ export class Font extends ModelBase {
                 }
             }
 
-            if (dependencyEntries.length === 0) {
+            if (dependencyLookup.keyedEntriesByGlyph.size === 0) {
                 return recomputedGlyphNames;
             }
 
@@ -18628,6 +18729,261 @@ export class Font extends ModelBase {
         }
 
         return { hasGSUB: false, hasGPOS: false };
+    }
+
+    /**
+     * Whether mutations on this Font emit changes to patchSyncEngine/Yjs/undo.
+     * `true` for live editor fonts; `false` for speculative `copy()` clones.
+     */
+    _trackChanges = true;
+    private _rustHandle: number | null = null;
+
+    /**
+     * Active Rust `SessionArena` handle for this font, or `null` if not yet
+     * attached to the shared-memory WASM kernel.
+     */
+    get rustHandle(): number | null {
+        return this._rustHandle;
+    }
+
+    /**
+     * Ensure this font has a live `FontHandle` in the shared-memory Rust
+     * `SessionArena`, returning the handle ID or `null` if the kernel is not
+     * initialized.
+     */
+    ensureRustHandle(): number | null {
+        const kernel = getRustKernelIfReady();
+        if (!kernel) {
+            return null;
+        }
+        if (this._rustHandle === null) {
+            this._rustHandle = kernel.openFontJson(
+                JSON.stringify(this.toJSON()),
+                true
+            );
+            registerRustHandleForGC(this, this._rustHandle);
+        }
+        return this._rustHandle;
+    }
+
+    /**
+     * Incrementally sync a single glyph from this model into the attached Rust
+     * `SessionArena` handle (zero full-font JSON round-trip).
+     */
+    syncGlyphToRust(glyphName: string): void {
+        if (this._rustHandle === null) return;
+        const kernel = getRustKernelIfReady();
+        if (!kernel) return;
+        const glyph = this.findGlyph(glyphName);
+        if (!glyph) {
+            kernel.removeGlyphRemote(this._rustHandle, glyphName);
+            return;
+        }
+        kernel.upsertGlyphJson(
+            this._rustHandle,
+            JSON.stringify(glyph.toJSON())
+        );
+    }
+
+    /**
+     * Remove a glyph from the attached Rust `SessionArena` handle without
+     * emitting local `ChangeOp`s (used on remote Y.Doc deletions).
+     */
+    removeGlyphFromRust(glyphName: string): void {
+        if (this._rustHandle === null) return;
+        const kernel = getRustKernelIfReady();
+        if (!kernel) return;
+        kernel.removeGlyphRemote(this._rustHandle, glyphName);
+    }
+
+    /**
+     * Apply a batch of remote Y.Doc glyph upserts/removals directly into the
+     * attached Rust `SessionArena` handle and republish the shared worker slot.
+     */
+    applyRemotePatchToRust(patch: {
+        upsertGlyphs?: unknown[];
+        removeGlyphs?: string[];
+    }): number {
+        if (this._rustHandle === null) return 0;
+        const kernel = getRustKernelIfReady();
+        if (!kernel) return 0;
+        return kernel.applyRemotePatch(this._rustHandle, patch);
+    }
+
+    /**
+     * Publish the latest Rust `FontLayer` snapshot to `SHARED_FONT_SLOTS` so
+     * `fontc-worker.ts` can compile directly from shared memory.
+     */
+    publishRustSharedSnapshot(): number | null {
+        const handle = this.ensureRustHandle();
+        if (handle === null) return null;
+        const kernel = getRustKernelIfReady();
+        kernel?.publishShared(handle);
+        return handle;
+    }
+
+    /**
+     * Fast main-thread subset TTF compile directly from Rust `SessionArena`
+     * for `<5 ms` live outline previews without worker round-trip overhead.
+     */
+    fastTtfPatch(subsetGlyphs?: string[], skipFeatures = false): Uint8Array {
+        const kernel = getRustKernelIfReady();
+        if (!kernel) {
+            throw new Error(
+                'Rust WASM kernel is not initialized; cannot run fastTtfPatch.'
+            );
+        }
+        const handle = this.ensureRustHandle();
+        if (handle === null) {
+            throw new Error('Failed to open Rust FontHandle for fastTtfPatch.');
+        }
+        return kernel.fastTtfPatch(handle, subsetGlyphs, skipFeatures);
+    }
+
+    /**
+     * Merge a speculative `Font.copy()` trial back into this live `Font` as
+     * one atomic `patchSyncEngine` transaction (a single undo step).
+     */
+    applyDelta(trial: Font, label = 'Apply trial changes'): string[] {
+        assertModelMutationAllowed();
+        const changedGlyphs: string[] = [];
+        withBridgeTransaction(label, 'apply-delta', null, () => {
+            const trialGlyphs = new Map<string, Babelfont.Glyph>();
+            for (const g of trial._data.glyphs || []) {
+                if (g?.name) {
+                    trialGlyphs.set(g.name, g);
+                }
+            }
+            const liveByName = new Map<string, number>();
+            for (let i = 0; i < (this._data.glyphs || []).length; i++) {
+                const name = this._data.glyphs[i]?.name;
+                if (name) {
+                    liveByName.set(name, i);
+                }
+            }
+            // Remove glyphs deleted in trial
+            for (let i = (this._data.glyphs || []).length - 1; i >= 0; i--) {
+                const name = this._data.glyphs[i]?.name;
+                if (name && !trialGlyphs.has(name)) {
+                    this.removeGlyph(name);
+                    changedGlyphs.push(name);
+                }
+            }
+            // Update modified glyphs and add new glyphs
+            for (const [name, trialGlyph] of trialGlyphs) {
+                const trialJson = JSON.stringify(trialGlyph);
+                const liveIdx = liveByName.get(name);
+                if (liveIdx === undefined) {
+                    const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
+                    this._data.glyphs.push(cloned);
+                    this._glyphWrappers = null;
+                    this.invalidateGlyphNameIndex();
+                    this.invalidateReverseComponentIndex();
+                    recordAddAndMarkDirty(['glyphs', name], cloned);
+                    changedGlyphs.push(name);
+                } else {
+                    const liveGlyph = this._data.glyphs[liveIdx];
+                    if (JSON.stringify(liveGlyph) !== trialJson) {
+                        const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
+                        const prev = liveGlyph;
+                        this._data.glyphs[liveIdx] = cloned;
+                        this._glyphWrappers = null;
+                        this.invalidateReverseComponentIndex();
+                        recordPathChangeAndMarkDirty(
+                            ['glyphs', name],
+                            prev,
+                            cloned
+                        );
+                        changedGlyphs.push(name);
+                    }
+                }
+            }
+            if (this._rustHandle !== null && trial._rustHandle !== null) {
+                const kernel = getRustKernelIfReady();
+                try {
+                    kernel?.applyDelta(this._rustHandle, trial._rustHandle);
+                } catch {
+                    // Best-effort Rust delta sync
+                }
+            }
+        });
+        return changedGlyphs;
+    }
+
+    /**
+     * Create an isolated in-memory clone of this font (`trackChanges = false`).
+     * Mutations on the clone never touch Yjs, undo history, or UI state, and
+     * can be compiled or shaped via `compile()` / `shape()` in Rust.
+     */
+    copy(): Font {
+        const clonedData = structuredClone(this.toJSON()) as Babelfont.Font;
+        const clone = new Font(clonedData);
+        clone._trackChanges = false;
+        const kernel = getRustKernelIfReady();
+        if (kernel && this._rustHandle !== null) {
+            try {
+                clone._rustHandle = kernel.copyFont(this._rustHandle);
+                registerRustHandleForGC(clone, clone._rustHandle);
+            } catch {
+                clone._rustHandle = null;
+            }
+        }
+        return clone;
+    }
+
+    /**
+     * Compile this font (live or `copy()` clone) to binary TTF bytes via the
+     * shared Rust `counterpunch-core` (`fontc`) kernel.
+     */
+    compile(options?: RustCompileOptions): Uint8Array {
+        const kernel = getRustKernelIfReady();
+        if (!kernel) {
+            throw new Error(
+                'Rust WASM kernel is not initialized; cannot compile synchronously.'
+            );
+        }
+        const handle = kernel.openFontJson(JSON.stringify(this.toJSON()), true);
+        try {
+            return kernel.compileHandle(handle, options);
+        } finally {
+            kernel.closeFont(handle);
+        }
+    }
+
+    /**
+     * Compile and shape `text` using pure-Rust `harfrust` inside the shared
+     * Rust WASM kernel.
+     */
+    shape(
+        text: string,
+        location?: Record<string, number>,
+        features?: string[]
+    ): unknown[] {
+        const kernel = getRustKernelIfReady();
+        if (!kernel) {
+            throw new Error(
+                'Rust WASM kernel is not initialized; cannot shape synchronously.'
+            );
+        }
+        const handle = kernel.openFontJson(JSON.stringify(this.toJSON()), true);
+        try {
+            return kernel.shapeFont(handle, text, location, features);
+        } finally {
+            kernel.closeFont(handle);
+        }
+    }
+
+    /**
+     * Release any associated Rust `FontHandle` immediately.
+     */
+    close(): void {
+        if (this._rustHandle !== null) {
+            const handle = this._rustHandle;
+            this._rustHandle = null;
+            unregisterRustHandleForGC(this);
+            const kernel = getRustKernelIfReady();
+            kernel?.closeFont(handle);
+        }
     }
 }
 

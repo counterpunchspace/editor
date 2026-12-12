@@ -1,7 +1,5 @@
 # Python API
 
-**Version:** v0.5.0
-
 *Auto-generated from JavaScript object model introspection*
 
 
@@ -416,6 +414,22 @@ Analyze a prefix's code to determine if it contains GSUB and/or GPOS rules
 const analysis = font.analyzePrefix("myLookup")
 if (analysis.hasGSUB) console.log("Prefix contains substitution rules")
 ```
+
+#### `copy() -> [Font](#font)`
+Create an isolated in-memory clone of this font (`trackChanges = false`).
+Mutations on the clone never touch Yjs, undo history, or UI state, and
+can be compiled or shaped via `compile()` / `shape()` in Rust.
+
+#### `compile(options: RustCompileOptions | None = None) -> Uint8Array`
+Compile this font (live or `copy()` clone) to binary TTF bytes via the
+shared Rust `counterpunch-core` (`fontc`) kernel.
+
+#### `shape(text: str, location: dict | None = None, number>, features: list[str] | None = None) -> list[unknown]`
+Compile and shape `text` using pure-Rust `harfrust` inside the shared
+Rust WASM kernel.
+
+#### `close() -> None`
+Release any associated Rust `FontHandle` immediately.
 
 ---
 

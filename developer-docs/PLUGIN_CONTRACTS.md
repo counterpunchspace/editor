@@ -18,6 +18,15 @@ Plugin versions are `MAJOR.MINOR.PATCH` only. Any change to how a host calls a p
 
 Contract 2 of `compilefilter`, `glyphfilter`, `composition` and `feature` moved to the station and drawing terms (see `../AGENTS.md`), as a hard break without an adapter: compile filters implement `filter_drawing_json` and `filter_drawing_json_propagated_anchors` and read `ctx["station"]` and `ctx["stationId"]`, guide and transient-anchor payloads carry `stationId`, `drawingId` and the guide scope `station` or `drawing`, composition requests carry `station_id`, glyph filters subscribe to `glyph.drawings.changed` and `glyph.drawing.location.changed`, and every hook that receives a live model object sees `font.stations`, `glyph.drawings` and `drawing.station`. JSON hooks still receive Babelfont data with its own `masters` and `layers` keys.
 
+## CompileFilter contract 3 (official Python Font model)
+
+Contract 3 of `compilefilter` passes the official Python `Font` object (`font.stations`, `glyph.drawings`, `drawing.anchors`, `drawing.components`, `drawing.bounds`, `font.features`) on an isolated `font.copy()` clone in both the browser editor and the standalone `counterpunch` Python CLI:
+
+- `filter_drawing(self, drawing, font, ctx)` — runs on drawings in `ctx["subset"]` (or all drawings on full export) with full read access to `font`.
+- `filter_font(self, font, ctx)` — runs once per compile on the cloned `Font` with `ctx["subset"]` (`set[str] | None`) and `ctx["settings"]`.
+
+Mutations to the cloned `font` never touch the live editor font, Y.Doc, or undo history. The legacy Contract 2 JSON hooks (`filter_drawing_json`, `filter_drawing_json_propagated_anchors`, `filter_font_json`) have been removed (`editorSupports: [3]`).
+
 ## Skills (composition contract 3)
 
 A composition plugin is a **skill**. Contract 3 requires a `claims` attribute: a dict of what the skill builds. The only key defined so far is `writing_scripts`, a non-empty list of Unicode writing script names as Glyph Data reports them, such as `"Latin"`, `"Arabic"` or `"Tai_Tham"`:

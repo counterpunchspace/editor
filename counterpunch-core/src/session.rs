@@ -1937,4 +1937,32 @@ impl SessionArena {
         }
         Ok(())
     }
+
+    /// Upsert a glyph from remote Y.Doc sync or sparse hydration without emitting
+    /// local `ChangeOp` records (does not trigger undo or outbound collab ops).
+    pub fn upsert_glyph_from_remote(
+        &mut self,
+        handle: FontHandle,
+        glyph: babelfont::Glyph,
+    ) -> CoreResult<()> {
+        let slot = self
+            .fonts
+            .get_mut(&handle)
+            .ok_or(CoreError::FontNotFound(handle.0))?;
+        slot.layer.put_glyph(glyph, None);
+        Ok(())
+    }
+
+    /// Remove a glyph due to remote Y.Doc sync without emitting local `ChangeOp`s.
+    pub fn remove_glyph_from_remote(
+        &mut self,
+        handle: FontHandle,
+        glyph_name: &str,
+    ) -> CoreResult<bool> {
+        let slot = self
+            .fonts
+            .get_mut(&handle)
+            .ok_or(CoreError::FontNotFound(handle.0))?;
+        Ok(slot.layer.remove_glyph(glyph_name))
+    }
 }

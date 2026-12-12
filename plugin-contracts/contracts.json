@@ -123,9 +123,9 @@
     {
       "type": "compilefilter",
       "group": "counterpunch_compilefilter_plugins",
-      "contract": 2,
+      "contract": 3,
       "editorSupports": [
-        2
+        3
       ],
       "required": [
         {
@@ -138,35 +138,29 @@
         }
       ],
       "oneOf": [
-        "filter_drawing_json",
-        "filter_drawing_json_propagated_anchors",
-        "filter_font_json"
+        "filter_drawing",
+        "filter_font"
       ],
       "optional": [
         {
-          "name": "filter_drawing_json",
+          "name": "filter_drawing",
           "kind": "method",
-          "arity": 1
+          "arity": 3
         },
         {
-          "name": "filter_drawing_json_propagated_anchors",
+          "name": "filter_font",
           "kind": "method",
-          "arity": 1
-        },
-        {
-          "name": "filter_font_json",
-          "kind": "method",
-          "arity": 1
+          "arity": 2
         },
         {
           "name": "setup",
           "kind": "method",
-          "arity": 0
+          "arity": 1
         },
         {
           "name": "takedown",
           "kind": "method",
-          "arity": 0
+          "arity": 1
         }
       ]
     },

@@ -4172,6 +4172,7 @@ export class CloudPlugin extends FilesystemPlugin {
                         Object.keys(pending.addedGlyphIds).length > 0)
                 ) {
                     void this._refreshAssetLimitsAfterCatalogChange();
+                    this.syncCatalogGlyphCount();
                 }
                 if (this._catalogProjection.kind !== 'flushing') {
                     // `_stopTrackingActiveAssetSize()` reset state mid-flush.

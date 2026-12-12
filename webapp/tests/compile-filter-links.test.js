@@ -193,7 +193,7 @@ describe('compile filter links', () => {
         }
     });
 
-    test('prepareCompileFilters serializes each non-background drawing via toJSON once when needsDrawingData is true', async () => {
+    test('prepareCompileFilters (Contract 3) never serializes drawings via toJSON and sends only ids and subset', async () => {
         invalidateCompileFilterCache();
         const runPythonAsync = jest.fn(async (code) => {
             if (code.startsWith('_cp_compile_filters_discover')) {
@@ -274,8 +274,14 @@ describe('compile filter links', () => {
 
             await prepareCompileFilters(null);
             expect(runPythonAsync).toHaveBeenCalledTimes(1);
-            expect(toJsonA).toHaveBeenCalledTimes(1);
-            expect(toJsonBg).toHaveBeenCalledTimes(1);
+            expect(toJsonA).not.toHaveBeenCalled();
+            expect(toJsonBg).not.toHaveBeenCalled();
+            expect(runPythonAsync.mock.calls[0][0]).toContain(
+                '\\"ids\\":[\\"de.yanone.drawingfilter\\"]'
+            );
+            expect(runPythonAsync.mock.calls[0][0]).toContain(
+                '\\"subset\\":[\\"a\\"]'
+            );
         } finally {
             invalidateCompileFilterCache();
             delete window.currentFontModel;
@@ -482,7 +488,7 @@ describe('compile filter links', () => {
             runPythonAsync.mockClear();
 
             const result = await prepareCompileFilters(['a']);
-            expect(toJsonA).toHaveBeenCalledTimes(1);
+            expect(toJsonA).not.toHaveBeenCalled();
             expect(toJsonVowel).not.toHaveBeenCalled();
             expect(result.drawingUpdates).toEqual([
                 {
@@ -678,12 +684,12 @@ describe('compile filter links', () => {
             expect(runPythonAsync).toHaveBeenCalledTimes(1);
             expect(stringifySpy).not.toHaveBeenCalled();
 
-            // Advancing changeVersion bypasses O(1) fast-path and checks content hash.
+            // Advancing changeVersion bypasses O(1) fast-path and re-runs Python.
             openedFont.changeVersion = 8;
             const third = await prepareCompileFilters(['a', 'b']);
             expect(third.features).toBe('feature mkmk { } mkmk;');
             expect(stringifySpy).toHaveBeenCalled();
-            expect(runPythonAsync).toHaveBeenCalledTimes(1);
+            expect(runPythonAsync).toHaveBeenCalledTimes(2);
         } finally {
             stringifySpy.mockRestore();
             invalidateCompileFilterCache();

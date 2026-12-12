@@ -424,5 +424,14 @@ initBabelfontWasm.compile_cached_font_from_last_layout_closure = jest.fn(
 initBabelfontWasm.prime_preview_layout_closure_cache = jest.fn(() => 0);
 initBabelfontWasm.compile_preview_cached_font_from_last_layout_closure =
     jest.fn(() => new Uint8Array([0, 1, 0, 0]));
+initBabelfontWasm.model_upsert_glyph_json = jest.fn();
+initBabelfontWasm.model_remove_glyph_remote = jest.fn(() => false);
+initBabelfontWasm.model_apply_remote_patch = jest.fn(() => 0);
+initBabelfontWasm.model_fast_ttf_patch = jest.fn(
+    () => new Uint8Array([0, 1, 0, 0])
+);
+initBabelfontWasm.model_compile_shared_handle = jest.fn(
+    () => new Uint8Array([0, 1, 0, 0])
+);
 
 module.exports = initBabelfontWasm;

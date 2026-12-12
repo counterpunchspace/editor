@@ -61,6 +61,7 @@ import init, {
     load_glyphspackage_glyphs,
     designspace_glyph_files_for_paths,
     load_designspace_glyphs,
+    model_compile_shared_handle,
     version
 } from '../wasm-dist/babelfont_fontc_web.js';
 import {
@@ -918,7 +919,13 @@ export function sanitizeDumpLayerTargets(
     );
 }
 
-async function initializeWasm(traceContext?: TimelineTraceContext) {
+async function initializeWasm(
+    traceContext?: TimelineTraceContext,
+    sharedInit?: {
+        module?: WebAssembly.Module;
+        memory?: WebAssembly.Memory;
+    }
+) {
     if (wasmInitState.kind === 'ready') {
         return wasmInitState.version;
     }
@@ -955,7 +962,16 @@ async function initializeWasm(traceContext?: TimelineTraceContext) {
             );
         }
 
-        await init();
+        if (sharedInit?.module && sharedInit?.memory) {
+            await init({
+                module_or_path: sharedInit.module,
+                memory: sharedInit.memory
+            });
+        } else if (sharedInit?.memory) {
+            await init({ memory: sharedInit.memory });
+        } else {
+            await init();
+        }
 
         // NOTE: initThreadPool causes Memory cloning errors in some browsers (Brave, etc.)
         // Skip it - fontc will run single-threaded but still works
@@ -1186,7 +1202,11 @@ async function handleInitMessage(ctx: WorkerMessageContext): Promise<void> {
     const { messageTraceContext, messageSpanId } = ctx;
     try {
         const ver: string = await initializeWasm(
-            withProcess(messageTraceContext, 'worker', messageSpanId)
+            withProcess(messageTraceContext, 'worker', messageSpanId),
+            {
+                module: ctx.data?.module,
+                memory: ctx.data?.memory
+            }
         );
         timelineMark('font.worker.init.success', {
             ...messageTraceContext,
@@ -1575,6 +1595,23 @@ const handleCompileDebugCachedMessage = compileWorkerHandler(
 
 const COMPILE_AND_DEBUG_HANDLERS: Record<string, WorkerMessageHandler> = {
     init: handleInitMessage,
+    compileSharedHandle: compileWorkerHandler('compileSharedHandle', (data) => {
+        const startTime = performance.now();
+        const compiledBytes = model_compile_shared_handle(
+            Number(data.fontHandle),
+            JSON.stringify(data.options || {})
+        );
+        const endTime = performance.now();
+        const compileTime = (endTime - startTime).toFixed(2);
+        postCompiledResult(
+            {
+                id: data.id,
+                time_taken: endTime - startTime,
+                filename: data.filename || 'font.ttf'
+            },
+            compiledBytes
+        );
+    }),
     compileEditingCached: handleCompileEditingCachedMessage,
     previewOverlayAndCompile: handleCompileEditingCachedMessage,
     compileDebugCached: handleCompileDebugCachedMessage,
@@ -2323,7 +2360,10 @@ async function handleWorkerMessage(event: MessageEvent): Promise<void> {
         if (!isWasmInitialized()) {
             if (!data?.type) {
                 try {
-                    await initializeWasm();
+                    await initializeWasm(undefined, {
+                        module: data?.module,
+                        memory: data?.memory
+                    });
                     self.postMessage({ ready: true });
                 } catch (error: any) {
                     self.postMessage({

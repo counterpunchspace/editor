@@ -71,13 +71,50 @@ if [ -n "$LOCAL_PATCHES" ]; then
 fi
 
 echo ""
-echo "🔨 Building WASM module (single-threaded for browser compatibility)..."
+echo "🔨 Building shared-memory WASM module (SharedArrayBuffer + atomics + harfrust)..."
 echo "This may take several minutes (first build downloads dependencies)..."
 echo ""
 
-# Build using wasm-pack without threading (avoids atomics issues)
-# Single-threaded build works in all contexts including Web Workers
-rustup run nightly wasm-pack build --target web .
+# Ensure wasm-bindgen CLI matches Cargo.lock
+if ! command -v wasm-bindgen &> /dev/null; then
+    echo "📦 Installing wasm-bindgen-cli..."
+    cargo install wasm-bindgen-cli --version 0.2.112 --locked
+fi
+
+# Build shared-memory WASM so main thread (model + harfrust) and fontc-worker
+# share a single WebAssembly.Memory (SharedArrayBuffer) with zero font copies.
+RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
+    rustup run nightly cargo rustc --release --lib --target wasm32-unknown-unknown \
+    -Z build-std=panic_abort,std -- \
+    -C link-arg=--shared-memory \
+    -C link-arg=--import-memory \
+    -C link-arg=--max-memory=2147483648 \
+    -C link-arg=--export=__heap_base \
+    -C link-arg=--export=__wasm_init_tls \
+    -C link-arg=--export=__tls_size \
+    -C link-arg=--export=__tls_align \
+    -C link-arg=--export=__tls_base
+
+mkdir -p "$WASM_DIR/pkg"
+wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/release/babelfont_fontc_web.wasm" \
+    --out-dir "$WASM_DIR/pkg" \
+    --typescript \
+    --target web
+
+# Optimize WASM binary size with wasm-opt when available (system or wasm-pack cache)
+WASM_OPT_BIN="$(command -v wasm-opt || find "$HOME/.cache/.wasm-pack" "$HOME/Library/Caches/.wasm-pack" -name wasm-opt 2>/dev/null | head -n 1 || true)"
+if [ -n "$WASM_OPT_BIN" ] && [ -x "$WASM_OPT_BIN" ]; then
+    echo "🗜️  Optimizing WASM size with $WASM_OPT_BIN -Os..."
+    "$WASM_OPT_BIN" -Os \
+        --enable-threads \
+        --enable-bulk-memory \
+        --enable-mutable-globals \
+        --enable-nontrapping-float-to-int \
+        --enable-sign-ext \
+        -o "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" \
+        "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
+    mv "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
+fi
 
 if [ $? -eq 0 ]; then
     echo ""
@@ -88,6 +125,22 @@ if [ $? -eq 0 ]; then
     # Copy the built files to our wasm-dist directory in webapp
     mkdir -p "$WEBAPP_DIR/wasm-dist"
     cp -r pkg/* "$WEBAPP_DIR/wasm-dist/"
+
+    # Also build a standard (non-shared-memory) Node-target WASM bundle for Jest
+    # unit/integration tests when --with-node is passed (or BUILD_NODE_WASM=1).
+    if [ "${1:-}" = "--with-node" ] || [ "${BUILD_NODE_WASM:-0}" = "1" ]; then
+        echo ""
+        echo "🔨 Building Node-target WASM module for Jest (webapp/wasm-dist-node)..."
+        rustup run nightly cargo rustc --release --lib --target wasm32-unknown-unknown
+        mkdir -p "$WASM_DIR/pkg-node"
+        wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/release/babelfont_fontc_web.wasm" \
+            --out-dir "$WASM_DIR/pkg-node" \
+            --typescript \
+            --target nodejs
+        mkdir -p "$WEBAPP_DIR/wasm-dist-node"
+        cp -r pkg-node/* "$WEBAPP_DIR/wasm-dist-node/"
+        echo "✅ Node-target WASM copied to: $WEBAPP_DIR/wasm-dist-node/"
+    fi
     
     echo ""
     echo "✅ Build complete!"

@@ -51,6 +51,7 @@ import {
     type TextAlign
 } from './text-run-layout';
 import { textLayoutControls } from './text-layout-controls';
+import { ensureRustKernelReady } from '../rust-kernel';
 
 export { userTextBufferHasBeenWritten };
 
@@ -251,33 +252,27 @@ export class TextRunEditor {
 
     async loadHarfBuzz() {
         try {
-            // Wait for createHarfBuzz to be available
-            if (typeof window.createHarfBuzz === 'undefined') {
-                console.log('Waiting for HarfBuzz to load...');
-                await new Promise<void>((resolve, reject) => {
-                    let attempts = 0;
-                    const check = () => {
-                        if (typeof window.createHarfBuzz !== 'undefined') {
-                            resolve();
-                        } else if (attempts < 100) {
-                            attempts++;
-                            setTimeout(check, 100);
-                        } else {
-                            reject(new Error('HarfBuzz did not load'));
-                        }
-                    };
-                    check();
-                });
+            // Primary path: pure-Rust harfrust + skrifa in the shared WASM kernel.
+            console.log('Initializing pure-Rust harfrust shaper...');
+            try {
+                const kernel = await ensureRustKernelReady();
+                this.hb = kernel.createHarfrustHbCompat();
+                console.log(
+                    'harfrust initialized successfully (sharedMemory=' +
+                        kernel.isSharedMemory +
+                        ')'
+                );
+            } catch (rustErr) {
+                if (typeof window.createHarfBuzz === 'function') {
+                    const hbModule = await window.createHarfBuzz();
+                    this.hb = window.hbjs(hbModule);
+                } else {
+                    throw rustErr;
+                }
             }
 
-            // Initialize HarfBuzz
-            console.log('Initializing HarfBuzz WASM...');
-            const hbModule = await window.createHarfBuzz();
-            this.hb = window.hbjs(hbModule);
-            console.log('HarfBuzz initialized successfully');
-
-            // Fonts that arrived while HarfBuzz was loading kept only their
-            // bytes; build their HarfBuzz objects now, then shape.
+            // Fonts that arrived while shaping was loading kept only their
+            // bytes; build their shaper objects now, then shape.
             if (this.shapingFontBlob && !this.shapingHbFont) {
                 this.setShapingFontBlob(this.shapingFontBlob);
             }
@@ -288,7 +283,7 @@ export class TextRunEditor {
                 this.shapeText();
             }
         } catch (error) {
-            console.error('Error loading HarfBuzz:', error);
+            console.error('Error loading harfrust shaper:', error);
             console.log(
                 '[TextRun]',
                 'Text shaping will not be available. Glyphs will be displayed as placeholder boxes.'

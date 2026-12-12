@@ -853,6 +853,122 @@ test('register, buy, and install the free and commercial plugins', async ({
             )
             .toContain('harakat');
 
+        // Prove Harakat end-to-end on Fustat: shape مَرْحَباً before and after
+        // activating Harakat and verify every Arabic vowel mark moves upwards.
+        await editorPage.locator('#plugin-manager-modal-close-btn').click();
+        await expect(editorPage.locator('#plugin-manager-modal')).toBeHidden();
+        await editorPage.waitForFunction(
+            async () =>
+                !!(await (window as any).pluginRegistry
+                    ?.get('memory')
+                    ?.getAdapter()
+                    ?.fileExists('/user/Fustat.glyphs')),
+            undefined,
+            { timeout: 30000 }
+        );
+        await editorPage.evaluate(async () => {
+            const win = window as any;
+            await win.openFont('/user/Fustat.glyphs', undefined, {
+                sourcePluginOverride: win.pluginRegistry.get('memory')
+            });
+        });
+        await editorPage.waitForFunction(
+            () =>
+                String(
+                    (window as any).fontManager?.currentFont?.path || ''
+                ).endsWith('Fustat.glyphs') &&
+                Number((window as any).fontManager?.editingFont?.length || 0) >
+                    0,
+            undefined,
+            { timeout: 120000 }
+        );
+        const arabicWord = 'مَرْحَباً';
+        await editorPage.evaluate(async (word: string) => {
+            const win = window as any;
+            const tre = win.glyphCanvas?.textRunEditor;
+            win.fontManager.currentText = word;
+            tre.setTextBuffer(word);
+            await win.fontManager?.compileEditingFont?.({
+                forceFullCompile: true
+            });
+            tre.shapeText();
+        }, arabicWord);
+        await editorPage.waitForFunction(
+            () => {
+                const names: string[] =
+                    (window as any).glyphCanvas?.textRunEditor
+                        ?.glyphNameBuffer || [];
+                return names.includes('fatha-ar') && names.includes('sukun-ar');
+            },
+            undefined,
+            { timeout: 60000 }
+        );
+        const vowelNames = ['fatha-ar', 'sukun-ar', 'fathatan-ar'];
+        const readVowelPositions = () =>
+            editorPage.evaluate((vowels: string[]) => {
+                const tre = (window as any).glyphCanvas?.textRunEditor;
+                const names: string[] = tre?.glyphNameBuffer || [];
+                const shaped: Array<{ dy: number; dx: number; g: number }> =
+                    tre?.shapedGlyphs || [];
+                return shaped
+                    .map((item, idx) => ({
+                        idx,
+                        name: names[idx] || '',
+                        dx: item.dx,
+                        dy: item.dy
+                    }))
+                    .filter((entry) => vowels.includes(entry.name));
+            }, vowelNames);
+
+        const beforeVowels = await readVowelPositions();
+        expect(beforeVowels.length).toBeGreaterThanOrEqual(3);
+
+        await editorPage.evaluate(async () => {
+            const win = window as any;
+            await win.compileFilterHost?.discover?.();
+            await win.pyodide.runPythonAsync(
+                '_cp_compile_filter_setup("de.yanone.harakat")'
+            );
+            const font = win.currentFontModel;
+            const mins: Record<string, number> = {};
+            for (const station of font.stations || []) {
+                mins[station.id] = 750;
+            }
+            font.setPluginSetting(
+                'de.yanone.harakat',
+                'minimum_by_master',
+                mins
+            );
+            font.format_specific['com.counterpunch.compile-filters'] = [
+                { id: 'de.yanone.harakat', active: true }
+            ];
+            win.compileFilterHost?.invalidate?.();
+            await win.fontManager?.compileEditingFont?.({
+                forceFullCompile: true
+            });
+            win.glyphCanvas?.textRunEditor?.shapeText();
+        });
+
+        await expect
+            .poll(
+                async () => {
+                    const after = await readVowelPositions();
+                    return (
+                        after.length === beforeVowels.length &&
+                        after.every(
+                            (entry, idx) => entry.dy > beforeVowels[idx].dy
+                        )
+                    );
+                },
+                { timeout: 60000 }
+            )
+            .toBe(true);
+        const afterVowels = await readVowelPositions();
+        for (let i = 0; i < beforeVowels.length; i++) {
+            expect(afterVowels[i].name).toBe(beforeVowels[i].name);
+            expect(afterVowels[i].dy).toBeGreaterThan(beforeVowels[i].dy);
+        }
+
         const purchases = await editorContext.newPage();
         await purchases.goto(`${website()}/account#purchases`);
         const purchaseRow = purchases

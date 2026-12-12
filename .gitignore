@@ -7,6 +7,8 @@ CLAUDE.md
 
 # WASM distribution files (optional - uncomment if you don't want to commit these)
 # webapp/wasm-dist/
+webapp/wasm-dist-node/
+babelfont-fontc-build/pkg-node/
 
 # Python cache
 __pycache__/

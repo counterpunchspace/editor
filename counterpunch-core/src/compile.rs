@@ -66,8 +66,15 @@ pub fn compile_font_handle(
         set
     });
 
-    let mut font = arena.materialize_font(handle, subset_set.as_ref())?;
+    let font = arena.materialize_font(handle, subset_set.as_ref())?;
+    compile_materialized_font(font, request)
+}
 
+/// Compile an already-materialized `babelfont::Font` to binary TTF bytes via `fontc`.
+pub fn compile_materialized_font(
+    mut font: babelfont::Font,
+    request: &CompileRequest,
+) -> CoreResult<Vec<u8>> {
     // Bake relative `=+/-=` metrics-key offsets on automatic composites and drop background layers
     for glyph in font.glyphs.0.iter_mut() {
         glyph.layers.retain(|l| !l.is_background);

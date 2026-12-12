@@ -129,8 +129,10 @@ dependencies = [
 name = "babelfont-fontc-web"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "babelfont",
  "console_error_panic_hook",
+ "counterpunch-core",
  "fea-rs",
  "fea-rs-ast",
  "fontbe",

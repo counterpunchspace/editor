@@ -91,7 +91,6 @@
             "identifier": "toCompileJSON",
             "allowedSites": [
                 "webapp/js/babelfont-model.ts::Font.jsonSerialization",
-                "webapp/js/compile-filter-host.ts::drawingRecord",
                 "webapp/js/font-manager.ts::FontManager.serializeCompileFacingDrawingUpdate",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.buildExactDrawingDataFromModel",
                 "webapp/js/glyph-canvas/outline-editor.ts::OutlineEditor.resolveComponentDrawingDataFromModel"

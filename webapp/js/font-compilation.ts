@@ -34,6 +34,7 @@ import {
     adoptUniqueTransferableBytes,
     toTransferableArrayBuffer
 } from './transferable-bytes';
+import { ensureRustKernelReady, getRustKernelIfReady } from './rust-kernel';
 
 export { fingerprintFontJson };
 
@@ -392,6 +393,19 @@ async function createHarfBuzzShapingApi(): Promise<{
     api: HarfBuzzShapingApi;
     rawModule: unknown;
 }> {
+    // Primary path: pure-Rust harfrust + skrifa inside the shared WASM kernel.
+    // Explicit window.createHarfBuzz / window.hbInit overrides are only present
+    // in mocked Jest unit tests (hb.js is removed from the browser runtime).
+    if (
+        typeof window.createHarfBuzz !== 'function' &&
+        typeof window.hbInit === 'undefined'
+    ) {
+        const kernel = await ensureRustKernelReady();
+        const compat =
+            kernel.createHarfrustHbCompat() as unknown as HarfBuzzShapingApi;
+        return { api: compat, rawModule: kernel };
+    }
+
     let rawModule: unknown;
     if (typeof window.createHarfBuzz === 'function') {
         rawModule = await window.createHarfBuzz();
@@ -401,9 +415,7 @@ async function createHarfBuzzShapingApi(): Promise<{
                 ? await window.hbInit()
                 : await window.hbInit;
     } else {
-        throw new Error(
-            'HarfBuzz not available. Make sure harfbuzzjs is loaded.'
-        );
+        throw new Error('HarfRust/HarfBuzz shaping is unavailable.');
     }
 
     let wrappedApi: unknown;
@@ -435,7 +447,9 @@ async function getHarfBuzzShapingApi(): Promise<HarfBuzzShapingApi> {
     const provider =
         typeof window.createHarfBuzz === 'function'
             ? window.createHarfBuzz
-            : window.hbInit;
+            : window.hbInit !== undefined
+              ? window.hbInit
+              : (getRustKernelIfReady() ?? 'harfrust');
     if (
         harfBuzzLoaderState.kind === 'ready' &&
         harfBuzzLoaderState.provider === provider
@@ -2204,9 +2218,18 @@ export class FontCompilation {
 
                 console.log(
                     '[FontCompilation]',
-                    'Sending initialization trigger to worker...'
+                    'Sending shared-memory initialization trigger to worker...'
                 );
-                activeWorker.postMessage({});
+                ensureRustKernelReady()
+                    .then((kernel) => {
+                        activeWorker.postMessage({
+                            module: kernel.module,
+                            memory: kernel.memory
+                        });
+                    })
+                    .catch(() => {
+                        activeWorker.postMessage({});
+                    });
             });
 
             if (
@@ -2941,6 +2964,34 @@ export class FontCompilation {
         } finally {
             timelineSpanEnd(compileSpanId);
         }
+    }
+
+    /**
+     * Compile a font directly from `SHARED_FONT_SLOTS[fontHandle]` in shared
+     * `WebAssembly.Memory` on the worker thread with zero JS/JSON serialization.
+     */
+    async compileFromSharedHandle(
+        fontHandle: number,
+        options?: {
+            subsetGlyphs?: string[];
+            skipFeatures?: boolean;
+            produceVarcTable?: boolean;
+            featureOverlay?: string;
+        },
+        filename: string = 'font.ttf'
+    ): Promise<{ result: Uint8Array; filename: string; time_taken: number }> {
+        await this.ensureInitialized();
+        const result = await this.sendMessage({
+            type: 'compileSharedHandle',
+            fontHandle,
+            options: options || {},
+            filename
+        });
+        return {
+            result: result.result,
+            filename: result.filename || filename,
+            time_taken: result.time_taken || 0
+        };
     }
 
     async compileBinaryFont(

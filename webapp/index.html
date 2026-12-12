@@ -147,54 +147,10 @@
         />
 
         <script>
-            window.__startFontcWorker = function () {
-                if (window.__fontcWorker || window.__fontcWorkerReadyPromise) {
-                    return;
-                }
-                performance.mark('cp:fontCompilation.preloadWorker');
-                var worker = new Worker('js/fontc-worker.js');
-                window.__fontcWorker = worker;
-                window.__fontcWorkerReadyPromise = new Promise(function (
-                    resolve,
-                    reject
-                ) {
-                    var timeoutId = setTimeout(function () {
-                        reject(
-                            new Error(
-                                'Prestarted fontc worker timeout after 30 seconds'
-                            )
-                        );
-                    }, 30000);
-                    function onMessage(event) {
-                        var data = event.data || {};
-                        if (data.ready) {
-                            clearTimeout(timeoutId);
-                            worker.removeEventListener('message', onMessage);
-                            performance.mark(
-                                'cp:fontCompilation.preloadWorker.ready'
-                            );
-                            resolve(true);
-                            return;
-                        }
-                        if (data.error) {
-                            clearTimeout(timeoutId);
-                            worker.removeEventListener('message', onMessage);
-                            reject(new Error(String(data.error)));
-                        }
-                    }
-                    worker.addEventListener('message', onMessage);
-                    worker.addEventListener('error', function (event) {
-                        clearTimeout(timeoutId);
-                        worker.removeEventListener('message', onMessage);
-                        reject(
-                            event.error ||
-                                new Error('Prestarted fontc worker failed')
-                        );
-                    });
-                    worker.postMessage({});
-                });
-            };
-            window.__startFontcWorker();
+            // Shared-memory WASM is initialized on the main thread by rust-kernel.ts
+            // and shared with fontc-worker.js via { module, memory }, avoiding a
+            // duplicate isolated WASM instance at boot.
+            window.__startFontcWorker = function () {};
         </script>
         <link rel="stylesheet" href="css/style.css" id="local-css" />
         <script src="pyodide/v<%= htmlWebpackPlugin.options.pyodideVersion %>/pyodide.js"></script>
@@ -260,8 +216,7 @@
         />
 
         <!-- HarfBuzz.js for text shaping -->
-        <script src="<%= htmlWebpackPlugin.options.vendorUrl('harfbuzzjs', 'hb.js') %>"></script>
-        <script src="<%= htmlWebpackPlugin.options.vendorUrl('harfbuzzjs', 'hbjs.js') %>"></script>
+        <!-- Shaping and outline extraction now run via pure-Rust harfrust + skrifa in the shared WASM kernel -->
 
         <!-- Ace Editor for Python -->
         <script src="<%= htmlWebpackPlugin.options.vendorUrl('ace-builds', 'src-min-noconflict/ace.js') %>"></script>

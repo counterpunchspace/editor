@@ -1,0 +1,928 @@
+//! WASM bridge for `counterpunch-core` (`SessionArena`, `FontDelta`, lock-free
+//! shared-memory `ArcSwap` handoff to `fontc-worker`, packed geometry buffers,
+//! and pure-Rust `harfrust` + `skrifa` shaping).
+
+use arc_swap::ArcSwapOption;
+use counterpunch_core::compile::{compile_font_handle, compile_materialized_font, CompileRequest};
+use counterpunch_core::handles::{FontHandle, FontOpenOptions};
+use counterpunch_core::session::SessionArena;
+use counterpunch_core::shaping::{
+    glyph_h_advance, glyph_to_svg_path, shape_ttf_bytes, shape_ttf_bytes_ex,
+};
+use serde::{Deserialize, Serialize};
+use smol_str::SmolStr;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
+use wasm_bindgen::prelude::*;
+
+const MAX_SHARED_SLOTS: usize = 64;
+const MAX_HARFRUST_FONTS: usize = 32;
+
+thread_local! {
+    /// Main-thread (or single-threaded) `SessionArena`. Never contended across
+    /// threads, so the browser main thread never calls `Atomics.wait`.
+    static ARENA: RefCell<SessionArena> = RefCell::new(SessionArena::new());
+}
+
+/// Lock-free cross-thread handoff slots for `Arc<babelfont::Font>` snapshots.
+/// Main thread publishes via `ArcSwapOption::store`; `fontc-worker` reads via
+/// `ArcSwapOption::load` with zero serialization and zero locking.
+static SHARED_FONT_SLOTS: LazyLock<Vec<ArcSwapOption<babelfont::Font>>> = LazyLock::new(|| {
+    (0..MAX_SHARED_SLOTS)
+        .map(|_| ArcSwapOption::empty())
+        .collect()
+});
+
+struct HarfrustFontEntry {
+    ttf_bytes: Arc<Vec<u8>>,
+    variations: Vec<(String, f32)>,
+}
+
+static HARFRUST_NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static HARFRUST_FONTS: LazyLock<Vec<ArcSwapOption<HarfrustFontEntry>>> = LazyLock::new(|| {
+    (0..MAX_HARFRUST_FONTS)
+        .map(|_| ArcSwapOption::empty())
+        .collect()
+});
+
+fn err_to_js(e: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&e.to_string())
+}
+
+fn slot_index(handle: u32) -> usize {
+    (handle as usize) % MAX_SHARED_SLOTS
+}
+
+fn hf_slot_index(id: u32) -> usize {
+    (id as usize) % MAX_HARFRUST_FONTS
+}
+
+fn publish_handle_locked(arena: &SessionArena, handle: FontHandle) -> Result<(), JsValue> {
+    let font = arena.materialize_font(handle, None).map_err(err_to_js)?;
+    SHARED_FONT_SLOTS[slot_index(handle.0)].store(Some(Arc::new(font)));
+    Ok(())
+}
+
+// ============================================================================
+// Font lifecycle & shared-memory handoff
+// ============================================================================
+
+/// Open a Babelfont JSON string into the Rust `SessionArena` and publish a
+/// lock-free shared snapshot for the compile worker. Returns `FontHandle(u32)`.
+#[wasm_bindgen]
+pub fn model_open_font_json(json: &str, automatics: bool) -> Result<u32, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        let handle = arena
+            .open_json(
+                json,
+                FontOpenOptions {
+                    automatics,
+                    read_only: false,
+                    track_changes: true,
+                    source_path: None,
+                },
+            )
+            .map_err(err_to_js)?;
+        publish_handle_locked(&arena, handle)?;
+        Ok(handle.0)
+    })
+}
+
+/// O(1) copy-on-write clone of an open font (`FontDelta` layer, `track_changes = false`).
+#[wasm_bindgen]
+pub fn model_copy_font(handle: u32) -> Result<u32, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        let cloned = arena
+            .copy_font(FontHandle(handle), None)
+            .map_err(err_to_js)?;
+        Ok(cloned.0)
+    })
+}
+
+/// Close and free a `FontHandle` and clear its shared worker slot.
+#[wasm_bindgen]
+pub fn model_close_font(handle: u32) -> bool {
+    SHARED_FONT_SLOTS[slot_index(handle)].store(None);
+    ARENA.with(|cell| cell.borrow_mut().drop_font(FontHandle(handle)))
+}
+
+/// Explicitly publish the latest materialized `Arc<babelfont::Font>` for
+/// `handle` to the lock-free shared worker slot.
+#[wasm_bindgen]
+pub fn model_publish_shared(handle: u32) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        publish_handle_locked(&arena, FontHandle(handle))
+    })
+}
+
+/// Read the glyph count of a published shared font slot (callable from any
+/// thread attached to the shared `WebAssembly.Memory`).
+#[wasm_bindgen]
+pub fn model_get_shared_font_glyph_count(handle: u32) -> u32 {
+    match SHARED_FONT_SLOTS[slot_index(handle)].load().as_deref() {
+        Some(font) => font.glyphs.len() as u32,
+        None => 0,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompileOptionsJs {
+    #[serde(default)]
+    subset_glyphs: Option<Vec<String>>,
+    #[serde(default)]
+    skip_features: bool,
+    #[serde(default)]
+    produce_varc_table: bool,
+    #[serde(default)]
+    feature_overlay: Option<String>,
+}
+
+/// Compile a font from the lock-free `SHARED_FONT_SLOTS` directly on the
+/// compile worker thread with zero JS/JSON serialization.
+#[wasm_bindgen]
+pub fn model_compile_shared_handle(handle: u32, options_json: &str) -> Result<Vec<u8>, JsValue> {
+    let opts: CompileOptionsJs = if options_json.trim().is_empty() {
+        CompileOptionsJs::default()
+    } else {
+        serde_json::from_str(options_json).map_err(err_to_js)?
+    };
+    let guard = SHARED_FONT_SLOTS[slot_index(handle)].load();
+    let Some(shared_font) = guard.as_deref() else {
+        return Err(JsValue::from_str(&format!(
+            "No shared font published for handle {handle}"
+        )));
+    };
+    let mut font = (*shared_font).clone();
+    if let Some(ref subset) = opts.subset_glyphs {
+        let mut keep: std::collections::HashSet<SmolStr> =
+            subset.iter().map(SmolStr::new).collect();
+        keep.insert(SmolStr::new(".notdef"));
+        let mut stack: Vec<SmolStr> = keep.iter().cloned().collect();
+        while let Some(name) = stack.pop() {
+            if let Some(g) = font.glyphs.get(&name) {
+                for l in &g.layers {
+                    if l.is_background {
+                        continue;
+                    }
+                    for s in &l.shapes {
+                        if let babelfont::Shape::Component(c) = s {
+                            if keep.insert(c.reference.clone()) {
+                                stack.push(c.reference.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        font.glyphs.0.retain(|g| keep.contains(&g.name));
+    }
+    let req = CompileRequest {
+        subset_glyphs: opts.subset_glyphs,
+        skip_features: opts.skip_features,
+        produce_varc_table: opts.produce_varc_table,
+        feature_overlay: opts.feature_overlay,
+    };
+    compile_materialized_font(font, &req).map_err(err_to_js)
+}
+
+/// Compile a font handle directly on the current thread (used for speculative
+/// `font.copy()` compiles in Pyodide/AI trials or single-threaded fallback).
+#[wasm_bindgen]
+pub fn model_compile_handle(handle: u32, options_json: &str) -> Result<Vec<u8>, JsValue> {
+    let opts: CompileOptionsJs = if options_json.trim().is_empty() {
+        CompileOptionsJs::default()
+    } else {
+        serde_json::from_str(options_json).map_err(err_to_js)?
+    };
+    let req = CompileRequest {
+        subset_glyphs: opts.subset_glyphs,
+        skip_features: opts.skip_features,
+        produce_varc_table: opts.produce_varc_table,
+        feature_overlay: opts.feature_overlay,
+    };
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        compile_font_handle(&arena, FontHandle(handle), &req).map_err(err_to_js)
+    })
+}
+
+/// Serialize a `FontHandle` back to Babelfont JSON.
+#[wasm_bindgen]
+pub fn model_to_json(handle: u32) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        arena.to_json_string(FontHandle(handle)).map_err(err_to_js)
+    })
+}
+
+/// Drain pending `ChangeOp` records emitted by mutations on `handle` as JSON.
+#[wasm_bindgen]
+pub fn model_take_change_ops_json(handle: u32) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        let ops = arena.drain_changes(FontHandle(handle)).map_err(err_to_js)?;
+        serde_json::to_string(&ops).map_err(err_to_js)
+    })
+}
+
+/// Merge a speculative `source_handle` delta into `target_handle` as one atomic batch.
+#[wasm_bindgen]
+pub fn model_apply_delta(target_handle: u32, source_handle: u32) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        let report = arena
+            .apply_delta(FontHandle(target_handle), FontHandle(source_handle))
+            .map_err(err_to_js)?;
+        publish_handle_locked(&arena, FontHandle(target_handle))?;
+        let summary = serde_json::json!({
+            "modifiedGlyphs": report.modified_glyphs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "deletedGlyphs": report.deleted_glyphs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "glyphOrderDirty": report.glyph_order_dirty,
+            "stationsDirty": report.stations_dirty,
+            "axesDirty": report.axes_dirty,
+            "featuresDirty": report.features_dirty,
+        });
+        Ok(summary.to_string())
+    })
+}
+
+// ============================================================================
+// Model read & write operations
+// ============================================================================
+
+#[wasm_bindgen]
+pub fn model_get_glyph_names(handle: u32) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        let layer = arena.layer(FontHandle(handle)).map_err(err_to_js)?;
+        let names: Vec<String> = layer.glyph_order().iter().map(|s| s.to_string()).collect();
+        serde_json::to_string(&names).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_get_glyph_json(handle: u32, glyph_name: &str) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        let layer = arena.layer(FontHandle(handle)).map_err(err_to_js)?;
+        let glyph = layer
+            .get_glyph(glyph_name)
+            .ok_or_else(|| JsValue::from_str(&format!("Glyph not found: {glyph_name}")))?;
+        serde_json::to_string(glyph).map_err(err_to_js)
+    })
+}
+
+/// Fast summary of top-level font metadata (without serializing glyphs).
+#[wasm_bindgen]
+pub fn model_get_font_meta_json(handle: u32) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        let layer = arena.layer(FontHandle(handle)).map_err(err_to_js)?;
+        let base = layer.root_base();
+        let summary = serde_json::json!({
+            "upm": base.upm,
+            "version": base.version,
+            "note": base.note,
+            "names": layer.names(),
+            "axes": layer.axes(),
+            "stations": layer.stations(),
+            "instances": layer.instances(),
+            "features": layer.features(),
+            "glyphCount": layer.glyph_order().len(),
+        });
+        Ok(summary.to_string())
+    })
+}
+
+/// Pack a drawing's contours/nodes into a flat `Float64Array` for zero-allocation
+/// 60fps canvas rendering:
+/// `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`
+/// `typeCode`: 0 = Move, 1 = Line, 2 = OffCurve, 3 = Curve, 4 = QCurve.
+#[wasm_bindgen]
+pub fn model_get_drawing_render_buffer(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+) -> Result<Vec<f64>, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        let layer = arena.layer(FontHandle(handle)).map_err(err_to_js)?;
+        let glyph = layer
+            .get_glyph(glyph_name)
+            .ok_or_else(|| JsValue::from_str(&format!("Glyph not found: {glyph_name}")))?;
+        let drawing = glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(drawing_id))
+            .ok_or_else(|| JsValue::from_str(&format!("Drawing not found: {drawing_id}")))?;
+
+        let mut out = Vec::with_capacity(64);
+        let path_count = drawing
+            .shapes
+            .iter()
+            .filter(|s| matches!(s, babelfont::Shape::Path(_)))
+            .count();
+        out.push(path_count as f64);
+        for shape in &drawing.shapes {
+            if let babelfont::Shape::Path(p) = shape {
+                out.push(if p.closed { 1.0 } else { 0.0 });
+                out.push(p.nodes.len() as f64);
+                for n in &p.nodes {
+                    out.push(n.x);
+                    out.push(n.y);
+                    let tc = match n.nodetype {
+                        babelfont::NodeType::Move => 0.0,
+                        babelfont::NodeType::Line => 1.0,
+                        babelfont::NodeType::OffCurve => 2.0,
+                        babelfont::NodeType::Curve => 3.0,
+                        babelfont::NodeType::QCurve => 4.0,
+                        _ => 3.0,
+                    };
+                    out.push(tc);
+                    out.push(if n.smooth { 1.0 } else { 0.0 });
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_node_position(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    node_index: usize,
+    x: f64,
+    y: f64,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_node_position(
+                FontHandle(handle),
+                glyph_name,
+                drawing_id,
+                shape_index,
+                node_index,
+                x,
+                y,
+            )
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_insert_node(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    node_index: usize,
+    x: f64,
+    y: f64,
+    nodetype: &str,
+    smooth: bool,
+) -> Result<String, JsValue> {
+    let nt = match nodetype {
+        "Move" => babelfont::NodeType::Move,
+        "Line" => babelfont::NodeType::Line,
+        "OffCurve" => babelfont::NodeType::OffCurve,
+        "QCurve" => babelfont::NodeType::QCurve,
+        _ => babelfont::NodeType::Curve,
+    };
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .insert_node(
+                FontHandle(handle),
+                glyph_name,
+                drawing_id,
+                shape_index,
+                node_index,
+                x,
+                y,
+                nt,
+                smooth,
+            )
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_remove_node(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    shape_index: usize,
+    node_index: usize,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .remove_node(
+                FontHandle(handle),
+                glyph_name,
+                drawing_id,
+                shape_index,
+                node_index,
+            )
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_drawing_width(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    width: f64,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_drawing_width(FontHandle(handle), glyph_name, drawing_id, width)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_drawing_lsb(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    lsb: f64,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_drawing_lsb(FontHandle(handle), glyph_name, drawing_id, lsb)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_drawing_rsb(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    rsb: f64,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_drawing_rsb(FontHandle(handle), glyph_name, drawing_id, rsb)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_get_drawing_lsb(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+) -> Result<f64, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        arena
+            .drawing_lsb(FontHandle(handle), glyph_name, drawing_id)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_get_drawing_rsb(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+) -> Result<f64, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        arena
+            .drawing_rsb(FontHandle(handle), glyph_name, drawing_id)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_add_anchor(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    name: &str,
+    x: f64,
+    y: f64,
+) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .add_anchor(
+                FontHandle(handle),
+                glyph_name,
+                drawing_id,
+                x,
+                y,
+                name.to_string(),
+            )
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_update_anchor(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    anchor_index: usize,
+    name: JsValue,
+    x: JsValue,
+    y: JsValue,
+) -> Result<(), JsValue> {
+    let name_opt = name.as_string();
+    let x_opt = x.as_f64();
+    let y_opt = y.as_f64();
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .update_anchor(
+                FontHandle(handle),
+                glyph_name,
+                drawing_id,
+                anchor_index,
+                x_opt,
+                y_opt,
+                name_opt,
+            )
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_remove_anchor(
+    handle: u32,
+    glyph_name: &str,
+    drawing_id: &str,
+    anchor_index: usize,
+) -> Result<(), JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .remove_anchor(FontHandle(handle), glyph_name, drawing_id, anchor_index)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_kerning_pair(
+    handle: u32,
+    station_id: &str,
+    pair_key: &str,
+    value: JsValue,
+) -> Result<(), JsValue> {
+    let val = if value.is_null() || value.is_undefined() {
+        None
+    } else {
+        Some(
+            value
+                .as_f64()
+                .ok_or_else(|| JsValue::from_str("Kerning value must be a number or null"))?
+                as i16,
+        )
+    };
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_kerning_pair(FontHandle(handle), station_id, pair_key, val)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_get_plugin_setting(
+    handle: u32,
+    plugin_id: &str,
+    setting_id: &str,
+) -> Result<String, JsValue> {
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        let val = arena
+            .get_plugin_setting(FontHandle(handle), plugin_id, setting_id)
+            .map_err(err_to_js)?;
+        serde_json::to_string(&val).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_set_plugin_setting(
+    handle: u32,
+    plugin_id: &str,
+    setting_id: &str,
+    value_json: &str,
+) -> Result<(), JsValue> {
+    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .set_plugin_setting(FontHandle(handle), plugin_id, setting_id, val)
+            .map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn model_shape_font(
+    handle: u32,
+    text: &str,
+    location_json: &str,
+    features_json: &str,
+) -> Result<String, JsValue> {
+    let loc_map: HashMap<String, f32> = if location_json.trim().is_empty() {
+        HashMap::new()
+    } else {
+        serde_json::from_str(location_json).map_err(err_to_js)?
+    };
+    let features: Vec<String> = if features_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(features_json).map_err(err_to_js)?
+    };
+    let ttf = ARENA.with(|cell| {
+        let arena = cell.borrow();
+        compile_font_handle(&arena, FontHandle(handle), &CompileRequest::default())
+            .map_err(err_to_js)
+    })?;
+    let vars: Vec<(&str, f32)> = loc_map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let feat_refs: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
+    let shaped = shape_ttf_bytes(&ttf, text, &vars, &feat_refs).map_err(err_to_js)?;
+    serde_json::to_string(&shaped).map_err(err_to_js)
+}
+
+// ============================================================================
+// Pure-Rust `harfrust` + `skrifa` drop-in replacement for `harfbuzz.js`
+// ============================================================================
+
+/// Register compiled TTF bytes in the `harfrust` font store. Returns a font ID.
+#[wasm_bindgen]
+pub fn harfrust_create_font(ttf_bytes: &[u8]) -> Result<u32, JsValue> {
+    read_fonts::FontRef::new(ttf_bytes).map_err(err_to_js)?;
+    let id = HARFRUST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let entry = Arc::new(HarfrustFontEntry {
+        ttf_bytes: Arc::new(ttf_bytes.to_vec()),
+        variations: Vec::new(),
+    });
+    HARFRUST_FONTS[hf_slot_index(id)].store(Some(entry));
+    Ok(id)
+}
+
+/// Destroy a registered `harfrust` font handle.
+#[wasm_bindgen]
+pub fn harfrust_destroy_font(font_id: u32) {
+    HARFRUST_FONTS[hf_slot_index(font_id)].store(None);
+}
+
+/// Set OpenType variation coordinates (`{"wght": 700, "wdth": 100}`) on a `harfrust` font.
+#[wasm_bindgen]
+pub fn harfrust_set_variations(font_id: u32, variations_json: &str) -> Result<(), JsValue> {
+    let map: HashMap<String, f32> = if variations_json.trim().is_empty() {
+        HashMap::new()
+    } else {
+        serde_json::from_str(variations_json).map_err(err_to_js)?
+    };
+    let slot = &HARFRUST_FONTS[hf_slot_index(font_id)];
+    let guard = slot.load();
+    let Some(existing) = guard.as_deref() else {
+        return Err(JsValue::from_str(&format!(
+            "harfrust font {font_id} not found"
+        )));
+    };
+    let mut vars: Vec<(String, f32)> = map.into_iter().collect();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    slot.store(Some(Arc::new(HarfrustFontEntry {
+        ttf_bytes: Arc::clone(&existing.ttf_bytes),
+        variations: vars,
+    })));
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct HbCompatGlyph {
+    g: u32,
+    cl: u32,
+    ax: i32,
+    ay: i32,
+    dx: i32,
+    dy: i32,
+}
+
+/// Shape `text` using `harfrust` and return a JSON array of `{g, cl, ax, ay, dx, dy}`
+/// matching `harfbuzz.js` `buffer.json()` 100%.
+#[wasm_bindgen]
+pub fn harfrust_shape(
+    font_id: u32,
+    text: &str,
+    features_str: &str,
+    direction: &str,
+    script: &str,
+    language: &str,
+) -> Result<String, JsValue> {
+    let guard = HARFRUST_FONTS[hf_slot_index(font_id)].load();
+    let Some(entry) = guard.as_deref() else {
+        return Err(JsValue::from_str(&format!(
+            "harfrust font {font_id} not found"
+        )));
+    };
+    let vars: Vec<(&str, f32)> = entry
+        .variations
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let feats: Vec<&str> = features_str
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let dir_opt = if direction.trim().is_empty() {
+        None
+    } else {
+        Some(direction)
+    };
+    let script_opt = if script.trim().is_empty() {
+        None
+    } else {
+        Some(script)
+    };
+    let lang_opt = if language.trim().is_empty() {
+        None
+    } else {
+        Some(language)
+    };
+    let shaped = shape_ttf_bytes_ex(
+        &entry.ttf_bytes,
+        text,
+        &vars,
+        &feats,
+        dir_opt,
+        script_opt,
+        lang_opt,
+    )
+    .map_err(err_to_js)?;
+
+    // Convert harfrust UTF-8 byte cluster offsets to UTF-16 code-unit offsets
+    // to match JavaScript string indices and harfbuzz.js `hb_buffer_add_utf16`.
+    let mut utf8_to_utf16 = vec![0u32; text.len() + 1];
+    let mut u16_pos = 0u32;
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_u16_len = ch.len_utf16() as u32;
+        let ch_u8_len = ch.len_utf8();
+        for b in 0..ch_u8_len {
+            utf8_to_utf16[byte_idx + b] = u16_pos;
+        }
+        u16_pos += ch_u16_len;
+    }
+    utf8_to_utf16[text.len()] = u16_pos;
+
+    let compat: Vec<HbCompatGlyph> = shaped
+        .into_iter()
+        .map(|g| HbCompatGlyph {
+            g: g.glyph_id,
+            cl: utf8_to_utf16
+                .get(g.cluster as usize)
+                .copied()
+                .unwrap_or(g.cluster),
+            ax: g.x_advance,
+            ay: g.y_advance,
+            dx: g.x_offset,
+            dy: g.y_offset,
+        })
+        .collect();
+    serde_json::to_string(&compat).map_err(err_to_js)
+}
+
+/// Return horizontal advance width for `glyph_id` at current variations (`skrifa`).
+#[wasm_bindgen]
+pub fn harfrust_glyph_h_advance(font_id: u32, glyph_id: u32) -> f32 {
+    let guard = HARFRUST_FONTS[hf_slot_index(font_id)].load();
+    let Some(entry) = guard.as_deref() else {
+        return 0.0;
+    };
+    let vars: Vec<(&str, f32)> = entry
+        .variations
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    glyph_h_advance(&entry.ttf_bytes, glyph_id, &vars)
+}
+
+/// Return SVG path string (`M...L...Q...C...Z`) for `glyph_id` at current variations (`skrifa`).
+#[wasm_bindgen]
+pub fn harfrust_glyph_to_path(font_id: u32, glyph_id: u32) -> String {
+    let guard = HARFRUST_FONTS[hf_slot_index(font_id)].load();
+    let Some(entry) = guard.as_deref() else {
+        return String::new();
+    };
+    let vars: Vec<(&str, f32)> = entry
+        .variations
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    glyph_to_svg_path(&entry.ttf_bytes, glyph_id, &vars)
+}
+
+// ============================================================================
+// Remote Y.Doc sync & fast main-thread preview patch
+// ============================================================================
+
+/// Upsert a single glyph JSON into `SessionArena` without emitting local `ChangeOp`s
+/// (used for sparse hydration and inbound remote Y.Doc updates).
+#[wasm_bindgen]
+pub fn model_upsert_glyph_json(handle: u32, glyph_json: &str) -> Result<(), JsValue> {
+    let glyph: babelfont::Glyph = serde_json::from_str(glyph_json).map_err(err_to_js)?;
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        arena
+            .upsert_glyph_from_remote(FontHandle(handle), glyph)
+            .map_err(err_to_js)?;
+        publish_handle_locked(&arena, FontHandle(handle))
+    })
+}
+
+/// Remove a glyph by name from `SessionArena` without emitting local `ChangeOp`s
+/// (used for inbound remote Y.Doc deletions).
+#[wasm_bindgen]
+pub fn model_remove_glyph_remote(handle: u32, glyph_name: &str) -> Result<bool, JsValue> {
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        let removed = arena
+            .remove_glyph_from_remote(FontHandle(handle), glyph_name)
+            .map_err(err_to_js)?;
+        publish_handle_locked(&arena, FontHandle(handle))?;
+        Ok(removed)
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemotePatchPayload {
+    #[serde(default)]
+    upsert_glyphs: Vec<babelfont::Glyph>,
+    #[serde(default)]
+    remove_glyphs: Vec<String>,
+}
+
+/// Apply a batch of remote Y.Doc glyph upserts/removals directly into `SessionArena`
+/// (`track_changes = false`) and republish the shared `Arc<babelfont::Font>` snapshot.
+#[wasm_bindgen]
+pub fn model_apply_remote_patch(handle: u32, patch_json: &str) -> Result<u32, JsValue> {
+    let patch: RemotePatchPayload = serde_json::from_str(patch_json).map_err(err_to_js)?;
+    let mut applied: u32 = 0;
+    ARENA.with(|cell| {
+        let mut arena = cell.borrow_mut();
+        for glyph in patch.upsert_glyphs {
+            arena
+                .upsert_glyph_from_remote(FontHandle(handle), glyph)
+                .map_err(err_to_js)?;
+            applied += 1;
+        }
+        for name in &patch.remove_glyphs {
+            if arena
+                .remove_glyph_from_remote(FontHandle(handle), name)
+                .map_err(err_to_js)?
+            {
+                applied += 1;
+            }
+        }
+        publish_handle_locked(&arena, FontHandle(handle))?;
+        Ok(applied)
+    })
+}
+
+/// Fast main-thread subset TTF compile directly from `SessionArena` for live
+/// outline previews without worker round-trip overhead.
+#[wasm_bindgen]
+pub fn model_fast_ttf_patch(
+    handle: u32,
+    subset_glyphs_json: &str,
+    skip_features: bool,
+) -> Result<Vec<u8>, JsValue> {
+    let subset: Option<Vec<String>> = if subset_glyphs_json.trim().is_empty() {
+        None
+    } else {
+        Some(serde_json::from_str(subset_glyphs_json).map_err(err_to_js)?)
+    };
+    let req = CompileRequest {
+        subset_glyphs: subset,
+        skip_features,
+        produce_varc_table: false,
+        feature_overlay: None,
+    };
+    ARENA.with(|cell| {
+        let arena = cell.borrow();
+        compile_font_handle(&arena, FontHandle(handle), &req).map_err(err_to_js)
+    })
+}

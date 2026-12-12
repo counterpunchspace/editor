@@ -113,14 +113,13 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
         });
     });
 
-    describe('#1818.7: single-Set drawingInkBounds in compile-filter-host.ts', () => {
-        test('drawingInkBounds mutates seen in try/finally and handles sibling components + cycles identically', async () => {
+    describe('#1818.7: Contract 3 compile-filter-host retires JS drawingInkBounds', () => {
+        test('prepareCompileFilters sends only ids and subset without JS drawingInkBounds serialization', async () => {
             const hostSrc = fs.readFileSync(
                 path.join(__dirname, '..', 'js', 'compile-filter-host.ts'),
                 'utf8'
             );
-            expect(hostSrc).not.toContain('const next = new Set(seen)');
-            expect(hostSrc).toContain('seen.delete(glyphName);');
+            expect(hostSrc).not.toContain('function drawingInkBounds(');
 
             jest.resetModules();
             const capturedPayloads = [];
@@ -236,14 +235,11 @@ describe('Mega-Round 39 compile-pipeline audit fixes (#1818.6, #1818.7)', () => 
             await prepareCompileFilters(['fatha-ar']);
 
             expect(capturedPayloads).toHaveLength(1);
-            const fatha = capturedPayloads[0].font.glyphs.find(
-                (g) => g.name === 'fatha-ar'
-            );
-            expect(fatha).toBeDefined();
-            // First sibling dot: y in [510, 560]; second sibling dot: y in [710, 760].
-            // Both siblings must be visited (seen.delete on unwind), cycle ignored.
-            expect(fatha.layers[0].yMin).toBe(510);
-            expect(fatha.layers[0].yMax).toBe(760);
+            expect(capturedPayloads[0]).toEqual({
+                ids: ['de.yanone.harakat'],
+                subset: ['fatha-ar']
+            });
+            expect(capturedPayloads[0].font).toBeUndefined();
         });
     });
 });

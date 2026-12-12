@@ -818,6 +818,18 @@ class ModelObjectProxy:
     def __init__(self, js_obj):
         object.__setattr__(self, '_js_obj', js_obj)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        close_fn = getattr(self._js_obj, 'close', None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        return False
+
     def __getattr__(self, name):
         owner_class_name = _infer_model_class_name(self._js_obj)
         if owner_class_name == 'Drawing' and name == 'selection':
@@ -1216,11 +1228,8 @@ def _cp_compile_filters_discover():
             'id': plugin_id,
             'name': str(getattr(instance, 'name', '') or plugin_id),
             'description': str(getattr(instance, 'description', '') or ''),
-            'hasDrawing': callable(getattr(instance, 'filter_drawing_json', None)),
-            'hasPropagated': callable(
-                getattr(instance, 'filter_drawing_json_propagated_anchors', None)
-            ),
-            'hasFont': callable(getattr(instance, 'filter_font_json', None)),
+            'hasDrawing': callable(getattr(instance, 'filter_drawing', None)),
+            'hasFont': callable(getattr(instance, 'filter_font', None)),
             'hasSetup': callable(getattr(instance, 'setup', None)),
             'hasTakedown': callable(getattr(instance, 'takedown', None)),
             'hasGuide': callable(getattr(instance, 'onGuideChange', None)),
@@ -1319,117 +1328,70 @@ def _cp_compile_filter_guide(plugin_id, change_json):
 
 
 def _cp_compile_filters_run(payload_json):
-    """Run the JSON compile hooks. payload is {ids, font, drawings:[{glyphName, drawing}]}."""
+    """Run CompileFilter Contract 3 hooks on an isolated Font.copy() clone.
+
+    payload is ``{ids: list[str], subset: list[str] | None}``.
+    """
     payload = json.loads(payload_json)
     plugins = [
         _CP_COMPILE_FILTERS[plugin_id]
         for plugin_id in payload.get('ids') or []
         if plugin_id in _CP_COMPILE_FILTERS
     ]
-    font = payload.get('font') or {}
-    replaced = {}
-    needs_drawings = any(
-        callable(getattr(plugin, 'filter_drawing_json', None))
-        or callable(getattr(plugin, 'filter_drawing_json_propagated_anchors', None))
-        for plugin in plugins
-    )
-    if needs_drawings:
-        current_drawings = {
-            f"{item['glyphName']}\x1f{item['drawing'].get('id') or ''}": item['drawing']
-            for item in payload.get('drawings') or []
-        }
-        for item in payload.get('drawings') or []:
-            glyph_name = item['glyphName']
-            working = item['drawing']
-            key = f"{glyph_name}\x1f{working.get('id') or ''}"
-            for plugin in plugins:
-                ctx = _cp_compile_filter_ctx(plugin, font, working)
-                drawing_fn = getattr(plugin, 'filter_drawing_json', None)
-                if callable(drawing_fn):
-                    updated = drawing_fn(working, ctx)
-                    if isinstance(updated, dict):
-                        working = updated
-                propagated = getattr(plugin, 'filter_drawing_json_propagated_anchors', None)
-                if callable(propagated):
-                    inherited = item.get('inherited') or {}
-                    anchors = working.setdefault('anchors', [])
-                    names = {anchor.get('name') for anchor in anchors}
-                    for name, point in inherited.items():
-                        if name not in names and isinstance(point, dict):
-                            anchors.append({
-                                'name': name,
-                                'x': point.get('x'),
-                                'y': point.get('y'),
-                            })
-                            names.add(name)
-                    updated = propagated(working, ctx)
-                    if isinstance(updated, dict):
-                        working = updated
-            replaced[key] = working
-            current_drawings[key] = working
-
-        # The font JSON is Babelfont data, so its glyphs keep their `layers` key.
-        # `payload` was freshly parsed above, so mutating `font` in place avoids
-        # a second full-font deep copy in WASM linear memory.
-        compile_font = font
-        for glyph in compile_font.get('glyphs') or []:
-            drawings = []
-            for drawing in glyph.get('layers') or []:
-                key = f"{glyph.get('name')}\x1f{drawing.get('id') or ''}"
-                drawings.append(current_drawings.get(key, drawing))
-            glyph['layers'] = drawings
-    else:
-        compile_font = font
+    raw_subset = payload.get('subset')
+    subset_arg = {str(n) for n in raw_subset if n} if raw_subset else None
 
     chunks = []
     anchor_shifts = []
-    for plugin in plugins:
-        font_fn = getattr(plugin, 'filter_font_json', None)
-        if not callable(font_fn):
-            continue
-        ctx = _cp_compile_filter_ctx(plugin, compile_font, {})
-        result = font_fn(compile_font, ctx)
-        if not isinstance(result, dict):
-            continue
-        if isinstance(result.get('features'), str):
-            chunks.append(result['features'])
-        for shift in result.get('anchorShifts') or []:
-            if isinstance(shift, dict):
-                anchor_shifts.append(shift)
+    if plugins:
+        with Font().copy() as compile_model_font:
+            for plugin in plugins:
+                ctx = _cp_compile_filter_ctx(plugin, compile_model_font, subset_arg)
+                draw_fn = getattr(plugin, 'filter_drawing', None)
+                if callable(draw_fn):
+                    target_glyphs = (
+                        [compile_model_font.findGlyph(n) for n in subset_arg]
+                        if subset_arg is not None
+                        else list(compile_model_font.glyphs or [])
+                    )
+                    for glyph in target_glyphs:
+                        if glyph is None:
+                            continue
+                        for drawing in list(getattr(glyph, 'drawings', None) or []):
+                            draw_fn(drawing, compile_model_font, ctx)
+                font_fn = getattr(plugin, 'filter_font', None)
+                if callable(font_fn):
+                    result = font_fn(compile_model_font, ctx)
+                    if isinstance(result, dict):
+                        if isinstance(result.get('features'), str):
+                            chunks.append(result['features'])
+                        for shift in result.get('anchorShifts') or []:
+                            if isinstance(shift, dict):
+                                anchor_shifts.append(shift)
     return json.dumps({
-        'drawings': replaced,
+        'drawings': {},
         'features': '\n'.join(chunks),
         'anchorShifts': anchor_shifts,
     })
 
 
-def _cp_plugin_settings_bag(format_specific):
-    if not isinstance(format_specific, dict):
-        return {}
-    flat = format_specific.get('com.counterpunch.plugin-settings')
-    if isinstance(flat, dict):
-        return flat
-    com = format_specific.get('com')
-    if not isinstance(com, dict):
-        return {}
-    counterpunch = com.get('counterpunch')
-    if not isinstance(counterpunch, dict):
-        return {}
-    nested = counterpunch.get('plugin-settings')
-    return nested if isinstance(nested, dict) else {}
-
-
-def _cp_compile_filter_ctx(plugin, font, drawing):
-    station_ref = drawing.get('master') if isinstance(drawing, dict) else None
-    station_id = station_ref.get('master') if isinstance(station_ref, dict) else None
-    stations = font.get('masters') or []
-    station = next((item for item in stations if item.get('id') == station_id), None)
-    settings = _cp_plugin_settings_bag(font.get('format_specific') or {})
-    values = (settings.get(getattr(plugin, 'id', ''), {}) or {}).get('values') or {}
+def _cp_compile_filter_ctx(plugin, font, subset):
+    plugin_id = getattr(plugin, 'id', '')
+    settings = {}
+    fs = getattr(font, 'format_specific', None)
+    if fs is not None:
+        raw_fs = _materialize_py_value(fs)
+        if isinstance(raw_fs, dict):
+            bag = raw_fs.get('com.counterpunch.plugin-settings')
+            if isinstance(bag, dict):
+                entry = bag.get(plugin_id)
+                if isinstance(entry, dict) and isinstance(entry.get('values'), dict):
+                    settings = dict(entry['values'])
     return {
-        'station': station,
-        'stationId': station_id,
-        'axes': font.get('axes') or [],
-        'settings': values,
+        'subset': subset,
+        'station': None,
+        'stationId': None,
+        'axes': list(getattr(font, 'axes', None) or []),
+        'settings': settings,
     }
 

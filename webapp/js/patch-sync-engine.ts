@@ -22421,6 +22421,83 @@ export class PatchSyncEngine {
         return update.length > previewLength ? `${base64}...` : base64;
     }
 
+    /**
+     * Commit a batch of structured `ChangeOp` records drained from the Rust
+     * `counterpunch-core` `SessionArena` (`model_take_change_ops_json`) into a
+     * single atomic Y.Doc transaction so undo, collab, and linked windows stay
+     * in lockstep with Rust-initiated mutations.
+     */
+    applyRustChangeOps(
+        ops: Array<Record<string, unknown>>,
+        getGlyphJson: (glyphName: string) => Record<string, unknown> | null,
+        label = 'Rust model edit'
+    ): string[] {
+        if (!Array.isArray(ops) || ops.length === 0) {
+            return [];
+        }
+        const touchedGlyphs = new Set<string>();
+        const removedGlyphs = new Set<string>();
+        for (const op of ops) {
+            if (!op || typeof op !== 'object') continue;
+            const changed = op.GlyphChanged as
+                { glyph_name?: string } | undefined;
+            if (changed?.glyph_name) {
+                touchedGlyphs.add(changed.glyph_name);
+            }
+            const added = op.GlyphAdded as { glyph_name?: string } | undefined;
+            if (added?.glyph_name) {
+                touchedGlyphs.add(added.glyph_name);
+            }
+            const removed = op.GlyphRemoved as
+                { glyph_name?: string } | undefined;
+            if (removed?.glyph_name) {
+                removedGlyphs.add(removed.glyph_name);
+            }
+        }
+        const applied: string[] = [];
+        this.beginTransaction(label, null, {
+            compileChangeSource: 'rust-kernel',
+            compileEditType: null
+        });
+        try {
+            const fontGlyphs = Array.isArray(
+                (this._fontJson as { glyphs?: unknown[] } | null)?.glyphs
+            )
+                ? (this._fontJson as { glyphs: Array<Record<string, unknown>> })
+                      .glyphs
+                : null;
+            for (const name of removedGlyphs) {
+                if (fontGlyphs) {
+                    const idx = fontGlyphs.findIndex((g) => g?.name === name);
+                    if (idx >= 0) {
+                        const prev = fontGlyphs[idx];
+                        fontGlyphs.splice(idx, 1);
+                        this.recordRemove(['glyphs', name], prev);
+                        applied.push(name);
+                    }
+                }
+            }
+            for (const name of touchedGlyphs) {
+                if (removedGlyphs.has(name)) continue;
+                const nextGlyph = getGlyphJson(name);
+                if (!nextGlyph || !fontGlyphs) continue;
+                const idx = fontGlyphs.findIndex((g) => g?.name === name);
+                if (idx >= 0) {
+                    const prev = fontGlyphs[idx];
+                    fontGlyphs[idx] = nextGlyph;
+                    this.recordChange(['glyphs'], name, prev, nextGlyph);
+                } else {
+                    fontGlyphs.push(nextGlyph);
+                    this.recordAdd(['glyphs', name], nextGlyph);
+                }
+                applied.push(name);
+            }
+        } finally {
+            this.endTransaction();
+        }
+        return applied;
+    }
+
     private _notifyChangeLogListeners(): void {
         const entries = this.getChangeLog();
         for (const listener of this._changeLogListeners) {

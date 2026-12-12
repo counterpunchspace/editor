@@ -1,6 +1,11 @@
 # counterpunch
 
-The official Python API and CLI for [Counterpunch](https://counterpunch.space), powered directly by Counterpunch’s pure-Rust kernel (`counterpunch-core`), `fontc` compiler, and `harfrust` OpenType shaper—with zero JavaScript runtime required.
+The official Python API and CLI for [Counterpunch](https://counterpunch.space), powered directly by Counterpunch’s pure-Rust kernel (`counterpunch-core`), [`babelfont-rs`](https://github.com/simoncozens/babelfont-rs) font source model, [`fontc`](https://github.com/googlefonts/fontc) compiler, and [`harfrust`](https://github.com/harfbuzz/harfrust) OpenType shaper—with zero JavaScript runtime required.
+
+## Documentation
+
+- **Production:** [Python API Reference](https://counterpunch.space/documentation/python/06-python-api) · [Standalone Python API & CLI Guide](https://counterpunch.space/documentation/python/08-standalone-python-and-cli)
+- **Preview:** [Python API Reference (Preview)](https://preview.counterpunch.space/documentation/python/06-python-api) · [Standalone Python API & CLI Guide (Preview)](https://preview.counterpunch.space/documentation/python/08-standalone-python-and-cli)
 
 ## Installation
 

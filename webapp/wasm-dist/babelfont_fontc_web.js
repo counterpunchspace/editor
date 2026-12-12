@@ -865,6 +865,113 @@ export function get_stylistic_set_names(font_bytes) {
     }
 }
 
+/**
+ * Register compiled TTF bytes in the `harfrust` font store. Returns a font ID.
+ * @param {Uint8Array} ttf_bytes
+ * @returns {number}
+ */
+export function harfrust_create_font(ttf_bytes) {
+    const ptr0 = passArray8ToWasm0(ttf_bytes, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.harfrust_create_font(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * Destroy a registered `harfrust` font handle.
+ * @param {number} font_id
+ */
+export function harfrust_destroy_font(font_id) {
+    wasm.harfrust_destroy_font(font_id);
+}
+
+/**
+ * Return horizontal advance width for `glyph_id` at current variations (`skrifa`).
+ * @param {number} font_id
+ * @param {number} glyph_id
+ * @returns {number}
+ */
+export function harfrust_glyph_h_advance(font_id, glyph_id) {
+    const ret = wasm.harfrust_glyph_h_advance(font_id, glyph_id);
+    return ret;
+}
+
+/**
+ * Return SVG path string (`M...L...Q...C...Z`) for `glyph_id` at current variations (`skrifa`).
+ * @param {number} font_id
+ * @param {number} glyph_id
+ * @returns {string}
+ */
+export function harfrust_glyph_to_path(font_id, glyph_id) {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.harfrust_glyph_to_path(font_id, glyph_id);
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Set OpenType variation coordinates (`{"wght": 700, "wdth": 100}`) on a `harfrust` font.
+ * @param {number} font_id
+ * @param {string} variations_json
+ */
+export function harfrust_set_variations(font_id, variations_json) {
+    const ptr0 = passStringToWasm0(variations_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.harfrust_set_variations(font_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Shape `text` using `harfrust` and return a JSON array of `{g, cl, ax, ay, dx, dy}`
+ * matching `harfbuzz.js` `buffer.json()` 100%.
+ * @param {number} font_id
+ * @param {string} text
+ * @param {string} features_str
+ * @param {string} direction
+ * @param {string} script
+ * @param {string} language
+ * @returns {string}
+ */
+export function harfrust_shape(font_id, text, features_str, direction, script, language) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(features_str, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(direction, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ptr3 = passStringToWasm0(script, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len3 = WASM_VECTOR_LEN;
+        const ptr4 = passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len4 = WASM_VECTOR_LEN;
+        const ret = wasm.harfrust_shape(font_id, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
+        if (ret[3]) {
+            ptr6 = 0; len6 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    }
+}
+
 export function init() {
     wasm.init();
 }
@@ -1107,6 +1214,676 @@ export function load_ufo_glyphs(layout_entries_json, glifs_json, glyph_names_jso
  */
 export function merge_ydoc_set_into_font_cache() {
     const ret = wasm.merge_ydoc_set_into_font_cache();
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {string} name
+ * @param {number} x
+ * @param {number} y
+ * @returns {string}
+ */
+export function model_add_anchor(handle, glyph_name, drawing_id, name, x, y) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.model_add_anchor(handle, ptr0, len0, ptr1, len1, ptr2, len2, x, y);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Merge a speculative `source_handle` delta into `target_handle` as one atomic batch.
+ * @param {number} target_handle
+ * @param {number} source_handle
+ * @returns {string}
+ */
+export function model_apply_delta(target_handle, source_handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.model_apply_delta(target_handle, source_handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Apply a batch of remote Y.Doc glyph upserts/removals directly into `SessionArena`
+ * (`track_changes = false`) and republish the shared `Arc<babelfont::Font>` snapshot.
+ * @param {number} handle
+ * @param {string} patch_json
+ * @returns {number}
+ */
+export function model_apply_remote_patch(handle, patch_json) {
+    const ptr0 = passStringToWasm0(patch_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_apply_remote_patch(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * Close and free a `FontHandle` and clear its shared worker slot.
+ * @param {number} handle
+ * @returns {boolean}
+ */
+export function model_close_font(handle) {
+    const ret = wasm.model_close_font(handle);
+    return ret !== 0;
+}
+
+/**
+ * Compile a font handle directly on the current thread (used for speculative
+ * `font.copy()` compiles in Pyodide/AI trials or single-threaded fallback).
+ * @param {number} handle
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function model_compile_handle(handle, options_json) {
+    const ptr0 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_compile_handle(handle, ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * Compile a font from the lock-free `SHARED_FONT_SLOTS` directly on the
+ * compile worker thread with zero JS/JSON serialization.
+ * @param {number} handle
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function model_compile_shared_handle(handle, options_json) {
+    const ptr0 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_compile_shared_handle(handle, ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * O(1) copy-on-write clone of an open font (`FontDelta` layer, `track_changes = false`).
+ * @param {number} handle
+ * @returns {number}
+ */
+export function model_copy_font(handle) {
+    const ret = wasm.model_copy_font(handle);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * Fast main-thread subset TTF compile directly from `SessionArena` for live
+ * outline previews without worker round-trip overhead.
+ * @param {number} handle
+ * @param {string} subset_glyphs_json
+ * @param {boolean} skip_features
+ * @returns {Uint8Array}
+ */
+export function model_fast_ttf_patch(handle, subset_glyphs_json, skip_features) {
+    const ptr0 = passStringToWasm0(subset_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_fast_ttf_patch(handle, ptr0, len0, skip_features);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @returns {number}
+ */
+export function model_get_drawing_lsb(handle, glyph_name, drawing_id) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_get_drawing_lsb(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * Pack a drawing's contours/nodes into a flat `Float64Array` for zero-allocation
+ * 60fps canvas rendering:
+ * `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`
+ * `typeCode`: 0 = Move, 1 = Line, 2 = OffCurve, 3 = Curve, 4 = QCurve.
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @returns {Float64Array}
+ */
+export function model_get_drawing_render_buffer(handle, glyph_name, drawing_id) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_get_drawing_render_buffer(handle, ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+    return v3;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @returns {number}
+ */
+export function model_get_drawing_rsb(handle, glyph_name, drawing_id) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_get_drawing_rsb(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * Fast summary of top-level font metadata (without serializing glyphs).
+ * @param {number} handle
+ * @returns {string}
+ */
+export function model_get_font_meta_json(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.model_get_font_meta_json(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @returns {string}
+ */
+export function model_get_glyph_json(handle, glyph_name) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_get_glyph_json(handle, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @returns {string}
+ */
+export function model_get_glyph_names(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.model_get_glyph_names(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} plugin_id
+ * @param {string} setting_id
+ * @returns {string}
+ */
+export function model_get_plugin_setting(handle, plugin_id, setting_id) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(plugin_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(setting_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.model_get_plugin_setting(handle, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Read the glyph count of a published shared font slot (callable from any
+ * thread attached to the shared `WebAssembly.Memory`).
+ * @param {number} handle
+ * @returns {number}
+ */
+export function model_get_shared_font_glyph_count(handle) {
+    const ret = wasm.model_get_shared_font_glyph_count(handle);
+    return ret >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} shape_index
+ * @param {number} node_index
+ * @param {number} x
+ * @param {number} y
+ * @param {string} nodetype
+ * @param {boolean} smooth
+ * @returns {string}
+ */
+export function model_insert_node(handle, glyph_name, drawing_id, shape_index, node_index, x, y, nodetype, smooth) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(nodetype, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.model_insert_node(handle, ptr0, len0, ptr1, len1, shape_index, node_index, x, y, ptr2, len2, smooth);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Open a Babelfont JSON string into the Rust `SessionArena` and publish a
+ * lock-free shared snapshot for the compile worker. Returns `FontHandle(u32)`.
+ * @param {string} json
+ * @param {boolean} automatics
+ * @returns {number}
+ */
+export function model_open_font_json(json, automatics) {
+    const ptr0 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_open_font_json(ptr0, len0, automatics);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * Explicitly publish the latest materialized `Arc<babelfont::Font>` for
+ * `handle` to the lock-free shared worker slot.
+ * @param {number} handle
+ */
+export function model_publish_shared(handle) {
+    const ret = wasm.model_publish_shared(handle);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} anchor_index
+ */
+export function model_remove_anchor(handle, glyph_name, drawing_id, anchor_index) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_remove_anchor(handle, ptr0, len0, ptr1, len1, anchor_index);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Remove a glyph by name from `SessionArena` without emitting local `ChangeOp`s
+ * (used for inbound remote Y.Doc deletions).
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @returns {boolean}
+ */
+export function model_remove_glyph_remote(handle, glyph_name) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_remove_glyph_remote(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} shape_index
+ * @param {number} node_index
+ */
+export function model_remove_node(handle, glyph_name, drawing_id, shape_index, node_index) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_remove_node(handle, ptr0, len0, ptr1, len1, shape_index, node_index);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} lsb
+ */
+export function model_set_drawing_lsb(handle, glyph_name, drawing_id, lsb) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_drawing_lsb(handle, ptr0, len0, ptr1, len1, lsb);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} rsb
+ */
+export function model_set_drawing_rsb(handle, glyph_name, drawing_id, rsb) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_drawing_rsb(handle, ptr0, len0, ptr1, len1, rsb);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} width
+ */
+export function model_set_drawing_width(handle, glyph_name, drawing_id, width) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_drawing_width(handle, ptr0, len0, ptr1, len1, width);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} station_id
+ * @param {string} pair_key
+ * @param {any} value
+ */
+export function model_set_kerning_pair(handle, station_id, pair_key, value) {
+    const ptr0 = passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(pair_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_kerning_pair(handle, ptr0, len0, ptr1, len1, value);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} shape_index
+ * @param {number} node_index
+ * @param {number} x
+ * @param {number} y
+ */
+export function model_set_node_position(handle, glyph_name, drawing_id, shape_index, node_index, x, y) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_node_position(handle, ptr0, len0, ptr1, len1, shape_index, node_index, x, y);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} plugin_id
+ * @param {string} setting_id
+ * @param {string} value_json
+ */
+export function model_set_plugin_setting(handle, plugin_id, setting_id, value_json) {
+    const ptr0 = passStringToWasm0(plugin_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(setting_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.model_set_plugin_setting(handle, ptr0, len0, ptr1, len1, ptr2, len2);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} text
+ * @param {string} location_json
+ * @param {string} features_json
+ * @returns {string}
+ */
+export function model_shape_font(handle, text, location_json, features_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(location_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(features_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.model_shape_font(handle, ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Drain pending `ChangeOp` records emitted by mutations on `handle` as JSON.
+ * @param {number} handle
+ * @returns {string}
+ */
+export function model_take_change_ops_json(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.model_take_change_ops_json(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * Serialize a `FontHandle` back to Babelfont JSON.
+ * @param {number} handle
+ * @returns {string}
+ */
+export function model_to_json(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.model_to_json(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_name
+ * @param {string} drawing_id
+ * @param {number} anchor_index
+ * @param {any} name
+ * @param {any} x
+ * @param {any} y
+ */
+export function model_update_anchor(handle, glyph_name, drawing_id, anchor_index, name, x, y) {
+    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.model_update_anchor(handle, ptr0, len0, ptr1, len1, anchor_index, name, x, y);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Upsert a single glyph JSON into `SessionArena` without emitting local `ChangeOp`s
+ * (used for sparse hydration and inbound remote Y.Doc updates).
+ * @param {number} handle
+ * @param {string} glyph_json
+ */
+export function model_upsert_glyph_json(handle, glyph_json) {
+    const ptr0 = passStringToWasm0(glyph_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.model_upsert_glyph_json(handle, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -1632,7 +2409,7 @@ export function version() {
     }
 }
 
-function __wbg_get_imports() {
+function __wbg_get_imports(memory) {
     const import0 = {
         __proto__: null,
         __wbg___wbindgen_boolean_get_7f1c4dd217655ab6: function(arg0) {
@@ -1658,6 +2435,12 @@ function __wbg_get_imports() {
         __wbg___wbindgen_is_undefined_1296fcc83c2da07a: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
+        },
+        __wbg___wbindgen_number_get_3330675b4e5c3680: function(arg0, arg1) {
+            const obj = arg1;
+            const ret = typeof(obj) === 'number' ? obj : undefined;
+            getDataViewMemory0().setFloat64(arg0 + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
+            getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
         },
         __wbg___wbindgen_string_get_7b8bc463f6cbeefe: function(arg0, arg1) {
             const obj = arg1;
@@ -1692,11 +2475,11 @@ function __wbg_get_imports() {
         __wbg_error_d0b9fd88b7a19297: function(arg0) {
             console.error(arg0);
         },
-        __wbg_getRandomValues_696b3d8d7a0bb3f9: function() { return handleError(function (arg0, arg1) {
-            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        __wbg_getRandomValues_127d43fea0fcc894: function() { return handleError(function (arg0) {
+            globalThis.crypto.getRandomValues(arg0);
         }, arguments); },
-        __wbg_getRandomValues_cc7f052a444bb2ce: function() { return handleError(function (arg0, arg1) {
-            globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
+        __wbg_getRandomValues_3e8db381f1d686d6: function() { return handleError(function (arg0) {
+            globalThis.crypto.getRandomValues(arg0);
         }, arguments); },
         __wbg_getTime_4b23931c93d819bb: function(arg0) {
             const ret = arg0.getTime();
@@ -1769,6 +2552,10 @@ function __wbg_get_imports() {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_new_with_length_3217a89bbca17214: function(arg0) {
+            const ret = new Uint8Array(arg0 >>> 0);
+            return ret;
+        },
         __wbg_prototypesetcall_37f00e1be5c4015a: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },
@@ -1803,6 +2590,10 @@ function __wbg_get_imports() {
             const ret = typeof window === 'undefined' ? null : window;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
         },
+        __wbg_subarray_a61f483a625b1793: function(arg0, arg1, arg2) {
+            const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
+            return ret;
+        },
         __wbg_warn_998077100f0e7387: function(arg0) {
             console.warn(arg0);
         },
@@ -1820,6 +2611,7 @@ function __wbg_get_imports() {
             table.set(offset + 2, true);
             table.set(offset + 3, false);
         },
+        memory: memory || new WebAssembly.Memory({initial:114,maximum:32768,shared:true}),
     };
     return {
         __proto__: null,
@@ -1898,6 +2690,11 @@ function debugString(val) {
     return className;
 }
 
+function getArrayF64FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getFloat64ArrayMemory0().subarray(ptr / 8, ptr / 8 + len);
+}
+
 function getArrayJsValueFromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     const mem = getDataViewMemory0();
@@ -1916,10 +2713,18 @@ function getArrayU8FromWasm0(ptr, len) {
 
 let cachedDataViewMemory0 = null;
 function getDataViewMemory0() {
-    if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer.detached === true || (cachedDataViewMemory0.buffer.detached === undefined && cachedDataViewMemory0.buffer !== wasm.memory.buffer)) {
+    if (cachedDataViewMemory0 === null || cachedDataViewMemory0.buffer !== wasm.memory.buffer) {
         cachedDataViewMemory0 = new DataView(wasm.memory.buffer);
     }
     return cachedDataViewMemory0;
+}
+
+let cachedFloat64ArrayMemory0 = null;
+function getFloat64ArrayMemory0() {
+    if (cachedFloat64ArrayMemory0 === null || cachedFloat64ArrayMemory0.buffer !== wasm.memory.buffer) {
+        cachedFloat64ArrayMemory0 = new Float64Array(wasm.memory.buffer);
+    }
+    return cachedFloat64ArrayMemory0;
 }
 
 function getStringFromWasm0(ptr, len) {
@@ -1929,7 +2734,7 @@ function getStringFromWasm0(ptr, len) {
 
 let cachedUint8ArrayMemory0 = null;
 function getUint8ArrayMemory0() {
-    if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.byteLength === 0) {
+    if (cachedUint8ArrayMemory0 === null || cachedUint8ArrayMemory0.buffer !== wasm.memory.buffer) {
         cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
@@ -1998,8 +2803,9 @@ function takeFromExternrefTable0(idx) {
     return value;
 }
 
-let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });
-cachedTextDecoder.decode();
+let cachedTextDecoder = (typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { ignoreBOM: true, fatal: true }) : undefined);
+if (cachedTextDecoder) cachedTextDecoder.decode();
+
 const MAX_SAFARI_DECODE_BYTES = 2146435072;
 let numBytesDecoded = 0;
 function decodeText(ptr, len) {
@@ -2009,12 +2815,12 @@ function decodeText(ptr, len) {
         cachedTextDecoder.decode();
         numBytesDecoded = len;
     }
-    return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
+    return cachedTextDecoder.decode(getUint8ArrayMemory0().slice(ptr, ptr + len));
 }
 
-const cachedTextEncoder = new TextEncoder();
+const cachedTextEncoder = (typeof TextEncoder !== 'undefined' ? new TextEncoder() : undefined);
 
-if (!('encodeInto' in cachedTextEncoder)) {
+if (cachedTextEncoder) {
     cachedTextEncoder.encodeInto = function (arg, view) {
         const buf = cachedTextEncoder.encode(arg);
         view.set(buf);
@@ -2028,12 +2834,17 @@ if (!('encodeInto' in cachedTextEncoder)) {
 let WASM_VECTOR_LEN = 0;
 
 let wasmModule, wasm;
-function __wbg_finalize_init(instance, module) {
+function __wbg_finalize_init(instance, module, thread_stack_size) {
     wasm = instance.exports;
     wasmModule = module;
     cachedDataViewMemory0 = null;
+    cachedFloat64ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
-    wasm.__wbindgen_start();
+    if (typeof thread_stack_size !== 'undefined' && (typeof thread_stack_size !== 'number' || thread_stack_size === 0 || thread_stack_size % 65536 !== 0)) {
+        throw new Error('invalid stack size');
+    }
+
+    wasm.__wbindgen_start(thread_stack_size);
     return wasm;
 }
 
@@ -2072,33 +2883,33 @@ async function __wbg_load(module, imports) {
     }
 }
 
-function initSync(module) {
+function initSync(module, memory) {
     if (wasm !== undefined) return wasm;
 
-
+    let thread_stack_size
     if (module !== undefined) {
         if (Object.getPrototypeOf(module) === Object.prototype) {
-            ({module} = module)
+            ({module, memory, thread_stack_size} = module)
         } else {
             console.warn('using deprecated parameters for `initSync()`; pass a single object instead')
         }
     }
 
-    const imports = __wbg_get_imports();
+    const imports = __wbg_get_imports(memory);
     if (!(module instanceof WebAssembly.Module)) {
         module = new WebAssembly.Module(module);
     }
     const instance = new WebAssembly.Instance(module, imports);
-    return __wbg_finalize_init(instance, module);
+    return __wbg_finalize_init(instance, module, thread_stack_size);
 }
 
-async function __wbg_init(module_or_path) {
+async function __wbg_init(module_or_path, memory) {
     if (wasm !== undefined) return wasm;
 
-
+    let thread_stack_size
     if (module_or_path !== undefined) {
         if (Object.getPrototypeOf(module_or_path) === Object.prototype) {
-            ({module_or_path} = module_or_path)
+            ({module_or_path, memory, thread_stack_size} = module_or_path)
         } else {
             console.warn('using deprecated parameters for the initialization function; pass a single object instead')
         }
@@ -2107,7 +2918,7 @@ async function __wbg_init(module_or_path) {
     if (module_or_path === undefined) {
         module_or_path = new URL('babelfont_fontc_web_bg.wasm', import.meta.url);
     }
-    const imports = __wbg_get_imports();
+    const imports = __wbg_get_imports(memory);
 
     if (typeof module_or_path === 'string' || (typeof Request === 'function' && module_or_path instanceof Request) || (typeof URL === 'function' && module_or_path instanceof URL)) {
         module_or_path = fetch(module_or_path);
@@ -2115,7 +2926,7 @@ async function __wbg_init(module_or_path) {
 
     const { instance, module } = await __wbg_load(await module_or_path, imports);
 
-    return __wbg_finalize_init(instance, module);
+    return __wbg_finalize_init(instance, module, thread_stack_size);
 }
 
 export { initSync, __wbg_init as default };

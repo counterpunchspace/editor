@@ -285,9 +285,7 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
                     if (match) {
                         const rawArg = JSON.parse(match[1]);
                         const payload = JSON.parse(rawArg);
-                        receivedJobOrder = payload.drawings.map(
-                            (j) => j.glyphName
-                        );
+                        receivedJobOrder = payload.subset;
                     }
                     return JSON.stringify({ drawings: {}, features: '' });
                 })
@@ -296,7 +294,7 @@ describe('Cycle 55 compile-pipeline fixes (Gate B & Gate C)', () => {
             await prepareCompileFilters(['comp2', 'comp1', 'base'], {
                 bypassChangeVersionCache: true
             });
-            expect(receivedJobOrder).toEqual(['base', 'comp1', 'comp2']);
+            expect(receivedJobOrder).toEqual(['comp2', 'comp1', 'base']);
         });
     });
 

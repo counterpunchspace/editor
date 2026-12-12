@@ -1,12 +1,11 @@
 /**
- * CompileFilter host. Plugins are Python entry points. The JSON compile hooks
- * see Babelfont JSON. setup, takedown, and onGuideChange see the live font.
+ * CompileFilter host (Contract 3). Plugins are Python entry points.
+ * `filter_drawing` and `filter_font` run on an isolated `Font.copy()` clone
+ * with zero Babelfont JSON serialization. `setup`, `takedown`, and
+ * `onGuideChange` see the live font.
  */
 
-import {
-    DecomposedAffineTransform,
-    writePluginSettingValue
-} from './babelfont-model';
+import { writePluginSettingValue } from './babelfont-model';
 import { processCommittedEdit } from './compiled-edit-funnel';
 import { fingerprintFontJsonParts } from './font-json-fingerprint';
 import { isReadOnlyFontError } from './glyph-canvas/edit-refusal-notice';
@@ -35,12 +34,6 @@ export interface GuideChange {
     name?: string;
     pos?: { x?: number; y?: number; angle?: number };
     previous?: { x?: number; y?: number; name?: string };
-}
-
-interface DrawingJob {
-    glyphName: string;
-    drawing: Record<string, unknown>;
-    inherited?: Record<string, { x: number; y: number }>;
 }
 
 type CachedAnchorShift = {
@@ -93,10 +86,8 @@ type CompileFilterFontDrawing = {
     location?: Record<string, number>;
     anchors?: Array<{ name?: string; x?: number; y?: number }>;
     format_specific?: Record<string, unknown>;
-    data?: { shapes?: RawShape[] };
     toCompileJSON?: () => Record<string, unknown>;
     toJSON?: () => Record<string, unknown>;
-    computedAnchors?: () => Record<string, { x: number; y: number }>;
     setPluginSetting?: (
         pluginId: string,
         settingId: string,
@@ -585,56 +576,6 @@ export async function onCompileFilterGuideChange(
     return wrote;
 }
 
-function componentDepth(
-    glyphName: string,
-    glyphs: Map<string, { drawings?: Array<Record<string, unknown>> }>,
-    seen: Set<string>,
-    memo?: Map<string, number>
-): number {
-    if (seen.has(glyphName)) {
-        return 0;
-    }
-    const cached = memo?.get(glyphName);
-    if (cached !== undefined) {
-        return cached;
-    }
-    const glyph = glyphs.get(glyphName);
-    if (!glyph) {
-        return 0;
-    }
-    seen.add(glyphName);
-    let best = 0;
-    for (const drawing of glyph.drawings || []) {
-        const shapes = drawing.shapes as
-            Array<{ reference?: string }> | undefined;
-        if (shapes) {
-            for (const shape of shapes) {
-                if (shape.reference) {
-                    best = Math.max(
-                        best,
-                        1 + componentDepth(shape.reference, glyphs, seen, memo)
-                    );
-                }
-            }
-        }
-        const components = drawing.components as
-            Array<{ reference?: string }> | undefined;
-        if (components) {
-            for (const comp of components) {
-                if (comp.reference) {
-                    best = Math.max(
-                        best,
-                        1 + componentDepth(comp.reference, glyphs, seen, memo)
-                    );
-                }
-            }
-        }
-    }
-    seen.delete(glyphName);
-    memo?.set(glyphName, best);
-    return best;
-}
-
 const SUBST_CLOSURE_TAGS = new Set([
     'ccmp',
     'isol',
@@ -729,258 +670,6 @@ export function glyphNamesClosedBySubstitutions(
         }
     }
     return closed;
-}
-
-const VOWEL_CODEPOINTS = new Set<number>([
-    ...Array.from({ length: 0x0656 - 0x064b }, (_, index) => 0x064b + index),
-    0x065a,
-    0x065b,
-    0x0670
-]);
-
-type InkGlyph = {
-    name: string;
-    codepoints?: number[];
-    drawings?: Array<{
-        anchors?: Array<{ name?: string }>;
-        station?: { master?: string };
-        data?: { shapes?: RawShape[] };
-    }>;
-};
-
-type RawNode = { x?: number; y?: number };
-type RawShape = {
-    nodes?: RawNode[];
-    reference?: string;
-    transform?: unknown;
-    Path?: { nodes?: RawNode[] };
-    Component?: { reference?: string; transform?: unknown };
-};
-
-function isAboveVowel(glyph: InkGlyph): boolean {
-    const codepoints = glyph.codepoints || [];
-    if (
-        !codepoints.some((codepoint) => VOWEL_CODEPOINTS.has(Number(codepoint)))
-    ) {
-        return false;
-    }
-    return (glyph.drawings || []).some((drawing) =>
-        (drawing.anchors || []).some((anchor) => anchor.name === '_top')
-    );
-}
-
-function shapeNodes(shape: RawShape): RawNode[] | null {
-    if (Array.isArray(shape.nodes)) {
-        return shape.nodes;
-    }
-    if (Array.isArray(shape.Path?.nodes)) {
-        return shape.Path.nodes;
-    }
-    return null;
-}
-
-function shapeComponent(
-    shape: RawShape
-): { reference: string; transform?: unknown } | null {
-    if (typeof shape.reference === 'string') {
-        return { reference: shape.reference, transform: shape.transform };
-    }
-    if (typeof shape.Component?.reference === 'string') {
-        return {
-            reference: shape.Component.reference,
-            transform: shape.Component.transform
-        };
-    }
-    return null;
-}
-
-function shapeMatrix(transform: unknown): number[] | null {
-    if (!transform) {
-        return null;
-    }
-    if (Array.isArray(transform)) {
-        return transform.length >= 6 ? transform : null;
-    }
-    try {
-        return DecomposedAffineTransform.toAffine(
-            transform as Parameters<
-                typeof DecomposedAffineTransform.toAffine
-            >[0]
-        );
-    } catch {
-        return null;
-    }
-}
-
-const IDENTITY_Y = (_x: number, y: number): number => y;
-
-function drawingInkBounds(
-    drawing: InkGlyph['drawings'] extends Array<infer T> | undefined
-        ? T
-        : never,
-    glyphName: string,
-    glyphs: Map<string, InkGlyph>,
-    seen: Set<string>,
-    apply: (x: number, y: number) => number = IDENTITY_Y,
-    memo?: Map<string, { yMin: number; yMax: number } | undefined>,
-    cycleFlag?: { sawCycle: boolean }
-): { yMin: number; yMax: number } | undefined {
-    if (seen.has(glyphName)) {
-        if (cycleFlag) {
-            cycleFlag.sawCycle = true;
-        }
-        return undefined;
-    }
-    const isIdentity = apply === IDENTITY_Y;
-    const stationId = drawing.station?.master;
-    const memoKey =
-        memo && isIdentity ? `${glyphName}\u001f${stationId ?? ''}` : null;
-    if (memoKey !== null && memo!.has(memoKey)) {
-        return memo!.get(memoKey);
-    }
-    seen.add(glyphName);
-    const localCycleFlag = { sawCycle: false };
-    try {
-        let yMin: number | undefined;
-        let yMax: number | undefined;
-        const consider = (x: number, y: number) => {
-            const transformed = apply(x, y);
-            if (!Number.isFinite(transformed)) {
-                return;
-            }
-            if (yMin === undefined || transformed < yMin) {
-                yMin = transformed;
-            }
-            if (yMax === undefined || transformed > yMax) {
-                yMax = transformed;
-            }
-        };
-        for (const shape of drawing.data?.shapes || []) {
-            const nodes = shapeNodes(shape);
-            if (nodes) {
-                for (const node of nodes) {
-                    const y = node?.y;
-                    if (typeof y === 'number') {
-                        consider(node.x || 0, y);
-                    }
-                }
-                continue;
-            }
-            const component = shapeComponent(shape);
-            if (!component) {
-                continue;
-            }
-            if (seen.has(component.reference)) {
-                localCycleFlag.sawCycle = true;
-                continue;
-            }
-            const referenced = glyphs.get(component.reference);
-            const referencedDrawing =
-                (referenced?.drawings || []).find(
-                    (item) => item.station?.master === stationId
-                ) || referenced?.drawings?.[0];
-            if (!referencedDrawing) {
-                continue;
-            }
-            const matrix = shapeMatrix(component.transform);
-            let nested: { yMin: number; yMax: number } | undefined;
-            if (
-                isIdentity &&
-                matrix &&
-                matrix[1] === 0 &&
-                matrix[3] === 1 &&
-                Number.isFinite(matrix[5] || 0)
-            ) {
-                // Pure Y translation: reuse identity-transform memo entry for the component.
-                const dy = matrix[5] || 0;
-                const rawNested = drawingInkBounds(
-                    referencedDrawing,
-                    component.reference,
-                    glyphs,
-                    seen,
-                    IDENTITY_Y,
-                    memo,
-                    localCycleFlag
-                );
-                if (rawNested) {
-                    nested = {
-                        yMin: rawNested.yMin + dy,
-                        yMax: rawNested.yMax + dy
-                    };
-                }
-            } else {
-                const nestedApply = matrix
-                    ? (x: number, y: number) =>
-                          apply(
-                              matrix[0] * x + matrix[2] * y + (matrix[4] || 0),
-                              matrix[1] * x + matrix[3] * y + (matrix[5] || 0)
-                          )
-                    : apply;
-                nested = drawingInkBounds(
-                    referencedDrawing,
-                    component.reference,
-                    glyphs,
-                    seen,
-                    nestedApply,
-                    memo,
-                    localCycleFlag
-                );
-            }
-            if (!nested) {
-                continue;
-            }
-            if (yMin === undefined || nested.yMin < yMin) {
-                yMin = nested.yMin;
-            }
-            if (yMax === undefined || nested.yMax > yMax) {
-                yMax = nested.yMax;
-            }
-        }
-        const result =
-            yMin === undefined || yMax === undefined
-                ? undefined
-                : { yMin, yMax };
-        if (memoKey !== null && !localCycleFlag.sawCycle) {
-            memo!.set(memoKey, result);
-        }
-        if (localCycleFlag.sawCycle && cycleFlag) {
-            cycleFlag.sawCycle = true;
-        }
-        return result;
-    } finally {
-        seen.delete(glyphName);
-    }
-}
-
-function pluginSettingsRecord(drawing: {
-    format_specific?: Record<string, unknown>;
-}): { format_specific?: Record<string, unknown> } {
-    const bag = drawing.format_specific?.['com.counterpunch.plugin-settings'];
-    if (!bag || typeof bag !== 'object') {
-        return {};
-    }
-    return {
-        format_specific: {
-            'com.counterpunch.plugin-settings': bag
-        }
-    };
-}
-
-function componentRecords(drawing: { data?: { shapes?: RawShape[] } }): {
-    components?: Array<{ reference: string; matrix: number[] }>;
-} {
-    const components: Array<{ reference: string; matrix: number[] }> = [];
-    for (const shape of drawing.data?.shapes || []) {
-        const component = shapeComponent(shape);
-        if (!component) {
-            continue;
-        }
-        components.push({
-            reference: component.reference,
-            matrix: shapeMatrix(component.transform) || [1, 0, 0, 1, 0, 0]
-        });
-    }
-    return components.length > 0 ? { components } : {};
 }
 
 export interface TransientAnchor {
@@ -1225,71 +914,26 @@ function anchorShiftDrawingUpdates(
     return updates;
 }
 
-function anchorOnlyDrawingRecord(drawing: {
-    id?: string;
-    is_background?: boolean;
-    station?: { type?: string; master?: string };
-    location?: Record<string, number>;
-    anchors?: Array<{ name?: string; x?: number; y?: number }>;
-}): Record<string, unknown> {
-    return {
-        id: drawing.id,
-        is_background: drawing.is_background === true,
-        master: drawing.station
-            ? { type: drawing.station.type, master: drawing.station.master }
-            : undefined,
-        location: drawing.location ? { ...drawing.location } : undefined,
-        anchors: (drawing.anchors || [])
-            .filter((anchor) => Boolean(anchor.name))
-            .map((anchor) => ({
-                name: anchor.name,
-                x: Number(anchor.x) || 0,
-                y: Number(anchor.y) || 0
-            })),
-        ...pluginSettingsRecord(
-            drawing as {
-                format_specific?: Record<string, unknown>;
-            }
-        ),
-        ...componentRecords(drawing as { data?: { shapes?: RawShape[] } })
-    };
-}
-
-function compileFilterStationRecord(station: unknown): Record<string, unknown> {
-    if (!station || typeof station !== 'object') {
-        return {};
-    }
-    const raw = station as Record<string, unknown>;
-    const record: Record<string, unknown> = {};
-    for (const key of [
-        'id',
-        'name',
-        'location',
-        'metrics',
-        'active',
-        'format_specific',
-        'custom_ot_values'
-    ]) {
-        if (raw[key] !== undefined) {
-            record[key] = raw[key];
+function drawingUpdatesFromMap(
+    rawDrawings: Record<string, unknown> | undefined
+): Array<{ glyphName: string; layerId: string; layerData: unknown }> {
+    const updates: Array<{
+        glyphName: string;
+        layerId: string;
+        layerData: unknown;
+    }> = [];
+    for (const [key, layerData] of Object.entries(rawDrawings || {})) {
+        const sep = key.indexOf('\u001f');
+        if (sep <= 0 || sep >= key.length - 1) {
+            continue;
         }
+        updates.push({
+            glyphName: key.slice(0, sep),
+            layerId: key.slice(sep + 1),
+            layerData
+        });
     }
-    return record;
-}
-
-function drawingRecord(drawing: {
-    toCompileJSON?: () => Record<string, unknown>;
-    toJSON?: () => Record<string, unknown>;
-    id?: string;
-    computedAnchors?: () => Record<string, { x: number; y: number }>;
-}): Record<string, unknown> {
-    if (typeof drawing.toCompileJSON === 'function') {
-        return drawing.toCompileJSON();
-    }
-    if (typeof drawing.toJSON === 'function') {
-        return drawing.toJSON();
-    }
-    return JSON.parse(JSON.stringify(drawing)) as Record<string, unknown>;
+    return updates;
 }
 
 export async function prepareCompileFilters(
@@ -1322,12 +966,7 @@ export async function prepareCompileFilters(
     if (active.length === 0) {
         return { drawingUpdates: [], features: '' };
     }
-    // Layer hooks need outlines. Font-only hooks (Harakat) need anchors,
-    // names, and codepoints, and serializing every outline on each edit
-    // dominated compile time.
-    const needsDrawingData = active.some(
-        (info) => info.hasDrawing || info.hasPropagated
-    );
+    const needsDrawingData = active.some((info) => info.hasDrawing);
     const activeIds = active.map((info) => info.id);
     const activeIdsKey = activeIds.join(',');
     const subsetKey =
@@ -1342,7 +981,7 @@ export async function prepareCompileFilters(
             : null;
     // Uncommitted live previews mutate the in-memory model before changeVersion
     // increments on commit; bypass the O(1) changeVersion shortcut so live
-    // frames hash live anchors/ink bounds and stay 100% point-identical to commit.
+    // frames run against the live model and stay 100% point-identical to commit.
     const hasUncommittedPreview =
         options?.bypassChangeVersionCache === true ||
         Boolean(
@@ -1367,7 +1006,6 @@ export async function prepareCompileFilters(
             features: compileFilterCacheState.features
         };
     }
-    const wantsAnchors = active.some((info) => info.hasPropagated);
     const selected = new Set(glyphNames || []);
     const glyphs = new Map(
         (font.glyphs || []).map((glyph) => [glyph.name, glyph])
@@ -1383,226 +1021,90 @@ export async function prepareCompileFilters(
             selected.add(name);
         }
     }
-    const included: NonNullable<typeof font.glyphs> = [];
-    const boundsOnly: NonNullable<typeof font.glyphs> = [];
+    const subsetGlyphNames: string[] = [];
     for (const glyph of font.glyphs || []) {
         if (glyph.exported === false) {
             continue;
         }
         if (selected.size === 0 || selected.has(glyph.name)) {
-            included.push(glyph);
-        } else if (isAboveVowel(glyph as InkGlyph)) {
-            boundsOnly.push(glyph);
+            subsetGlyphNames.push(glyph.name);
         }
     }
-    const jobs: Array<{
-        glyphName: string;
-        depth: number;
-        drawing: DrawingJob['drawing'];
-        inherited?: DrawingJob['inherited'];
-    }> = [];
-    const serializedDrawingRecords = new Map<object, Record<string, unknown>>();
-    if (needsDrawingData) {
-        const depthByGlyph = new Map<string, number>();
-        const seen = new Set<string>();
-        for (const glyph of included) {
-            const depth = componentDepth(
-                glyph.name,
-                glyphs,
-                seen,
-                depthByGlyph
-            );
-            for (const drawing of glyph.drawings || []) {
-                if (drawing.is_background) {
-                    continue;
-                }
-                const record = drawingRecord(drawing);
-                serializedDrawingRecords.set(drawing, record);
-                jobs.push({
-                    glyphName: glyph.name,
-                    depth,
-                    drawing: record,
-                    inherited: wantsAnchors
-                        ? drawing.computedAnchors?.() || {}
-                        : undefined
-                });
-            }
-        }
-        jobs.sort((left, right) => left.depth - right.depth);
-    }
 
-    const inkGlyphs = glyphs as Map<string, InkGlyph>;
-    const inkBoundsSeen = new Set<string>();
-    const inkBoundsMemo = new Map<
-        string,
-        { yMin: number; yMax: number } | undefined
-    >();
-    const drawingJson = (
-        glyph: (typeof included)[number],
-        boundsOnlyGlyph: boolean
-    ) => {
-        const aboveVowel = boundsOnlyGlyph || isAboveVowel(glyph as InkGlyph);
-        return {
-            name: glyph.name,
-            exported: glyph.exported,
-            category: glyph.category,
-            codepoints: glyph.codepoints,
-            ...(boundsOnlyGlyph ? { boundsOnly: true } : {}),
-            layers: (glyph.drawings || []).map((drawing) => {
-                const record =
-                    needsDrawingData && !boundsOnlyGlyph
-                        ? (serializedDrawingRecords.get(drawing) ??
-                          drawingRecord(drawing))
-                        : anchorOnlyDrawingRecord(
-                              drawing as {
-                                  id?: string;
-                                  is_background?: boolean;
-                                  station?: { type?: string; master?: string };
-                                  location?: Record<string, number>;
-                                  anchors?: Array<{
-                                      name?: string;
-                                      x?: number;
-                                      y?: number;
-                                  }>;
-                              }
-                          );
-                if (!aboveVowel) {
-                    return record;
-                }
-                const bounds = drawingInkBounds(
-                    drawing as InkGlyph['drawings'] extends
-                        Array<infer T> | undefined
-                        ? T
-                        : never,
-                    glyph.name,
-                    inkGlyphs,
-                    inkBoundsSeen,
-                    IDENTITY_Y,
-                    inkBoundsMemo
-                );
-                return bounds === undefined
-                    ? record
-                    : { ...record, yMin: bounds.yMin, yMax: bounds.yMax };
-            })
-        };
-    };
-
-    const fontJson = {
-        upm: font.upm,
-        masters: (font.stations || []).map(compileFilterStationRecord),
-        axes: font.axes,
-        features: font.features,
-        format_specific: font.format_specific,
-        glyphs: [
-            ...included.map((glyph) => drawingJson(glyph, false)),
-            ...boundsOnly.map((glyph) => drawingJson(glyph, true))
-        ]
-    };
+    // CompileFilter Contract 3: pass only active plugin IDs and the subset
+    // glyph names; Python runs filter_drawing / filter_font directly on an
+    // isolated Font.copy() clone with zero Babelfont JSON serialization.
     const shiftGlyphMap = glyphs as unknown as Map<string, AnchorShiftGlyph>;
-    if (!needsDrawingData) {
-        const fontJsonStr = JSON.stringify(fontJson);
-        const featureKeyHash = fingerprintFontJsonParts([
-            activeIdsKey,
-            '\u001f',
-            fontJsonStr
-        ]);
-        const fastPathMeta =
-            !hasUncommittedPreview && currentChangeVersion !== null
-                ? {
-                      fontRef: new WeakRef(font),
-                      changeVersion: currentChangeVersion,
-                      activeIdsKey,
-                      subsetKey
-                  }
-                : undefined;
-        if (
-            compileFilterCacheState.kind === 'warm' &&
-            compileFilterCacheState.featureKeyHash === featureKeyHash
-        ) {
-            if (fastPathMeta) {
-                compileFilterCacheState = {
-                    ...compileFilterCacheState,
-                    ...fastPathMeta
-                };
-            }
-            return {
-                drawingUpdates: anchorShiftDrawingUpdates(
-                    font,
-                    compileFilterCacheState.anchorShifts,
-                    shiftGlyphMap
-                ),
-                features: compileFilterCacheState.features
-            };
-        }
-        const startEpoch = compileFilterCacheState.epoch;
-        const payloadJson = `{"ids":${JSON.stringify(activeIds)},"font":${fontJsonStr},"drawings":[]}`;
-        const parsed = await runCompileFiltersPython(payloadJson);
-        const features = parsed.features || '';
-        if (compileFilterCacheState.epoch === startEpoch) {
+    const featureKeyHash = fingerprintFontJsonParts([
+        activeIdsKey,
+        '\u001f',
+        subsetKey,
+        '\u001f',
+        String(currentChangeVersion ?? ''),
+        '\u001f',
+        JSON.stringify(
+            font.format_specific?.['com.counterpunch.plugin-settings'] ?? null
+        )
+    ]);
+    const fastPathMeta =
+        !hasUncommittedPreview && currentChangeVersion !== null
+            ? {
+                  fontRef: new WeakRef(font),
+                  changeVersion: currentChangeVersion,
+                  activeIdsKey,
+                  subsetKey
+              }
+            : undefined;
+    if (
+        !hasUncommittedPreview &&
+        !needsDrawingData &&
+        compileFilterCacheState.kind === 'warm' &&
+        compileFilterCacheState.featureKeyHash === featureKeyHash
+    ) {
+        if (fastPathMeta) {
             compileFilterCacheState = {
-                kind: 'warm',
-                epoch: startEpoch,
-                featureKeyHash,
-                features,
-                anchorShifts: parsed.anchorShifts,
+                ...compileFilterCacheState,
                 ...fastPathMeta
             };
         }
         return {
             drawingUpdates: anchorShiftDrawingUpdates(
                 font,
-                parsed.anchorShifts,
+                compileFilterCacheState.anchorShifts,
                 shiftGlyphMap
             ),
-            features
+            features: compileFilterCacheState.features
         };
     }
-    const parsed = await runCompileFiltersPython(
-        JSON.stringify({
-            ids: activeIds,
-            font: fontJson,
-            drawings: jobs.map((job) => ({
-                glyphName: job.glyphName,
-                drawing: job.drawing,
-                inherited: job.inherited
-            }))
-        })
-    );
-
-    const drawingUpdates: Array<{
-        glyphName: string;
-        layerId: string;
-        layerData: unknown;
-    }> = [];
-    const drawingUpdatesByKey = new Map<
+    const startEpoch = compileFilterCacheState.epoch;
+    const payloadJson = JSON.stringify({
+        ids: activeIds,
+        subset: subsetGlyphNames
+    });
+    const parsed = await runCompileFiltersPython(payloadJson);
+    const features = parsed.features || '';
+    if (compileFilterCacheState.epoch === startEpoch && !needsDrawingData) {
+        compileFilterCacheState = {
+            kind: 'warm',
+            epoch: startEpoch,
+            featureKeyHash,
+            features,
+            anchorShifts: parsed.anchorShifts,
+            ...fastPathMeta
+        };
+    }
+    const drawingUpdates = drawingUpdatesFromMap(parsed.drawings);
+    const byKey = new Map<
         string,
         { glyphName: string; layerId: string; layerData: unknown }
     >();
-    for (const [key, drawingData] of Object.entries(parsed.drawings || {})) {
-        const separator = key.indexOf('\u001f');
-        if (separator <= 0 || separator >= key.length - 1) {
-            continue;
-        }
-        const entry = {
-            glyphName: key.slice(0, separator),
-            layerId: key.slice(separator + 1),
-            layerData: drawingData
-        };
-        drawingUpdates.push(entry);
-        drawingUpdatesByKey.set(key, entry);
+    for (const upd of drawingUpdates) {
+        byKey.set(`${upd.glyphName}\u001f${upd.layerId}`, upd);
     }
-    const unmergedShifts: Array<{
-        glyph: string;
-        drawingId: string;
-        dx: number;
-    }> = [];
+    const unmatchedShifts: CachedAnchorShift[] = [];
     for (const shift of parsed.anchorShifts || []) {
-        if (!shift.dx) {
-            continue;
-        }
-        const existing = drawingUpdatesByKey.get(
-            `${shift.glyph}\u001f${shift.drawingId}`
-        );
+        if (!shift.dx) continue;
+        const existing = byKey.get(`${shift.glyph}\u001f${shift.drawingId}`);
         if (
             existing &&
             existing.layerData &&
@@ -1613,15 +1115,18 @@ export async function prepareCompileFilters(
                 shift.dx
             );
         } else {
-            unmergedShifts.push(shift);
+            unmatchedShifts.push(shift);
         }
     }
-    if (unmergedShifts.length > 0) {
+    if (unmatchedShifts.length > 0) {
         drawingUpdates.push(
-            ...anchorShiftDrawingUpdates(font, unmergedShifts, shiftGlyphMap)
+            ...anchorShiftDrawingUpdates(font, unmatchedShifts, shiftGlyphMap)
         );
     }
-    return { drawingUpdates, features: parsed.features || '' };
+    return {
+        drawingUpdates,
+        features
+    };
 }
 
 declare global {

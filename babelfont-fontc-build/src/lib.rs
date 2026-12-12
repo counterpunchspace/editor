@@ -73,6 +73,10 @@ mod gsub_closure;
 // Surgical binary TTF table patching for live outline editing (P2)
 mod fast_ttf_patch;
 
+// Phase 3: Pure-Rust counterpunch-core model bridge + shared-memory ArcSwap + harfrust shaping
+mod model_bridge;
+pub use model_bridge::*;
+
 // Global storage for cached fonts
 // Use a Mutex to allow safe mutable access from multiple calls
 

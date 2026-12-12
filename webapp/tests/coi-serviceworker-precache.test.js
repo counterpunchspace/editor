@@ -67,7 +67,10 @@ describe('precache manifest', () => {
 
         expect(vendorSrcs.length).toBeGreaterThan(0);
         expect(urls.sort()).toEqual([...new Set(vendorSrcs)].sort());
-        expect(urls).toContain('./vendor/harfbuzzjs@0.8.0/hb.js');
+        expect(urls).not.toContain('./vendor/harfbuzzjs@0.8.0/hb.js');
+        expect(urls).toContain(
+            './vendor/ace-builds@1.32.2/src-min-noconflict/ace.js'
+        );
         // Scripts and stylesheets are all same-origin (links may point out).
         expect(html).not.toMatch(/<script[^>]*\ssrc="https?:\/\//);
         expect(html).not.toMatch(/<link[^>]*\shref="https?:\/\//);

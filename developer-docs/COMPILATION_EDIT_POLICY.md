@@ -21,9 +21,16 @@ The policy is implemented primarily in these files:
 - `webapp/js/font-manager.ts`
 - `webapp/js/font-compilation.ts`
 - `webapp/js/fontc-worker.ts`
+- `webapp/js/rust-kernel.ts` — shared-memory Rust WASM kernel (`counterpunch-core`, `harfrust`, `skrifa`, `ArcSwap` worker handoff)
 - `webapp/js/compiled-edit-funnel.ts` — single post-commit reaction owner
 
 When these files disagree with this document, treat that as a bug and reconcile them immediately.
+
+## Shared-Memory Rust Kernel & Pure-Rust Shaping
+
+The main thread (`webapp/js/rust-kernel.ts`) and `webapp/js/fontc-worker.ts` share a single `SharedArrayBuffer`-backed `WebAssembly.Memory` (`babelfont_fontc_web`).
+- Browser OpenType shaping and glyph outline extraction run in pure Rust (`harfrust` + `skrifa`) inside this shared WASM module; `harfbuzz.js` (`hb.wasm`) is retired from the browser runtime.
+- Speculative `Font.copy()` trials, `font.compile()`, `font.shape()`, `font.fastTtfPatch()`, and CompileFilter Contract 3 hooks (`filter_drawing`, `filter_font`) run on isolated `FontDelta` clones without touching Y.Doc, undo history, or UI state, and can hand off `Arc<babelfont::Font>` snapshots to `fontc-worker.ts` (`compileSharedHandle`) via lock-free `ArcSwap`.
 
 ## Sparse Worker Shards
 

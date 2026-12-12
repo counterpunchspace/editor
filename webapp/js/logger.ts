@@ -26,6 +26,7 @@ export const FACILITY_REGISTRY: Record<string, boolean> = {
     AutoCompileManager: false,
     BabelfontModel: false,
     BinaryFontExport: false,
+    RustKernel: false,
     Bootstrap: false,
     CanvasPluginManager: false,
     PatchSyncEngine: false,

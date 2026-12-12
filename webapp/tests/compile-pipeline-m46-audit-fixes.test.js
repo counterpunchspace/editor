@@ -367,14 +367,12 @@ describe('Cycle 46 compile-pipeline audit fixes', () => {
             const first = await host.prepareCompileFilters(['fatha-ar']);
             expect(first.features).toBe('pos mark 0;');
             expect(runCount).toBe(1);
-            // `dot` was referenced 3 times across `fatha-ar` (2x) and
-            // `fatha-ar.alt` (1x), but memoized after the first walk (2 nodes).
-            expect(sharedComponentNodeReads).toBe(2);
-            const fathaPayload = capturedPayloads[0].font.glyphs.find(
-                (g) => g.name === 'fatha-ar'
-            );
-            expect(fathaPayload.layers[0].yMin).toBe(120);
-            expect(fathaPayload.layers[0].yMax).toBe(190);
+            // Contract 3 performs zero JS outline/node walks; Python inspects Font.copy() directly.
+            expect(sharedComponentNodeReads).toBe(0);
+            expect(capturedPayloads[0]).toEqual({
+                ids: ['de.yanone.harakat'],
+                subset: ['fatha-ar', 'fatha-ar.alt']
+            });
 
             // Second call with identical state hits warm compileFilterCacheState.
             const second = await host.prepareCompileFilters(['fatha-ar']);

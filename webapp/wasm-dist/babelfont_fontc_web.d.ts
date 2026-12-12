@@ -263,6 +263,37 @@ export function get_layout_closure_cached(font_revision: string, glyph_names_jso
 
 export function get_stylistic_set_names(font_bytes: Uint8Array): string;
 
+/**
+ * Register compiled TTF bytes in the `harfrust` font store. Returns a font ID.
+ */
+export function harfrust_create_font(ttf_bytes: Uint8Array): number;
+
+/**
+ * Destroy a registered `harfrust` font handle.
+ */
+export function harfrust_destroy_font(font_id: number): void;
+
+/**
+ * Return horizontal advance width for `glyph_id` at current variations (`skrifa`).
+ */
+export function harfrust_glyph_h_advance(font_id: number, glyph_id: number): number;
+
+/**
+ * Return SVG path string (`M...L...Q...C...Z`) for `glyph_id` at current variations (`skrifa`).
+ */
+export function harfrust_glyph_to_path(font_id: number, glyph_id: number): string;
+
+/**
+ * Set OpenType variation coordinates (`{"wght": 700, "wdth": 100}`) on a `harfrust` font.
+ */
+export function harfrust_set_variations(font_id: number, variations_json: string): void;
+
+/**
+ * Shape `text` using `harfrust` and return a JSON array of `{g, cl, ax, ay, dx, dy}`
+ * matching `harfbuzz.js` `buffer.json()` 100%.
+ */
+export function harfrust_shape(font_id: number, text: string, features_str: string, direction: string, script: string, language: string): string;
+
 export function init(): void;
 
 /**
@@ -334,6 +365,132 @@ export function load_ufo_glyphs(layout_entries_json: string, glifs_json: string,
  * resident for compilation, overview rendering, and local save).
  */
 export function merge_ydoc_set_into_font_cache(): void;
+
+export function model_add_anchor(handle: number, glyph_name: string, drawing_id: string, name: string, x: number, y: number): string;
+
+/**
+ * Merge a speculative `source_handle` delta into `target_handle` as one atomic batch.
+ */
+export function model_apply_delta(target_handle: number, source_handle: number): string;
+
+/**
+ * Apply a batch of remote Y.Doc glyph upserts/removals directly into `SessionArena`
+ * (`track_changes = false`) and republish the shared `Arc<babelfont::Font>` snapshot.
+ */
+export function model_apply_remote_patch(handle: number, patch_json: string): number;
+
+/**
+ * Close and free a `FontHandle` and clear its shared worker slot.
+ */
+export function model_close_font(handle: number): boolean;
+
+/**
+ * Compile a font handle directly on the current thread (used for speculative
+ * `font.copy()` compiles in Pyodide/AI trials or single-threaded fallback).
+ */
+export function model_compile_handle(handle: number, options_json: string): Uint8Array;
+
+/**
+ * Compile a font from the lock-free `SHARED_FONT_SLOTS` directly on the
+ * compile worker thread with zero JS/JSON serialization.
+ */
+export function model_compile_shared_handle(handle: number, options_json: string): Uint8Array;
+
+/**
+ * O(1) copy-on-write clone of an open font (`FontDelta` layer, `track_changes = false`).
+ */
+export function model_copy_font(handle: number): number;
+
+/**
+ * Fast main-thread subset TTF compile directly from `SessionArena` for live
+ * outline previews without worker round-trip overhead.
+ */
+export function model_fast_ttf_patch(handle: number, subset_glyphs_json: string, skip_features: boolean): Uint8Array;
+
+export function model_get_drawing_lsb(handle: number, glyph_name: string, drawing_id: string): number;
+
+/**
+ * Pack a drawing's contours/nodes into a flat `Float64Array` for zero-allocation
+ * 60fps canvas rendering:
+ * `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`
+ * `typeCode`: 0 = Move, 1 = Line, 2 = OffCurve, 3 = Curve, 4 = QCurve.
+ */
+export function model_get_drawing_render_buffer(handle: number, glyph_name: string, drawing_id: string): Float64Array;
+
+export function model_get_drawing_rsb(handle: number, glyph_name: string, drawing_id: string): number;
+
+/**
+ * Fast summary of top-level font metadata (without serializing glyphs).
+ */
+export function model_get_font_meta_json(handle: number): string;
+
+export function model_get_glyph_json(handle: number, glyph_name: string): string;
+
+export function model_get_glyph_names(handle: number): string;
+
+export function model_get_plugin_setting(handle: number, plugin_id: string, setting_id: string): string;
+
+/**
+ * Read the glyph count of a published shared font slot (callable from any
+ * thread attached to the shared `WebAssembly.Memory`).
+ */
+export function model_get_shared_font_glyph_count(handle: number): number;
+
+export function model_insert_node(handle: number, glyph_name: string, drawing_id: string, shape_index: number, node_index: number, x: number, y: number, nodetype: string, smooth: boolean): string;
+
+/**
+ * Open a Babelfont JSON string into the Rust `SessionArena` and publish a
+ * lock-free shared snapshot for the compile worker. Returns `FontHandle(u32)`.
+ */
+export function model_open_font_json(json: string, automatics: boolean): number;
+
+/**
+ * Explicitly publish the latest materialized `Arc<babelfont::Font>` for
+ * `handle` to the lock-free shared worker slot.
+ */
+export function model_publish_shared(handle: number): void;
+
+export function model_remove_anchor(handle: number, glyph_name: string, drawing_id: string, anchor_index: number): void;
+
+/**
+ * Remove a glyph by name from `SessionArena` without emitting local `ChangeOp`s
+ * (used for inbound remote Y.Doc deletions).
+ */
+export function model_remove_glyph_remote(handle: number, glyph_name: string): boolean;
+
+export function model_remove_node(handle: number, glyph_name: string, drawing_id: string, shape_index: number, node_index: number): void;
+
+export function model_set_drawing_lsb(handle: number, glyph_name: string, drawing_id: string, lsb: number): void;
+
+export function model_set_drawing_rsb(handle: number, glyph_name: string, drawing_id: string, rsb: number): void;
+
+export function model_set_drawing_width(handle: number, glyph_name: string, drawing_id: string, width: number): void;
+
+export function model_set_kerning_pair(handle: number, station_id: string, pair_key: string, value: any): void;
+
+export function model_set_node_position(handle: number, glyph_name: string, drawing_id: string, shape_index: number, node_index: number, x: number, y: number): void;
+
+export function model_set_plugin_setting(handle: number, plugin_id: string, setting_id: string, value_json: string): void;
+
+export function model_shape_font(handle: number, text: string, location_json: string, features_json: string): string;
+
+/**
+ * Drain pending `ChangeOp` records emitted by mutations on `handle` as JSON.
+ */
+export function model_take_change_ops_json(handle: number): string;
+
+/**
+ * Serialize a `FontHandle` back to Babelfont JSON.
+ */
+export function model_to_json(handle: number): string;
+
+export function model_update_anchor(handle: number, glyph_name: string, drawing_id: string, anchor_index: number, name: any, x: any, y: any): void;
+
+/**
+ * Upsert a single glyph JSON into `SessionArena` without emitting local `ChangeOp`s
+ * (used for sparse hydration and inbound remote Y.Doc updates).
+ */
+export function model_upsert_glyph_json(handle: number, glyph_json: string): void;
 
 export function open_font_file(filename: string, contents: any): string;
 
@@ -477,13 +634,6 @@ export function version(): string;
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
-    readonly memory: WebAssembly.Memory;
-    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
-    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly adopt_preview_layout_closure_from_last: () => number;
     readonly apply_preview_layer_overlay: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly apply_yjs_update: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -545,12 +695,58 @@ export interface InitOutput {
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
+    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
+    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
     readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
     readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
     readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
     readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
+    readonly harfrust_create_font: (a: number, b: number) => [number, number, number];
+    readonly harfrust_destroy_font: (a: number) => void;
+    readonly harfrust_glyph_h_advance: (a: number, b: number) => number;
+    readonly harfrust_glyph_to_path: (a: number, b: number) => [number, number];
+    readonly harfrust_set_variations: (a: number, b: number, c: number) => [number, number];
+    readonly harfrust_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+    readonly model_add_anchor: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly model_apply_delta: (a: number, b: number) => [number, number, number, number];
+    readonly model_apply_remote_patch: (a: number, b: number, c: number) => [number, number, number];
+    readonly model_close_font: (a: number) => number;
+    readonly model_compile_handle: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_compile_shared_handle: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_copy_font: (a: number) => [number, number, number];
+    readonly model_fast_ttf_patch: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly model_get_drawing_lsb: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly model_get_drawing_render_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly model_get_drawing_rsb: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly model_get_font_meta_json: (a: number) => [number, number, number, number];
+    readonly model_get_glyph_json: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly model_get_glyph_names: (a: number) => [number, number, number, number];
+    readonly model_get_plugin_setting: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly model_get_shared_font_glyph_count: (a: number) => number;
+    readonly model_insert_node: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
+    readonly model_open_font_json: (a: number, b: number, c: number) => [number, number, number];
+    readonly model_publish_shared: (a: number) => [number, number];
+    readonly model_remove_anchor: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly model_remove_glyph_remote: (a: number, b: number, c: number) => [number, number, number];
+    readonly model_remove_node: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly model_set_drawing_lsb: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly model_set_drawing_rsb: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly model_set_drawing_width: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly model_set_kerning_pair: (a: number, b: number, c: number, d: number, e: number, f: any) => [number, number];
+    readonly model_set_node_position: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number];
+    readonly model_set_plugin_setting: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly model_shape_font: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly model_take_change_ops_json: (a: number) => [number, number, number, number];
+    readonly model_to_json: (a: number) => [number, number, number, number];
+    readonly model_update_anchor: (a: number, b: number, c: number, d: number, e: number, f: number, g: any, h: any, i: any) => [number, number];
+    readonly model_upsert_glyph_json: (a: number, b: number, c: number) => [number, number];
+    readonly memory: WebAssembly.Memory;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;
@@ -559,7 +755,8 @@ export interface InitOutput {
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
     readonly __externref_drop_slice: (a: number, b: number) => void;
-    readonly __wbindgen_start: () => void;
+    readonly __wbindgen_thread_destroy: (a?: number, b?: number, c?: number) => void;
+    readonly __wbindgen_start: (a: number) => void;
 }
 
 export type SyncInitInput = BufferSource | WebAssembly.Module;
@@ -568,18 +765,20 @@ export type SyncInitInput = BufferSource | WebAssembly.Module;
  * Instantiates the given `module`, which can either be bytes or
  * a precompiled `WebAssembly.Module`.
  *
- * @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+ * @param {{ module: SyncInitInput, memory?: WebAssembly.Memory, thread_stack_size?: number }} module - Passing `SyncInitInput` directly is deprecated.
+ * @param {WebAssembly.Memory} memory - Deprecated.
  *
  * @returns {InitOutput}
  */
-export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+export function initSync(module: { module: SyncInitInput, memory?: WebAssembly.Memory, thread_stack_size?: number } | SyncInitInput, memory?: WebAssembly.Memory): InitOutput;
 
 /**
  * If `module_or_path` is {RequestInfo} or {URL}, makes a request and
  * for everything else, calls `WebAssembly.instantiate` directly.
  *
- * @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+ * @param {{ module_or_path: InitInput | Promise<InitInput>, memory?: WebAssembly.Memory, thread_stack_size?: number }} module_or_path - Passing `InitInput` directly is deprecated.
+ * @param {WebAssembly.Memory} memory - Deprecated.
  *
  * @returns {Promise<InitOutput>}
  */
-export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput>, memory?: WebAssembly.Memory, thread_stack_size?: number } | InitInput | Promise<InitInput>, memory?: WebAssembly.Memory): Promise<InitOutput>;

@@ -81,6 +81,128 @@ def _check_claims(claims, known, report):
                 report["failures"].append(f"claims {key} has an invalid name {value!r}")
 
 
+def _build_compilefilter_model_fixture(fixtures):
+    """Build a lightweight official-API Font & Drawing fixture for Contract 3 probes."""
+
+    class _SimpleNamespace:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+    class _Anchor:
+        def __init__(self, name="", x=0.0, y=0.0):
+            self.name = name
+            self.x = float(x)
+            self.y = float(y)
+
+    class _Component:
+        def __init__(self, reference="", transform=None):
+            self.reference = reference
+            self.transform = transform or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+    class _Drawing:
+        def __init__(self, data=None, station_id="station-0"):
+            d = data if isinstance(data, dict) else {}
+            self.id = str(d.get("id") or "drawing-0")
+            self.width = float(d.get("width") or 500.0)
+            self.is_background = bool(d.get("is_background", False))
+            self.station = _SimpleNamespace(type="DefaultForMaster", master=station_id)
+            self.location = dict(d.get("location") or {})
+            self.anchors = [
+                _Anchor(a.get("name", ""), a.get("x", 0.0), a.get("y", 0.0))
+                for a in (d.get("anchors") or [])
+                if isinstance(a, dict)
+            ]
+            self.components = []
+            self.paths = []
+            self.shapes = []
+            self.guides = []
+            self.format_specific = dict(d.get("format_specific") or {})
+            self._plugin_settings = {}
+            self.bounds = _SimpleNamespace(xMin=0.0, yMin=0.0, xMax=400.0, yMax=600.0)
+
+        def computedAnchors(self):
+            return {a.name: _SimpleNamespace(x=a.x, y=a.y) for a in self.anchors if a.name}
+
+        def getPluginSetting(self, plugin_id, setting_id):
+            return self._plugin_settings.get((plugin_id, setting_id))
+
+        def setPluginSetting(self, plugin_id, setting_id, value):
+            self._plugin_settings[(plugin_id, setting_id)] = value
+
+        def addAnchor(self, name, x, y):
+            a = _Anchor(name, x, y)
+            self.anchors.append(a)
+            return a
+
+    class _Glyph:
+        def __init__(self, data=None, station_id="station-0"):
+            g = data if isinstance(data, dict) else {}
+            self.name = str(g.get("name") or "A")
+            self.exported = bool(g.get("exported", True))
+            self.category = str(g.get("category") or "Base")
+            self.codepoints = list(g.get("codepoints") or [])
+            self.drawings = [
+                _Drawing(layer, station_id=station_id)
+                for layer in (g.get("layers") or [])
+                if isinstance(layer, dict)
+            ] or [_Drawing(station_id=station_id)]
+
+        def findDrawingByStationId(self, station_id):
+            for d in self.drawings:
+                if getattr(d.station, "master", None) == station_id:
+                    return d
+            return None
+
+    class _Station:
+        def __init__(self, station_id="station-0", name="Regular", location=None):
+            self.id = station_id
+            self.name = name
+            self.location = dict(location or {})
+            self.guides = []
+            self.kerning = {}
+            self.metrics = {}
+
+        def removeGuide(self, index):
+            if 0 <= index < len(self.guides):
+                self.guides.pop(index)
+
+    class _Features:
+        def __init__(self):
+            self.features = []
+            self.prefixes = {}
+            self.classes = {}
+
+    class _Font:
+        def __init__(self, raw_glyphs):
+            self.upm = 1000
+            self.axes = []
+            self.stations = [_Station()]
+            self.instances = []
+            self.features = _Features()
+            self.format_specific = {}
+            self._plugin_settings = {}
+            self.glyphs = [_Glyph(g) for g in (raw_glyphs or []) if isinstance(g, dict)]
+            if not self.glyphs:
+                self.glyphs = [_Glyph({"name": "A", "codepoints": [65]})]
+
+        def findGlyph(self, name):
+            for g in self.glyphs:
+                if g.name == name:
+                    return g
+            return None
+
+        def getPluginSetting(self, plugin_id, setting_id):
+            return self._plugin_settings.get((plugin_id, setting_id))
+
+        def setPluginSetting(self, plugin_id, setting_id, value):
+            self._plugin_settings[(plugin_id, setting_id)] = value
+
+    font_obj = _Font(fixtures.get("glyphs") or [])
+    drawing_obj = _Drawing(fixtures.get("drawing") or {})
+    return font_obj, drawing_obj
+
+
 def _probe(instance, spec, fixtures, report):
     kind = spec["type"]
     try:
@@ -121,15 +243,12 @@ def _probe(instance, spec, fixtures, report):
             _emit("done", "character_set.metadata")
         elif kind == "compilefilter":
             _emit("start", "compilefilter.filter")
-            drawing = fixtures["drawing"]
-            font = {"upm": 1000, "masters": [], "axes": [], "glyphs": fixtures["glyphs"]}
-            ctx = {"station": None, "stationId": None, "axes": [], "settings": {}}
-            if callable(getattr(instance, "filter_drawing_json", None)):
-                instance.filter_drawing_json(drawing, ctx)
-            if callable(getattr(instance, "filter_drawing_json_propagated_anchors", None)):
-                instance.filter_drawing_json_propagated_anchors(drawing, ctx)
-            if callable(getattr(instance, "filter_font_json", None)):
-                instance.filter_font_json(font, ctx)
+            ctx = {"subset": None, "station": None, "stationId": None, "axes": [], "settings": {}}
+            font_obj, drawing_obj = _build_compilefilter_model_fixture(fixtures)
+            if callable(getattr(instance, "filter_drawing", None)):
+                instance.filter_drawing(drawing_obj, font_obj, ctx)
+            if callable(getattr(instance, "filter_font", None)):
+                instance.filter_font(font_obj, ctx)
             _emit("done", "compilefilter.filter")
         elif kind == "composition":
             _emit("start", "composition.recipe")

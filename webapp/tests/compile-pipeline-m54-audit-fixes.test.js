@@ -124,12 +124,12 @@ describe('Cycle 54 compile-pipeline fixes (CM-1, CM-2, FG-3)', () => {
             expect(liveMoved.features).toBe('# y=740');
             expect(pyRunCount).toBe(2);
 
-            // 4. Unchanged live frame still hits featureKeyHash without re-running Python.
+            // 4. Live preview bypasses cache so Contract 3 runs against live model state.
             const liveSame = await prepareCompileFilters(['beh-ar'], {
                 bypassChangeVersionCache: true
             });
             expect(liveSame.features).toBe('# y=740');
-            expect(pyRunCount).toBe(2);
+            expect(pyRunCount).toBe(3);
         });
     });
 
