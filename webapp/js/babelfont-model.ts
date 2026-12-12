@@ -24,9 +24,11 @@ import {
 import {
     closeRustDoc,
     copyRustDoc,
+    createRustDocArrayProxyAtPath,
     createRustDocRootView,
     getRustDocBackend,
     getRustDocHandle,
+    getRustDocPath,
     openRustDoc,
     registerRustDocForGC,
     retainRustDocToken,
@@ -5690,25 +5692,42 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
             const basePath = path.getPath();
             const shapesIndex = basePath.lastIndexOf('shapes');
             if (nodeId && shapesIndex >= 0) {
-                const oldX = this.data.x;
-                const oldY = this.data.y;
-                const oldCoord = this.data[axis];
-                this.data[axis] = value;
-                try {
-                    recordPathChangeAndMarkDirty(
-                        [
-                            ...basePath.slice(0, shapesIndex),
-                            'nodePositionsById',
-                            nodeId
-                        ],
-                        `${oldX} ${oldY}`,
-                        `${this.data.x} ${this.data.y}`
+                const oldX = this.x;
+                const oldY = this.y;
+                const oldCoord = axis === 'x' ? oldX : oldY;
+                const runNodeMove = () => {
+                    assertModelMutationAllowed();
+                    this.data[axis] = value;
+                    try {
+                        recordPathChangeAndMarkDirty(
+                            [
+                                ...basePath.slice(0, shapesIndex),
+                                'nodePositionsById',
+                                nodeId
+                            ],
+                            `${oldX} ${oldY}`,
+                            `${axis === 'x' ? value : oldX} ${axis === 'y' ? value : oldY}`
+                        );
+                    } catch (error) {
+                        this.data[axis] = oldCoord;
+                        throw error;
+                    }
+                    recomputeMetricsKeysForSelectableObject(this);
+                };
+                if (
+                    bridge &&
+                    !bridge.inTransaction &&
+                    typeof bridge.beginTransaction === 'function'
+                ) {
+                    withBridgeTransaction(
+                        'Move node',
+                        'outline',
+                        null,
+                        runNodeMove
                     );
-                } catch (error) {
-                    this.data[axis] = oldCoord;
-                    throw error;
+                } else {
+                    runNodeMove();
                 }
-                recomputeMetricsKeysForSelectableObject(this);
                 return;
             }
             const oldCoord = this.data[axis];
@@ -5734,6 +5753,20 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
     }
 
     get x(): number {
+        const path = this._parentObject;
+        if (path instanceof Path) {
+            const addr = path._getRustDocAddress();
+            if (addr) {
+                const v = getRustDocBackend().doc_node_get_x(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    addr.shapeIdx,
+                    this._index
+                );
+                if (!Number.isNaN(v)) return v;
+            }
+        }
         return this.data.x;
     }
 
@@ -5742,6 +5775,20 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
     }
 
     get y(): number {
+        const path = this._parentObject;
+        if (path instanceof Path) {
+            const addr = path._getRustDocAddress();
+            if (addr) {
+                const v = getRustDocBackend().doc_node_get_y(
+                    addr.handle,
+                    addr.glyphIdx,
+                    addr.layerIdx,
+                    addr.shapeIdx,
+                    this._index
+                );
+                if (!Number.isNaN(v)) return v;
+            }
+        }
         return this.data.y;
     }
 
@@ -5828,6 +5875,34 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     }
 
     private _nodeWrappers: Node[] | null = null;
+    private _lazyNodesProxy: Node[] | null = null;
+
+    /** @internal Fast O(1) RustDoc address if this Path is backed by RustDocStore. */
+    _getRustDocAddress(): {
+        handle: number;
+        glyphIdx: number;
+        layerIdx: number;
+        shapeIdx: number;
+    } | null {
+        const parentObj = this._parentObject;
+        if (parentObj instanceof Drawing) {
+            const addr = parentObj._getRustDocAddress();
+            if (addr && getRustDocHandle(this._parent) === addr.handle) {
+                return { ...addr, shapeIdx: this._index };
+            }
+            return null;
+        }
+        if (parentObj instanceof Shape) {
+            const drawing = parentObj.parent();
+            if (drawing instanceof Drawing) {
+                const addr = drawing._getRustDocAddress();
+                if (addr) {
+                    return { ...addr, shapeIdx: (parentObj as Unsafe)._index };
+                }
+            }
+        }
+        return null;
+    }
 
     private getMutableNodeArray(): Babelfont.Node[] {
         if (!Array.isArray(this.data.nodes)) {
@@ -5851,6 +5926,135 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
     }
 
     get nodes(): Node[] {
+        const addr = this._getRustDocAddress();
+        if (addr) {
+            if (!this._lazyNodesProxy) {
+                const pathSelf = this;
+                const readOnlyMsg =
+                    'Path.nodes is a read-only collection view. Use appendNode(), insertNode(), or removeNode() for structural edits.';
+                const getLen = (): number => {
+                    const a = pathSelf._getRustDocAddress();
+                    if (!a) return pathSelf.getMutableNodeArray().length;
+                    const len = getRustDocBackend().doc_node_count(
+                        a.handle,
+                        a.glyphIdx,
+                        a.layerIdx,
+                        a.shapeIdx
+                    );
+                    return len >= 0
+                        ? len
+                        : pathSelf.getMutableNodeArray().length;
+                };
+                const materializeAll = (): Node[] => {
+                    const nodeArray = pathSelf.getMutableNodeArray();
+                    if (
+                        !pathSelf._nodeWrappers ||
+                        pathSelf._nodeWrappers.length !== nodeArray.length ||
+                        (pathSelf._nodeWrappers.length > 0 &&
+                            !pathSelf._nodeWrappers[0].isBoundToArray(
+                                nodeArray
+                            ))
+                    ) {
+                        pathSelf._nodeWrappers = nodeArray.map(
+                            (_: Babelfont.Node, i: number) =>
+                                new Node(nodeArray, i, pathSelf)
+                        );
+                    }
+                    return pathSelf._nodeWrappers;
+                };
+                const target: Node[] = [];
+                this._lazyNodesProxy = new Proxy(target, {
+                    get(_t, key) {
+                        if (key === 'length') {
+                            return getLen();
+                        }
+                        if (
+                            typeof key === 'string' &&
+                            MUTATING_ARRAY_METHODS.has(key)
+                        ) {
+                            return () => {
+                                throw new TypeError(readOnlyMsg);
+                            };
+                        }
+                        if (typeof key === 'string') {
+                            const idx = isArrayIndexKey(key) ? Number(key) : -1;
+                            if (idx >= 0) {
+                                const len = getLen();
+                                if (idx >= len) return undefined;
+                                return materializeAll()[idx];
+                            }
+                        }
+                        if (key === Symbol.iterator) {
+                            return function* () {
+                                const all = materializeAll();
+                                for (let i = 0; i < all.length; i++) {
+                                    yield all[i];
+                                }
+                            };
+                        }
+                        const all = materializeAll();
+                        const val = Reflect.get(all, key);
+                        if (typeof val === 'function') {
+                            return (...args: unknown[]) =>
+                                Reflect.apply(val, all, args);
+                        }
+                        return val;
+                    },
+                    set(_t, key) {
+                        if (key === 'length' || isArrayIndexKey(key)) {
+                            throw new TypeError(readOnlyMsg);
+                        }
+                        assertModelMutationAllowed();
+                        return true;
+                    },
+                    deleteProperty(_t, key) {
+                        if (key === 'length' || isArrayIndexKey(key)) {
+                            throw new TypeError(readOnlyMsg);
+                        }
+                        assertModelMutationAllowed();
+                        return true;
+                    },
+                    has(_t, key) {
+                        if (key === 'length') return true;
+                        if (typeof key === 'string' && isArrayIndexKey(key)) {
+                            return Number(key) < getLen();
+                        }
+                        return key in Array.prototype;
+                    },
+                    ownKeys() {
+                        const len = getLen();
+                        const keys: string[] = new Array(len + 1);
+                        for (let i = 0; i < len; i++) keys[i] = String(i);
+                        keys[len] = 'length';
+                        return keys;
+                    },
+                    getOwnPropertyDescriptor(_t, key) {
+                        if (key === 'length') {
+                            return {
+                                value: getLen(),
+                                writable: true,
+                                enumerable: false,
+                                configurable: false
+                            };
+                        }
+                        if (typeof key === 'string' && isArrayIndexKey(key)) {
+                            const idx = Number(key);
+                            if (idx < getLen()) {
+                                return {
+                                    value: materializeAll()[idx],
+                                    writable: false,
+                                    enumerable: true,
+                                    configurable: true
+                                };
+                            }
+                        }
+                        return undefined;
+                    }
+                });
+            }
+            return this._lazyNodesProxy;
+        }
+
         const nodeArray = this.getMutableNodeArray();
 
         // Create wrapper objects if needed
@@ -7451,9 +7655,36 @@ const drawingLayoutCache = new WeakMap<
  */
 export class Drawing extends ArrayElementBase {
     private _shapeWrappers: Shape[] | null = null;
+    private _pathWrappersReadOnly: Path[] | null = null;
+    private _pathWrappersDocRev: number = -1;
     private _anchorWrappers: Anchor[] | null = null;
     private _guideWrappers: Guide[] | null = null;
     private _virtualBackgroundOwner: Drawing | null = null;
+
+    /** @internal Fast O(1) RustDoc address if this Drawing is backed by RustDocStore. */
+    _getRustDocAddress(): {
+        handle: number;
+        glyphIdx: number;
+        layerIdx: number;
+    } | null {
+        const glyph = this._parentObject;
+        if (!(glyph instanceof Glyph)) return null;
+        const font = glyph.parent() as Font | null;
+        const handle = font?.docHandle;
+        if (typeof handle !== 'number' || handle <= 0) return null;
+        if (getRustDocHandle(this._parent) !== handle) return null;
+        const pPath = getRustDocPath(this._parent);
+        if (
+            !pPath ||
+            pPath.length !== 3 ||
+            pPath[0] !== 'glyphs' ||
+            typeof pPath[1] !== 'number' ||
+            pPath[2] !== 'layers'
+        ) {
+            return null;
+        }
+        return { handle, glyphIdx: pPath[1], layerIdx: this._index };
+    }
 
     /**
      * Resting / Yjs / editor representation of this drawing.
@@ -9888,6 +10119,15 @@ export class Drawing extends ArrayElementBase {
     }
 
     get width(): number {
+        const addr = this._getRustDocAddress();
+        if (addr) {
+            const w = getRustDocBackend().doc_drawing_get_width(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx
+            );
+            if (!Number.isNaN(w)) return w;
+        }
         return this.data.width;
     }
 
@@ -10132,6 +10372,44 @@ export class Drawing extends ArrayElementBase {
      * path = drawing.paths[0]
      */
     get paths(): Path[] {
+        const addr = this._getRustDocAddress();
+        if (addr) {
+            const backend = getRustDocBackend();
+            const rev = backend.doc_revision(addr.handle);
+            if (
+                this._pathWrappersReadOnly &&
+                this._pathWrappersDocRev === rev
+            ) {
+                return this._pathWrappersReadOnly;
+            }
+            const indices = backend.doc_drawing_path_indices(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx
+            );
+            const shapesProxy =
+                indices.length > 0
+                    ? createRustDocArrayProxyAtPath<PathData[]>(addr.handle, [
+                          'glyphs',
+                          addr.glyphIdx,
+                          'layers',
+                          addr.layerIdx,
+                          'shapes'
+                      ])
+                    : null;
+            const filtered: Path[] = new Array(indices.length);
+            for (let i = 0; i < indices.length; i++) {
+                const shapeIdx = indices[i];
+                const shape = new Shape(shapesProxy!, shapeIdx, this);
+                filtered[i] = new Path(shapesProxy!, shapeIdx, shape);
+            }
+            this._pathWrappersReadOnly = getReadOnlyCollectionValue(
+                filtered,
+                'Drawing.paths is a read-only collection view. Use addPath() or removeShape() for structural edits.'
+            );
+            this._pathWrappersDocRev = rev;
+            return this._pathWrappersReadOnly;
+        }
         const shapes = this.shapes || [];
         const filtered: Path[] = [];
         for (let i = 0; i < shapes.length; i++) {
@@ -10523,7 +10801,17 @@ export class Drawing extends ArrayElementBase {
                 return null;
             }
             const index = shapes.indexOf(shapeOrIndex);
-            return index >= 0 ? index : null;
+            if (index >= 0) return index;
+            const rawIdx = (shapeOrIndex as Unsafe)._index;
+            if (
+                typeof rawIdx === 'number' &&
+                rawIdx >= 0 &&
+                rawIdx < shapes.length &&
+                shapeOrIndex.isBoundToArray(this.data.shapes)
+            ) {
+                return rawIdx;
+            }
+            return null;
         }
 
         if (shapeOrIndex instanceof Path || shapeOrIndex instanceof Component) {
@@ -10535,7 +10823,17 @@ export class Drawing extends ArrayElementBase {
                 return null;
             }
             const index = shapes.indexOf(parentShape);
-            return index >= 0 ? index : null;
+            if (index >= 0) return index;
+            const rawIdx = (parentShape as Unsafe)._index;
+            if (
+                typeof rawIdx === 'number' &&
+                rawIdx >= 0 &&
+                rawIdx < shapes.length &&
+                parentShape.isBoundToArray(this.data.shapes)
+            ) {
+                return rawIdx;
+            }
+            return null;
         }
 
         return null;
@@ -11588,6 +11886,25 @@ export class Drawing extends ArrayElementBase {
         width: number;
         height: number;
     } | null {
+        const addr = this._getRustDocAddress();
+        if (addr && !this._virtualBackgroundOwner) {
+            const raw = getRustDocBackend().doc_drawing_bounds(
+                addr.handle,
+                addr.glyphIdx,
+                addr.layerIdx,
+                includeAnchors
+            );
+            if (raw.length === 4) {
+                return {
+                    minX: raw[0],
+                    minY: raw[1],
+                    maxX: raw[2],
+                    maxY: raw[3],
+                    width: raw[2] - raw[0],
+                    height: raw[3] - raw[1]
+                };
+            }
+        }
         // Navigate up to Font to enable component lookup
         const glyph = this.parent() as Glyph;
         const font = glyph ? (glyph.parent() as Font) : undefined;
@@ -12145,6 +12462,7 @@ export class Glyph extends ArrayElementBase {
     private _drawingWrappersReadOnly: Drawing[] | null = null;
     private _drawingWrappersLayersRef: Unsafe[] | null = null;
     private _drawingWrappersSignature: string | null = null;
+    private _drawingWrappersDocRev: number = -1;
 
     private getGlobalSidebearingKey(side: SidebearingSide): string | undefined {
         return normalizeMetricsKeyValue(
@@ -12667,6 +12985,51 @@ export class Glyph extends ArrayElementBase {
     }
 
     get drawings(): Drawing[] | undefined {
+        const fontParent = this._parentObject as Font | null;
+        const docHandle = fontParent?.docHandle;
+        if (
+            typeof docHandle === 'number' &&
+            docHandle > 0 &&
+            getRustDocHandle(this._parent) === docHandle
+        ) {
+            const backend = getRustDocBackend();
+            const rev = backend.doc_revision(docHandle);
+            if (
+                this._drawingWrappers &&
+                this._drawingWrappersReadOnly &&
+                this._drawingWrappersDocRev === rev
+            ) {
+                return this._drawingWrappersReadOnly;
+            }
+            const indices = backend.doc_glyph_drawing_indices(
+                docHandle,
+                this._index
+            );
+            if (indices.length === 1 && indices[0] === -1) {
+                return undefined;
+            }
+            if (!(indices.length === 1 && indices[0] === -2)) {
+                const layersProxy = createRustDocArrayProxyAtPath<Unsafe[]>(
+                    docHandle,
+                    ['glyphs', this._index, 'layers']
+                );
+                const wrappers: Drawing[] = new Array(indices.length);
+                for (let i = 0; i < indices.length; i++) {
+                    wrappers[i] = new Drawing(layersProxy, indices[i], this);
+                }
+                const readOnly = getReadOnlyCollectionValue(
+                    wrappers,
+                    'Glyph.drawings is a read-only collection view. Use addDrawing() or removeDrawing() for structural edits.'
+                );
+                this._drawingWrappers = wrappers;
+                this._drawingWrappersReadOnly = readOnly;
+                this._drawingWrappersLayersRef = layersProxy;
+                this._drawingWrappersSignature = null;
+                this._drawingWrappersDocRev = rev;
+                return readOnly;
+            }
+        }
+
         const drawingsData = this.data.layers;
         if (!drawingsData) return undefined;
 

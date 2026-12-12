@@ -97,6 +97,8 @@ import {
     copyRustDoc,
     createRustDocRootView,
     getRustDocHandle,
+    hydrateLocalGlyphsBatchInRust,
+    hydrateLocalGlyphsFromSharedWorkerInRust,
     openRustDoc
 } from './rust-doc-store';
 import {
@@ -9659,6 +9661,99 @@ export class PatchSyncEngine {
      * complete `FONT_CACHE` into `PatchSyncEngine` + `_fontJson`, returning
      * their encoded Yjs shards so the worker binds identical CRDT item IDs.
      */
+    /**
+     * Lock-free shared-memory hydration: reads local sparse glyphs directly from
+     * `SHARED_WORKER_FONT` in shared WASM memory with zero `requestGlyphsJsonBatch`
+     * RPCs or JS JSON round-trips. Returns `null` when unavailable (caller falls
+     * back to `requestGlyphsJsonBatch` + `hydrateLocalGlyphsFromWorker`).
+     */
+    hydrateLocalGlyphsFromSharedWorker(
+        pairs: Array<{ glyphId: string; glyphName: string }>
+    ): EncodedShard[] | null {
+        if (!pairs.length || this._docHandle === null) {
+            return null;
+        }
+        const pending: Array<{ glyphId: string; glyphName: string }> = [];
+        for (const { glyphId, glyphName } of pairs) {
+            const documentId = glyphDocumentId(glyphId);
+            if (
+                this._hasHeldGlyphDoc(glyphId) ||
+                this._isTombstonedGlyphDocument(documentId)
+            ) {
+                continue;
+            }
+            pending.push({ glyphId, glyphName });
+        }
+        if (!pending.length) {
+            return [];
+        }
+        const clientIdBase = Math.floor(Math.random() * 0x7fff_0000) + 1;
+        const batchResults = hydrateLocalGlyphsFromSharedWorkerInRust(
+            this._docHandle,
+            pending,
+            clientIdBase
+        );
+        if (batchResults === null) {
+            return null;
+        }
+        const encodedShards: EncodedShard[] = [];
+        const hydratedNames: string[] = [];
+        return this._withGlyphEvictionSuspended(() => {
+            this._pushApplyKind(ApplyKind.ManualEmit);
+            this._isSyncing = true;
+            try {
+                this._docGlyphIndexSource = null;
+                const nameById = new Map<string, string>();
+                for (const item of pending) {
+                    nameById.set(item.glyphId, item.glyphName);
+                }
+                for (const { glyphId, bytes } of batchResults) {
+                    const glyphName = nameById.get(glyphId) ?? '';
+                    const documentId = glyphDocumentId(glyphId);
+                    this._assertDocumentIdWritable(documentId);
+                    this._glyphShards.set(glyphId, {
+                        kind: 'dormant',
+                        bytes,
+                        checkpointSha256: null,
+                        syncRevision: null,
+                        storedName: glyphName || null
+                    });
+                    this._verifiedDormantStates.add(bytes);
+                    this._allocateResidencyToken(documentId);
+                    this._noteDocumentLoaded(documentId);
+                    this._glyphIdByName.set(glyphName, glyphId);
+                    this._glyphNameById.set(glyphId, glyphName);
+                    this._retiredGlyphIdByName.delete(glyphName);
+                    this._pendingDestroyedGlyphIds.delete(glyphId);
+                    this._sparseWorkingGlyphIds.add(glyphId);
+                    this._noteWholeStateDelivered(documentId);
+                    this._stateLoadedDocumentIds.add(documentId);
+                    this._lastEncodedShardBytes.set(
+                        documentId,
+                        bytes.byteLength
+                    );
+                    encodedShards.push({
+                        documentId,
+                        bytes: bytes.slice()
+                    });
+                    hydratedNames.push(glyphName);
+                }
+            } finally {
+                this._isSyncing = false;
+                this._popApplyKind();
+            }
+            if (encodedShards.length) {
+                this._withGlyphModelRebuild(
+                    'hydrate',
+                    hydratedNames,
+                    () => {},
+                    { silent: true }
+                );
+            }
+            return encodedShards;
+        });
+    }
+
     hydrateLocalGlyphsFromWorker(
         items: Array<{
             glyphId: string;
@@ -9675,6 +9770,11 @@ export class PatchSyncEngine {
             this._pushApplyKind(ApplyKind.ManualEmit);
             this._isSyncing = true;
             try {
+                const pending: Array<{
+                    glyphId: string;
+                    glyphName: string;
+                    glyphJson: Record<string, unknown>;
+                }> = [];
                 for (const { glyphId, glyphName, glyphJson } of items) {
                     const documentId = glyphDocumentId(glyphId);
                     if (
@@ -9685,37 +9785,101 @@ export class PatchSyncEngine {
                     }
                     sanitizeGlyphEmptyReferenceComponents(glyphJson);
                     glyphJson.id = glyphId;
-                    const doc = this._ensureGlyphDoc(
-                        glyphId,
-                        glyphName,
-                        glyphJson
+                    pending.push({ glyphId, glyphName, glyphJson });
+                }
+
+                if (pending.length && this._docHandle !== null) {
+                    const clientIdBase =
+                        Math.floor(Math.random() * 0x7fff_0000) + 1;
+                    const batchResults = hydrateLocalGlyphsBatchInRust(
+                        this._docHandle,
+                        pending,
+                        clientIdBase
                     );
-                    this._sparseWorkingGlyphIds.add(glyphId);
-                    this._noteWholeStateDelivered(documentId);
-                    this._stateLoadedDocumentIds.add(documentId);
-                    const bytes = Y.encodeStateAsUpdate(doc);
-                    this._lastEncodedShardBytes.set(
-                        documentId,
-                        bytes.byteLength
-                    );
-                    encodedShards.push({ documentId, bytes });
-                    hydratedNames.push(glyphName);
+                    this._docGlyphIndexSource = null;
+                    const nameById = new Map<string, string>();
+                    for (const item of pending) {
+                        nameById.set(item.glyphId, item.glyphName);
+                    }
+                    for (const { glyphId, bytes } of batchResults) {
+                        const glyphName = nameById.get(glyphId) ?? '';
+                        const documentId = glyphDocumentId(glyphId);
+                        this._assertDocumentIdWritable(documentId);
+                        this._glyphShards.set(glyphId, {
+                            kind: 'dormant',
+                            bytes,
+                            checkpointSha256: null,
+                            syncRevision: null,
+                            storedName: glyphName || null
+                        });
+                        this._verifiedDormantStates.add(bytes);
+                        this._allocateResidencyToken(documentId);
+                        this._noteDocumentLoaded(documentId);
+                        this._glyphIdByName.set(glyphName, glyphId);
+                        this._glyphNameById.set(glyphId, glyphName);
+                        this._retiredGlyphIdByName.delete(glyphName);
+                        this._pendingDestroyedGlyphIds.delete(glyphId);
+                        this._sparseWorkingGlyphIds.add(glyphId);
+                        this._noteWholeStateDelivered(documentId);
+                        this._stateLoadedDocumentIds.add(documentId);
+                        this._lastEncodedShardBytes.set(
+                            documentId,
+                            bytes.byteLength
+                        );
+                        encodedShards.push({
+                            documentId,
+                            bytes: bytes.slice()
+                        });
+                        hydratedNames.push(glyphName);
+                    }
+                } else {
+                    for (const { glyphId, glyphName, glyphJson } of pending) {
+                        const documentId = glyphDocumentId(glyphId);
+                        const doc = this._ensureGlyphDoc(
+                            glyphId,
+                            glyphName,
+                            glyphJson
+                        );
+                        this._sparseWorkingGlyphIds.add(glyphId);
+                        this._noteWholeStateDelivered(documentId);
+                        this._stateLoadedDocumentIds.add(documentId);
+                        const bytes = Y.encodeStateAsUpdate(doc);
+                        this._lastEncodedShardBytes.set(
+                            documentId,
+                            bytes.byteLength
+                        );
+                        encodedShards.push({
+                            documentId,
+                            bytes: bytes.slice()
+                        });
+                        hydratedNames.push(glyphName);
+                    }
                 }
             } finally {
                 this._isSyncing = false;
                 this._popApplyKind();
             }
             if (encodedShards.length) {
-                this._withGlyphModelRebuild(
-                    'hydrate',
-                    hydratedNames,
-                    () => {
-                        for (const glyphName of hydratedNames) {
-                            this._patchGlyphFromYDoc(glyphName);
-                        }
-                    },
-                    { silent: true }
-                );
+                if (this._docHandle !== null) {
+                    // Rust batch already upserted every glyph directly into RustDocStore.
+                    this._withGlyphModelRebuild(
+                        'hydrate',
+                        hydratedNames,
+                        () => {},
+                        { silent: true }
+                    );
+                } else {
+                    this._withGlyphModelRebuild(
+                        'hydrate',
+                        hydratedNames,
+                        () => {
+                            for (const glyphName of hydratedNames) {
+                                this._patchGlyphFromYDoc(glyphName);
+                            }
+                        },
+                        { silent: true }
+                    );
+                }
             }
             return encodedShards;
         });

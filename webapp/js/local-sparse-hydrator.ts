@@ -436,36 +436,49 @@ export class LocalSparseHydrator {
                 offset,
                 offset + HYDRATE_BATCH_SIZE
             );
-            const rawGlyphs =
-                await fontCompilation.requestGlyphsJsonBatch(batchNames);
-            if (this.disposed || window.patchSyncEngine !== bridge) {
-                return false;
-            }
-            if (!rawGlyphs.length) {
-                continue;
-            }
-            const items: Array<{
-                glyphId: string;
-                glyphName: string;
-                glyphJson: Record<string, unknown>;
-            }> = [];
-            for (const rawGlyph of rawGlyphs) {
-                const name =
-                    typeof rawGlyph.name === 'string' ? rawGlyph.name : '';
+            const pairs: Array<{ glyphId: string; glyphName: string }> = [];
+            for (const name of batchNames) {
                 const glyphId = this.bootstrap.glyphIdByName.get(name);
-                if (!name || !glyphId) continue;
-                sanitizeGlyphEmptyReferenceComponents(rawGlyph);
-                rawGlyph.id = glyphId;
-                items.push({
-                    glyphId,
-                    glyphName: name,
-                    glyphJson: rawGlyph
-                });
+                if (name && glyphId) {
+                    pairs.push({ glyphId, glyphName: name });
+                }
             }
-            if (!items.length) {
-                continue;
+            let encodedShards =
+                typeof bridge.hydrateLocalGlyphsFromSharedWorker === 'function'
+                    ? bridge.hydrateLocalGlyphsFromSharedWorker(pairs)
+                    : null;
+            if (encodedShards === null) {
+                const rawGlyphs =
+                    await fontCompilation.requestGlyphsJsonBatch(batchNames);
+                if (this.disposed || window.patchSyncEngine !== bridge) {
+                    return false;
+                }
+                if (!rawGlyphs.length) {
+                    continue;
+                }
+                const items: Array<{
+                    glyphId: string;
+                    glyphName: string;
+                    glyphJson: Record<string, unknown>;
+                }> = [];
+                for (const rawGlyph of rawGlyphs) {
+                    const name =
+                        typeof rawGlyph.name === 'string' ? rawGlyph.name : '';
+                    const glyphId = this.bootstrap.glyphIdByName.get(name);
+                    if (!name || !glyphId) continue;
+                    sanitizeGlyphEmptyReferenceComponents(rawGlyph);
+                    rawGlyph.id = glyphId;
+                    items.push({
+                        glyphId,
+                        glyphName: name,
+                        glyphJson: rawGlyph
+                    });
+                }
+                if (!items.length) {
+                    continue;
+                }
+                encodedShards = bridge.hydrateLocalGlyphsFromWorker(items);
             }
-            const encodedShards = bridge.hydrateLocalGlyphsFromWorker(items);
             if (encodedShards.length) {
                 if (this.disposed || window.patchSyncEngine !== bridge) {
                     return false;

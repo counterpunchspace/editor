@@ -504,6 +504,20 @@ export function doc_delete_path(handle, path_json) {
 /**
  * @param {number} handle
  * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {boolean} include_anchors
+ * @returns {Float64Array}
+ */
+export function doc_drawing_bounds(handle, glyph_idx, layer_idx, include_anchors) {
+    const ret = wasm.doc_drawing_bounds(handle, glyph_idx, layer_idx, include_anchors);
+    var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+    return v1;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
  * @returns {number}
  */
 export function doc_drawing_count(handle, glyph_idx) {
@@ -520,6 +534,19 @@ export function doc_drawing_count(handle, glyph_idx) {
 export function doc_drawing_get_width(handle, glyph_idx, layer_idx) {
     const ret = wasm.doc_drawing_get_width(handle, glyph_idx, layer_idx);
     return ret;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @returns {Int32Array}
+ */
+export function doc_drawing_path_indices(handle, glyph_idx, layer_idx) {
+    const ret = wasm.doc_drawing_path_indices(handle, glyph_idx, layer_idx);
+    var v1 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+    return v1;
 }
 
 /**
@@ -610,6 +637,18 @@ export function doc_get_str(handle, path_json) {
 export function doc_glyph_count(handle) {
     const ret = wasm.doc_glyph_count(handle);
     return ret >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @returns {Int32Array}
+ */
+export function doc_glyph_drawing_indices(handle, glyph_idx) {
+    const ret = wasm.doc_glyph_drawing_indices(handle, glyph_idx);
+    var v1 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+    return v1;
 }
 
 /**
@@ -2926,6 +2965,53 @@ export function version() {
     }
 }
 
+/**
+ * Batch-hydrate local sparse glyphs directly in Rust:
+ * 1. Encodes each glyph into a Counterpunch-compliant Yjs v1 shard via `yrs`
+ *    (stamping stable node/shape/anchor/guide IDs in place).
+ * 2. Upserts each hydrated glyph directly into `DOC_STORE[handle]` in O(1)
+ *    (zero JS `_patchGlyphFromYDoc` round-trips, zero JS `Y.Doc` allocations).
+ * 3. Returns packed `[count: u32 LE, (idLen: u32 LE, idUtf8, bytesLen: u32 LE, bytes)...]`.
+ * @param {number} handle
+ * @param {string} items_json
+ * @param {number} client_id_base
+ * @returns {Uint8Array}
+ */
+export function ydoc_hydrate_local_glyphs_batch(handle, items_json, client_id_base) {
+    const ptr0 = passStringToWasm0(items_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.ydoc_hydrate_local_glyphs_batch(handle, ptr0, len0, client_id_base);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * Lock-free shared-memory hydration: reads requested glyphs directly from the
+ * worker's `SHARED_WORKER_FONT` (`ArcSwapOption<babelfont::Font>`) on the main
+ * thread, encodes each to Counterpunch Yjs v1 shard bytes via `yrs`, upserts
+ * into `DOC_STORE[handle]`, and returns packed `{ glyphId, bytes }`.
+ * Returns an empty `Vec` if `SHARED_WORKER_FONT` is not populated.
+ * @param {number} handle
+ * @param {string} pairs_json
+ * @param {number} client_id_base
+ * @returns {Uint8Array}
+ */
+export function ydoc_hydrate_local_glyphs_from_shared_worker(handle, pairs_json, client_id_base) {
+    const ptr0 = passStringToWasm0(pairs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.ydoc_hydrate_local_glyphs_from_shared_worker(handle, ptr0, len0, client_id_base);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
 function __wbg_get_imports(memory) {
     const import0 = {
         __proto__: null,
@@ -3212,6 +3298,11 @@ function getArrayF64FromWasm0(ptr, len) {
     return getFloat64ArrayMemory0().subarray(ptr / 8, ptr / 8 + len);
 }
 
+function getArrayI32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getInt32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 function getArrayJsValueFromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     const mem = getDataViewMemory0();
@@ -3242,6 +3333,14 @@ function getFloat64ArrayMemory0() {
         cachedFloat64ArrayMemory0 = new Float64Array(wasm.memory.buffer);
     }
     return cachedFloat64ArrayMemory0;
+}
+
+let cachedInt32ArrayMemory0 = null;
+function getInt32ArrayMemory0() {
+    if (cachedInt32ArrayMemory0 === null || cachedInt32ArrayMemory0.buffer !== wasm.memory.buffer) {
+        cachedInt32ArrayMemory0 = new Int32Array(wasm.memory.buffer);
+    }
+    return cachedInt32ArrayMemory0;
 }
 
 function getStringFromWasm0(ptr, len) {
@@ -3356,6 +3455,7 @@ function __wbg_finalize_init(instance, module, thread_stack_size) {
     wasmModule = module;
     cachedDataViewMemory0 = null;
     cachedFloat64ArrayMemory0 = null;
+    cachedInt32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     if (typeof thread_stack_size !== 'undefined' && (typeof thread_stack_size !== 'number' || thread_stack_size === 0 || thread_stack_size % 65536 !== 0)) {
         throw new Error('invalid stack size');

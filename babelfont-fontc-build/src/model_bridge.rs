@@ -39,6 +39,12 @@ static SHARED_FONT_SLOTS: LazyLock<Vec<ArcSwapOption<babelfont::Font>>> = LazyLo
         .collect()
 });
 
+/// Lock-free shared snapshot of the compile worker's `FONT_CACHE` so the main
+/// thread can hydrate local sparse glyphs directly from Rust memory with zero
+/// `requestGlyphsJsonBatch` / `postMessage` / JS JSON round-trips.
+pub static SHARED_WORKER_FONT: LazyLock<ArcSwapOption<babelfont::Font>> =
+    LazyLock::new(ArcSwapOption::empty);
+
 struct HarfrustFontEntry {
     ttf_bytes: Arc<Vec<u8>>,
     variations: Vec<(String, f32)>,
@@ -648,6 +654,223 @@ pub fn doc_get_drawing_render_buffer(
             .map(|d| d.drawing_render_buffer(glyph_idx, layer_idx))
             .unwrap_or_else(|| vec![0.0])
     })
+}
+
+#[wasm_bindgen]
+pub fn doc_glyph_drawing_indices(handle: u32, glyph_idx: usize) -> Vec<i32> {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.glyph_drawing_indices(glyph_idx))
+            .unwrap_or_else(|| vec![-1])
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_drawing_path_indices(handle: u32, glyph_idx: usize, layer_idx: usize) -> Vec<i32> {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.drawing_path_indices(glyph_idx, layer_idx))
+            .unwrap_or_default()
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_drawing_bounds(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    include_anchors: bool,
+) -> Vec<f64> {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.drawing_bounds(glyph_idx, layer_idx, include_anchors))
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HydrateGlyphItemJs {
+    glyph_id: String,
+    #[allow(dead_code)]
+    glyph_name: String,
+    glyph_json: serde_json::Value,
+}
+
+/// Batch-hydrate local sparse glyphs directly in Rust:
+/// 1. Encodes each glyph into a Counterpunch-compliant Yjs v1 shard via `yrs`
+///    (stamping stable node/shape/anchor/guide IDs in place).
+/// 2. Upserts each hydrated glyph directly into `DOC_STORE[handle]` in O(1)
+///    (zero JS `_patchGlyphFromYDoc` round-trips, zero JS `Y.Doc` allocations).
+/// 3. Returns packed `[count: u32 LE, (idLen: u32 LE, idUtf8, bytesLen: u32 LE, bytes)...]`.
+#[wasm_bindgen]
+pub fn ydoc_hydrate_local_glyphs_batch(
+    handle: u32,
+    items_json: &str,
+    client_id_base: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let mut items: Vec<HydrateGlyphItemJs> =
+        serde_json::from_str(items_json).map_err(err_to_js)?;
+    let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
+    let mut out = Vec::with_capacity(items.len() * 512 + 4);
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+
+    let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
+        Vec::with_capacity(items.len());
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some(obj) = item.glyph_json.as_object_mut() {
+            obj.insert(
+                "id".to_string(),
+                serde_json::Value::String(item.glyph_id.clone()),
+            );
+        }
+        let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
+        let bytes = counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(
+            &mut item.glyph_json,
+            cid,
+        )
+        .map_err(err_to_js)?;
+        encoded_glyphs.push((
+            item.glyph_id.clone(),
+            std::mem::take(&mut item.glyph_json),
+            bytes,
+        ));
+    }
+
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        if let Some(doc) = store.get_mut(handle) {
+            for (_, glyph_val, _) in &mut encoded_glyphs {
+                doc.upsert_glyph(std::mem::take(glyph_val));
+            }
+            doc.align_glyphs_to_glyph_order();
+        }
+    });
+
+    for (gid, _, bytes) in encoded_glyphs {
+        let id_bytes = gid.as_bytes();
+        out.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(id_bytes);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HydrateGlyphPairJs {
+    glyph_id: String,
+    glyph_name: String,
+}
+
+fn sanitize_empty_ref_components(glyph_val: &mut serde_json::Value) {
+    let Some(layers) = glyph_val
+        .get_mut("layers")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for layer in layers {
+        if let Some(shapes) = layer
+            .get_mut("shapes")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            shapes.retain(|shape| {
+                let comp = shape.get("Component").or_else(|| {
+                    if shape.get("reference").is_some() {
+                        Some(shape)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(c) = comp {
+                    c.get("reference")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|r| !r.is_empty())
+                } else {
+                    true
+                }
+            });
+        }
+    }
+}
+
+/// Lock-free shared-memory hydration: reads requested glyphs directly from the
+/// worker's `SHARED_WORKER_FONT` (`ArcSwapOption<babelfont::Font>`) on the main
+/// thread, encodes each to Counterpunch Yjs v1 shard bytes via `yrs`, upserts
+/// into `DOC_STORE[handle]`, and returns packed `{ glyphId, bytes }`.
+/// Returns an empty `Vec` if `SHARED_WORKER_FONT` is not populated.
+#[wasm_bindgen]
+pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
+    handle: u32,
+    pairs_json: &str,
+    client_id_base: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let guard = SHARED_WORKER_FONT.load();
+    let Some(shared_font) = guard.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let pairs: Vec<HydrateGlyphPairJs> =
+        serde_json::from_str(pairs_json).map_err(err_to_js)?;
+    if pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let glyph_map: HashMap<&str, &babelfont::Glyph> = shared_font
+        .glyphs
+        .iter()
+        .map(|g| (g.name.as_str(), g))
+        .collect();
+
+    let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
+    let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
+        Vec::with_capacity(pairs.len());
+
+    for (idx, pair) in pairs.iter().enumerate() {
+        let Some(&glyph) = glyph_map.get(pair.glyph_name.as_str()) else {
+            continue;
+        };
+        let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
+        sanitize_empty_ref_components(&mut glyph_val);
+        if let Some(obj) = glyph_val.as_object_mut() {
+            obj.insert(
+                "id".to_string(),
+                serde_json::Value::String(pair.glyph_id.clone()),
+            );
+        }
+        let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
+        let bytes =
+            counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(&mut glyph_val, cid)
+                .map_err(err_to_js)?;
+        encoded_glyphs.push((pair.glyph_id.clone(), glyph_val, bytes));
+    }
+
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        if let Some(doc) = store.get_mut(handle) {
+            for (_, glyph_val, _) in &mut encoded_glyphs {
+                doc.upsert_glyph(std::mem::take(glyph_val));
+            }
+            doc.align_glyphs_to_glyph_order();
+        }
+    });
+
+    let mut out = Vec::with_capacity(encoded_glyphs.len() * 512 + 4);
+    out.extend_from_slice(&(encoded_glyphs.len() as u32).to_le_bytes());
+    for (gid, _, bytes) in encoded_glyphs {
+        let id_bytes = gid.as_bytes();
+        out.extend_from_slice(&(id_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(id_bytes);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+
+    Ok(out)
 }
 
 #[wasm_bindgen]

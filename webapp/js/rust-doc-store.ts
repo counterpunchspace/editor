@@ -102,6 +102,28 @@ export interface RustDocBackend {
         glyphIdx: number,
         layerIdx: number
     ): Float64Array;
+    doc_glyph_drawing_indices(handle: number, glyphIdx: number): Int32Array;
+    doc_drawing_path_indices(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): Int32Array;
+    doc_drawing_bounds(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        includeAnchors: boolean
+    ): Float64Array;
+    ydoc_hydrate_local_glyphs_batch(
+        handle: number,
+        itemsJson: string,
+        clientIdBase: number
+    ): Uint8Array;
+    ydoc_hydrate_local_glyphs_from_shared_worker(
+        handle: number,
+        pairsJson: string,
+        clientIdBase: number
+    ): Uint8Array;
     doc_publish_shared(handle: number): void;
     doc_compile(handle: number, optionsJson: string): Uint8Array;
     doc_shape(
@@ -348,6 +370,14 @@ export function getRustDocHandle(value: unknown): number | null {
     return null;
 }
 
+export function getRustDocPath(value: unknown): (string | number)[] | null {
+    if (value && typeof value === 'object') {
+        const p = (value as Record<symbol, unknown>)[RUST_DOC_PATH];
+        if (Array.isArray(p)) return p as (string | number)[];
+    }
+    return null;
+}
+
 function encodePath(path: (string | number)[]): string {
     return path.length === 0 ? '[]' : JSON.stringify(path);
 }
@@ -373,7 +403,7 @@ function isArrayIndexKey(prop: string | symbol): number | null {
  * Rust mutation, so it can never serve stale data while avoiding thousands of
  * redundant WASM crossings when walking a single glyph's drawings/nodes.
  */
-const MAX_GLYPH_READ_WINDOW = 32;
+const MAX_GLYPH_READ_WINDOW = 64;
 const glyphReadWindows = new Map<
     number,
     {
@@ -649,6 +679,15 @@ function patchReadWindowAfterGlyphWrite(
                 } else if (value === null || typeof value !== 'object') {
                     (parent as Record<string | number, unknown>)[lastKey] =
                         value;
+                } else if (getRustDocHandle(value) === null) {
+                    // Keep glyph warm in read window on plain object/array writes
+                    // (e.g. component.transform during automatic recomposition)
+                    try {
+                        (parent as Record<string | number, unknown>)[lastKey] =
+                            JSON.parse(JSON.stringify(value));
+                    } catch {
+                        win.glyphs.delete(gIdx);
+                    }
                 } else {
                     // Evict only this one glyph so metaFields & glyphNames stay warm
                     win.glyphs.delete(gIdx);
@@ -1270,6 +1309,114 @@ export function createRustDocSubView<T = unknown>(
 ): T {
     const backend = getRustDocBackend();
     return readValueOrProxy(backend, handle, path) as T;
+}
+
+/**
+ * Create (or retrieve interned) array Proxy at `path` without touching Rust or
+ * parsing any glyph JSON. Caller guarantees `path` addresses an array.
+ */
+export function createRustDocArrayProxyAtPath<T = unknown[]>(
+    handle: number,
+    path: (string | number)[]
+): T {
+    const backend = getRustDocBackend();
+    return createRustDocArrayProxy(backend, handle, path) as unknown as T;
+}
+
+/**
+ * Batch-hydrate local sparse glyphs directly in Rust:
+ * encodes each glyph into Counterpunch Yjs v1 shard bytes via `yrs`,
+ * stamps stable IDs, and upserts directly into `RustDocStore` in O(1) per glyph.
+ */
+export function hydrateLocalGlyphsBatchInRust(
+    handle: number,
+    items: Array<{
+        glyphId: string;
+        glyphName: string;
+        glyphJson: Record<string, unknown>;
+    }>,
+    clientIdBase: number
+): Array<{ glyphId: string; bytes: Uint8Array }> {
+    const backend = getRustDocBackend();
+    const packed = backend.ydoc_hydrate_local_glyphs_batch(
+        handle,
+        JSON.stringify(items),
+        clientIdBase
+    );
+    // Invalidate read window & proxy caches for updated glyphs
+    glyphReadWindows.delete(handle);
+    const view = new DataView(
+        packed.buffer,
+        packed.byteOffset,
+        packed.byteLength
+    );
+    let offset = 0;
+    const count = view.getUint32(offset, true);
+    offset += 4;
+    const decoder = new TextDecoder();
+    const out: Array<{ glyphId: string; bytes: Uint8Array }> = new Array(count);
+    for (let i = 0; i < count; i++) {
+        const idLen = view.getUint32(offset, true);
+        offset += 4;
+        const glyphId = decoder.decode(packed.subarray(offset, offset + idLen));
+        offset += idLen;
+        const bytesLen = view.getUint32(offset, true);
+        offset += 4;
+        const bytes = packed.slice(offset, offset + bytesLen);
+        offset += bytesLen;
+        out[i] = { glyphId, bytes };
+    }
+    return out;
+}
+
+/**
+ * Lock-free shared-memory hydration: reads requested glyphs directly from
+ * `SHARED_WORKER_FONT` in shared WASM memory with zero `requestGlyphsJsonBatch`
+ * or JS JSON round-trips. Returns `null` when `SHARED_WORKER_FONT` is not populated.
+ */
+export function hydrateLocalGlyphsFromSharedWorkerInRust(
+    handle: number,
+    pairs: Array<{ glyphId: string; glyphName: string }>,
+    clientIdBase: number
+): Array<{ glyphId: string; bytes: Uint8Array }> | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.ydoc_hydrate_local_glyphs_from_shared_worker !==
+        'function'
+    ) {
+        return null;
+    }
+    const packed = backend.ydoc_hydrate_local_glyphs_from_shared_worker(
+        handle,
+        JSON.stringify(pairs),
+        clientIdBase
+    );
+    if (!packed || packed.byteLength < 4) {
+        return null;
+    }
+    glyphReadWindows.delete(handle);
+    const view = new DataView(
+        packed.buffer,
+        packed.byteOffset,
+        packed.byteLength
+    );
+    let offset = 0;
+    const count = view.getUint32(offset, true);
+    offset += 4;
+    const decoder = new TextDecoder();
+    const out: Array<{ glyphId: string; bytes: Uint8Array }> = new Array(count);
+    for (let i = 0; i < count; i++) {
+        const idLen = view.getUint32(offset, true);
+        offset += 4;
+        const glyphId = decoder.decode(packed.subarray(offset, offset + idLen));
+        offset += idLen;
+        const bytesLen = view.getUint32(offset, true);
+        offset += 4;
+        const bytes = packed.slice(offset, offset + bytesLen);
+        offset += bytesLen;
+        out[i] = { glyphId, bytes };
+    }
+    return out;
 }
 
 /**

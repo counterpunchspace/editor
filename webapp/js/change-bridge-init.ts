@@ -813,14 +813,18 @@ function buildCascadeDrawingOperations(
     const operations: TransactionBufferedOperation[] = [];
     for (const { glyphName, layerId: drawingId } of drawingTargets) {
         const glyphJson = resolveGlyphJson(glyphName);
-        const drawingJson = Array.isArray(glyphJson?.layers)
+        const rawDrawingJson = Array.isArray(glyphJson?.layers)
             ? (glyphJson.layers as Unsafe[]).find(
                   (drawing) => drawing?.id === drawingId
               )
             : null;
-        if (!drawingJson) {
+        if (!rawDrawingJson) {
             continue;
         }
+        const drawingJson =
+            typeof rawDrawingJson.toJSON === 'function'
+                ? rawDrawingJson.toJSON()
+                : rawDrawingJson;
 
         const glyphMap = bridge.getYValue(['glyphs', glyphName]) as
             { get?: (key: string) => unknown } | undefined;

@@ -74,6 +74,47 @@ impl RustDoc {
         }
     }
 
+    /// O(1) insert or in-place replace of a glyph by `name`.
+    pub fn upsert_glyph(&mut self, value: Value) {
+        if let Some(name) = value.get("name").and_then(Value::as_str) {
+            if let Some(&idx) = self.glyph_index.get(name) {
+                self.glyphs[idx] = Arc::new(value);
+                self.revision += 1;
+                return;
+            }
+            let idx = self.glyphs.len();
+            self.glyph_index.insert(SmolStr::new(name), idx);
+            self.glyphs.push(Arc::new(value));
+            self.revision += 1;
+        }
+    }
+
+    /// Reorder `self.glyphs` (zero-clone `Arc` moves) to match `meta["glyphOrder"]`,
+    /// preserving relative order for any glyphs not listed in `glyphOrder`.
+    pub fn align_glyphs_to_glyph_order(&mut self) {
+        let Some(order_arr) = self.meta.get("glyphOrder").and_then(Value::as_array) else {
+            return;
+        };
+        if order_arr.is_empty() || self.glyphs.len() <= 1 {
+            return;
+        }
+        let mut rank: HashMap<&str, usize> = HashMap::with_capacity(order_arr.len());
+        for (i, v) in order_arr.iter().enumerate() {
+            if let Some(name) = v.as_str() {
+                rank.entry(name).or_insert(i);
+            }
+        }
+        let fallback = rank.len();
+        self.glyphs.sort_by_key(|g| {
+            g.get("name")
+                .and_then(Value::as_str)
+                .and_then(|n| rank.get(n).copied())
+                .unwrap_or(fallback)
+        });
+        self.rebuild_glyph_index();
+        self.revision += 1;
+    }
+
     pub fn to_value(&self) -> Value {
         let mut out = (*self.meta).clone();
         let glyphs: Vec<Value> = self.glyphs.iter().map(|g| (**g).clone()).collect();
@@ -82,7 +123,30 @@ impl RustDoc {
     }
 
     pub fn to_json_string(&self) -> Result<String, String> {
-        serde_json::to_string(&self.to_value()).map_err(|e| e.to_string())
+        struct ArcValueSlice<'a>(&'a [Arc<Value>]);
+        impl<'a> serde::Serialize for ArcValueSlice<'a> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                for g in self.0 {
+                    seq.serialize_element(g.as_ref())?;
+                }
+                seq.end()
+            }
+        }
+        struct RustDocRef<'a>(&'a RustDoc);
+        impl<'a> serde::Serialize for RustDocRef<'a> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(self.0.meta.len() + 1))?;
+                for (k, v) in self.0.meta.iter() {
+                    map.serialize_entry(k, v)?;
+                }
+                map.serialize_entry("glyphs", &ArcValueSlice(&self.0.glyphs))?;
+                map.end()
+            }
+        }
+        serde_json::to_string(&RustDocRef(self)).map_err(|e| e.to_string())
     }
 
     pub fn materialize_babelfont(&self) -> Result<babelfont::Font, String> {
@@ -149,15 +213,35 @@ impl RustDoc {
                 if path.len() == 2 {
                     match &path[1] {
                         PathSeg::Index(i) if *i < self.glyphs.len() => {
+                            let old_name = self.glyphs[*i]
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(SmolStr::new);
+                            let new_name = value
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(SmolStr::new);
                             self.glyphs[*i] = Arc::new(value);
-                            self.rebuild_glyph_index();
+                            if old_name != new_name {
+                                self.rebuild_glyph_index();
+                            }
                             self.revision += 1;
                             return true;
                         }
                         PathSeg::Key(name) => {
                             if let Some(&idx) = self.glyph_index.get(name.as_str()) {
+                                let old_name = self.glyphs[idx]
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(SmolStr::new);
+                                let new_name = value
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(SmolStr::new);
                                 self.glyphs[idx] = Arc::new(value);
-                                self.rebuild_glyph_index();
+                                if old_name != new_name {
+                                    self.rebuild_glyph_index();
+                                }
                             } else {
                                 let idx = self.glyphs.len();
                                 let final_name = value
@@ -564,6 +648,467 @@ impl RustDoc {
         out[0] = path_count as f64;
         out
     }
+
+    /// Compute the exact sorted & filtered foreground drawing indices for a glyph
+    /// (matching `Glyph.drawings` in `babelfont-model.ts`).
+    ///
+    /// Returns:
+    /// - `vec![-1]` if the glyph or its `layers` array does not exist.
+    /// - `vec![-2]` if any layer has a non-null untagged `master` (so dev-mode JS
+    ///   can fall back and throw the exact `assertTaggedDrawingStation` error).
+    /// - Otherwise, the sorted layer indices.
+    pub fn glyph_drawing_indices(&self, glyph_idx: usize) -> Vec<i32> {
+        let Some(layers) = self
+            .glyphs
+            .get(glyph_idx)
+            .and_then(|g| g.get("layers"))
+            .and_then(Value::as_array)
+        else {
+            return vec![-1];
+        };
+
+        let masters = self.meta.get("masters").and_then(Value::as_array);
+        let Some(masters) = masters.filter(|m| !m.is_empty()) else {
+            return (0..layers.len() as i32).collect();
+        };
+
+        let mut station_index_by_id: HashMap<&str, usize> = HashMap::with_capacity(masters.len());
+        for (idx, m) in masters.iter().enumerate() {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                station_index_by_id.entry(id).or_insert(idx);
+            }
+        }
+
+        let mut filtered: Vec<(usize, usize, u8)> = Vec::with_capacity(layers.len());
+        for (i, layer) in layers.iter().enumerate() {
+            if !layer.is_object() {
+                continue;
+            }
+            if let Some(master_val) = layer.get("master") {
+                if !master_val.is_null() && !is_tagged_drawing_station(master_val) {
+                    return vec![-2];
+                }
+            }
+            if layer
+                .get("is_background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if is_feature_variation_layer_val(layer) {
+                continue;
+            }
+            let master_obj = layer.get("master").and_then(Value::as_object);
+            let m_type = master_obj
+                .and_then(|m| m.get("type"))
+                .and_then(Value::as_str);
+            let is_default = m_type == Some("DefaultForMaster");
+            let is_associated = m_type == Some("AssociatedWithMaster");
+            let has_brace_loc = layer
+                .get("location")
+                .and_then(Value::as_object)
+                .map(|o| !o.is_empty())
+                .unwrap_or(false);
+
+            if !is_default && !(is_associated && has_brace_loc) {
+                continue;
+            }
+
+            let station_id = master_obj
+                .and_then(|m| m.get("master"))
+                .and_then(Value::as_str)
+                .or_else(|| layer.get("_station").and_then(Value::as_str))
+                .or_else(|| layer.get("id").and_then(Value::as_str));
+
+            let Some(sid) = station_id else {
+                continue;
+            };
+            let Some(&pos) = station_index_by_id.get(sid) else {
+                continue;
+            };
+            let rank = if is_default { 0u8 } else { 1u8 };
+            filtered.push((i, pos, rank));
+        }
+
+        filtered.sort_by_key(|&(_, pos, rank)| (pos, rank));
+        filtered.into_iter().map(|(i, _, _)| i as i32).collect()
+    }
+
+    /// Return the shape indices of all paths in `(glyph_idx, layer_idx)`.
+    pub fn drawing_path_indices(&self, glyph_idx: usize, layer_idx: usize) -> Vec<i32> {
+        let Some(shapes) = self
+            .glyphs
+            .get(glyph_idx)
+            .and_then(|g| g.get("layers"))
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(layer_idx))
+            .and_then(|l| l.get("shapes"))
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(shapes.len());
+        for (i, s) in shapes.iter().enumerate() {
+            if s.get("nodes").is_some() || s.get("Path").is_some() {
+                out.push(i as i32);
+            }
+        }
+        out
+    }
+
+    /// Compute exact Bézier bounding box `[min_x, min_y, max_x, max_y]` for a
+    /// drawing, recursively resolving components with affine transforms.
+    /// Returns an empty vec when the drawing has no geometry.
+    pub fn drawing_bounds(
+        &self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        include_anchors: bool,
+    ) -> Vec<f64> {
+        let Some(glyph) = self.glyphs.get(glyph_idx) else {
+            return Vec::new();
+        };
+        let Some(layer) = glyph
+            .get("layers")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(layer_idx))
+        else {
+            return Vec::new();
+        };
+        let station_id = layer_station_id(layer);
+        let mut bounds: Option<kurbo::Rect> = None;
+        let mut visited: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        visited.insert(glyph_idx);
+        self.accumulate_layer_bounds(
+            layer,
+            kurbo::Affine::IDENTITY,
+            station_id,
+            &mut visited,
+            &mut bounds,
+        );
+        if include_anchors {
+            if let Some(anchors) = layer.get("anchors").and_then(Value::as_array) {
+                for a in anchors {
+                    if let (Some(x), Some(y)) = (
+                        a.get("x").and_then(Value::as_f64),
+                        a.get("y").and_then(Value::as_f64),
+                    ) {
+                        if x.is_finite() && y.is_finite() {
+                            union_rect(&mut bounds, kurbo::Rect::new(x, y, x, y));
+                        }
+                    }
+                }
+            }
+        }
+        match bounds {
+            Some(r) => vec![r.x0, r.y0, r.x1, r.y1],
+            None => Vec::new(),
+        }
+    }
+
+    fn accumulate_layer_bounds(
+        &self,
+        layer: &Value,
+        transform: kurbo::Affine,
+        station_id: Option<&str>,
+        visited: &mut std::collections::HashSet<usize>,
+        bounds: &mut Option<kurbo::Rect>,
+    ) {
+        let Some(shapes) = layer.get("shapes").and_then(Value::as_array) else {
+            return;
+        };
+        for shape in shapes {
+            if let Some(path_obj) = shape
+                .get("Path")
+                .or_else(|| shape.get("Contour"))
+                .or_else(|| if shape.get("nodes").is_some() { Some(shape) } else { None })
+            {
+                accumulate_path_bounds(path_obj, transform, bounds);
+                continue;
+            }
+            let comp_obj = shape
+                .get("Component")
+                .or_else(|| if shape.get("reference").is_some() { Some(shape) } else { None });
+            if let Some(comp) = comp_obj {
+                let Some(ref_name) = comp.get("reference").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(&ref_idx) = self.glyph_index.get(ref_name) else {
+                    continue;
+                };
+                if !visited.insert(ref_idx) {
+                    continue;
+                }
+                if let Some(ref_glyph) = self.glyphs.get(ref_idx) {
+                    if let Some(ref_layer) = find_matching_layer(ref_glyph, station_id) {
+                        let comp_affine = parse_component_affine(comp.get("transform"));
+                        self.accumulate_layer_bounds(
+                            ref_layer,
+                            transform * comp_affine,
+                            station_id,
+                            visited,
+                            bounds,
+                        );
+                    }
+                }
+                visited.remove(&ref_idx);
+            }
+        }
+    }
+}
+
+fn is_tagged_drawing_station(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let Some(t) = obj.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match t {
+        "FreeFloating" => obj.get("master").map(Value::is_null).unwrap_or(true),
+        "DefaultForMaster" | "AssociatedWithMaster" => {
+            obj.get("master").and_then(Value::as_str).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_feature_variation_layer_val(layer: &Value) -> bool {
+    if layer
+        .get("is_background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let is_assoc = layer
+        .get("master")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("type"))
+        .and_then(Value::as_str)
+        == Some("AssociatedWithMaster");
+    if !is_assoc {
+        return false;
+    }
+    layer
+        .get("format_specific")
+        .and_then(Value::as_object)
+        .and_then(|fs| fs.get("com.schriftgestalt.Glyphs.attr"))
+        .and_then(Value::as_object)
+        .and_then(|attr| attr.get("axisRules"))
+        .and_then(Value::as_array)
+        .is_some()
+}
+
+fn layer_station_id(layer: &Value) -> Option<&str> {
+    layer
+        .get("master")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("master"))
+        .and_then(Value::as_str)
+        .or_else(|| layer.get("_station").and_then(Value::as_str))
+        .or_else(|| layer.get("id").and_then(Value::as_str))
+}
+
+fn find_matching_layer<'a>(glyph: &'a Value, station_id: Option<&str>) -> Option<&'a Value> {
+    let layers = glyph.get("layers").and_then(Value::as_array)?;
+    if let Some(sid) = station_id {
+        for l in layers {
+            if l.get("is_background").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            if is_feature_variation_layer_val(l) {
+                continue;
+            }
+            if let Some(m) = l.get("master").and_then(Value::as_object) {
+                if m.get("type").and_then(Value::as_str) == Some("DefaultForMaster")
+                    && m.get("master").and_then(Value::as_str) == Some(sid)
+                {
+                    return Some(l);
+                }
+            }
+        }
+        for l in layers {
+            if l.get("is_background").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            if layer_station_id(l) == Some(sid) {
+                return Some(l);
+            }
+        }
+    }
+    layers
+        .iter()
+        .find(|l| !l.get("is_background").and_then(Value::as_bool).unwrap_or(false))
+        .or_else(|| layers.first())
+}
+
+fn parse_component_affine(transform: Option<&Value>) -> kurbo::Affine {
+    let Some(t) = transform else {
+        return kurbo::Affine::IDENTITY;
+    };
+    if let Some(arr) = t.as_array() {
+        if arr.len() == 6 {
+            let mut c = [0.0f64; 6];
+            for (i, v) in arr.iter().enumerate() {
+                c[i] = v.as_f64().unwrap_or(if i == 0 || i == 3 { 1.0 } else { 0.0 });
+            }
+            return kurbo::Affine::new(c);
+        }
+    }
+    if let Some(obj) = t.as_object() {
+        let tx = obj
+            .get("translation")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let ty = obj
+            .get("translation")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let sx = obj
+            .get("scale")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let sy = obj
+            .get("scale")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let rot = obj.get("rotation").and_then(Value::as_f64).unwrap_or(0.0);
+        let skx = obj
+            .get("skew")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let sky = obj
+            .get("skew")
+            .and_then(Value::as_array)
+            .and_then(|a| a.get(1))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let decomposed = babelfont::DecomposedAffine {
+            translation: (tx, ty),
+            scale: (sx, sy),
+            rotation: rot,
+            skew: (skx, sky),
+            ..Default::default()
+        };
+        return decomposed.as_affine();
+    }
+    kurbo::Affine::IDENTITY
+}
+
+fn union_rect(acc: &mut Option<kurbo::Rect>, r: kurbo::Rect) {
+    *acc = Some(match *acc {
+        Some(prev) => prev.union(r),
+        None => r,
+    });
+}
+
+fn accumulate_path_bounds(
+    path_obj: &Value,
+    transform: kurbo::Affine,
+    bounds: &mut Option<kurbo::Rect>,
+) {
+    use kurbo::{CubicBez, Line, Point, QuadBez, Shape as KurboShape};
+
+    let Some(nodes) = path_obj.get("nodes").and_then(Value::as_array) else {
+        return;
+    };
+    if nodes.is_empty() {
+        return;
+    }
+    let closed = path_obj
+        .get("closed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut pts: Vec<(Point, u8)> = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let (Some(x), Some(y)) = (
+            n.get("x").and_then(Value::as_f64),
+            n.get("y").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        let kind = match n.get("nodetype").and_then(Value::as_str).unwrap_or("Line") {
+            "OffCurve" | "offcurve" => 2u8,
+            "Move" | "move" => 0u8,
+            "QCurve" | "qcurve" => 4u8,
+            "Curve" | "curve" => 3u8,
+            _ => 1u8,
+        };
+        pts.push((transform * Point::new(x, y), kind));
+    }
+    if pts.is_empty() {
+        return;
+    }
+
+    let first_on = pts.iter().position(|&(_, k)| k != 2);
+    let Some(start_idx) = first_on else {
+        // Only off-curve points: union their positions
+        for &(p, _) in &pts {
+            union_rect(bounds, kurbo::Rect::new(p.x, p.y, p.x, p.y));
+        }
+        return;
+    };
+
+    let n = pts.len();
+    let mut prev_on = pts[start_idx].0;
+    union_rect(bounds, kurbo::Rect::new(prev_on.x, prev_on.y, prev_on.x, prev_on.y));
+
+    let mut off: Vec<Point> = Vec::with_capacity(4);
+    let step_count = if closed { n } else { n - 1 - start_idx };
+    for step in 1..=step_count {
+        let (pt, kind) = pts[(start_idx + step) % n];
+        if kind == 2 {
+            off.push(pt);
+            continue;
+        }
+        match off.len() {
+            0 => {
+                union_rect(bounds, Line::new(prev_on, pt).bounding_box());
+            }
+            1 => {
+                union_rect(bounds, QuadBez::new(prev_on, off[0], pt).bounding_box());
+            }
+            2 => {
+                union_rect(
+                    bounds,
+                    CubicBez::new(prev_on, off[0], off[1], pt).bounding_box(),
+                );
+            }
+            _ => {
+                // TrueType multi-offcurve quadratic spline with implied midpoints
+                let mut cur_start = prev_on;
+                for idx in 0..off.len() - 1 {
+                    let mid = cur_start.lerp(off[idx + 1], 0.5);
+                    let _ = mid;
+                    let implied = off[idx].midpoint(off[idx + 1]);
+                    union_rect(bounds, QuadBez::new(cur_start, off[idx], implied).bounding_box());
+                    cur_start = implied;
+                }
+                union_rect(
+                    bounds,
+                    QuadBez::new(cur_start, *off.last().unwrap(), pt).bounding_box(),
+                );
+            }
+        }
+        off.clear();
+        prev_on = pt;
+    }
 }
 
 fn step_ref<'a>(cur: &'a Value, seg: &PathSeg) -> Option<&'a Value> {
@@ -772,5 +1317,14 @@ mod tests {
         assert_eq!(buf[2], 3.0); // 3 nodes
         assert_eq!(buf[3], 55.0);
         assert_eq!(buf[4], 25.0);
+
+        // Exact drawing bounds and streaming JSON
+        let bounds = store.get(h2).unwrap().drawing_bounds(0, 0, false);
+        assert_eq!(bounds, vec![55.0, 20.0, 110.0, 700.0]);
+        assert_eq!(store.get(h2).unwrap().drawing_path_indices(0, 0), vec![0]);
+        assert_eq!(store.get(h2).unwrap().glyph_drawing_indices(0), vec![0]);
+        let roundtrip: Value = serde_json::from_str(&store.get(h2).unwrap().to_json_string().unwrap()).unwrap();
+        assert_eq!(roundtrip["upm"], 1000);
+        assert_eq!(roundtrip["glyphs"][0]["name"], "A");
     }
 }

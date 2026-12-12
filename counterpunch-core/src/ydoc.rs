@@ -1661,3 +1661,450 @@ fn any_to_json(any: Any) -> JsonValue {
         Any::Buffer(buf) => JsonValue::Array(buf.iter().map(|&b| JsonValue::from(b)).collect()),
     }
 }
+
+// ── Exact `change-bridge-ydoc.ts`-compatible Glyph Shard Encoder (Stage 4b) ─
+
+fn insert_json_as_ytype(
+    txn: &mut TransactionMut<'_>,
+    map: &MapRef,
+    key: &str,
+    val: &JsonValue,
+) {
+    match val {
+        JsonValue::Object(obj) => {
+            let child = map.insert(txn, key, MapPrelim::<Any>::new());
+            for (k, v) in obj {
+                insert_json_as_ytype(txn, &child, k, v);
+            }
+        }
+        JsonValue::Array(arr) => {
+            let child = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
+            for item in arr {
+                push_json_as_ytype(txn, &child, item);
+            }
+        }
+        _ => {
+            map.insert(txn, key, json_to_any(val));
+        }
+    }
+}
+
+fn push_json_as_ytype(
+    txn: &mut TransactionMut<'_>,
+    arr: &yrs::ArrayRef,
+    val: &JsonValue,
+) {
+    match val {
+        JsonValue::Object(obj) => {
+            let child = arr.push_back(txn, MapPrelim::<Any>::new());
+            for (k, v) in obj {
+                insert_json_as_ytype(txn, &child, k, v);
+            }
+        }
+        JsonValue::Array(items) => {
+            let child = arr.push_back(txn, ArrayPrelim::from(Vec::<Any>::new()));
+            for item in items {
+                push_json_as_ytype(txn, &child, item);
+            }
+        }
+        _ => {
+            arr.push_back(txn, json_to_any(val));
+        }
+    }
+}
+
+fn normalize_master_json(v: &JsonValue) -> JsonValue {
+    match v {
+        JsonValue::String(s) if s == "FreeFloating" => {
+            serde_json::json!({ "type": "FreeFloating" })
+        }
+        JsonValue::Object(obj) => {
+            if let Some(mid) = obj.get("DefaultForMaster").and_then(|x| x.as_str()) {
+                return serde_json::json!({ "type": "DefaultForMaster", "master": mid });
+            }
+            if let Some(mid) = obj.get("AssociatedWithMaster").and_then(|x| x.as_str()) {
+                return serde_json::json!({ "type": "AssociatedWithMaster", "master": mid });
+            }
+            v.clone()
+        }
+        _ => v.clone(),
+    }
+}
+
+fn normalize_component_transform_json(v: Option<&JsonValue>) -> JsonValue {
+    if let Some(JsonValue::Array(arr)) = v {
+        if arr.len() == 6 {
+            let mut c = [0.0f64; 6];
+            for (i, item) in arr.iter().enumerate() {
+                c[i] = item
+                    .as_f64()
+                    .unwrap_or(if i == 0 || i == 3 { 1.0 } else { 0.0 });
+            }
+            let d = babelfont::DecomposedAffine::from(kurbo::Affine::new(c));
+            return serde_json::json!({
+                "translation": [d.translation.0, d.translation.1],
+                "scale": [d.scale.0, d.scale.1],
+                "rotation": d.rotation,
+                "skew": [d.skew.0, d.skew.1],
+                "order": "RestOfTheWorld",
+            });
+        }
+    }
+    if let Some(JsonValue::Object(obj)) = v {
+        let mut out = JsonMap::new();
+        for (k, val) in obj {
+            if k != "tcenter" {
+                out.insert(k.clone(), val.clone());
+            }
+        }
+        out.entry("translation".to_string())
+            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
+        out.entry("scale".to_string())
+            .or_insert_with(|| serde_json::json!([1.0, 1.0]));
+        out.entry("rotation".to_string())
+            .or_insert_with(|| serde_json::json!(0.0));
+        out.entry("skew".to_string())
+            .or_insert_with(|| serde_json::json!([0.0, 0.0]));
+        out.entry("order".to_string())
+            .or_insert_with(|| JsonValue::String("RestOfTheWorld".to_string()));
+        return JsonValue::Object(out);
+    }
+    serde_json::json!({
+        "translation": [0.0, 0.0],
+        "scale": [1.0, 1.0],
+        "rotation": 0.0,
+        "skew": [0.0, 0.0],
+        "order": "RestOfTheWorld",
+    })
+}
+
+/// Encode a single glyph JSON object into a Counterpunch-compliant Yjs v1
+/// binary shard update (`doc.getMap("glyph")`), matching `fillGlyphYMap` +
+/// `drawingToYMap` + `writeDrawingGeometry` in `change-bridge-ydoc.ts`.
+///
+/// Mutates `glyph_json` in place to stamp any newly generated stable IDs on
+/// shapes, nodes, anchors, and guides so `RustDocStore` and the Yjs shard
+/// carry identical IDs.
+pub fn encode_glyph_json_to_ydoc_v1(
+    glyph_json: &mut JsonValue,
+    client_id: u64,
+) -> CoreResult<Vec<u8>> {
+    let Some(gobj) = glyph_json.as_object_mut() else {
+        return Err(CoreError::Hydration("Glyph JSON must be an object".into()));
+    };
+
+    let doc = Doc::with_options(yrs::Options {
+        client_id,
+        skip_gc: false,
+        ..Default::default()
+    });
+    let glyph_map = doc.get_or_insert_map("glyph");
+    let mut txn = doc.transact_mut();
+
+    // Non-layer, non-codepoints fields
+    for (k, v) in gobj.iter() {
+        if k == "layers" || k == "codepoints" {
+            continue;
+        }
+        insert_json_as_ytype(&mut txn, &glyph_map, k, v);
+    }
+
+    // Codepoints membership map (only when present as array)
+    if let Some(JsonValue::Array(cps)) = gobj.get("codepoints") {
+        let cp_map = glyph_map.insert(&mut txn, "codepoints", MapPrelim::<Any>::new());
+        for cp in cps {
+            let key = if let Some(n) = cp.as_u64() {
+                n.to_string()
+            } else if let Some(s) = cp.as_str() {
+                s.to_string()
+            } else {
+                continue;
+            };
+            cp_map.insert(&mut txn, key, Any::Bool(true));
+        }
+    }
+
+    // Layers map + layerOrder array (always created)
+    let layers_map = glyph_map.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+    let layer_order = glyph_map.insert(&mut txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
+
+    if let Some(JsonValue::Array(layers)) = gobj.get_mut("layers") {
+        let mut seen_layer_ids: HashSet<String> = HashSet::with_capacity(layers.len());
+        for layer_val in layers.iter_mut() {
+            let Some(lobj) = layer_val.as_object_mut() else {
+                continue;
+            };
+            let lid = lobj
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let id = Uuid::new_v4().to_string();
+                    lobj.insert("id".to_string(), JsonValue::String(id.clone()));
+                    id
+                });
+            if !seen_layer_ids.insert(lid.clone()) {
+                continue;
+            }
+            let dmap = layers_map.insert(&mut txn, lid.as_str(), MapPrelim::<Any>::new());
+            layer_order.push_back(&mut txn, Any::String(lid.clone().into()));
+
+            // Scalar/other fields
+            for (k, v) in lobj.iter() {
+                if matches!(
+                    k.as_str(),
+                    "shapes" | "anchors" | "guides" | "format_specific"
+                ) {
+                    continue;
+                }
+                if k == "master" {
+                    let norm = normalize_master_json(v);
+                    insert_json_as_ytype(&mut txn, &dmap, "master", &norm);
+                } else {
+                    insert_json_as_ytype(&mut txn, &dmap, k, v);
+                }
+            }
+
+            // `format_specific` child Y.Map (always created)
+            let fs_map = dmap.insert(&mut txn, "format_specific", MapPrelim::<Any>::new());
+            if let Some(JsonValue::Object(fs_obj)) = lobj.get("format_specific") {
+                for (fk, fv) in fs_obj {
+                    insert_json_as_ytype(&mut txn, &fs_map, fk, fv);
+                }
+            }
+
+            // Normalized geometry (`geometryTopology`, `nodePositionsById`, `shapeDataById`)
+            let pos_map = dmap.insert(&mut txn, "nodePositionsById", MapPrelim::<Any>::new());
+            let sd_map = dmap.insert(&mut txn, "shapeDataById", MapPrelim::<Any>::new());
+            let mut topo_shapes: Vec<TopologyShape> = Vec::new();
+            let mut used_shape_ids: HashSet<String> = HashSet::new();
+            let mut used_node_ids: HashSet<String> = HashSet::new();
+
+            if let Some(JsonValue::Array(shapes)) = lobj.get_mut("shapes") {
+                for shape_val in shapes.iter_mut() {
+                    let Some(sobj) = shape_val.as_object_mut() else {
+                        continue;
+                    };
+                    let is_path = sobj.contains_key("nodes");
+                    let is_comp = sobj.contains_key("reference");
+                    if !is_path && !is_comp {
+                        continue;
+                    }
+                    let mut shape_id = sobj
+                        .get("id")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    if !used_shape_ids.insert(shape_id.clone()) {
+                        shape_id = Uuid::new_v4().to_string();
+                        used_shape_ids.insert(shape_id.clone());
+                    }
+                    sobj.insert("id".to_string(), JsonValue::String(shape_id.clone()));
+
+                    if is_path {
+                        let closed = sobj
+                            .get("closed")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(true);
+                        let mut n_ids = Vec::new();
+                        let mut n_types = Vec::new();
+                        let mut n_smooth = Vec::new();
+                        if let Some(JsonValue::Array(nodes)) = sobj.get_mut("nodes") {
+                            n_ids.reserve(nodes.len());
+                            n_types.reserve(nodes.len());
+                            n_smooth.reserve(nodes.len());
+                            for nval in nodes.iter_mut() {
+                                let Some(nobj) = nval.as_object_mut() else {
+                                    continue;
+                                };
+                                let mut nid = nobj
+                                    .get("id")
+                                    .and_then(JsonValue::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                                if !used_node_ids.insert(nid.clone()) {
+                                    nid = Uuid::new_v4().to_string();
+                                    used_node_ids.insert(nid.clone());
+                                }
+                                nobj.insert("id".to_string(), JsonValue::String(nid.clone()));
+                                let x = nobj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                                let y = nobj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
+                                let nt = nobj
+                                    .get("nodetype")
+                                    .and_then(JsonValue::as_str)
+                                    .unwrap_or("Line");
+                                let tc = match nt {
+                                    "Move" | "move" => "Move",
+                                    "Line" | "line" => "Line",
+                                    "OffCurve" | "offcurve" => "OffCurve",
+                                    "QCurve" | "qcurve" => "QCurve",
+                                    _ => "Curve",
+                                };
+                                let sm = nobj
+                                    .get("smooth")
+                                    .and_then(JsonValue::as_bool)
+                                    .unwrap_or(false);
+                                pos_map.insert(
+                                    &mut txn,
+                                    nid.as_str(),
+                                    Any::String(format_packed_xy(x, y).into()),
+                                );
+                                n_ids.push(nid);
+                                n_types.push(tc.to_string());
+                                n_smooth.push(sm);
+                            }
+                        }
+                        // Always create a shapeDataById entry for every shape
+                        // (required by worker geometry validation even when empty)
+                        let entry =
+                            sd_map.insert(&mut txn, shape_id.as_str(), MapPrelim::<Any>::new());
+                        for (k, v) in sobj.iter() {
+                            if !matches!(k.as_str(), "id" | "nodes" | "closed") {
+                                insert_json_as_ytype(&mut txn, &entry, k, v);
+                            }
+                        }
+                        topo_shapes.push(TopologyShape::Path {
+                            id: shape_id,
+                            k: "P".to_string(),
+                            c: closed,
+                            n: n_ids,
+                            t: n_types,
+                            s: n_smooth,
+                        });
+                    } else {
+                        // Component
+                        let entry =
+                            sd_map.insert(&mut txn, shape_id.as_str(), MapPrelim::<Any>::new());
+                        let norm_tf = normalize_component_transform_json(sobj.get("transform"));
+                        sobj.remove("tcenter");
+                        sobj.insert("transform".to_string(), norm_tf.clone());
+                        for (k, v) in sobj.iter() {
+                            if k == "id" {
+                                continue;
+                            }
+                            insert_json_as_ytype(&mut txn, &entry, k, v);
+                        }
+                        topo_shapes.push(TopologyShape::Component {
+                            id: shape_id,
+                            k: "C".to_string(),
+                        });
+                    }
+                }
+            }
+
+            let topo = GeometryTopology {
+                v: 1,
+                g: 1,
+                shapes: topo_shapes,
+            };
+            let encoded_topo = serde_json::to_string(&topo).map_err(|e| {
+                CoreError::Hydration(format!("Failed to encode geometryTopology: {e}"))
+            })?;
+            dmap.insert(
+                &mut txn,
+                "geometryTopology",
+                Any::String(encoded_topo.into()),
+            );
+
+            // Anchors & Guides (`anchorsById`/`anchorOrder`, `guidesById`/`guideOrder` always created)
+            for (field_key, by_id_key, order_key) in [
+                ("anchors", "anchorsById", "anchorOrder"),
+                ("guides", "guidesById", "guideOrder"),
+            ] {
+                let by_id = dmap.insert(&mut txn, by_id_key, MapPrelim::<Any>::new());
+                let order = dmap.insert(&mut txn, order_key, ArrayPrelim::from(Vec::<Any>::new()));
+                if let Some(JsonValue::Array(items)) = lobj.get_mut(field_key) {
+                    let mut seen_ids: HashSet<String> = HashSet::with_capacity(items.len());
+                    for item in items.iter_mut() {
+                        let Some(iobj) = item.as_object_mut() else {
+                            continue;
+                        };
+                        let mut item_id = iobj
+                            .get("id")
+                            .and_then(JsonValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| Uuid::new_v4().to_string());
+                        if !seen_ids.insert(item_id.clone()) {
+                            item_id = Uuid::new_v4().to_string();
+                            seen_ids.insert(item_id.clone());
+                        }
+                        iobj.insert("id".to_string(), JsonValue::String(item_id.clone()));
+                        let imap = by_id.insert(&mut txn, item_id.as_str(), MapPrelim::<Any>::new());
+                        for (k, v) in iobj.iter() {
+                            insert_json_as_ytype(&mut txn, &imap, k, v);
+                        }
+                        order.push_back(&mut txn, Any::String(item_id.into()));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(txn.encode_state_as_update_v1(&yrs::StateVector::default()))
+}
+
+#[cfg(test)]
+mod stage4b_tests {
+    use super::*;
+
+    #[test]
+    fn encode_glyph_json_to_ydoc_v1_preserves_full_schema_and_stamps_ids() {
+        let mut glyph = serde_json::json!({
+            "id": "g-A",
+            "name": "A",
+            "category": "Base",
+            "codepoints": [65],
+            "layers": [{
+                "id": "m1",
+                "width": 600,
+                "master": { "type": "DefaultForMaster", "master": "m1" },
+                "shapes": [{
+                    "closed": true,
+                    "nodes": [
+                        { "x": 10, "y": 20, "nodetype": "Line", "smooth": false },
+                        { "x": 110, "y": 20, "nodetype": "Line", "smooth": false }
+                    ]
+                }],
+                "anchors": [{ "name": "top", "x": 60, "y": 700 }]
+            }]
+        });
+
+        let bytes = encode_glyph_json_to_ydoc_v1(&mut glyph, 12345).unwrap();
+        assert!(!bytes.is_empty());
+        // IDs stamped in-place onto glyph JSON
+        let shape_id = glyph["layers"][0]["shapes"][0]["id"].as_str().unwrap();
+        let node0_id = glyph["layers"][0]["shapes"][0]["nodes"][0]["id"].as_str().unwrap();
+        let anchor0_id = glyph["layers"][0]["anchors"][0]["id"].as_str().unwrap();
+        assert!(!shape_id.is_empty());
+        assert!(!node0_id.is_empty());
+        assert!(!anchor0_id.is_empty());
+
+        // Decode back with yrs and verify exact structure
+        let decoded = hydrate_ydoc_from_updates(&[&bytes]).unwrap();
+        let txn = decoded.transact();
+        let gmap = txn.get_map("glyph").unwrap();
+        let lmap = match gmap.get(&txn, "layers") {
+            Some(Value::YMap(m)) => m,
+            _ => panic!("layers must be YMap"),
+        };
+        let dmap = match lmap.get(&txn, "m1") {
+            Some(Value::YMap(m)) => m,
+            _ => panic!("drawing must be YMap"),
+        };
+        assert!(matches!(dmap.get(&txn, "format_specific"), Some(Value::YMap(_))));
+        assert!(matches!(dmap.get(&txn, "anchorsById"), Some(Value::YMap(_))));
+        assert!(matches!(dmap.get(&txn, "guidesById"), Some(Value::YMap(_))));
+        let pos_map = match dmap.get(&txn, "nodePositionsById") {
+            Some(Value::YMap(m)) => m,
+            _ => panic!("nodePositionsById must be YMap"),
+        };
+        assert_eq!(
+            pos_map.get(&txn, node0_id),
+            Some(Value::Any(Any::String("10 20".into())))
+        );
+    }
+}

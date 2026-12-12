@@ -334,8 +334,11 @@ describe('Mega-Round 13 sync, model & Y.Doc audit fixes', () => {
         ]);
 
         expect(shards.map((s) => s.documentId)).toEqual(['glyph:gid-b']);
-        expect(patchSpy).toHaveBeenCalledTimes(1);
-        expect(patchSpy).toHaveBeenCalledWith('b');
+        expect(patchSpy).not.toHaveBeenCalledWith('a');
+        const hydratedB = engine
+            .getFontJsonSnapshot()
+            .glyphs.find((g) => g.name === 'b');
+        expect(hydratedB?.layers?.[0]?.width).toBe(600);
         engine.destroy();
     });
 

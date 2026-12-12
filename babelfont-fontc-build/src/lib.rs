@@ -7324,7 +7324,9 @@ fn deserialize_glyph_from_shard(
 }
 
 fn install_font_and_feature_caches(font: babelfont::Font) {
-    *lock_unpoisoned(&FONT_CACHE) = Some(Arc::new(font));
+    let arc_font = Arc::new(font);
+    crate::model_bridge::SHARED_WORKER_FONT.store(Some(Arc::clone(&arc_font)));
+    *lock_unpoisoned(&FONT_CACHE) = Some(arc_font);
     *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = None;
     invalidate_last_compiled_ttf();
 
@@ -7847,6 +7849,9 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
     let mut taken_index = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE).take();
     let mut subset_patches: Vec<babelfont::Glyph> = Vec::with_capacity(subset_present_names.len());
     let (added_new_glyph, components_changed, exported_changed) = {
+        // Release SHARED_WORKER_FONT's Arc ref before Arc::make_mut so
+        // FONT_CACHE mutates in-place (strong_count == 1, zero deep Font clone).
+        crate::model_bridge::SHARED_WORKER_FONT.store(None);
         let mut font_guard = lock_unpoisoned(&FONT_CACHE);
         let Some(font_arc) = font_guard.as_mut() else {
             drop(font_guard);
@@ -7931,6 +7936,7 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
                 }
             }
         }
+        crate::model_bridge::SHARED_WORKER_FONT.store(Some(Arc::clone(font_arc)));
         (added_new_glyph, components_changed, exported_changed)
     };
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = taken_index;
