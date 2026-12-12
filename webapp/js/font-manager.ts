@@ -15,6 +15,7 @@ import {
     markTerminalWorkerDocumentError,
     terminalWorkerErrorDocumentId
 } from './font-compilation';
+import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
 import { prepareCompileFilters } from './compile-filter-host';
 import { callSourceWasmOp } from './source-wasm-ops';
@@ -4872,6 +4873,10 @@ class FontManager {
         if (!drawingData || typeof drawingData !== 'object') {
             return drawingData;
         }
+        // CW-11: Eagerly materialize any live RustDocStore Proxy so nested
+        // objects (`master`, `format_specific`, `color`) never collapse to `{}`
+        // if the backing layer is deleted before an async worker send.
+        drawingData = unwrapRustDocProxiesForStructuredClone(drawingData);
 
         assertFiniteDrawingWidth(drawingData.width, {
             layerId:
@@ -7018,12 +7023,16 @@ class FontManager {
         changedGlyphs: string[],
         invalidateLayoutClosure: boolean,
         nonGlyphChangeHints: string[] = [],
-        drawingTargets: WorkerReplayTarget[] = []
+        drawingTargets: WorkerReplayTarget[] = [],
+        shouldContinue?: () => boolean
     ): Promise<boolean> {
         const runSend = async (
             isSupersededSession: () => boolean
         ): Promise<boolean> => {
-            if (!fontCompilation?.isInitialized) {
+            if (
+                !fontCompilation?.isInitialized ||
+                (shouldContinue && !shouldContinue())
+            ) {
                 return false;
             }
 
@@ -7442,7 +7451,10 @@ class FontManager {
 
     private async submitDrawingUpdatesToWorkerPreview(
         updates: DrawingCacheUpdate[],
-        options?: { invalidateLayoutClosure?: boolean }
+        options?: {
+            invalidateLayoutClosure?: boolean;
+            shouldContinue?: () => boolean;
+        }
     ): Promise<boolean> {
         if (!this.currentFont || !fontCompilation?.isInitialized) {
             return false;
@@ -7470,7 +7482,8 @@ class FontManager {
                 normalizedUpdates.map(({ glyphName, layerId: drawingId }) => ({
                     glyphName,
                     layerId: drawingId
-                }))
+                })),
+                options?.shouldContinue
             );
             if (applied && this._nonFusedPreviewGeneration === generation) {
                 this._stagedNonFusedPreviewOverlay = mergeFusedPreviewOverlay(
@@ -8129,7 +8142,9 @@ class FontManager {
         if (!updates?.length || !shouldContinue()) {
             return false;
         }
-        return this.submitDrawingUpdatesToWorkerPreview(updates);
+        return this.submitDrawingUpdatesToWorkerPreview(updates, {
+            shouldContinue
+        });
     }
 
     /** A linked window stages what the editing window posted. */

@@ -1328,6 +1328,34 @@ export class FontCompilation {
             // skip them without flapping worker readiness into 'mutating'.
             return Promise.resolve();
         }
+        // CW-12: In shared-memory unified mode, the compile worker holds no
+        // Y_DOC; publish the shared Arc pointer via syncSharedFont instead of
+        // posting applyYjsUpdate (which throws "holds no font document").
+        if (this.isSharedMemoryUnifiedMode()) {
+            const changedGlyphs = Array.isArray(message.changedGlyphs)
+                ? (message.changedGlyphs.filter(
+                      (g): g is string => typeof g === 'string' && g.length > 0
+                  ) as string[])
+                : [];
+            const nonGlyphChangeHints = Array.isArray(
+                message.nonGlyphChangeHints
+            )
+                ? message.nonGlyphChangeHints
+                : [];
+            const glyphRenames = Array.isArray(message.glyphRenames)
+                ? message.glyphRenames
+                : [];
+            const metaChanged =
+                message.invalidateLayoutClosure === true ||
+                nonGlyphChangeHints.length > 0 ||
+                glyphRenames.length > 0 ||
+                !documentId ||
+                !documentId.startsWith('glyph:');
+            return this.syncSharedFont({
+                changedGlyphs,
+                metaChanged
+            }).then(() => {});
+        }
         return this.enqueueSerializedWorkerDocumentMutation(
             async ({
                 startEpoch: epoch,
