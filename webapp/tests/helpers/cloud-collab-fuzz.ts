@@ -1289,9 +1289,23 @@ export async function readFuzzConvergeState(
                         leftMetricsKey: glyph.leftMetricsKey ?? null,
                         rightMetricsKey: glyph.rightMetricsKey ?? null,
                         variations: (glyph.featureVariations ?? [])
-                            .map((variation: any) =>
-                                JSON.stringify(variation.axisRules ?? null)
-                            )
+                            .map((variation: any) => {
+                                const rules = variation.axisRules;
+                                if (!Array.isArray(rules)) {
+                                    return JSON.stringify(rules ?? null);
+                                }
+                                return JSON.stringify(
+                                    rules.map((rule: any) =>
+                                        rule && typeof rule === 'object'
+                                            ? Object.fromEntries(
+                                                  Object.keys(rule)
+                                                      .sort()
+                                                      .map((k) => [k, rule[k]])
+                                              )
+                                            : rule
+                                    )
+                                );
+                            })
                             .sort(),
                         layers: Object.fromEntries(
                             layers.map((layer) => {
