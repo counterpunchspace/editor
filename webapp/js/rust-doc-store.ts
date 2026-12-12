@@ -979,6 +979,7 @@ function createRustDocArrayProxy(
                         deleteCount === undefined
                             ? len - s
                             : Math.max(0, Math.min(deleteCount, len - s));
+                    const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(handle, basePath, false);
                     const rawRemoved = backend.doc_array_splice_json(
                         handle,
@@ -987,6 +988,28 @@ function createRustDocArrayProxy(
                         dc,
                         JSON.stringify(items)
                     );
+                    const win = glyphReadWindows.get(handle);
+                    if (
+                        win &&
+                        win.rev === prevRev &&
+                        basePath.length === 1 &&
+                        basePath[0] === 'glyphs'
+                    ) {
+                        win.glyphs.clear();
+                        if (win.glyphNames) {
+                            const insertedNames = items.map((item) =>
+                                item &&
+                                typeof item === 'object' &&
+                                typeof (item as Record<string, unknown>)
+                                    .name === 'string'
+                                    ? ((item as Record<string, unknown>)
+                                          .name as string)
+                                    : ''
+                            );
+                            win.glyphNames.splice(s, dc, ...insertedNames);
+                        }
+                        win.rev = backend.doc_revision(handle);
+                    }
                     return JSON.parse(rawRemoved) as unknown[];
                 };
             }

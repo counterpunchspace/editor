@@ -6482,10 +6482,19 @@ export class PatchSyncEngine {
         if (!documentId.startsWith('glyph:') || !this._docView()) {
             return false;
         }
-        const catalog = catalogFromCoreJson(
-            this._docView() as Record<string, unknown>
-        )?.glyphCatalog;
-        return isCatalogTombstone(catalog, documentId.slice('glyph:'.length));
+        const glyphId = documentId.slice('glyph:'.length);
+        const docView = this._docView() as Record<string, unknown>;
+        const topCatalog = docView[CORE_GLYPH_CATALOG_KEY] as
+            Record<string, { deleted?: unknown }> | undefined;
+        if (topCatalog && typeof topCatalog === 'object') {
+            return topCatalog[glyphId]?.deleted === true;
+        }
+        const formatSpecific = docView.format_specific as
+            Record<string, unknown> | undefined;
+        const nestedOwned = formatSpecific?.[CLOUD_PLUGIN_OWNED_KEY] as
+            | { glyphCatalog?: Record<string, { deleted?: unknown }> }
+            | undefined;
+        return nestedOwned?.glyphCatalog?.[glyphId]?.deleted === true;
     }
 
     isTombstonedGlyphDocument(documentId: string): boolean {
@@ -10530,6 +10539,9 @@ export class PatchSyncEngine {
     private _invalidateFontModelCaches(
         glyphNames?: readonly string[] | null
     ): void {
+        if (Array.isArray(glyphNames) && glyphNames.length === 0) {
+            return;
+        }
         const globalObj = globalThis as {
             fontManager?: {
                 currentFont?: {
@@ -10566,7 +10578,10 @@ export class PatchSyncEngine {
     /** Hand a finished scope's glyphs to its parent, or report them. */
     private _closeGlyphModelRebuildScope(scope: GlyphModelRebuildScope): void {
         if (scope.silent) {
-            if (this._glyphModelRebuildScopes.length === 0) {
+            if (
+                this._glyphModelRebuildScopes.length === 0 &&
+                (scope.all || scope.glyphs.size > 0)
+            ) {
                 // Silent scopes (sparse hydration, read-back) still mutate
                 // the Rust doc in place and must update derived model caches.
                 this._invalidateFontModelCaches(
@@ -15756,7 +15771,29 @@ export class PatchSyncEngine {
                 typeof existingGlyph === 'object' &&
                 !Array.isArray(existingGlyph)
             ) {
-                this._assignGlyphSnapshotInPlace(existingGlyph, glyphSnapshot);
+                if (getRustDocHandle(existingGlyph) !== null) {
+                    const snapshotDrawings = Array.isArray(
+                        (glyphSnapshot as Unsafe).layers
+                    )
+                        ? ((glyphSnapshot as Unsafe).layers as Unsafe[])
+                        : [];
+                    for (const drawingSnapshot of snapshotDrawings) {
+                        if (
+                            typeof drawingSnapshot?.id !== 'string' ||
+                            !drawingSnapshot.id
+                        ) {
+                            throw new Error(
+                                'malformed glyph snapshot: drawing missing id'
+                            );
+                        }
+                    }
+                    glyphs[glyphIndex] = glyphSnapshot;
+                } else {
+                    this._assignGlyphSnapshotInPlace(
+                        existingGlyph,
+                        glyphSnapshot
+                    );
+                }
             } else {
                 glyphs[glyphIndex] = glyphSnapshot;
             }
