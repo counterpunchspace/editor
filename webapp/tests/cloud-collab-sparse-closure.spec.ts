@@ -58,12 +58,13 @@ async function glyphResidency(page: Page, glyphName: string): Promise<string> {
         let featuresHasSs01 = false;
         try {
             featuresHasSs01 = JSON.stringify(
-                font?._data?.features || {}
+                font?.getRustDocView?.()?.features || {}
             ).includes('a.ss01');
         } catch {
             featuresHasSs01 = false;
         }
-        const catalog = font?.glyphCatalog || font?._data?.glyphCatalog;
+        const catalog =
+            font?.glyphCatalog || font?.getRustDocView?.()?.glyphCatalog;
         const catalogValues = catalog ? Object.values(catalog) : [];
         const entry = catalogValues.find((item: any) => item?.name === name);
         const bridgeJson = bridge?.getFontJsonSnapshot?.() || {};
@@ -105,8 +106,8 @@ async function glyphResidency(page: Page, glyphName: string): Promise<string> {
                 (item: any) => item?.name === name
             ),
             orderHasName: order.includes(name),
-            modelGlyphCount: Array.isArray(font?._data?.glyphs)
-                ? font._data.glyphs.length
+            modelGlyphCount: Array.isArray(font?.getRustDocView?.()?.glyphs)
+                ? font.getRustDocView().glyphs.length
                 : null,
             connectionStatus: cloud?.connectionStatus || null,
             pendingSyncCount:
@@ -313,7 +314,8 @@ test('sparse peers hydrate a new composite, a new base, and a new GSUB alternate
             () => {
                 try {
                     return JSON.stringify(
-                        (window as any).currentFontModel?._data?.features || {}
+                        (window as any).currentFontModel?.getRustDocView?.()
+                            ?.features || {}
                     ).includes('a.ss01');
                 } catch {
                     return false;

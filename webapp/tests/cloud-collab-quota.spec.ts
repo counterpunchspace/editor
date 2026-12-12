@@ -158,7 +158,7 @@ test('basic limits reject a second font and a font over the glyph cap, and an un
             plugin._eligibility = null;
             plugin._assetLimits = null;
             const stationId = model.stations?.[0]?.id;
-            const glyphs = model._data.glyphs;
+            const glyphs = model.getRustDocView().glyphs;
             const originalCount = glyphs.length;
             try {
                 while (glyphs.length <= cap) {

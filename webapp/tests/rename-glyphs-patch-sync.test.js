@@ -681,8 +681,8 @@ describe('glyph rename rewire font-deps', () => {
         const bridge = new PatchSyncEngine('rewire-deps');
         const previousBridge = window.patchSyncEngine;
         const previousFontManager = window.fontManager;
-        bridge.initFromJson(fontData);
-        bridge.syncFontDepsFromFontJson(fontData);
+        bridge.initFromJson(font.getRustDocView());
+        bridge.syncFontDepsFromFontJson(font.getRustDocView());
         window.patchSyncEngine = bridge;
         window.fontManager = { currentFont: { fontModel: font } };
         const plugin = new CloudPlugin();

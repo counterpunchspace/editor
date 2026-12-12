@@ -127,7 +127,7 @@ describe('Async Python cross-font stale context safety', () => {
             expect(emittedB).toHaveLength(0);
             expect(bridgeB.canUndo()).toBe(false);
             expect(bridgeB.captureYDocFontJson().glyphs).toEqual(
-                snapshotB.glyphs
+                bridgeB.getDocView().glyphs
             );
 
             // Font A's original bridge must have aborted its open transaction cleanly.

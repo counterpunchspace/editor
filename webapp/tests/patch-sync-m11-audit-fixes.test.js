@@ -322,7 +322,7 @@ describe('Mega-Round 11 sync & model hardening', () => {
             const catalog = engine.yDoc.getMap(CORE_GLYPH_CATALOG_KEY);
             catalog.set('glyph-A', { deleted: true });
         });
-        engine._fontJson[CORE_GLYPH_CATALOG_KEY] = {
+        engine.getDocView()[CORE_GLYPH_CATALOG_KEY] = {
             'glyph-A': { deleted: true }
         };
 
@@ -345,17 +345,17 @@ describe('Mega-Round 11 sync & model hardening', () => {
         );
         expect(applied).toBe(true);
         expect(afterSyncCount).toBeGreaterThanOrEqual(1);
-        expect(engine._fontJson.glyphs.some((g) => g.id === 'glyph-A')).toBe(
+        expect(engine.getDocView().glyphs.some((g) => g.id === 'glyph-A')).toBe(
             false
         );
 
         // PM-47: a newly re-added glyph sharing the same name with a different id must NOT be spliced.
         const engine2 = new PatchSyncEngine('win-2');
         engine2.initFromJson(makeMinimalFont());
-        engine2._fontJson.glyphs = [
+        engine2.getDocView().glyphs = [
             { ...makeMinimalFont().glyphs[0], id: 'glyph-A-new', name: 'A' }
         ];
-        engine2._fontJson[CORE_GLYPH_CATALOG_KEY] = {
+        engine2.getDocView()[CORE_GLYPH_CATALOG_KEY] = {
             'glyph-A': { deleted: true }
         };
         const peerDoc2 = new Y.Doc();
@@ -372,7 +372,7 @@ describe('Mega-Round 11 sync & model hardening', () => {
 
         engine2.applyDocumentCatchUp('glyph:glyph-A', deleteUpdate2);
         expect(
-            engine2._fontJson.glyphs.some((g) => g.id === 'glyph-A-new')
+            engine2.getDocView().glyphs.some((g) => g.id === 'glyph-A-new')
         ).toBe(true);
 
         engine.destroy();

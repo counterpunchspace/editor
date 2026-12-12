@@ -37,7 +37,7 @@ describe('Font.toJSONParts', () => {
 
     test('handles a font without glyphs', () => {
         const font = openExample('metricskeys.glyphs');
-        font._data.glyphs = [];
+        font.getRustDocView().glyphs = [];
         const parts = font.toJSONParts();
         expect(jsonPartsToChunks(parts).join('')).toBe(font.toJSONString());
     });

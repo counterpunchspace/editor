@@ -11,6 +11,8 @@
  * window's resident snapshot. The font is adopted once that snapshot ends.
  */
 
+import { ensureRustKernelReady } from './rust-kernel';
+import { isRustDocReady } from './rust-doc-store';
 import { BrokenDocumentError, onDocumentBroken } from './yjs-update-integrity';
 import {
     CATCH_UP_COMPILE_SOURCE,
@@ -2933,10 +2935,14 @@ async function awaitCommittedEditingCompileReady(
 }
 
 function committedPacketLocksKerningPair(entries: ChangeLogEntry[]): boolean {
-    return entries.some(
+    return flattenCommittedSemanticEntries(entries).some(
         (entry) =>
             entry.compileEditType === 'kerning-value' ||
-            entry.compileEditType === 'kerning-groups'
+            entry.compileEditType === 'kerning-groups' ||
+            entry.compileChangeSource === 'keyboard-kerning-value' ||
+            (entry.path?.[0] === 'masters' &&
+                (entry.path?.[2] === 'kerning' ||
+                    entry.path?.[2] === 'kerning_rtl'))
     );
 }
 
@@ -4192,15 +4198,32 @@ window.addEventListener('linkedWindowPeerOpen', (event: Event) => {
         sourcePlugin: detail.sourcePlugin ?? null
     };
     linkedPeerBootstrapActive = true;
-    try {
-        initializeBridge({
-            path: detail.path,
-            babelfontData: {}
-        });
-    } catch (error) {
-        linkedPeerBootstrapActive = false;
-        linkedPeerOpenDetail = null;
-        failBridgeInitialization(error);
+    const runInit = () => {
+        if (window.patchSyncEngine) {
+            return;
+        }
+        try {
+            initializeBridge({
+                path: detail.path!,
+                babelfontData: {}
+            });
+        } catch (error) {
+            linkedPeerBootstrapActive = false;
+            linkedPeerOpenDetail = null;
+            failBridgeInitialization(error);
+        }
+    };
+    if (isRustDocReady()) {
+        runInit();
+    } else {
+        void ensureRustKernelReady().then(
+            () => runInit(),
+            (error) => {
+                linkedPeerBootstrapActive = false;
+                linkedPeerOpenDetail = null;
+                failBridgeInitialization(error);
+            }
+        );
     }
 });
 

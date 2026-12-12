@@ -3643,14 +3643,14 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('keep-without-body');
         bridge.initFromJson(fontJson);
-        const glyphId = bridge._fontJson.glyphs[0].id;
+        const glyphId = bridge.getDocView().glyphs[0].id;
         const shard = bridge._glyphShards.get(glyphId);
         if (shard?.kind === 'live') {
             shard.doc.destroy();
         }
         bridge._glyphShards.delete(glyphId);
         bridge._syncAllGlyphsFromYDoc();
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'A',
             'B'
         ]);
@@ -3661,13 +3661,13 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('unload-drop');
         bridge.initFromJson(fontJson);
-        const glyphId = bridge._fontJson.glyphs[0].id;
+        const glyphId = bridge.getDocView().glyphs[0].id;
         const unloaded = bridge.unloadCleanGlyphDocuments(
-            [bridge._fontJson.glyphs[1].id],
+            [bridge.getDocView().glyphs[1].id],
             { ignorePeers: true }
         );
         expect(unloaded).toContain(glyphId);
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'B'
         ]);
         bridge.destroy();
@@ -3677,14 +3677,14 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-drop');
         bridge.initFromJson(fontJson);
-        const glyphIdA = bridge._fontJson.glyphs[0].id;
+        const glyphIdA = bridge.getDocView().glyphs[0].id;
         const order = bridge.fontMap.get('glyphOrder');
         const index = order.toArray().indexOf('A');
         order.delete(index, 1);
         // PM-174: a live non-tombstoned resident shard omitted from glyphOrder
         // stays preserved until its shard is emptied or tombstoned.
         bridge._syncAllGlyphsFromYDoc();
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'B',
             'A'
         ]);
@@ -3693,7 +3693,7 @@ describe('section 2 catalog packets and freshness', () => {
             shardA.doc.getMap('glyph').clear();
         }
         bridge._syncAllGlyphsFromYDoc();
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'B'
         ]);
         bridge.destroy();
@@ -3703,7 +3703,7 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-rename');
         bridge.initFromJson(fontJson);
-        const glyphId = bridge._fontJson.glyphs[0].id;
+        const glyphId = bridge.getDocView().glyphs[0].id;
         const order = bridge.fontMap.get('glyphOrder');
         const index = order.toArray().indexOf('A');
         order.delete(index, 1);
@@ -3718,7 +3718,7 @@ describe('section 2 catalog packets and freshness', () => {
         ]);
         bridge._syncAllGlyphsFromYDoc();
         expect(bridge._glyphIdByName.get('ARenamed')).toBe(glyphId);
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'ARenamed',
             'B'
         ]);
@@ -3729,7 +3729,7 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-rename-replay');
         bridge.initFromJson(fontJson);
-        const glyphId = bridge._fontJson.glyphs[0].id;
+        const glyphId = bridge.getDocView().glyphs[0].id;
         const order = bridge.fontMap.get('glyphOrder');
         const index = order.toArray().indexOf('A');
         order.delete(index, 1);
@@ -3746,7 +3746,7 @@ describe('section 2 catalog packets and freshness', () => {
         ]);
         bridge._syncAllGlyphsFromYDoc();
         expect(bridge._glyphIdByName.get('ARenamed')).toBe(glyphId);
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'ARenamed',
             'B'
         ]);
@@ -3757,20 +3757,20 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('pending-add');
         bridge.initFromJson(fontJson);
-        fontJson.glyphs.push({
+        const liveDoc = bridge.getDocView();
+        liveDoc.glyphs.push({
             name: 'C',
             id: 'id-c',
             codepoints: [67],
             layers: []
         });
-        bridge._fontJson = fontJson;
         bridge.beginTransaction('add C', null, {
             compileChangeSource: 'test-sync',
             compileEditType: null
         });
-        bridge.recordAdd(['glyphs', 'C'], fontJson.glyphs[2]);
+        bridge.recordAdd(['glyphs', 'C'], liveDoc.glyphs[2]);
         bridge._syncAllGlyphsFromYDoc();
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'A',
             'B',
             'C'
@@ -3782,7 +3782,7 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-pair');
         bridge.initFromJson(fontJson);
-        const removedId = bridge._fontJson.glyphs[1].id;
+        const removedId = bridge.getDocView().glyphs[1].id;
         const order = bridge.fontMap.get('glyphOrder');
         order.delete(0, 2);
         order.insert(0, ['C', 'A']);
@@ -3796,7 +3796,7 @@ describe('section 2 catalog packets and freshness', () => {
         const fontJson = twoGlyphFont();
         const bridge = new PatchSyncEngine('order-glyph-renames');
         bridge.initFromJson(fontJson);
-        const glyphId = bridge._fontJson.glyphs[0].id;
+        const glyphId = bridge.getDocView().glyphs[0].id;
         const order = bridge.fontMap.get('glyphOrder');
         const index = order.toArray().indexOf('A');
         order.delete(index, 1);
@@ -3814,7 +3814,7 @@ describe('section 2 catalog packets and freshness', () => {
         );
         bridge._syncAllGlyphsFromYDoc();
         expect(bridge._glyphIdByName.get('ARenamed')).toBe(glyphId);
-        expect(bridge._fontJson.glyphs.map((glyph) => glyph.name)).toEqual([
+        expect(bridge.getDocView().glyphs.map((glyph) => glyph.name)).toEqual([
             'ARenamed',
             'B'
         ]);
@@ -4251,12 +4251,12 @@ describe('sparse hydration integrity regressions', () => {
             `glyph:${idB}`
         );
         expect(
-            fontJson.glyphs.find((g) => g.name === 'fuzz.swapB')?.layers?.[0]
-                ?.width
+            bridge.getDocView().glyphs.find((g) => g.name === 'fuzz.swapB')
+                ?.layers?.[0]?.width
         ).toBe(410);
         expect(
-            fontJson.glyphs.find((g) => g.name === 'fuzz.swapA')?.layers?.[0]
-                ?.width
+            bridge.getDocView().glyphs.find((g) => g.name === 'fuzz.swapA')
+                ?.layers?.[0]?.width
         ).toBe(620);
 
         peerDocA.destroy();
@@ -5493,11 +5493,11 @@ describe('sparse hydration integrity regressions', () => {
         };
         applyCloudOwnedData(fontJson);
         const bridge = new PatchSyncEngine('ct-337-metrics-keys-bg');
-        const glyphA = fontJson.glyphs[0];
-        const glyphAId = glyphA.id;
+        const glyphAId = fontJson.glyphs[0].id;
         const previousFontManager = window.fontManager;
         try {
             bridge.initFromJson(fontJson);
+            const glyphA = bridge.getDocView().glyphs[0];
 
             window.fontManager = {
                 currentFont: {
@@ -5626,11 +5626,11 @@ describe('sparse hydration integrity regressions', () => {
         };
         applyCloudOwnedData(fontJson);
         const bridge = new PatchSyncEngine('ct-337-kerning-ligature-bg');
-        const ligGlyph = fontJson.glyphs[0];
-        const ligGlyphId = ligGlyph.id;
+        const ligGlyphId = fontJson.glyphs[0].id;
         const previousFontManager = window.fontManager;
         try {
             bridge.initFromJson(fontJson);
+            const ligGlyph = bridge.getDocView().glyphs[0];
 
             const ligGlyphModel = {
                 name: 'f_i',
@@ -5787,7 +5787,7 @@ describe('sparse hydration integrity regressions', () => {
                 500,
                 560
             );
-            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(560);
+            expect(bridge.getDocView().glyphs[0].layers[0].width).toBe(560);
 
             // Snapshot dependent docs, then enter sparse session and unload them.
             const pState = Y.encodeStateAsUpdate(
@@ -5822,7 +5822,7 @@ describe('sparse hydration integrity regressions', () => {
                 ])
             );
             // Neither the document nor the history stack moved.
-            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(560);
+            expect(bridge.getDocView().glyphs[0].layers[0].width).toBe(560);
             expect(bridge.canUndo()).toBe(true);
 
             // Hydrate both dependents and retry undo.
@@ -5831,7 +5831,7 @@ describe('sparse hydration integrity regressions', () => {
                 { documentId: glyphDocumentId(compId), bytes: compState }
             ]);
             expect(bridge.undo()).toBeTruthy();
-            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(500);
+            expect(bridge.getDocView().glyphs[0].layers[0].width).toBe(500);
         } finally {
             bridge.destroy();
         }
@@ -5906,7 +5906,7 @@ describe('sparse hydration integrity regressions', () => {
             bridge._depsVersion += 1;
 
             bridge.recordChange(['masters', 0, 'kerning'], 'f:i', 0, -25);
-            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(-25);
+            expect(bridge.getDocView().masters[0].kerning['f:i']).toBe(-25);
 
             const ligState = Y.encodeStateAsUpdate(
                 bridge._docForId(glyphDocumentId(ligId))
@@ -5930,13 +5930,13 @@ describe('sparse hydration integrity regressions', () => {
                 historyAction: 'undo'
             });
             expect(problems[0].documentIds).toContain(glyphDocumentId(ligId));
-            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(-25);
+            expect(bridge.getDocView().masters[0].kerning['f:i']).toBe(-25);
 
             bridge.applySnapshotBytes([
                 { documentId: glyphDocumentId(ligId), bytes: ligState }
             ]);
             expect(bridge.undo()).toBeTruthy();
-            expect(bridge._fontJson.masters[0].kerning['f:i']).toBe(0);
+            expect(bridge.getDocView().masters[0].kerning['f:i']).toBe(0);
         } finally {
             bridge.destroy();
         }
@@ -6127,7 +6127,7 @@ describe('sparse hydration integrity regressions', () => {
 
             expect(bridge.undo()).toBeTruthy();
             expect(problems).toHaveLength(0);
-            expect(bridge._fontJson.glyphs[0].layers[0].width).toBe(500);
+            expect(bridge.getDocView().glyphs[0].layers[0].width).toBe(500);
         } finally {
             bridge.destroy();
         }
@@ -6236,7 +6236,7 @@ describe('sparse hydration integrity regressions', () => {
                 500,
                 520
             );
-            expect(bridge._fontJson.glyphs[2].layers[0].width).toBe(520);
+            expect(bridge.getDocView().glyphs[2].layers[0].width).toBe(520);
 
             // Snapshot a and dieresiscomb, enter sparse mode retaining only adieresis,
             // and unload clean base/mark shards.
@@ -6277,9 +6277,9 @@ describe('sparse hydration integrity regressions', () => {
                     glyphDocumentId(markId)
                 ])
             );
-            const adieresisAfterBlocked = bridge._fontJson.glyphs.find(
-                (g) => g.name === 'adieresis'
-            );
+            const adieresisAfterBlocked = bridge
+                .getDocView()
+                .glyphs.find((g) => g.name === 'adieresis');
             expect(adieresisAfterBlocked.layers[0].width).toBe(520);
 
             // Once both prerequisites are hydrated, undo succeeds cleanly.
@@ -6288,9 +6288,9 @@ describe('sparse hydration integrity regressions', () => {
                 { documentId: glyphDocumentId(markId), bytes: markState }
             ]);
             expect(bridge.undo()).toBeTruthy();
-            const adieresisAfterUndo = bridge._fontJson.glyphs.find(
-                (g) => g.name === 'adieresis'
-            );
+            const adieresisAfterUndo = bridge
+                .getDocView()
+                .glyphs.find((g) => g.name === 'adieresis');
             expect(adieresisAfterUndo.layers[0].width).toBe(500);
         } finally {
             bridge.destroy();
@@ -6369,7 +6369,7 @@ describe('sparse hydration integrity regressions', () => {
 
             // Record kerning edit while all three glyphs are resident.
             bridge.recordChange(['masters', 0, 'kerning'], 'a:v', 0, -40);
-            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(-40);
+            expect(bridge.getDocView().masters[0].kerning['a:v']).toBe(-40);
 
             // Snapshot a, enter sparse mode with a_v and v resident, and unload a.
             const aState = Y.encodeStateAsUpdate(
@@ -6417,7 +6417,7 @@ describe('sparse hydration integrity regressions', () => {
                 historyAction: 'undo'
             });
             expect(problems[0].documentIds).toContain(glyphDocumentId(aId));
-            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(-40);
+            expect(bridge.getDocView().masters[0].kerning['a:v']).toBe(-40);
 
             // Once `a` is hydrated, undo succeeds.
             bridge.applySnapshotBytes([
@@ -6425,7 +6425,7 @@ describe('sparse hydration integrity regressions', () => {
             ]);
             expect(bridge.isSparseGlyphUnloaded('a')).toBe(false);
             expect(bridge.undo()).toBeTruthy();
-            expect(bridge._fontJson.masters[0].kerning['a:v']).toBe(0);
+            expect(bridge.getDocView().masters[0].kerning['a:v']).toBe(0);
         } finally {
             bridge.destroy();
         }
@@ -6518,7 +6518,7 @@ describe('sparse hydration integrity regressions', () => {
             globalThis.patchSyncEngine = bridge;
 
             // Build a Font model matching the sparse in-memory JSON (where `a` is absent).
-            const model = new Font(bridge._fontJson);
+            const model = new Font(bridge.getDocView());
             const adieresisGlyph = model.findGlyph('adieresis');
             expect(adieresisGlyph).toBeTruthy();
             const drawing = adieresisGlyph.drawings[0];
@@ -6704,7 +6704,7 @@ describe('sparse hydration integrity regressions', () => {
             expect(() =>
                 bridge.recordChange(['masters', 0, 'kerning'], 'c:e', 0, -20)
             ).not.toThrow();
-            expect(bridge._fontJson.masters[0].kerning['c:e']).toBe(-20);
+            expect(bridge.getDocView().masters[0].kerning['c:e']).toBe(-20);
 
             // 2. Shared upstream metrics ancestor `o` must NOT block `first_kern_groups` edit for `c`.
             expect(() =>
@@ -6831,7 +6831,9 @@ describe('sparse hydration integrity regressions', () => {
             expect(bridge.isSparseGlyphUnloaded('a_v')).toBe(true);
 
             // Mutate in-memory drawing width for JSON sync tests.
-            const aGlyph = bridge._fontJson.glyphs.find((g) => g.name === 'a');
+            const aGlyph = bridge
+                .getDocView()
+                .glyphs.find((g) => g.name === 'a');
             const mutatedDrawing = { ...aGlyph.layers[0], width: 540 };
             aGlyph.layers[0].width = 540;
 

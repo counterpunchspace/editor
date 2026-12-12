@@ -154,11 +154,11 @@ describe('SY-1: OutlineEditor mixed component+path shapeIndex→pathIndex & shar
 
     test('PatchSyncEngine.syncDrawingsFromJson throws loudly on unloaded shard in sharded font', () => {
         const engine = Object.create(PatchSyncEngine.prototype);
-        engine._fontJson = {
+        engine.attachDocView({
             glyphs: [
                 { name: 'A', layers: [{ id: 'm1', width: 500, shapes: [] }] }
             ]
-        };
+        });
         engine._applyKind = 'local';
         engine._isSyncing = false;
         engine._readOnlyReason = null;

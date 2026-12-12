@@ -511,7 +511,7 @@ describe('history layer availability', () => {
                     }),
                     collectComponentDependentGlyphs: () => new Set(['B']),
                     rebuildAutomaticCompositesForGlyphs: () => {
-                        fontJson.glyphs[1].layers[0].width = 400;
+                        bridge.getDocView().glyphs[1].layers[0].width = 400;
                         return new Set(['B']);
                     },
                     recomputeMetricsKeys: () => new Set(),

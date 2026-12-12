@@ -403,16 +403,17 @@ describe('SY-6: Read-only Python revert invalidates Font reverse-component & gly
         };
         const beforeSnapshot = JSON.stringify(baseData);
         const fontModel = Font.fromData(baseData);
+        const liveData = fontModel.getRustDocView();
         // Prime reverse-component and name-set caches before script mutation
         expect(fontModel.findDirectGlyphsUsingComponent('a')).toEqual([]);
         expect(fontModel._getGlyphNameSet().has('ghost')).toBe(false);
 
         // Simulate Python script mutating babelfontData directly (adding component + glyph)
-        baseData.glyphs[1].layers[0].shapes.push({
+        liveData.glyphs[1].layers[0].shapes.push({
             reference: 'a',
             transform: { translation: [0, 0] }
         });
-        baseData.glyphs.push({
+        liveData.glyphs.push({
             id: 'g-ghost',
             name: 'ghost',
             codepoints: [],
@@ -439,7 +440,7 @@ describe('SY-6: Read-only Python revert invalidates Font reverse-component & gly
             .mockImplementation(() => {});
 
         const currentFont = {
-            babelfontData: baseData,
+            babelfontData: liveData,
             get babelfontJson() {
                 return JSON.stringify(this.babelfontData);
             },

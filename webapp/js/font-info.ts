@@ -10526,8 +10526,14 @@ class FontInfoManager {
             if (choice === 'turn-off') {
                 if (type === 'feature') {
                     const currentFeatures = fontBefore.features?.features || [];
-                    const currentIndex = expectedFeatureEntry
-                        ? currentFeatures.indexOf(expectedFeatureEntry)
+                    const expectedRaw = expectedFeatureEntry
+                        ? unwrapLiveMutableValue(expectedFeatureEntry)
+                        : null;
+                    const currentIndex = expectedRaw
+                        ? currentFeatures.findIndex(
+                              (entry) =>
+                                  unwrapLiveMutableValue(entry) === expectedRaw
+                          )
                         : -1;
                     if (currentIndex < 0) return;
                     this.closePluginSettingsForm();
@@ -10558,8 +10564,13 @@ class FontInfoManager {
 
         if (type === 'feature') {
             const features = fontBefore.features?.features || [];
-            const index = expectedFeatureEntry
-                ? features.indexOf(expectedFeatureEntry)
+            const expectedRaw = expectedFeatureEntry
+                ? unwrapLiveMutableValue(expectedFeatureEntry)
+                : null;
+            const index = expectedRaw
+                ? features.findIndex(
+                      (entry) => unwrapLiveMutableValue(entry) === expectedRaw
+                  )
                 : -1;
             if (index < 0 || !features[index]) return;
             const remaining = features.filter((_, i) => i !== index);

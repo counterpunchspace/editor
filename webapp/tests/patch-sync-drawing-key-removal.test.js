@@ -112,7 +112,7 @@ describe('drawing projection from the Y document', () => {
     test('remove station, undo, redo: the font JSON drawing matches the stored drawing each time', async () => {
         const font = Font.fromData(fontData());
         const engine = new PatchSyncEngine('drawing-key-removal');
-        engine.initFromJson(font._data);
+        engine.initFromJson(font.getRustDocView());
         const restoredDrawing = freeDrawingFromFormerFreeDrawing(
             markedStationDrawing(),
             'test'
@@ -132,7 +132,11 @@ describe('drawing projection from the Y document', () => {
         const glyphDocumentId = engine.documentIdForPath(['glyphs', 'B']);
         const coreDocumentId = engine.documentIdForPath(['masters']);
         const corePacket = packetFor(coreDocumentId, (doc) =>
-            setYPath(doc.getMap('font'), ['masters'], [font._data.masters[0]])
+            setYPath(
+                doc.getMap('font'),
+                ['masters'],
+                [font.getRustDocView().masters[0]]
+            )
         );
         const glyphPacket = packetFor(glyphDocumentId, (doc) =>
             setYPath(
@@ -158,8 +162,8 @@ describe('drawing projection from the Y document', () => {
                         }
                     ],
                     mastersOperation: {
-                        oldValue: font._data.masters,
-                        newValue: [font._data.masters[0]]
+                        oldValue: font.getRustDocView().masters,
+                        newValue: [font.getRustDocView().masters[0]]
                     }
                 }
             });
@@ -174,8 +178,9 @@ describe('drawing projection from the Y document', () => {
             });
         const restore = swapGlobals(font, engine);
         const jsonDrawing = () =>
-            engine._fontJson.glyphs
-                .find((glyph) => glyph.name === 'B')
+            engine
+                .getDocView()
+                .glyphs.find((glyph) => glyph.name === 'B')
                 .layers.find((layer) => layer.id === 'master-2');
         // The stored drawing as the engine decodes it (station link
         // normalized), read straight from the glyph's Yjs document.
@@ -230,9 +235,9 @@ describe('drawing projection from the Y document', () => {
         try {
             engine.initFromJson(data);
             const json = () =>
-                engine._fontJson.glyphs[0].layers.find(
-                    (layer) => layer.id === 'master-1'
-                );
+                engine
+                    .getDocView()
+                    .glyphs[0].layers.find((layer) => layer.id === 'master-1');
             json()._interpolationLocation = { wght: 1 };
             const yDrawing = engine
                 ._glyphMapForName('B')

@@ -357,7 +357,7 @@ describe('Mega-Round 15 sync & model audit fixes', () => {
 
             // On O2, glyph:glyph-old-renamed was already removed from _fontJson
             // (e.g. via catch-up), while font-core glyphOrder still lists fuzz.renamed.
-            const o2Font = o2._fontJson;
+            const o2Font = o2.getDocView();
             o2Font.glyphs = o2Font.glyphs.filter(
                 (g) => g.name !== 'fuzz.renamed'
             );

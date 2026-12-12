@@ -632,7 +632,7 @@ describe('SY-4: GlyphCanvas paste rollback on endTransaction throw & property-pa
         const font = new Font(makeFontData());
         window.currentFontModel = font;
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({
-            babelfontData: font._data,
+            babelfontData: font.getRustDocView(),
             fontModel: font,
             changeVersion: 1
         });
@@ -723,7 +723,7 @@ describe('SY-4: GlyphCanvas paste rollback on endTransaction throw & property-pa
         const font = new Font(makeFontData());
         window.currentFontModel = font;
         jest.spyOn(fontManager, 'currentFont', 'get').mockReturnValue({
-            babelfontData: font._data,
+            babelfontData: font.getRustDocView(),
             fontModel: font
         });
 

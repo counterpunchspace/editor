@@ -37,12 +37,12 @@ function makeFont() {
     };
 }
 
-function sendWidthEdit(sender, font, width) {
+function sendWidthEdit(sender, _font, width) {
     let captured = null;
     sender.onLocalUpdate((update, message) => {
         captured = { update, message };
     });
-    font.glyphs[0].layers[0].width = width;
+    sender.getDocView().glyphs[0].layers[0].width = width;
     sender.syncGlyphFromJson(
         'A',
         'Width drag',
@@ -83,7 +83,7 @@ describe('fitted envelopes still converge receivers', () => {
                 documentId,
                 { captureInUndo: false }
             );
-            expect(receiverFont.glyphs[0].layers[0].width).toBe(741);
+            expect(receiver.getDocView().glyphs[0].layers[0].width).toBe(741);
 
             sender.destroy();
             receiver.destroy();
@@ -119,7 +119,7 @@ describe('fitted envelopes still converge receivers', () => {
             sender.documentIdForPath(['glyphs', 'A']),
             { captureInUndo: false }
         );
-        expect(receiverFont.glyphs[0].layers[0].width).toBe(733);
+        expect(receiver.getDocView().glyphs[0].layers[0].width).toBe(733);
 
         sender.destroy();
         receiver.destroy();
@@ -271,7 +271,7 @@ describe('fitted envelopes still converge receivers', () => {
             sender.documentIdForPath(['glyphs', 'A']),
             { captureInUndo: false }
         );
-        expect(receiverFont.glyphs[0].layers[0].width).toBe(755);
+        expect(receiver.getDocView().glyphs[0].layers[0].width).toBe(755);
 
         sender.destroy();
         receiver.destroy();

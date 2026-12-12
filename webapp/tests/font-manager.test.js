@@ -5809,6 +5809,7 @@ describe('FontManager external source reload', () => {
         };
         const bridge = new ChangeBridge('font-manager-external-reload');
         bridge.initFromJson(openedFont.babelfontData);
+        openedFont.babelfontData = bridge.getDocView();
         window.patchSyncEngine = bridge;
         fontManager.openedFonts = new Map([['external-font', openedFont]]);
         fontManager.currentFontId = 'external-font';

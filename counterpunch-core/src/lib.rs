@@ -5,6 +5,7 @@
 //!
 //! Target-agnostic: contains no `wasm-bindgen` and no `pyo3` bindings.
 
+pub mod doc_store;
 pub mod error;
 pub mod handles;
 pub mod kerning;

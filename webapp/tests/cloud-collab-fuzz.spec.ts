@@ -1266,7 +1266,7 @@ test.describe('cloud collaboration fuzz', () => {
                                         // Every catalog entry under this
                                         // name, deleted ones too, and
                                         // whether glyphOrder lists it.
-                                        const fontJson = bridge?._fontJson;
+                                        const fontJson = bridge?.getDocView?.();
                                         const catalog =
                                             fontJson?.glyphCatalog ??
                                             fontJson?.format_specific?.[
@@ -18867,8 +18867,9 @@ test.describe('cloud collaboration fuzz', () => {
                                 () =>
                                     o2Page.evaluate(
                                         ({ glyphId, name, docId }) => {
-                                            const fontJson = (window as any)
-                                                .patchSyncEngine?._fontJson;
+                                            const fontJson = (
+                                                window as any
+                                            ).patchSyncEngine?.getDocView?.();
                                             const catalog =
                                                 fontJson?.format_specific?.[
                                                     'com.counterpunch.cloud'

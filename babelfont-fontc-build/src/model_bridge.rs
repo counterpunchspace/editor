@@ -4,6 +4,7 @@
 
 use arc_swap::ArcSwapOption;
 use counterpunch_core::compile::{compile_font_handle, compile_materialized_font, CompileRequest};
+use counterpunch_core::doc_store::{PathSeg, RustDocStore};
 use counterpunch_core::handles::{FontHandle, FontOpenOptions};
 use counterpunch_core::session::SessionArena;
 use counterpunch_core::shaping::{
@@ -24,6 +25,9 @@ thread_local! {
     /// Main-thread (or single-threaded) `SessionArena`. Never contended across
     /// threads, so the browser main thread never calls `Atomics.wait`.
     static ARENA: RefCell<SessionArena> = RefCell::new(SessionArena::new());
+    /// Lossless CoW Rust-owned document store backing `babelfont-model.ts`
+    /// and `patch-sync-engine.ts` (zero JS `_data` / `_fontJson` heap copies).
+    static DOC_STORE: RefCell<RustDocStore> = RefCell::new(RustDocStore::new());
 }
 
 /// Lock-free cross-thread handoff slots for `Arc<babelfont::Font>` snapshots.
@@ -210,6 +214,500 @@ pub fn model_compile_handle(handle: u32, options_json: &str) -> Result<Vec<u8>, 
         let arena = cell.borrow();
         compile_font_handle(&arena, FontHandle(handle), &req).map_err(err_to_js)
     })
+}
+
+// ============================================================================
+// Lossless CoW RustDocStore WASM bridge (eliminates JS `_data` & `_fontJson`)
+// ============================================================================
+
+fn parse_path_segs(path_json: &str) -> Result<Vec<PathSeg>, JsValue> {
+    if path_json.is_empty() || path_json == "[]" {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(path_json).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn doc_open_json(json: &str) -> Result<u32, JsValue> {
+    DOC_STORE.with(|cell| cell.borrow_mut().open_json(json).map_err(err_to_js))
+}
+
+#[wasm_bindgen]
+pub fn doc_copy(handle: u32) -> Result<u32, JsValue> {
+    DOC_STORE.with(|cell| cell.borrow_mut().copy_doc(handle).map_err(err_to_js))
+}
+
+#[wasm_bindgen]
+pub fn doc_close(handle: u32) -> bool {
+    SHARED_FONT_SLOTS[slot_index(handle)].store(None);
+    DOC_STORE.with(|cell| cell.borrow_mut().close_doc(handle))
+}
+
+#[wasm_bindgen]
+pub fn doc_to_json(handle: u32) -> Result<String, JsValue> {
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {handle} not found")))?;
+        doc.to_json_string().map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_revision(handle: u32) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.revision as f64)
+            .unwrap_or(0.0)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(String::new());
+        };
+        if segs.is_empty() {
+            return doc.to_json_string().map_err(err_to_js);
+        }
+        if segs.len() == 1 {
+            if let PathSeg::Key(k) = &segs[0] {
+                if k == "glyphs" {
+                    let glyphs: Vec<&serde_json::Value> =
+                        doc.glyphs.iter().map(|g| g.as_ref()).collect();
+                    return serde_json::to_string(&glyphs).map_err(err_to_js);
+                }
+            }
+        }
+        match doc.get_path(&segs) {
+            Some(v) => serde_json::to_string(v).map_err(err_to_js),
+            None => Ok(String::new()),
+        }
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_set_path_json(handle: u32, path_json: &str, value_json: &str) -> Result<bool, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok(false);
+        };
+        Ok(doc.set_path(&segs, val))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_delete_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok(false);
+        };
+        Ok(doc.delete_path(&segs))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_has_path(handle: u32, path_json: &str) -> Result<bool, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(false);
+        };
+        if segs.is_empty() {
+            return Ok(true);
+        }
+        if segs.len() == 1 {
+            if let PathSeg::Key(k) = &segs[0] {
+                if k == "glyphs" {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(doc.get_path(&segs).is_some())
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_object_keys_json(handle: u32, path_json: &str) -> Result<String, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok("[]".to_string());
+        };
+        if segs.is_empty() {
+            let mut keys: Vec<&str> = doc.meta.keys().map(|k| k.as_str()).collect();
+            keys.push("glyphs");
+            return serde_json::to_string(&keys).map_err(err_to_js);
+        }
+        match doc.get_path(&segs).and_then(serde_json::Value::as_object) {
+            Some(obj) => {
+                let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+                serde_json::to_string(&keys).map_err(err_to_js)
+            }
+            None => Ok("[]".to_string()),
+        }
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_array_len(handle: u32, path_json: &str) -> Result<i32, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(-1);
+        };
+        Ok(doc.array_len(&segs))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_array_push_json(handle: u32, path_json: &str, value_json: &str) -> Result<i32, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok(-1);
+        };
+        Ok(doc.array_push(&segs, val))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_array_splice_json(
+    handle: u32,
+    path_json: &str,
+    start: usize,
+    delete_count: usize,
+    items_json: &str,
+) -> Result<String, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    let items: Vec<serde_json::Value> = if items_json.is_empty() || items_json == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(items_json).map_err(err_to_js)?
+    };
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok("[]".to_string());
+        };
+        match doc.array_splice(&segs, start, delete_count, items) {
+            Some(removed) => serde_json::to_string(&removed).map_err(err_to_js),
+            None => Ok("[]".to_string()),
+        }
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_value_kind(handle: u32, path_json: &str) -> Result<u8, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(0);
+        };
+        if segs.is_empty() {
+            return Ok(7); // root object
+        }
+        if segs.len() == 1 {
+            if let PathSeg::Key(k) = &segs[0] {
+                if k == "glyphs" {
+                    return Ok(6); // array
+                }
+            }
+        }
+        let code = match doc.get_path(&segs) {
+            None => 0,
+            Some(serde_json::Value::Null) => 1,
+            Some(serde_json::Value::Bool(false)) => 2,
+            Some(serde_json::Value::Bool(true)) => 3,
+            Some(serde_json::Value::Number(_)) => 4,
+            Some(serde_json::Value::String(_)) => 5,
+            Some(serde_json::Value::Array(_)) => 6,
+            Some(serde_json::Value::Object(_)) => 7,
+        };
+        Ok(code)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_get_str(handle: u32, path_json: &str) -> Result<JsValue, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        match doc.get_path(&segs).and_then(serde_json::Value::as_str) {
+            Some(s) => Ok(JsValue::from_str(s)),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_get_f64(handle: u32, path_json: &str) -> Result<f64, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok(f64::NAN);
+        };
+        Ok(doc
+            .get_path(&segs)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(f64::NAN))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_set_f64(handle: u32, path_json: &str, value: f64) -> Result<bool, JsValue> {
+    let segs = parse_path_segs(path_json)?;
+    let Some(num) = serde_json::Number::from_f64(value) else {
+        return Ok(false);
+    };
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok(false);
+        };
+        Ok(doc.set_path(&segs, serde_json::Value::Number(num)))
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_glyph_count(handle: u32) -> u32 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.glyphs.len() as u32)
+            .unwrap_or(0)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_glyph_index_by_name(handle: u32, name: &str) -> i32 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .and_then(|d| d.glyph_index.get(name).copied())
+            .map(|i| i as i32)
+            .unwrap_or(-1)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_glyph_names_json(handle: u32) -> Result<String, JsValue> {
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return Ok("[]".to_string());
+        };
+        let names: Vec<&str> = doc
+            .glyphs
+            .iter()
+            .filter_map(|g| g.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        serde_json::to_string(&names).map_err(err_to_js)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_drawing_count(handle: u32, glyph_idx: usize) -> i32 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.drawing_count(glyph_idx))
+            .unwrap_or(-1)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_drawing_get_width(handle: u32, glyph_idx: usize, layer_idx: usize) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.drawing_get_width(glyph_idx, layer_idx))
+            .unwrap_or(f64::NAN)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_drawing_set_width(handle: u32, glyph_idx: usize, layer_idx: usize, width: f64) -> bool {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(handle)
+            .map(|d| d.drawing_set_width(glyph_idx, layer_idx, width))
+            .unwrap_or(false)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_shape_count(handle: u32, glyph_idx: usize, layer_idx: usize) -> i32 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.shape_count(glyph_idx, layer_idx))
+            .unwrap_or(-1)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_shape_is_path(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> bool {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.shape_is_path(glyph_idx, layer_idx, shape_idx))
+            .unwrap_or(false)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_node_count(handle: u32, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> i32 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.node_count(glyph_idx, layer_idx, shape_idx))
+            .unwrap_or(-1)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_node_get_x(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_idx: usize,
+) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "x"))
+            .unwrap_or(f64::NAN)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_node_get_y(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_idx: usize,
+) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.node_get_coord(glyph_idx, layer_idx, shape_idx, node_idx, "y"))
+            .unwrap_or(f64::NAN)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_node_set_xy(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_idx: usize,
+    x: f64,
+    y: f64,
+) -> bool {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(handle)
+            .map(|d| d.node_set_xy(glyph_idx, layer_idx, shape_idx, node_idx, x, y))
+            .unwrap_or(false)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_get_drawing_render_buffer(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+) -> Vec<f64> {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.drawing_render_buffer(glyph_idx, layer_idx))
+            .unwrap_or_else(|| vec![0.0])
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_publish_shared(handle: u32) -> Result<(), JsValue> {
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {handle} not found")))?;
+        let font = doc.materialize_babelfont().map_err(err_to_js)?;
+        SHARED_FONT_SLOTS[slot_index(handle)].store(Some(Arc::new(font)));
+        Ok(())
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_compile(handle: u32, options_json: &str) -> Result<Vec<u8>, JsValue> {
+    let opts: CompileOptionsJs = if options_json.trim().is_empty() {
+        CompileOptionsJs::default()
+    } else {
+        serde_json::from_str(options_json).map_err(err_to_js)?
+    };
+    let font = DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let doc = store
+            .get(handle)
+            .ok_or_else(|| JsValue::from_str(&format!("DocHandle {handle} not found")))?;
+        doc.materialize_babelfont().map_err(err_to_js)
+    })?;
+    let req = CompileRequest {
+        subset_glyphs: opts.subset_glyphs,
+        skip_features: opts.skip_features,
+        produce_varc_table: opts.produce_varc_table,
+        feature_overlay: opts.feature_overlay,
+    };
+    compile_materialized_font(font, &req).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn doc_shape(
+    handle: u32,
+    text: &str,
+    location_json: &str,
+    features_json: &str,
+) -> Result<String, JsValue> {
+    let ttf_bytes = doc_compile(handle, "{}")?;
+    let loc_map: HashMap<String, f32> = if location_json.trim().is_empty() {
+        HashMap::new()
+    } else {
+        serde_json::from_str(location_json).map_err(err_to_js)?
+    };
+    let features: Vec<String> = if features_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(features_json).map_err(err_to_js)?
+    };
+    let loc_pairs: Vec<(&str, f32)> = loc_map.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let feat_refs: Vec<&str> = features.iter().map(|s| s.as_str()).collect();
+    let shaped = shape_ttf_bytes(&ttf_bytes, text, &loc_pairs, &feat_refs).map_err(err_to_js)?;
+    serde_json::to_string(&shaped).map_err(err_to_js)
 }
 
 /// Serialize a `FontHandle` back to Babelfont JSON.

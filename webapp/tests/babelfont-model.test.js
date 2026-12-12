@@ -518,17 +518,17 @@ describe('Babelfont Object Model', () => {
                     layerTargets: [],
                     layerOperations: [],
                     mastersOperation: {
-                        oldValue: addStationFont._data.masters,
+                        oldValue: addStationFont.getRustDocView().masters,
                         newValue: [
-                            ...addStationFont._data.masters,
+                            ...addStationFont.getRustDocView().masters,
                             { id: 'master-2' }
                         ]
                     },
                     axesOperation: {
-                        oldValue: addStationFont._data.axes,
+                        oldValue: addStationFont.getRustDocView().axes,
                         newValue: [
                             {
-                                ...addStationFont._data.axes[0],
+                                ...addStationFont.getRustDocView().axes[0],
                                 max: 900,
                                 map: [
                                     [200, 30],
@@ -1030,8 +1030,8 @@ describe('Babelfont Object Model', () => {
                         }
                     ],
                     mastersOperation: {
-                        oldValue: removableFont._data.masters,
-                        newValue: [removableFont._data.masters[0]]
+                        oldValue: removableFont.getRustDocView().masters,
+                        newValue: [removableFont.getRustDocView().masters[0]]
                     }
                 }
             });
@@ -1158,9 +1158,11 @@ describe('Babelfont Object Model', () => {
         );
         const reinterpolateAllDrawingsForStation = jest.fn();
         const stationsBefore = JSON.parse(
-            JSON.stringify(gatedFont._data.masters)
+            JSON.stringify(gatedFont.getRustDocView().masters)
         );
-        const axesBefore = JSON.parse(JSON.stringify(gatedFont._data.axes));
+        const axesBefore = JSON.parse(
+            JSON.stringify(gatedFont.getRustDocView().axes)
+        );
 
         window.currentFontModel = gatedFont;
         window.patchSyncEngine = { applyLocalGeneratedYjsUpdate };
@@ -1202,8 +1204,8 @@ describe('Babelfont Object Model', () => {
             expect(reinterpolateBatchSpy).not.toHaveBeenCalled();
             expect(reinterpolateAllDrawingsForStation).not.toHaveBeenCalled();
             expect(applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
-            expect(gatedFont._data.masters).toEqual(stationsBefore);
-            expect(gatedFont._data.axes).toEqual(axesBefore);
+            expect(gatedFont.getRustDocView().masters).toEqual(stationsBefore);
+            expect(gatedFont.getRustDocView().axes).toEqual(axesBefore);
             expect(
                 gatedFont.findGlyph('A').findDrawingById('master-2')
             ).toBeDefined();
@@ -1480,9 +1482,9 @@ describe('Babelfont Object Model', () => {
                         }
                     ],
                     mastersOperation: {
-                        oldValue: addStationFont._data.masters,
+                        oldValue: addStationFont.getRustDocView().masters,
                         newValue: [
-                            ...addStationFont._data.masters,
+                            ...addStationFont.getRustDocView().masters,
                             {
                                 id: 'master-2',
                                 name: { dflt: 'Bold' },
@@ -1644,9 +1646,9 @@ describe('Babelfont Object Model', () => {
                         }
                     ],
                     mastersOperation: {
-                        oldValue: addStationFont._data.masters,
+                        oldValue: addStationFont.getRustDocView().masters,
                         newValue: [
-                            ...addStationFont._data.masters,
+                            ...addStationFont.getRustDocView().masters,
                             {
                                 id: 'master-2',
                                 name: { dflt: 'Bold' },
@@ -7255,7 +7257,7 @@ describe('Babelfont Object Model', () => {
             prepareRewireMetrics(font);
             const bridge = new PatchSyncEngine('rewire-undo');
             const previousBridge = window.patchSyncEngine;
-            bridge.initFromJson(font._data || font.toJSON());
+            bridge.initFromJson(font.getRustDocView() || font.toJSON());
             window.patchSyncEngine = bridge;
             try {
                 font.renameGlyphs(rewireRenames, {
@@ -7407,11 +7409,13 @@ describe('Babelfont Object Model', () => {
             expect(font.stations[0].kerning_rtl).toEqual({ 'B:C': -20 });
             expect(font.first_kern_groups).toEqual({});
             expect(font.second_kern_groups).toEqual({ right: ['B', 'C'] });
-            expect(font._data.features.classes.letters.code).toBe('B C');
-            expect(font._data.features.prefixes.test.code).toBe(
+            expect(font.getRustDocView().features.classes.letters.code).toBe(
+                'B C'
+            );
+            expect(font.getRustDocView().features.prefixes.test.code).toBe(
                 '# [deleted glyph] sub A by B;'
             );
-            expect(font._data.features.features[0][1].code).toBe(
+            expect(font.getRustDocView().features.features[0][1].code).toBe(
                 '# [deleted glyph] sub A B by C;'
             );
         });

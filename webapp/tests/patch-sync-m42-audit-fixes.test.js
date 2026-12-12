@@ -333,8 +333,8 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
                 { documentId: `glyph:${glyphId}`, bytes: glyphBytes }
             ]);
             const materialized = linkedClean.materializeSnapshotFont();
-            linkedClean._fontJson = materialized;
-            linkedClean._fontJson.glyphCatalog = {
+            linkedClean.attachDocView(materialized);
+            linkedClean.getDocView().glyphCatalog = {
                 [glyphId]: {
                     glyphId,
                     name: 'fuzz.g23480',
@@ -377,7 +377,7 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
                 [corePacket.envelope],
                 'font-core'
             );
-            expect(linkedClean._fontJson.glyphs.map((g) => g.name)).toEqual([
+            expect(linkedClean.getDocView().glyphs.map((g) => g.name)).toEqual([
                 'fuzz.g779252'
             ]);
 
@@ -388,13 +388,14 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
                 [glyphPacket.envelope],
                 `glyph:${glyphId}`
             );
-            expect(linkedClean._fontJson.glyphs.map((g) => g.name)).toEqual([
+            expect(linkedClean.getDocView().glyphs.map((g) => g.name)).toEqual([
                 'fuzz.g779252'
             ]);
 
             // Simulate packet 3 updating catalog afterwards.
-            linkedClean._fontJson.glyphCatalog[glyphId].name = 'fuzz.g779252';
-            expect(linkedClean._fontJson.glyphs.map((g) => g.name)).toEqual([
+            linkedClean.getDocView().glyphCatalog[glyphId].name =
+                'fuzz.g779252';
+            expect(linkedClean.getDocView().glyphs.map((g) => g.name)).toEqual([
                 'fuzz.g779252'
             ]);
             expect(linkedGlyphId).toBeTruthy();
@@ -481,7 +482,7 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
             });
             await batchRequestedPromise;
             // Axis was tentatively extended to 900 before worker await.
-            expect(font._data.axes[0].max).toBe(900);
+            expect(font.getRustDocView().axes[0].max).toBe(900);
 
             // Simulate switching to another font while worker batch is in flight.
             window.currentFontModel = new Font(makeSimpleFontJson());
@@ -496,7 +497,7 @@ describe('Mega-Round 42 sync/model/overview/font-info audit fixes', () => {
             const result = await promise;
             expect(result).toBeNull();
             expect(bridge.applyLocalGeneratedYjsUpdate).not.toHaveBeenCalled();
-            expect(font._data.axes[0].max).toBe(700);
+            expect(font.getRustDocView().axes[0].max).toBe(700);
         });
 
         test('addAxisWithStationCopies and removeStationsByIds skip applyLocalGeneratedYjsUpdate if bridge changes mid-await', async () => {

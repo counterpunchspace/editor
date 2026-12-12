@@ -831,17 +831,17 @@ export class OpenedFont {
         directoryHandle?: FileSystemDirectoryHandle
     ) {
         const canonicalImport = canonicalizeImportedFontJson(babelfontJson);
-        this.babelfontData = canonicalImport.fontData;
+        this.fontModel = canonicalImport.fontModel;
+        this.babelfontData = this.fontModel.getRustDocView();
         this.sourcePlugin = sourcePlugin;
         this.fileHandle = fileHandle;
         this.directoryHandle = directoryHandle;
 
         assertBabelfontDrawingWidths(
-            this.babelfontData,
+            canonicalImport.fontData,
             'OpenedFont.constructor'
         );
 
-        this.fontModel = canonicalImport.fontModel;
         this.path = path;
         this.name =
             this.babelfontData?.names?.family_name?.dflt || 'Untitled Font';
@@ -903,8 +903,8 @@ export class OpenedFont {
         directoryHandle?: FileSystemDirectoryHandle
     ): OpenedFont {
         const opened = Object.create(OpenedFont.prototype) as OpenedFont;
-        opened.babelfontData = fontData;
         opened.fontModel = fontModel;
+        opened.babelfontData = fontModel?.getRustDocView?.() ?? fontData;
         opened._babelfontJson = null;
         opened.serializationEpoch = 0;
         opened.sourcePlugin = sourcePlugin;
@@ -3672,7 +3672,7 @@ class FontManager {
         coreData.glyphs = preparedGlyphs;
         const fontModel = new Font(coreData as unknown as Babelfont.Font);
         const newFont = OpenedFont.fromResidentData(
-            coreData,
+            fontModel.getRustDocView() as unknown as Record<string, unknown>,
             fontModel,
             path,
             sourcePlugin,

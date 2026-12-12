@@ -106,7 +106,7 @@ describe('runBridgeTransaction', () => {
         const engine = new PatchSyncEngine('ct-342b-bridge-tx');
         engine.initFromJson(makeFont());
 
-        const liveJson = engine._fontJson;
+        const liveJson = engine.getDocView();
         expect(liveJson.glyphs[0].layers[0].width).toBe(500);
 
         expect(() =>
@@ -125,7 +125,7 @@ describe('runBridgeTransaction', () => {
             )
         ).toThrow('simulated mid-transaction failure');
 
-        expect(engine._fontJson.glyphs[0].layers[0].width).toBe(500);
+        expect(engine.getDocView().glyphs[0].layers[0].width).toBe(500);
         expect(engine.canUndo()).toBe(false);
     });
 });

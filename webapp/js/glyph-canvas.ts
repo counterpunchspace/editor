@@ -9872,10 +9872,7 @@ class GlyphCanvas {
         ) {
             return false;
         }
-        if (
-            !this.canUseLiveKerningOverlay() &&
-            window.fontManager?.isLocalSparseFont?.()
-        ) {
+        if (window.fontManager?.isLocalSparseFont?.()) {
             const blockers =
                 window.patchSyncEngine?.listSparseKerningWriteBlockers?.(
                     context.station.id || '',

@@ -198,7 +198,7 @@ describe('station facts on glyph-document writes', () => {
 describe('broken records by document id', () => {
     test('a broken glyph document is not unloaded', () => {
         const engine = setup('broken-stays-resident');
-        const [glyphA, glyphB] = engine._fontJson.glyphs;
+        const [glyphA, glyphB] = engine.getDocView().glyphs;
         const documentId = engine.documentIdForPath(['glyphs', 'A']);
         engine.markDocumentBroken(documentId, new Error('lost an update'));
         const unloaded = engine.unloadCleanGlyphDocuments([glyphB.id], {

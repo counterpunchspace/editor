@@ -285,8 +285,8 @@ describe('Cycle 60 cloud/collab audit fixes', () => {
                 codepointIndex: {}
             });
             expect(bridge._glyphIdByName.get('fuzz.new')).toBe('g-new');
-            expect(bridge._fontJson.glyphCatalog?.['g-new']).toBeUndefined();
-            bridge.syncFontDepsFromFontJson(bridge._fontJson, ['fuzz.comp']);
+            expect(bridge.getDocView().glyphCatalog?.['g-new']).toBeUndefined();
+            bridge.syncFontDepsFromFontJson(bridge.getDocView(), ['fuzz.comp']);
             const deps = readFontDepsIndex(bridge.depsDoc.getMap('deps'));
             expect(deps.edges['g-comp']?.['g-new']).toBe('both');
         } finally {

@@ -325,15 +325,15 @@ describe('Mega-Round 8 sync & Y.Doc hardening fixes', () => {
             layers: [makeDrawing({ id: 'L-new', width: 550 })]
         };
         engine.recordAdd(['glyphs', 'fuzz.renamed'], newGlyph);
-        engine._fontJson.glyphs = [newGlyph];
+        engine.getDocView().glyphs = [newGlyph];
         engine._glyphNameById.set('g-old', 'fuzz.renamed');
 
         engine.applyDocumentCheckpoint('glyph:g-old', deleteUpdate);
 
         // The newly re-added glyph g-new must NOT be spliced out.
-        const surviving = engine._fontJson.glyphs.find(
-            (g) => g?.name === 'fuzz.renamed'
-        );
+        const surviving = engine
+            .getDocView()
+            .glyphs.find((g) => g?.name === 'fuzz.renamed');
         expect(surviving).toBeDefined();
         expect(surviving.id).toBe('g-new');
     });

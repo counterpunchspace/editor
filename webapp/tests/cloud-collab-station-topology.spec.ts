@@ -110,8 +110,8 @@ async function stationCoverage(
     return page.evaluate((id) => {
         const font = (window as any).currentFontModel;
         const bridge = (window as any).patchSyncEngine;
-        const glyphs: any[] = Array.isArray(font?._data?.glyphs)
-            ? font._data.glyphs
+        const glyphs: any[] = Array.isArray(font?.getRustDocView?.()?.glyphs)
+            ? font.getRustDocView().glyphs
             : [];
         const missing: string[] = [];
         const present: string[] = [];
@@ -123,7 +123,7 @@ async function stationCoverage(
         }
         return {
             sparse: bridge?.hasSparseWorkingSet?.() === true,
-            stationIds: (font?._data?.masters || []).map(
+            stationIds: (font?.getRustDocView?.()?.masters || []).map(
                 (station: any) => station.id
             ),
             glyphCount: glyphs.length,

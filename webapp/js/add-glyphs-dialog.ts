@@ -124,11 +124,9 @@ type SparseCatalogEntryLike = {
 function readSparseGlyphCatalog(
     font: Font | null | undefined
 ): Record<string, SparseCatalogEntryLike> | null {
-    const raw = (
-        font as unknown as {
-            _data?: { glyphCatalog?: Record<string, SparseCatalogEntryLike> };
-        }
-    )?._data?.glyphCatalog;
+    const view = font?.getRustDocView?.() as
+        { glyphCatalog?: Record<string, SparseCatalogEntryLike> } | undefined;
+    const raw = view?.glyphCatalog;
     return raw && typeof raw === 'object' ? raw : null;
 }
 

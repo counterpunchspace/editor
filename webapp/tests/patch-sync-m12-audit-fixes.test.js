@@ -96,6 +96,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             const engine = new PatchSyncEngine('win-m12-abort');
             const fontJson = makeMinimalFont();
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
 
             let afterCommitRan = false;
             engine.beginTransaction('Abort me', null, {
@@ -168,6 +169,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             const initialWidth = fontJson.glyphs[0].layers[0].width;
             const layerId = fontJson.glyphs[0].layers[0].id;
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
 
             const localUpdateSpy = jest.fn();
             const afterSyncSpy = jest.fn();
@@ -183,8 +185,8 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileChangeSource: 'model-edit',
                 compileEditType: null
             });
-            fontJson.glyphs[0].layers[0].width = 888;
-            fontJson.upm = 2000;
+            liveFontJson.glyphs[0].layers[0].width = 888;
+            liveFontJson.upm = 2000;
             engine.recordChange(
                 ['glyphs', 'A', 'layers', layerId],
                 'width',
@@ -196,8 +198,8 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             engine.abortTransaction({ restoreModel: true });
 
             expect(engine.inTransaction).toBe(false);
-            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
-            expect(fontJson.upm).toBe(1000);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(liveFontJson.upm).toBe(1000);
             expect(engine.fontMap.get('upm')).toBe(1000);
             expect(yDocUpdateSpy).not.toHaveBeenCalled();
             expect(localUpdateSpy).not.toHaveBeenCalled();
@@ -210,10 +212,10 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileChangeSource: 'model-edit',
                 compileEditType: null
             });
-            fontJson.glyphs[0].layers[0].width = 777;
+            liveFontJson.glyphs[0].layers[0].width = 777;
             engine.abortTransaction({ restoreModel: true });
 
-            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(initialWidth);
             expect(yDocUpdateSpy).not.toHaveBeenCalled();
             expect(localUpdateSpy).not.toHaveBeenCalled();
             expect(engine.getChangeLog()).toHaveLength(0);
@@ -229,13 +231,13 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileChangeSource: 'model-edit',
                 compileEditType: null
             });
-            fontJson.glyphs[0].layers[0].width = 733;
+            liveFontJson.glyphs[0].layers[0].width = 733;
             engine.abortTransaction({ restoreModel: true });
             // Still inside outer transaction — restore waits until outermost closes.
             expect(engine.inTransaction).toBe(true);
             expect(engine.endTransaction()).toBeNull();
             expect(engine.inTransaction).toBe(false);
-            expect(fontJson.glyphs[0].layers[0].width).toBe(initialWidth);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(initialWidth);
             expect(yDocUpdateSpy).not.toHaveBeenCalled();
             expect(localUpdateSpy).not.toHaveBeenCalled();
             expect(engine.getChangeLog()).toHaveLength(0);
@@ -247,10 +249,10 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileChangeSource: 'model-edit',
                 compileEditType: null
             });
-            fontJson.glyphs[0].layers[0].width = 666;
+            liveFontJson.glyphs[0].layers[0].width = 666;
             engine.abortTransaction();
 
-            expect(fontJson.glyphs[0].layers[0].width).toBe(666);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(666);
             expect(afterSyncSpy).toHaveBeenCalledTimes(3);
 
             engine.destroy();
@@ -281,6 +283,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 ]
             });
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
 
             const idB = engine._glyphIdByName.get('B');
             expect(idB).toBeTruthy();
@@ -299,14 +302,14 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileEditType: null
             });
             engine.runWithoutRecording(() => {
-                fontJson.glyphs[1].layers[0].width = 999;
+                engine.getDocView().glyphs[1].layers[0].width = 999;
             });
             engine.abortTransaction({
                 restoreModel: true,
                 glyphNames: ['B', '']
             });
 
-            expect(fontJson.glyphs[1].layers[0].width).toBe(550);
+            expect(engine.getDocView().glyphs[1].layers[0].width).toBe(550);
             expect(localUpdateSpy).not.toHaveBeenCalled();
             expect(yDocUpdateSpy).not.toHaveBeenCalled();
             expect(engine.getChangeLog()).toHaveLength(0);
@@ -323,14 +326,14 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
                 compileEditType: null
             });
             engine.runWithoutRecording(() => {
-                fontJson.glyphs[1].layers[0].width = 888;
+                engine.getDocView().glyphs[1].layers[0].width = 888;
             });
             engine.abortTransaction({
                 restoreModel: true,
                 glyphNames: ['B']
             });
             expect(engine.endTransaction()).toBeNull();
-            expect(fontJson.glyphs[1].layers[0].width).toBe(550);
+            expect(engine.getDocView().glyphs[1].layers[0].width).toBe(550);
 
             engine.destroy();
         });
@@ -357,6 +360,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             const engine = new PatchSyncEngine('win-ct325a-70-glyph-abort');
             const fontJson = makeMinimalFont({ glyphs });
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
 
             const allNames = glyphs.map((glyph) => glyph.name);
             for (const name of allNames) {
@@ -375,7 +379,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             });
             engine.runWithoutRecording(() => {
                 for (let index = 0; index < glyphCount; index += 1) {
-                    fontJson.glyphs[index].layers[0].width = 9999;
+                    engine.getDocView().glyphs[index].layers[0].width = 9999;
                 }
             });
             engine.abortTransaction({
@@ -386,7 +390,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             // Every glyph — including the first 6 that would have been
             // prematurely re-parked past the 64-doc LRU cap — must be reverted.
             for (let index = 0; index < glyphCount; index += 1) {
-                expect(fontJson.glyphs[index].layers[0].width).toBe(
+                expect(engine.getDocView().glyphs[index].layers[0].width).toBe(
                     600 + index
                 );
             }
@@ -400,6 +404,7 @@ describe('Mega-Round 12 sync & model audit fixes', () => {
             const engine = new PatchSyncEngine('win-m12-model-abort');
             const fontJson = makeMinimalFont();
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
             window.patchSyncEngine = engine;
             const font = Font.fromData(fontJson);
 

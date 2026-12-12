@@ -20336,7 +20336,7 @@ describe('OutlineEditor exact selected layers', () => {
             .spyOn(fontManager, 'updateDirtyIndicator')
             .mockResolvedValue();
 
-        font._data.glyphs.push(glyphB.toJSON());
+        font.getRustDocView().glyphs.push(glyphB.toJSON());
         font._glyphWrappers = null;
         currentFontSpy.mockReturnValue(currentFont);
         window.patchSyncEngine = patchSyncEngine;

@@ -305,7 +305,7 @@ describe('Cycle 48 sync audit fixes (SY-1..SY-5)', () => {
                 const glyphIdA = engine._glyphIdByName.get('A');
                 const glyphIdB = engine._glyphIdByName.get('B');
                 // Mark both A and B as deleted (tombstoned) in fontJson catalog.
-                engine._fontJson.glyphCatalog = {
+                engine.getDocView().glyphCatalog = {
                     [glyphIdA]: { name: 'A', deleted: true },
                     [glyphIdB]: { name: 'B', deleted: true }
                 };

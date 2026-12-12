@@ -68,14 +68,19 @@ function syncWidth(engine, font, glyphIndex, width) {
 }
 
 function pair(label) {
-    const senderFont = makeFont();
-    const receiverFont = JSON.parse(JSON.stringify(senderFont));
+    const senderFontRaw = makeFont();
+    const receiverFontRaw = JSON.parse(JSON.stringify(senderFontRaw));
     const sender = new PatchSyncEngine(`sender-${label}`);
     const receiver = new PatchSyncEngine(`receiver-${label}`);
-    sender.initFromJson(senderFont);
-    receiver.setFontJson(receiverFont);
+    sender.initFromJson(senderFontRaw);
+    receiver.setFontJson(receiverFontRaw);
     receiver.applyDocumentSetState(sender.encodeDocumentSet());
-    return { sender, receiver, senderFont, receiverFont };
+    return {
+        sender,
+        receiver,
+        senderFont: sender.getDocView(),
+        receiverFont: receiver.getDocView()
+    };
 }
 
 function capturePackets(engine) {

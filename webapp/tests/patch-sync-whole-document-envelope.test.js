@@ -53,7 +53,7 @@ function sendWidthEdit(sender, font, width) {
     sender.onLocalUpdate((update, message) => {
         captured = { update, message };
     });
-    font.glyphs[0].layers[0].width = width;
+    sender.getDocView().glyphs[0].layers[0].width = width;
     sender.syncGlyphFromJson(
         'A',
         'Width drag',
@@ -84,14 +84,19 @@ function widen(message) {
 }
 
 function pair(label) {
-    const senderFont = makeFont();
-    const receiverFont = JSON.parse(JSON.stringify(senderFont));
+    const senderFontRaw = makeFont();
+    const receiverFontRaw = JSON.parse(JSON.stringify(senderFontRaw));
     const sender = new PatchSyncEngine(`sender-${label}`);
     const receiver = new PatchSyncEngine(`receiver-${label}`);
-    sender.initFromJson(senderFont);
-    receiver.setFontJson(receiverFont);
+    sender.initFromJson(senderFontRaw);
+    receiver.setFontJson(receiverFontRaw);
     receiver.applyDocumentSetState(sender.encodeDocumentSet());
-    return { sender, receiver, senderFont, receiverFont };
+    return {
+        sender,
+        receiver,
+        senderFont: sender.getDocView(),
+        receiverFont: receiver.getDocView()
+    };
 }
 
 describe('an envelope widened to its whole document', () => {

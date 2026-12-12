@@ -4291,9 +4291,10 @@ describe('buildCascadingRecompositionOperations', () => {
     }
 
     test('creates derived layer operations for width-triggered cascade changes', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].width = 700;
 
@@ -4368,7 +4369,7 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('a point move re-derived by metrics keys keeps the layer’s stored point positions', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         fontJson.glyphs[0].layers[0].shapes = [
             {
                 closed: true,
@@ -4381,6 +4382,7 @@ describe('buildCascadingRecompositionOperations', () => {
         ];
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const yDrawing = bridge
             .getYValue(['glyphs', 'A'])
             .get('layers')
@@ -4442,10 +4444,11 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('emits null tombstones when cascade recomposition removes layer fields', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         fontJson.glyphs[1].layers[0].format_specific = { legacy: true };
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].width = 700;
 
@@ -4513,9 +4516,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('captures additional source-layer recomposition beyond the direct edit', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].width = 700;
 
@@ -4577,7 +4581,7 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('uses array semantics for direct anchor removals when computing source-layer cascade deltas', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         fontJson.glyphs[0].layers[0].anchors.push({
             name: 'bottom',
             x: 100,
@@ -4585,6 +4589,7 @@ describe('buildCascadingRecompositionOperations', () => {
         });
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].anchors = [];
 
@@ -4646,9 +4651,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('does not replace source anchors when a stable-id leaf edit already matches stored JSON', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const storedAnchor = fontJson.glyphs[0].layers[0].anchors[0];
         const anchorId = storedAnchor.id;
@@ -4709,7 +4715,7 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('stable-id source-layer anchor removal still records an explicit empty-array clear', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         fontJson.glyphs[0].layers[0].anchors.push({
             name: 'bottom',
             x: 100,
@@ -4717,6 +4723,7 @@ describe('buildCascadingRecompositionOperations', () => {
         });
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const topId = fontJson.glyphs[0].layers[0].anchors[0].id;
         expect(typeof topId).toBe('string');
         fontJson.glyphs[0].layers[0].anchors = [];
@@ -4778,9 +4785,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('ignores node-only edits that do not touch width or anchors', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         window.fontManager = {
             currentFont: {
@@ -4819,9 +4827,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('skips recomposition when GUI operations write a claimed downstream layer', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         window.fontManager = {
             currentFont: {
@@ -4878,9 +4887,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('falls back to recomposition when replay targets have only a source-layer write', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         window.fontManager = {
             currentFont: {
@@ -4917,9 +4927,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('falls back to recomposition when width path lacks explicit replay targets', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].width = 700;
 
@@ -4986,9 +4997,10 @@ describe('buildCascadingRecompositionOperations', () => {
     });
 
     test('falls back to recomposition when anchor path lacks explicit replay targets', () => {
-        const fontJson = makeBridgeFont();
+        let fontJson = makeBridgeFont();
         const bridge = new ChangeBridge('cascade-test');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].anchors = [];
 

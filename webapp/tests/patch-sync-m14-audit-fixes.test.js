@@ -87,7 +87,7 @@ describe('Mega-Round 14 sync & model audit fixes', () => {
             engine.initFromJson(fontJson);
 
             // Simulate a legacy id-less entry in _fontJson.glyphs
-            delete fontJson.glyphs[0].id;
+            delete engine.getDocView().glyphs[0].id;
 
             const docId = engine.glyphDocumentIdForName('A');
             expect(docId).toBe('glyph:glyph-A');
@@ -114,7 +114,7 @@ describe('Mega-Round 14 sync & model audit fixes', () => {
 
             engine.applyDocumentCheckpoint(docId, deleteUpdate);
 
-            expect(fontJson.glyphs).toHaveLength(0);
+            expect(engine.getDocView().glyphs).toHaveLength(0);
             expect(rebuiltGlyphNames).toContain('A');
             expect(rebuiltGlyphNames).not.toContain('glyph-A');
         });
@@ -209,7 +209,9 @@ describe('Mega-Round 14 sync & model audit fixes', () => {
             font.format_specific.arr[1] = 25;
             engine.endTransaction();
 
-            expect(fontJson.format_specific.arr).toEqual([10, 25, 30]);
+            expect(engine.getDocView().format_specific.arr).toEqual([
+                10, 25, 30
+            ]);
             const entry = recorded.find((e) =>
                 String(e.path).endsWith('arr.1')
             );
@@ -225,7 +227,7 @@ describe('Mega-Round 14 sync & model audit fixes', () => {
             font.format_specific.arr.length = 1;
             engine.endTransaction();
 
-            expect(fontJson.format_specific.arr).toEqual([10]);
+            expect(engine.getDocView().format_specific.arr).toEqual([10]);
             const lenEntry = recorded.find((e) =>
                 String(e.path).endsWith('arr')
             );
@@ -316,14 +318,14 @@ describe('Mega-Round 14 sync & model audit fixes', () => {
             expect(workerReplaces).toHaveLength(0);
 
             // If the glyph is NOT yet modeled in _fontJson.glyphs, do NOT skip!
-            fontJson.glyphs.length = 0;
+            engine.getDocView().glyphs.length = 0;
             const okUnmodeled = engine.applyDocumentCatchUp(
                 docId,
                 currentState
             );
             expect(okUnmodeled).toBe(true);
             expect(workerReplaces).toHaveLength(1);
-            expect(fontJson.glyphs).toHaveLength(1);
+            expect(engine.getDocView().glyphs).toHaveLength(1);
         });
     });
 });

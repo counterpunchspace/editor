@@ -1,0 +1,1306 @@
+/**
+ * Stateless, zero-JS-heap-copy Proxy views over the Rust-owned `RustDocStore`
+ * (`counterpunch-core/src/doc_store.rs` in `babelfont_fontc_web` WASM).
+ *
+ * Eliminates `this._data` in `babelfont-model.ts` and `this._fontJson` in
+ * `patch-sync-engine.ts`: all font data lives exclusively in Rust WASM linear
+ * memory (shared between main thread and `fontc-worker.ts` in the browser, and
+ * loaded directly via `wasm-dist-node` in Node/Jest).
+ */
+
+import * as webWasm from '../wasm-dist/babelfont_fontc_web';
+
+export const RUST_DOC_HANDLE = Symbol.for('counterpunch.rustDocHandle');
+export const RUST_DOC_PATH = Symbol.for('counterpunch.rustDocPath');
+const proxyLifetimeRetainer = new WeakMap<object, object>();
+
+export interface RustDocBackend {
+    doc_open_json(json: string): number;
+    doc_copy(handle: number): number;
+    doc_close(handle: number): boolean;
+    doc_to_json(handle: number): string;
+    doc_revision(handle: number): number;
+    doc_get_path_json(handle: number, pathJson: string): string;
+    doc_value_kind(handle: number, pathJson: string): number;
+    doc_get_str(handle: number, pathJson: string): string | undefined;
+    doc_set_path_json(
+        handle: number,
+        pathJson: string,
+        valueJson: string
+    ): boolean;
+    doc_delete_path(handle: number, pathJson: string): boolean;
+    doc_has_path(handle: number, pathJson: string): boolean;
+    doc_object_keys_json(handle: number, pathJson: string): string;
+    doc_array_len(handle: number, pathJson: string): number;
+    doc_array_push_json(
+        handle: number,
+        pathJson: string,
+        valueJson: string
+    ): number;
+    doc_array_splice_json(
+        handle: number,
+        pathJson: string,
+        start: number,
+        deleteCount: number,
+        itemsJson: string
+    ): string;
+    doc_get_f64(handle: number, pathJson: string): number;
+    doc_set_f64(handle: number, pathJson: string, value: number): boolean;
+    doc_glyph_count(handle: number): number;
+    doc_glyph_index_by_name(handle: number, name: string): number;
+    doc_glyph_names_json(handle: number): string;
+    doc_drawing_count(handle: number, glyphIdx: number): number;
+    doc_drawing_get_width(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): number;
+    doc_drawing_set_width(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        width: number
+    ): boolean;
+    doc_shape_count(handle: number, glyphIdx: number, layerIdx: number): number;
+    doc_shape_is_path(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number
+    ): boolean;
+    doc_node_count(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number
+    ): number;
+    doc_node_get_x(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIdx: number
+    ): number;
+    doc_node_get_y(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIdx: number
+    ): number;
+    doc_node_set_xy(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIdx: number,
+        x: number,
+        y: number
+    ): boolean;
+    doc_get_drawing_render_buffer(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number
+    ): Float64Array;
+    doc_publish_shared(handle: number): void;
+    doc_compile(handle: number, optionsJson: string): Uint8Array;
+    doc_shape(
+        handle: number,
+        text: string,
+        locationJson: string,
+        featuresJson: string
+    ): string;
+}
+
+let cachedBackend: RustDocBackend | null = null;
+
+function isNodeRuntime(): boolean {
+    return (
+        typeof process !== 'undefined' &&
+        Boolean(process.versions && process.versions.node)
+    );
+}
+
+/**
+ * Synchronously resolve the active Rust `RustDocStore` WASM backend:
+ * - In Node/Jest: loads `webapp/wasm-dist-node/babelfont_fontc_web.js` once (~13ms).
+ * - In Browser: uses the shared-memory `webapp/wasm-dist/babelfont_fontc_web` module.
+ */
+export function isRustDocReady(): boolean {
+    if (isNodeRuntime()) {
+        return true;
+    }
+    try {
+        const backend = getRustDocBackend();
+        return (
+            typeof backend.doc_revision === 'function' &&
+            backend.doc_revision(0) === 0
+        );
+    } catch {
+        return false;
+    }
+}
+
+export function getRustDocBackend(): RustDocBackend {
+    if (cachedBackend) {
+        return cachedBackend;
+    }
+    if (
+        isNodeRuntime() &&
+        typeof module !== 'undefined' &&
+        typeof module.require === 'function'
+    ) {
+        const nodeReq = module.require.bind(module) as NodeRequire;
+        const pathMod = nodeReq('path') as typeof import('path');
+        const nodeWasmPath = pathMod.resolve(
+            __dirname,
+            '../wasm-dist-node/babelfont_fontc_web.js'
+        );
+        const mod = nodeReq(nodeWasmPath) as RustDocBackend;
+        if (typeof mod.doc_open_json === 'function') {
+            cachedBackend = mod;
+            return cachedBackend;
+        }
+    }
+    const webMod = webWasm as unknown as RustDocBackend;
+    if (typeof webMod.doc_open_json === 'function') {
+        cachedBackend = webMod;
+        return cachedBackend;
+    }
+    throw new Error(
+        'RustDocStore WASM backend is unavailable (doc_open_json not found).'
+    );
+}
+
+const docCleanupRegistry: FinalizationRegistry<number> | null =
+    typeof FinalizationRegistry !== 'undefined'
+        ? new FinalizationRegistry<number>((handle) => {
+              docLifetimeTokens.delete(handle);
+              docProxyCaches.delete(handle);
+              glyphReadWindows.delete(handle);
+              try {
+                  getRustDocBackend().doc_close(handle);
+              } catch {
+                  // Best-effort GC cleanup
+              }
+          })
+        : null;
+
+const docLifetimeTokens = new Map<number, WeakRef<object>>();
+const plainObjectToHandle = new WeakMap<object, number>();
+
+type ProxyCacheEntry = {
+    ref: WeakRef<object>;
+    isArray: boolean;
+};
+
+const docProxyCaches = new Map<number, Map<string, ProxyCacheEntry>>();
+
+const proxyCleanupRegistry: FinalizationRegistry<{
+    handle: number;
+    key: string;
+}> | null =
+    typeof FinalizationRegistry !== 'undefined'
+        ? new FinalizationRegistry<{ handle: number; key: string }>(
+              ({ handle, key }) => {
+                  const cache = docProxyCaches.get(handle);
+                  if (!cache) return;
+                  const entry = cache.get(key);
+                  if (entry && entry.ref.deref() === undefined) {
+                      cache.delete(key);
+                  }
+              }
+          )
+        : null;
+
+function getOrCreateLifetimeToken(handle: number): object {
+    let token = docLifetimeTokens.get(handle)?.deref();
+    if (!token) {
+        token = {};
+        if (typeof WeakRef !== 'undefined') {
+            docLifetimeTokens.set(handle, new WeakRef(token));
+        }
+        docCleanupRegistry?.register(token, handle, token);
+    }
+    return token;
+}
+
+function getInternedProxy(
+    handle: number,
+    key: string,
+    isArray: boolean
+): object | undefined {
+    const cache = docProxyCaches.get(handle);
+    const entry = cache?.get(key);
+    if (!entry) return undefined;
+    const obj = entry.ref.deref();
+    if (!obj || entry.isArray !== isArray) {
+        cache?.delete(key);
+        return undefined;
+    }
+    return obj;
+}
+
+function internProxy(
+    handle: number,
+    key: string,
+    isArray: boolean,
+    proxy: object
+): void {
+    if (typeof WeakRef === 'undefined') return;
+    let cache = docProxyCaches.get(handle);
+    if (!cache) {
+        cache = new Map();
+        docProxyCaches.set(handle, cache);
+    }
+    cache.set(key, { ref: new WeakRef(proxy), isArray });
+    proxyCleanupRegistry?.register(proxy, { handle, key });
+}
+
+function invalidateProxySubtree(
+    handle: number,
+    basePath: (string | number)[],
+    includeSelf: boolean
+): void {
+    const cache = docProxyCaches.get(handle);
+    if (!cache || cache.size === 0) return;
+    const exact = encodePath(basePath);
+    if (includeSelf) {
+        cache.delete(exact);
+    }
+    const prefix = basePath.length === 0 ? '[' : exact.slice(0, -1) + ',';
+    for (const key of cache.keys()) {
+        if (key.startsWith(prefix) && key !== exact) {
+            cache.delete(key);
+        }
+    }
+}
+
+export function retainRustDocToken(handle: number): object {
+    return getOrCreateLifetimeToken(handle);
+}
+
+export function registerRustDocForGC(_owner: object, handle: number): void {
+    // Lifetime is managed via the shared per-handle token stored on live
+    // root/sub proxy targets and Font/PatchSyncEngine instances.
+    getOrCreateLifetimeToken(handle);
+}
+
+export function unregisterRustDocForGC(_owner: object): void {
+    // No-op: shared per-handle token handles GC cleanup safely.
+}
+
+export function openRustDoc(input: string | Record<string, unknown>): number {
+    const backend = getRustDocBackend();
+    if (
+        input &&
+        typeof input === 'object' &&
+        typeof (input as Record<symbol, unknown>)[RUST_DOC_HANDLE] === 'number'
+    ) {
+        const existingHandle = (input as Record<symbol, number>)[
+            RUST_DOC_HANDLE
+        ];
+        const existingPath = (input as Record<symbol, (string | number)[]>)[
+            RUST_DOC_PATH
+        ];
+        if (!existingPath || existingPath.length === 0) {
+            return existingHandle;
+        }
+    }
+    if (input && typeof input === 'object') {
+        const mapped = plainObjectToHandle.get(input);
+        if (mapped !== undefined && backend.doc_revision(mapped) > 0) {
+            return mapped;
+        }
+    }
+    const json =
+        typeof input === 'string' ? input : JSON.stringify(input ?? {});
+    const handle = backend.doc_open_json(json);
+    getOrCreateLifetimeToken(handle);
+    if (input && typeof input === 'object') {
+        plainObjectToHandle.set(input, handle);
+    }
+    return handle;
+}
+
+export function copyRustDoc(handle: number): number {
+    const copied = getRustDocBackend().doc_copy(handle);
+    getOrCreateLifetimeToken(copied);
+    return copied;
+}
+
+export function closeRustDoc(handle: number): boolean {
+    glyphReadWindows.delete(handle);
+    docProxyCaches.delete(handle);
+    const token = docLifetimeTokens.get(handle)?.deref();
+    if (token) {
+        docCleanupRegistry?.unregister(token);
+    }
+    docLifetimeTokens.delete(handle);
+    return getRustDocBackend().doc_close(handle);
+}
+
+export function getRustDocHandle(value: unknown): number | null {
+    if (value && typeof value === 'object') {
+        const h = (value as Record<symbol, unknown>)[RUST_DOC_HANDLE];
+        if (typeof h === 'number') return h;
+    }
+    return null;
+}
+
+function encodePath(path: (string | number)[]): string {
+    return path.length === 0 ? '[]' : JSON.stringify(path);
+}
+
+function parseJsonOrUndefined(raw: string): unknown {
+    if (!raw) return undefined;
+    return JSON.parse(raw);
+}
+
+function isArrayIndexKey(prop: string | symbol): number | null {
+    if (typeof prop !== 'string') return null;
+    if (prop.length === 0) return null;
+    const n = Number(prop);
+    if (Number.isInteger(n) && n >= 0 && String(n) === prop) {
+        return n;
+    }
+    return null;
+}
+
+/**
+ * Tiny revision-gated read-through window (at most 4 glyphs per handle, ~20 KB).
+ * Automatically invalidated whenever `doc_revision(handle)` advances on any
+ * Rust mutation, so it can never serve stale data while avoiding thousands of
+ * redundant WASM crossings when walking a single glyph's drawings/nodes.
+ */
+const MAX_GLYPH_READ_WINDOW = 32;
+const glyphReadWindows = new Map<
+    number,
+    {
+        rev: number;
+        glyphs: Map<number, Record<string, unknown>>;
+        metaFields: Map<string, unknown>;
+        glyphNames: string[] | null;
+    }
+>();
+
+function getDocReadWindow(backend: RustDocBackend, handle: number) {
+    const rev = backend.doc_revision(handle);
+    let win = glyphReadWindows.get(handle);
+    if (!win || win.rev !== rev) {
+        win = {
+            rev,
+            glyphs: new Map(),
+            metaFields: new Map(),
+            glyphNames: null
+        };
+        glyphReadWindows.set(handle, win);
+    }
+    return win;
+}
+
+function readCachedGlyphName(
+    backend: RustDocBackend,
+    handle: number,
+    glyphIdx: number
+): string | undefined {
+    const win = getDocReadWindow(backend, handle);
+    if (win.glyphNames === null) {
+        try {
+            win.glyphNames = JSON.parse(
+                backend.doc_glyph_names_json(handle)
+            ) as string[];
+        } catch {
+            win.glyphNames = [];
+        }
+    }
+    return win.glyphNames[glyphIdx];
+}
+
+function readCachedGlyphObject(
+    backend: RustDocBackend,
+    handle: number,
+    glyphIdx: number
+): Record<string, unknown> | undefined {
+    const win = getDocReadWindow(backend, handle);
+    const hit = win.glyphs.get(glyphIdx);
+    if (hit !== undefined) {
+        // Refresh LRU position on hit
+        win.glyphs.delete(glyphIdx);
+        win.glyphs.set(glyphIdx, hit);
+        return hit;
+    }
+    const raw = backend.doc_get_path_json(handle, `["glyphs",${glyphIdx}]`);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (win.glyphs.size >= MAX_GLYPH_READ_WINDOW) {
+        const oldestKey = win.glyphs.keys().next().value;
+        if (oldestKey !== undefined) {
+            win.glyphs.delete(oldestKey);
+        }
+    }
+    win.glyphs.set(glyphIdx, parsed);
+    return parsed;
+}
+
+const CACHED_SMALL_META_KEYS = new Set([
+    'masters',
+    'axes',
+    'instances',
+    'names',
+    'upm',
+    'version',
+    'note',
+    'date',
+    'format_specific',
+    'glyphCatalog',
+    'glyphOrder',
+    'codepointIndex',
+    'first_kern_groups',
+    'second_kern_groups'
+]);
+
+function readCachedMetaField(
+    backend: RustDocBackend,
+    handle: number,
+    key: string
+): { hit: true; value: unknown } | { hit: false } {
+    if (!CACHED_SMALL_META_KEYS.has(key)) return { hit: false };
+    const win = getDocReadWindow(backend, handle);
+    if (win.metaFields.has(key)) {
+        return { hit: true, value: win.metaFields.get(key) };
+    }
+    const raw = backend.doc_get_path_json(handle, JSON.stringify([key]));
+    const parsed = raw ? JSON.parse(raw) : undefined;
+    win.metaFields.set(key, parsed);
+    return { hit: true, value: parsed };
+}
+
+function stepPlainValue(
+    root: unknown,
+    path: (string | number)[],
+    startIdx: number
+): unknown {
+    let cur: unknown = root;
+    for (let i = startIdx; i < path.length; i++) {
+        if (cur === null || cur === undefined || typeof cur !== 'object') {
+            return undefined;
+        }
+        cur = (cur as Record<string | number, unknown>)[path[i]];
+    }
+    return cur;
+}
+
+function readCachedPlainAtPath(
+    backend: RustDocBackend,
+    handle: number,
+    path: (string | number)[]
+): { hit: true; value: unknown } | { hit: false } {
+    if (
+        path.length >= 2 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
+    ) {
+        const glyphObj = readCachedGlyphObject(backend, handle, path[1]);
+        if (glyphObj === undefined) return { hit: true, value: undefined };
+        const val =
+            path.length === 2 ? glyphObj : stepPlainValue(glyphObj, path, 2);
+        return { hit: true, value: val };
+    }
+    if (path.length >= 1 && typeof path[0] === 'string') {
+        const meta = readCachedMetaField(backend, handle, path[0]);
+        if (meta.hit) {
+            const val =
+                path.length === 1
+                    ? meta.value
+                    : stepPlainValue(meta.value, path, 1);
+            return { hit: true, value: val };
+        }
+    }
+    return { hit: false };
+}
+
+/**
+ * Inspect whether a path in `RustDocStore` holds an array, object, primitive, or missing.
+ */
+function readValueOrProxy(
+    backend: RustDocBackend,
+    handle: number,
+    path: (string | number)[]
+): unknown {
+    // Fast zero-serialization paths for glyph array entries and scalar headers.
+    if (path[0] === 'glyphs' && typeof path[1] === 'number') {
+        if (path.length === 2) {
+            if (path[1] < 0 || path[1] >= backend.doc_glyph_count(handle)) {
+                return undefined;
+            }
+            return createRustDocObjectProxy(backend, handle, path);
+        }
+        if (path.length === 3 && path[2] === 'name') {
+            return readCachedGlyphName(backend, handle, path[1]);
+        }
+        if (path.length === 3 && (path[2] === 'id' || path[2] === 'category')) {
+            const win = getDocReadWindow(backend, handle);
+            const cachedGlyph = win.glyphs.get(path[1]);
+            if (cachedGlyph !== undefined) {
+                return cachedGlyph[path[2]];
+            }
+            return backend.doc_get_str(handle, encodePath(path));
+        }
+    }
+    const cached = readCachedPlainAtPath(backend, handle, path);
+    if (cached.hit) {
+        const val = cached.value;
+        if (val === null || val === undefined || typeof val !== 'object') {
+            return val;
+        }
+        return Array.isArray(val)
+            ? createRustDocArrayProxy(backend, handle, path)
+            : createRustDocObjectProxy(backend, handle, path);
+    }
+
+    const pJson = encodePath(path);
+    const kind = backend.doc_value_kind(handle, pJson);
+    switch (kind) {
+        case 0:
+            return undefined;
+        case 1:
+            return null;
+        case 2:
+            return false;
+        case 3:
+            return true;
+        case 4:
+            return backend.doc_get_f64(handle, pJson);
+        case 5:
+            return backend.doc_get_str(handle, pJson);
+        case 6:
+            return createRustDocArrayProxy(backend, handle, path);
+        case 7:
+            return createRustDocObjectProxy(backend, handle, path);
+        default:
+            return undefined;
+    }
+}
+
+function safeJsonStringify(value: unknown): string | undefined {
+    try {
+        return JSON.stringify(value);
+    } catch {
+        const seen = new WeakSet<object>();
+        return JSON.stringify(value, (_k, v) => {
+            if (typeof v === 'function' || typeof v === 'symbol') {
+                return undefined;
+            }
+            if (v && typeof v === 'object') {
+                if (seen.has(v)) {
+                    return undefined;
+                }
+                seen.add(v);
+            }
+            return v;
+        });
+    }
+}
+
+function patchReadWindowAfterGlyphWrite(
+    backend: RustDocBackend,
+    handle: number,
+    prevRev: number,
+    path: (string | number)[],
+    value: unknown,
+    isDelete: boolean
+): void {
+    const win = glyphReadWindows.get(handle);
+    if (!win || win.rev !== prevRev) {
+        return;
+    }
+    const nextRev = backend.doc_revision(handle);
+    if (
+        path.length >= 3 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
+    ) {
+        const gIdx = path[1];
+        const cachedGlyph = win.glyphs.get(gIdx);
+        if (cachedGlyph !== undefined) {
+            let parent: unknown = cachedGlyph;
+            for (let i = 2; i < path.length - 1; i++) {
+                if (
+                    parent === null ||
+                    parent === undefined ||
+                    typeof parent !== 'object'
+                ) {
+                    parent = undefined;
+                    break;
+                }
+                parent = (parent as Record<string | number, unknown>)[path[i]];
+            }
+            const lastKey = path[path.length - 1];
+            if (
+                parent !== null &&
+                parent !== undefined &&
+                typeof parent === 'object'
+            ) {
+                if (isDelete) {
+                    delete (parent as Record<string | number, unknown>)[
+                        lastKey
+                    ];
+                } else if (value === null || typeof value !== 'object') {
+                    (parent as Record<string | number, unknown>)[lastKey] =
+                        value;
+                } else {
+                    // Evict only this one glyph so metaFields & glyphNames stay warm
+                    win.glyphs.delete(gIdx);
+                }
+            } else {
+                win.glyphs.delete(gIdx);
+            }
+        }
+        if (path.length === 3 && path[2] === 'name' && win.glyphNames) {
+            if (typeof value === 'string') {
+                win.glyphNames[gIdx] = value;
+            } else {
+                win.glyphNames = null;
+            }
+        }
+        win.rev = nextRev;
+    } else if (
+        path.length === 2 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
+    ) {
+        const gIdx = path[1];
+        win.glyphs.delete(gIdx);
+        if (win.glyphNames) {
+            const newName =
+                !isDelete &&
+                value &&
+                typeof value === 'object' &&
+                typeof (value as Record<string, unknown>).name === 'string'
+                    ? ((value as Record<string, unknown>).name as string)
+                    : null;
+            if (newName !== null && gIdx < win.glyphNames.length) {
+                win.glyphNames[gIdx] = newName;
+            } else {
+                win.glyphNames = null;
+            }
+        }
+        win.rev = nextRev;
+    } else if (
+        path.length >= 1 &&
+        typeof path[0] === 'string' &&
+        CACHED_SMALL_META_KEYS.has(path[0])
+    ) {
+        win.metaFields.delete(path[0]);
+        win.rev = nextRev;
+    }
+}
+
+function writeValueAtPath(
+    backend: RustDocBackend,
+    handle: number,
+    path: (string | number)[],
+    value: unknown
+): boolean {
+    const prevRev = backend.doc_revision(handle);
+    if (value === undefined) {
+        invalidateProxySubtree(handle, path, true);
+        const ok = backend.doc_delete_path(handle, encodePath(path));
+        if (ok) {
+            patchReadWindowAfterGlyphWrite(
+                backend,
+                handle,
+                prevRev,
+                path,
+                undefined,
+                true
+            );
+        }
+        return ok;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        // Hot numeric fast-paths
+        let ok: boolean;
+        if (
+            path.length === 5 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            path[4] === 'width' &&
+            typeof path[1] === 'number' &&
+            typeof path[3] === 'number'
+        ) {
+            ok = backend.doc_drawing_set_width(handle, path[1], path[3], value);
+        } else if (
+            path.length === 9 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            path[4] === 'shapes' &&
+            path[6] === 'nodes' &&
+            (path[8] === 'x' || path[8] === 'y') &&
+            typeof path[1] === 'number' &&
+            typeof path[3] === 'number' &&
+            typeof path[5] === 'number' &&
+            typeof path[7] === 'number'
+        ) {
+            const curX =
+                path[8] === 'x'
+                    ? value
+                    : backend.doc_node_get_x(
+                          handle,
+                          path[1],
+                          path[3],
+                          path[5],
+                          path[7]
+                      );
+            const curY =
+                path[8] === 'y'
+                    ? value
+                    : backend.doc_node_get_y(
+                          handle,
+                          path[1],
+                          path[3],
+                          path[5],
+                          path[7]
+                      );
+            ok = backend.doc_node_set_xy(
+                handle,
+                path[1],
+                path[3],
+                path[5],
+                path[7],
+                Number.isNaN(curX) ? 0 : curX,
+                Number.isNaN(curY) ? 0 : curY
+            );
+        } else {
+            ok = backend.doc_set_f64(handle, encodePath(path), value);
+        }
+        if (ok) {
+            patchReadWindowAfterGlyphWrite(
+                backend,
+                handle,
+                prevRev,
+                path,
+                value,
+                false
+            );
+        }
+        return ok;
+    }
+    const jsonVal = safeJsonStringify(value);
+    if (jsonVal === undefined) {
+        invalidateProxySubtree(handle, path, true);
+        const ok = backend.doc_delete_path(handle, encodePath(path));
+        if (ok) {
+            patchReadWindowAfterGlyphWrite(
+                backend,
+                handle,
+                prevRev,
+                path,
+                undefined,
+                true
+            );
+        }
+        return ok;
+    }
+    if (value !== null && typeof value === 'object') {
+        invalidateProxySubtree(handle, path, true);
+    }
+    const ok = backend.doc_set_path_json(handle, encodePath(path), jsonVal);
+    if (ok) {
+        patchReadWindowAfterGlyphWrite(
+            backend,
+            handle,
+            prevRev,
+            path,
+            value,
+            false
+        );
+    }
+    return ok;
+}
+
+function getArrayLengthFast(
+    backend: RustDocBackend,
+    handle: number,
+    path: (string | number)[]
+): number {
+    if (path.length === 1 && path[0] === 'glyphs') {
+        return backend.doc_glyph_count(handle);
+    }
+    const cached = readCachedPlainAtPath(backend, handle, path);
+    if (cached.hit) {
+        return Array.isArray(cached.value) ? cached.value.length : 0;
+    }
+    return Math.max(0, backend.doc_array_len(handle, encodePath(path)));
+}
+
+function createRustDocArrayProxy(
+    backend: RustDocBackend,
+    handle: number,
+    basePath: (string | number)[]
+): unknown[] {
+    const pJson = encodePath(basePath);
+    const cached = getInternedProxy(handle, pJson, true);
+    if (cached) {
+        return cached as unknown[];
+    }
+    const lifetimeToken = getOrCreateLifetimeToken(handle);
+    const target: unknown[] = [];
+
+    const proxy: unknown[] = new Proxy(target, {
+        get(_t, prop, receiver) {
+            if (prop === RUST_DOC_HANDLE) return handle;
+            if (prop === RUST_DOC_PATH) return basePath;
+            if (prop === 'length') {
+                return getArrayLengthFast(backend, handle, basePath);
+            }
+            if (prop === 'toJSON') {
+                return () => {
+                    const cached = readCachedPlainAtPath(
+                        backend,
+                        handle,
+                        basePath
+                    );
+                    if (cached.hit) {
+                        return cached.value ?? [];
+                    }
+                    return (
+                        parseJsonOrUndefined(
+                            backend.doc_get_path_json(handle, pJson)
+                        ) ?? []
+                    );
+                };
+            }
+            if (prop === Symbol.iterator) {
+                return function* () {
+                    const len = getArrayLengthFast(backend, handle, basePath);
+                    for (let i = 0; i < len; i++) {
+                        yield readValueOrProxy(backend, handle, [
+                            ...basePath,
+                            i
+                        ]);
+                    }
+                };
+            }
+            if (prop === 'push') {
+                return (...items: unknown[]) => {
+                    const prevRev = backend.doc_revision(handle);
+                    let newLen = getArrayLengthFast(backend, handle, basePath);
+                    for (const item of items) {
+                        newLen = backend.doc_array_push_json(
+                            handle,
+                            pJson,
+                            JSON.stringify(item ?? null)
+                        );
+                    }
+                    const win = glyphReadWindows.get(handle);
+                    if (
+                        win &&
+                        win.rev === prevRev &&
+                        basePath.length === 1 &&
+                        basePath[0] === 'glyphs'
+                    ) {
+                        if (win.glyphNames) {
+                            for (const item of items) {
+                                const name =
+                                    item &&
+                                    typeof item === 'object' &&
+                                    typeof (item as Record<string, unknown>)
+                                        .name === 'string'
+                                        ? ((item as Record<string, unknown>)
+                                              .name as string)
+                                        : '';
+                                win.glyphNames.push(name);
+                            }
+                        }
+                        win.rev = backend.doc_revision(handle);
+                    }
+                    return newLen;
+                };
+            }
+            if (prop === 'pop') {
+                return () => {
+                    const len = getArrayLengthFast(backend, handle, basePath);
+                    if (len === 0) return undefined;
+                    invalidateProxySubtree(
+                        handle,
+                        [...basePath, len - 1],
+                        true
+                    );
+                    const removed = JSON.parse(
+                        backend.doc_array_splice_json(
+                            handle,
+                            pJson,
+                            len - 1,
+                            1,
+                            '[]'
+                        )
+                    ) as unknown[];
+                    return removed[0];
+                };
+            }
+            if (prop === 'shift') {
+                return () => {
+                    const len = getArrayLengthFast(backend, handle, basePath);
+                    if (len === 0) return undefined;
+                    invalidateProxySubtree(handle, basePath, false);
+                    const removed = JSON.parse(
+                        backend.doc_array_splice_json(handle, pJson, 0, 1, '[]')
+                    ) as unknown[];
+                    return removed[0];
+                };
+            }
+            if (prop === 'unshift') {
+                return (...items: unknown[]) => {
+                    invalidateProxySubtree(handle, basePath, false);
+                    backend.doc_array_splice_json(
+                        handle,
+                        pJson,
+                        0,
+                        0,
+                        JSON.stringify(items)
+                    );
+                    return getArrayLengthFast(backend, handle, basePath);
+                };
+            }
+            if (prop === 'splice') {
+                return (
+                    start: number,
+                    deleteCount?: number,
+                    ...items: unknown[]
+                ) => {
+                    const len = getArrayLengthFast(backend, handle, basePath);
+                    const s =
+                        start < 0
+                            ? Math.max(len + start, 0)
+                            : Math.min(start, len);
+                    const dc =
+                        deleteCount === undefined
+                            ? len - s
+                            : Math.max(0, Math.min(deleteCount, len - s));
+                    invalidateProxySubtree(handle, basePath, false);
+                    const rawRemoved = backend.doc_array_splice_json(
+                        handle,
+                        pJson,
+                        s,
+                        dc,
+                        JSON.stringify(items)
+                    );
+                    return JSON.parse(rawRemoved) as unknown[];
+                };
+            }
+            if (prop === 'reverse' || prop === 'sort') {
+                return (compareFn?: (a: unknown, b: unknown) => number) => {
+                    const materialized = (parseJsonOrUndefined(
+                        backend.doc_get_path_json(handle, pJson)
+                    ) ?? []) as unknown[];
+                    if (prop === 'reverse') {
+                        materialized.reverse();
+                    } else {
+                        materialized.sort(compareFn);
+                    }
+                    invalidateProxySubtree(handle, basePath, false);
+                    backend.doc_set_path_json(
+                        handle,
+                        pJson,
+                        JSON.stringify(materialized)
+                    );
+                    return receiver;
+                };
+            }
+
+            const idx = isArrayIndexKey(prop);
+            if (idx !== null) {
+                const len = getArrayLengthFast(backend, handle, basePath);
+                if (idx >= len) return undefined;
+                return readValueOrProxy(backend, handle, [...basePath, idx]);
+            }
+
+            const protoVal = Reflect.get(Array.prototype, prop, receiver);
+            if (typeof protoVal === 'function') {
+                return protoVal.bind(receiver);
+            }
+            return protoVal;
+        },
+        set(_t, prop, value) {
+            if (prop === 'length') {
+                const targetLen = Math.max(0, Number(value) | 0);
+                const curLen = getArrayLengthFast(backend, handle, basePath);
+                if (targetLen < curLen) {
+                    backend.doc_array_splice_json(
+                        handle,
+                        pJson,
+                        targetLen,
+                        curLen - targetLen,
+                        '[]'
+                    );
+                }
+                return true;
+            }
+            const idx = isArrayIndexKey(prop);
+            if (idx !== null) {
+                writeValueAtPath(backend, handle, [...basePath, idx], value);
+                return true;
+            }
+            return true;
+        },
+        has(_t, prop) {
+            if (
+                prop === 'length' ||
+                prop === RUST_DOC_HANDLE ||
+                prop === RUST_DOC_PATH
+            ) {
+                return true;
+            }
+            const idx = isArrayIndexKey(prop);
+            if (idx !== null) {
+                return idx < getArrayLengthFast(backend, handle, basePath);
+            }
+            return prop in Array.prototype;
+        },
+        ownKeys() {
+            const len = getArrayLengthFast(backend, handle, basePath);
+            const keys: string[] = new Array(len + 1);
+            for (let i = 0; i < len; i++) {
+                keys[i] = String(i);
+            }
+            keys[len] = 'length';
+            return keys;
+        },
+        getOwnPropertyDescriptor(_t, prop) {
+            if (prop === 'length') {
+                return {
+                    value: getArrayLengthFast(backend, handle, basePath),
+                    writable: true,
+                    enumerable: false,
+                    configurable: false
+                };
+            }
+            const idx = isArrayIndexKey(prop);
+            if (
+                idx !== null &&
+                idx < getArrayLengthFast(backend, handle, basePath)
+            ) {
+                return {
+                    value: readValueOrProxy(backend, handle, [
+                        ...basePath,
+                        idx
+                    ]),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true
+                };
+            }
+            return undefined;
+        }
+    });
+
+    proxyLifetimeRetainer.set(proxy, lifetimeToken);
+    internProxy(handle, pJson, true, proxy);
+    return proxy;
+}
+
+function createRustDocObjectProxy(
+    backend: RustDocBackend,
+    handle: number,
+    basePath: (string | number)[]
+): Record<string, unknown> {
+    const pJson = encodePath(basePath);
+    const cached = getInternedProxy(handle, pJson, false);
+    if (cached) {
+        return cached as Record<string, unknown>;
+    }
+    const lifetimeToken = getOrCreateLifetimeToken(handle);
+    const target: Record<string, unknown> = {};
+
+    const proxy = new Proxy(target, {
+        get(_t, prop) {
+            if (prop === RUST_DOC_HANDLE) return handle;
+            if (prop === RUST_DOC_PATH) return basePath;
+            if (prop === 'toJSON') {
+                return () => {
+                    const cached = readCachedPlainAtPath(
+                        backend,
+                        handle,
+                        basePath
+                    );
+                    if (cached.hit) {
+                        return cached.value ?? {};
+                    }
+                    return (
+                        parseJsonOrUndefined(
+                            basePath.length === 0
+                                ? backend.doc_to_json(handle)
+                                : backend.doc_get_path_json(handle, pJson)
+                        ) ?? {}
+                    );
+                };
+            }
+            if (typeof prop === 'symbol') {
+                return Reflect.get(Object.prototype, prop);
+            }
+            if (
+                prop === 'valueOf' ||
+                prop === 'toString' ||
+                prop === 'hasOwnProperty' ||
+                prop === 'constructor'
+            ) {
+                return Reflect.get(Object.prototype, prop);
+            }
+            return readValueOrProxy(backend, handle, [...basePath, prop]);
+        },
+        set(_t, prop, value) {
+            if (typeof prop === 'symbol') return true;
+            writeValueAtPath(backend, handle, [...basePath, prop], value);
+            return true;
+        },
+        deleteProperty(_t, prop) {
+            if (typeof prop === 'symbol') return true;
+            const childPath = [...basePath, prop];
+            invalidateProxySubtree(handle, childPath, true);
+            backend.doc_delete_path(handle, encodePath(childPath));
+            return true;
+        },
+        has(_t, prop) {
+            if (prop === RUST_DOC_HANDLE || prop === RUST_DOC_PATH) return true;
+            if (typeof prop === 'symbol') return false;
+            const cached = readCachedPlainAtPath(backend, handle, basePath);
+            if (cached.hit) {
+                return (
+                    cached.value !== null &&
+                    cached.value !== undefined &&
+                    typeof cached.value === 'object' &&
+                    Object.prototype.hasOwnProperty.call(cached.value, prop)
+                );
+            }
+            return backend.doc_has_path(
+                handle,
+                encodePath([...basePath, prop])
+            );
+        },
+        ownKeys() {
+            const cached = readCachedPlainAtPath(backend, handle, basePath);
+            if (cached.hit) {
+                return cached.value && typeof cached.value === 'object'
+                    ? Object.keys(cached.value as Record<string, unknown>)
+                    : [];
+            }
+            return JSON.parse(
+                backend.doc_object_keys_json(handle, pJson)
+            ) as string[];
+        },
+        getOwnPropertyDescriptor(_t, prop) {
+            if (typeof prop === 'symbol') return undefined;
+            const cached = readCachedPlainAtPath(backend, handle, basePath);
+            if (cached.hit) {
+                if (
+                    !cached.value ||
+                    typeof cached.value !== 'object' ||
+                    !Object.prototype.hasOwnProperty.call(cached.value, prop)
+                ) {
+                    return undefined;
+                }
+                return {
+                    value: readValueOrProxy(backend, handle, [
+                        ...basePath,
+                        prop
+                    ]),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true
+                };
+            }
+            if (
+                !backend.doc_has_path(handle, encodePath([...basePath, prop]))
+            ) {
+                return undefined;
+            }
+            return {
+                value: readValueOrProxy(backend, handle, [...basePath, prop]),
+                writable: true,
+                enumerable: true,
+                configurable: true
+            };
+        }
+    });
+
+    proxyLifetimeRetainer.set(proxy, lifetimeToken);
+    internProxy(handle, pJson, false, proxy);
+    return proxy;
+}
+
+/**
+ * Create a root stateless Rust-backed view over `docHandle`.
+ * Holds ZERO JS font data in V8 heap.
+ */
+export function createRustDocRootView<T = Record<string, unknown>>(
+    handle: number
+): T {
+    const backend = getRustDocBackend();
+    return createRustDocObjectProxy(backend, handle, []) as unknown as T;
+}
+
+export function createRustDocSubView<T = unknown>(
+    handle: number,
+    path: (string | number)[]
+): T {
+    const backend = getRustDocBackend();
+    return readValueOrProxy(backend, handle, path) as T;
+}
+
+/**
+ * Recursively materialize any live `RustDocStore` Proxy inside `value` into a
+ * plain structured-cloneable JS value while leaving binary buffers, typed
+ * arrays, transferables, and plain objects untouched (zero allocation when no
+ * proxies are present).
+ */
+export function unwrapRustDocProxiesForStructuredClone<T>(value: T): T {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
+    }
+    if (getRustDocHandle(value) !== null) {
+        return JSON.parse(JSON.stringify(value)) as T;
+    }
+    if (
+        ArrayBuffer.isView(value) ||
+        value instanceof ArrayBuffer ||
+        (typeof SharedArrayBuffer !== 'undefined' &&
+            value instanceof SharedArrayBuffer) ||
+        (typeof MessagePort !== 'undefined' && value instanceof MessagePort) ||
+        (typeof Blob !== 'undefined' && value instanceof Blob) ||
+        value instanceof Date ||
+        value instanceof RegExp ||
+        value instanceof Map ||
+        value instanceof Set
+    ) {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        let changed = false;
+        const out = new Array<unknown>(value.length);
+        for (let i = 0; i < value.length; i++) {
+            const item = value[i];
+            const next = unwrapRustDocProxiesForStructuredClone(item);
+            if (next !== item) changed = true;
+            out[i] = next;
+        }
+        return (changed ? out : value) as T;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+        return value;
+    }
+    const obj = value as Record<string, unknown>;
+    let changed = false;
+    const keys = Object.keys(obj);
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = obj[k];
+        const next = unwrapRustDocProxiesForStructuredClone(v);
+        if (next !== v) changed = true;
+        out[k] = next;
+    }
+    return (changed ? out : value) as T;
+}

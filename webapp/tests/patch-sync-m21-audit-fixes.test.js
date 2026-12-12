@@ -193,7 +193,7 @@ describe('Mega-Round 21 sync & model audit fixes', () => {
         expect(committedPackets).toHaveLength(1);
         expect(committedPackets[0].entries.length).toBeGreaterThan(0);
         expect(engine._collaboratorTouches.length).toBeGreaterThan(0);
-        expect(fontJson.glyphs[0].layers[0].anchors).toEqual([]);
+        expect(engine.getDocView().glyphs[0].layers[0].anchors).toEqual([]);
 
         // Re-applying the already-merged delete-only update is a true no-op:
         // worker replace and committed-change emission must be skipped.

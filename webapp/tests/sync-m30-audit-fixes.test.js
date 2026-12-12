@@ -321,7 +321,7 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
         expect(font.findGlyph('a_b').drawings[0].width).toBe(980);
 
         // Group key lookup also resolves candidates via reverse index without scanning 'c'
-        fontData.masters[0].kerning = { '@grpA:@grpB': -60 };
+        font.getRustDocView().masters[0].kerning = { '@grpA:@grpB': -60 };
         const rebuiltGroup = font.rebuildAutomaticCompositesForKerningPair(
             '@grpA',
             '@grpB'
@@ -331,7 +331,7 @@ describe('Mega-Round 30 sync/Y.Doc/model audit fixes (#1423)', () => {
         expect(font.findGlyph('a_b').drawings[0].width).toBe(960);
 
         // Group membership rebuild skips unrelated 'c'
-        fontData.masters[0].kerning = { '@grpA:@grpB': -20 };
+        font.getRustDocView().masters[0].kerning = { '@grpA:@grpB': -20 };
         const rebuiltMembership =
             font.rebuildAutomaticCompositesForKerningGroupMembership('first', [
                 'a'

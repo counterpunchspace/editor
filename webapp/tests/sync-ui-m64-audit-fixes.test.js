@@ -637,12 +637,12 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
                 }
             };
             const staleWrapper = Font.fromData(raw);
-            const rebuiltWrapper = Font.fromData(raw);
+            const rebuiltWrapper = Font.fromData(staleWrapper.getRustDocView());
             expect(staleWrapper).not.toBe(rebuiltWrapper);
-            expect(staleWrapper._data).toBe(rebuiltWrapper._data);
+            expect(staleWrapper.docHandle).toBe(rebuiltWrapper.docHandle);
 
             const engine = new PatchSyncEngine('pm292-stale-wrapper');
-            engine.initFromJson(raw);
+            engine.initFromJson(staleWrapper.getRustDocView());
             window.patchSyncEngine = engine;
             window.currentFontModel = rebuiltWrapper;
 
@@ -676,13 +676,13 @@ describe('Cycle 64 Sync, Model & UI Audit Fixes', () => {
             const font = Font.fromData(raw);
 
             font.renameGlyphs(new Map([['A', 'A.tmp']]));
-            expect(raw.glyphOrder).toEqual(['A.tmp', 'B']);
+            expect(font.getRustDocView().glyphOrder).toEqual(['A.tmp', 'B']);
             expect(font._allKnownGlyphNames().has('A')).toBe(false);
 
             expect(() => {
                 font.renameGlyphs(new Map([['A.tmp', 'A']]));
             }).not.toThrow();
-            expect(raw.glyphOrder).toEqual(['A', 'B']);
+            expect(font.getRustDocView().glyphOrder).toEqual(['A', 'B']);
             expect(font.findGlyph('A')).toBeTruthy();
             expect(font.findGlyph('A.tmp')).toBeFalsy();
         });

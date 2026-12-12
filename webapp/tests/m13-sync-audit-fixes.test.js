@@ -379,7 +379,7 @@ describe('Mega-Round 13 sync, model & Y.Doc audit fixes', () => {
             order.delete(0, order.length);
             order.insert(0, ['a', 'b', 'c']);
         });
-        engine._fontJson.format_specific = {
+        engine.getDocView().format_specific = {
             'com.counterpunch.cloud': {
                 glyphCatalog: {
                     'gid-a': { glyphId: 'gid-a', name: 'a', deleted: false },
@@ -420,7 +420,7 @@ describe('Mega-Round 13 sync, model & Y.Doc audit fixes', () => {
         );
         expect(engine._glyphIdByName.get('b')).toBe('gid-b-new');
         // Inserted between 'a' and 'c' according to glyphOrder
-        expect(engine._fontJson.glyphs.map((g) => g.name)).toEqual([
+        expect(engine.getDocView().glyphs.map((g) => g.name)).toEqual([
             'a',
             'b',
             'c'
@@ -444,7 +444,7 @@ describe('Mega-Round 13 sync, model & Y.Doc audit fixes', () => {
             Y.encodeStateAsUpdate(deadDoc)
         );
         expect(engine._glyphIdByName.get('b')).toBe('gid-b-new');
-        expect(engine._fontJson.glyphs.find((g) => g.name === 'b').id).toBe(
+        expect(engine.getDocView().glyphs.find((g) => g.name === 'b').id).toBe(
             'gid-b-new'
         );
 

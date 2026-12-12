@@ -198,7 +198,9 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
             });
             engine.endTransaction();
 
-            const glyphA = fontJson.glyphs.find((g) => g.name === 'A');
+            const glyphA = engine
+                .getDocView()
+                .glyphs.find((g) => g.name === 'A');
             const m1 = glyphA.layers.find((l) => l.id === 'm1');
             expect(m1).toBeDefined();
             expect(m1.width).toBe(612);
@@ -209,9 +211,10 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
     });
 
     test('Item 4: clearing optional property to undefined deletes Y.Map key and supports undo + redo', () => {
-        const fontJson = makeTwoStationFont();
+        let fontJson = makeTwoStationFont();
         const engine = new PatchSyncEngine('clear-optional-prop');
         engine.initFromJson(fontJson);
+        fontJson = engine.getDocView();
 
         engine.beginTransaction('Clear production name', null, {
             compileChangeSource: 'test-sync',
@@ -409,25 +412,33 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
                 engine.getChangeLog().map((entry) => entry.historyItemId)
             );
             expect(itemIds.size).toBe(1);
-            expect(fontJson.glyphs[0].layers.map((l) => l.id).sort()).toEqual([
-                'm1',
-                'm2'
-            ]);
+            expect(
+                engine
+                    .getDocView()
+                    .glyphs[0].layers.map((l) => l.id)
+                    .sort()
+            ).toEqual(['m1', 'm2']);
 
             // One Undo in Font surface removes m2 AND restores brace-1.
             expect(engine.undo(undefined, null, null, 'font')).not.toBeNull();
-            expect(fontJson.glyphs[0].layers.map((l) => l.id).sort()).toEqual([
-                'brace-1',
+            expect(
+                engine
+                    .getDocView()
+                    .glyphs[0].layers.map((l) => l.id)
+                    .sort()
+            ).toEqual(['brace-1', 'm1']);
+            expect(engine.getDocView().masters.map((m) => m.id)).toEqual([
                 'm1'
             ]);
-            expect(fontJson.masters.map((m) => m.id)).toEqual(['m1']);
 
             // One Redo in Font surface restores m2 AND removes brace-1 again.
             expect(engine.redo(undefined, null, null, 'font')).not.toBeNull();
-            expect(fontJson.glyphs[0].layers.map((l) => l.id).sort()).toEqual([
-                'm1',
-                'm2'
-            ]);
+            expect(
+                engine
+                    .getDocView()
+                    .glyphs[0].layers.map((l) => l.id)
+                    .sort()
+            ).toEqual(['m1', 'm2']);
         } finally {
             window.currentFontModel = prevFont;
             window.patchSyncEngine = prevBridge;
@@ -615,17 +626,18 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
             ).toBe(true);
 
             // Undoing from glyph A (canvas surface) must NOT undo B's glyph properties.
+            const liveDoc = engine.getDocView();
             expect(engine.undo('A', 'm1', null, 'canvas')).toBeNull();
-            expect(fontJson.glyphs[1].exported).toBe(false);
-            expect(fontJson.glyphs[1].production_name).toBe('B.prod');
+            expect(liveDoc.glyphs[1].exported).toBe(false);
+            expect(liveDoc.glyphs[1].production_name).toBe('B.prod');
 
             // Undoing from glyph B MUST undo B's glyph properties in LIFO order.
             expect(engine.undo('B', 'm1', null, 'canvas')).not.toBeNull();
-            expect(fontJson.glyphs[1].production_name).toBeUndefined();
-            expect(fontJson.glyphs[1].exported).toBe(false);
+            expect(liveDoc.glyphs[1].production_name).toBeUndefined();
+            expect(liveDoc.glyphs[1].exported).toBe(false);
 
             expect(engine.undo('B', 'm1', null, 'canvas')).not.toBeNull();
-            expect(fontJson.glyphs[1].exported).toBe(true);
+            expect(liveDoc.glyphs[1].exported).toBe(true);
 
             // Redoing from glyph A (canvas surface) must NOT redo B's glyph properties.
             expect(engine.redo('A', 'm1', null, 'canvas')).toBeNull();
@@ -634,9 +646,9 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
 
             // Redoing from glyph B MUST redo B's glyph properties.
             expect(engine.redo('B', 'm1', null, 'canvas')).not.toBeNull();
-            expect(fontJson.glyphs[1].exported).toBe(false);
+            expect(liveDoc.glyphs[1].exported).toBe(false);
             expect(engine.redo('B', 'm1', null, 'canvas')).not.toBeNull();
-            expect(fontJson.glyphs[1].production_name).toBe('B.prod');
+            expect(liveDoc.glyphs[1].production_name).toBe('B.prod');
         } finally {
             editorView.remove();
             engine.destroy();
@@ -745,8 +757,10 @@ describe('Mega-Round 2 sync & model audit fixes', () => {
             // Linked window redoes on A/m2 — must redo the kerning delete (NOT the discarded A/m2 width edit).
             const redone = linkedEngine.redo('A', 'm2', null, 'canvas');
             expect(redone).not.toBeNull();
-            expect(linkedJson.masters[1].kerning).toEqual({});
-            expect(linkedJson.glyphs[0].layers[1].width).toBe(550);
+            expect(linkedEngine.getDocView().masters[1].kerning).toEqual({});
+            expect(linkedEngine.getDocView().glyphs[0].layers[1].width).toBe(
+                550
+            );
         } finally {
             editorView.remove();
             mainEngine.destroy();

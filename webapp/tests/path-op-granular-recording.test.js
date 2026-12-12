@@ -477,7 +477,7 @@ describe('Assistant prompt transaction metadata', () => {
         const bridge = new PatchSyncEngine('collection-order');
         const receiverBridge = new PatchSyncEngine('collection-order-receiver');
         bridge.initFromJson(fontJson);
-        receiverBridge._fontJson = receiverFontJson;
+        receiverBridge.attachDocView(receiverFontJson);
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         const packets = [];
         bridge.onLocalUpdate((update, _message, entries, documentId) => {
@@ -534,12 +534,13 @@ describe('Assistant prompt transaction metadata', () => {
                 packet.documentId
             );
         }
-        expect(receiverFontJson.glyphs.map((glyph) => glyph.name)).toEqual([
-            'B',
-            'A'
-        ]);
         expect(
-            receiverFontJson.glyphs[1].layers.map((drawing) => drawing.id)
+            receiverBridge.getDocView().glyphs.map((glyph) => glyph.name)
+        ).toEqual(['B', 'A']);
+        expect(
+            receiverBridge
+                .getDocView()
+                .glyphs[1].layers.map((drawing) => drawing.id)
         ).toEqual(['layer-2', 'layer-1']);
 
         bridge.undo();

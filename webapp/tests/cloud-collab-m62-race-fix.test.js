@@ -122,8 +122,8 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
                 const res = origApply(docId, bytes, ...rest);
                 if (docId === 'glyph:id-b') {
                     // Catalog tombstone lands after applyGlyphUpdate ran.
-                    engine._fontJson.glyphCatalog['id-b'] = {
-                        ...engine._fontJson.glyphCatalog['id-b'],
+                    engine.getDocView().glyphCatalog['id-b'] = {
+                        ...engine.getDocView().glyphCatalog['id-b'],
                         deleted: true
                     };
                 }
@@ -139,7 +139,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
 
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-ct260';
-        plugin._currentFontJson = () => engine._fontJson;
+        plugin._currentFontJson = () => engine.getDocView();
         plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
 
         await expect(
@@ -174,8 +174,8 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
             (docId, bytes, ...rest) => {
                 const res = origApply(docId, bytes, ...rest);
                 if (docId === 'glyph:id-b') {
-                    engine._fontJson.glyphCatalog['id-b'] = {
-                        ...engine._fontJson.glyphCatalog['id-b'],
+                    engine.getDocView().glyphCatalog['id-b'] = {
+                        ...engine.getDocView().glyphCatalog['id-b'],
                         deleted: true
                     };
                 }
@@ -191,7 +191,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
 
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-ct260-linked';
-        plugin._currentFontJson = () => engine._fontJson;
+        plugin._currentFontJson = () => engine.getDocView();
         plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
 
         await expect(
@@ -233,7 +233,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
 
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-ct260-seed65002';
-        plugin._currentFontJson = () => engine._fontJson;
+        plugin._currentFontJson = () => engine.getDocView();
         plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
 
         await expect(
@@ -278,7 +278,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
 
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-ct260-live-empty';
-        plugin._currentFontJson = () => engine._fontJson;
+        plugin._currentFontJson = () => engine.getDocView();
         plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
 
         await expect(
@@ -327,7 +327,7 @@ describe('CT-260: hydrate-vs-delete race in afterFetchedGlyphs', () => {
 
         const plugin = new CloudPlugin();
         plugin._activeAssetId = 'asset-ct260-live-empty-linked';
-        plugin._currentFontJson = () => engine._fontJson;
+        plugin._currentFontJson = () => engine.getDocView();
         plugin._fetchRoomToken = async () => ({ token: 't', roomUrl: 'u' });
 
         await expect(

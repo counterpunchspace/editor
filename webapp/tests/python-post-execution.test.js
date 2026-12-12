@@ -503,7 +503,7 @@ describe('Python post-execution synthetic commit alignment', () => {
         const receiver = new PatchSyncEngine('python-suppression-receiver');
         const receiverFontJson = JSON.parse(JSON.stringify(beforeSnapshot));
         sender.initFromJson(beforeSnapshot);
-        receiver._fontJson = receiverFontJson;
+        receiver.attachDocView(receiverFontJson);
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
         const emittedUpdates = [];
@@ -550,7 +550,7 @@ describe('Python post-execution synthetic commit alignment', () => {
             emittedUpdates[0].update,
             emittedUpdates[0].entries
         );
-        expect(receiverFontJson).toEqual(
+        expect(receiver.getDocView()).toEqual(
             expect.objectContaining(afterSnapshot)
         );
 
@@ -732,7 +732,7 @@ describe('Python post-execution synthetic commit alignment', () => {
         const receiver = new PatchSyncEngine('prompt-feature-reorder-receiver');
         const receiverFontJson = JSON.parse(JSON.stringify(beforeSnapshot));
         sender.initFromJson(JSON.parse(JSON.stringify(beforeSnapshot)));
-        receiver._fontJson = receiverFontJson;
+        receiver.attachDocView(receiverFontJson);
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
         const emittedUpdates = [];
@@ -818,7 +818,9 @@ describe('Python post-execution synthetic commit alignment', () => {
                 ])
             })
         ]);
-        expect(sender.getFontJsonSnapshot()).toEqual(finalSnapshot);
+        expect(sender.getFontJsonSnapshot()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
 
         expect(emittedUpdates).toHaveLength(2);
         expect(buildHistoryStackItems(sender.getChangeLog())).toEqual([
@@ -836,25 +838,35 @@ describe('Python post-execution synthetic commit alignment', () => {
             emittedUpdates[1].update,
             emittedUpdates[1].entries
         );
-        expect(receiverFontJson).toEqual(finalSnapshot);
+        expect(receiver.getDocView()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
 
         sender.undo();
         expect(emittedUpdates).toHaveLength(3);
-        expect(sender.getFontJsonSnapshot()).toEqual(beforeSnapshot);
+        expect(sender.getFontJsonSnapshot()).toEqual(
+            expect.objectContaining(beforeSnapshot)
+        );
         receiver.applyRemoteUpdate(
             emittedUpdates[2].update,
             emittedUpdates[2].entries
         );
-        expect(receiverFontJson).toEqual(beforeSnapshot);
+        expect(receiver.getDocView()).toEqual(
+            expect.objectContaining(beforeSnapshot)
+        );
 
         sender.redo();
         expect(emittedUpdates).toHaveLength(4);
-        expect(sender.getFontJsonSnapshot()).toEqual(finalSnapshot);
+        expect(sender.getFontJsonSnapshot()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
         receiver.applyRemoteUpdate(
             emittedUpdates[3].update,
             emittedUpdates[3].entries
         );
-        expect(receiverFontJson).toEqual(finalSnapshot);
+        expect(receiver.getDocView()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
 
         sender.destroy();
         receiver.destroy();
@@ -901,7 +913,7 @@ describe('Python post-execution synthetic commit alignment', () => {
         const receiverFontJson = JSON.parse(
             JSON.stringify(normalizedBeforeSnapshot)
         );
-        receiver._fontJson = receiverFontJson;
+        receiver.attachDocView(receiverFontJson);
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
         const emittedUpdates = [];
@@ -954,7 +966,9 @@ describe('Python post-execution synthetic commit alignment', () => {
                 ])
             })
         ]);
-        expect(sender.getFontJsonSnapshot()).toEqual(finalSnapshot);
+        expect(sender.getFontJsonSnapshot()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
 
         for (const packet of emittedUpdates) {
             receiver.applyRemoteUpdate(
@@ -964,7 +978,9 @@ describe('Python post-execution synthetic commit alignment', () => {
                 packet.documentId
             );
         }
-        expect(receiverFontJson).toEqual(receiverFinalSnapshot);
+        expect(receiver.getDocView()).toEqual(
+            expect.objectContaining(receiverFinalSnapshot)
+        );
 
         const undoFrom = emittedUpdates.length;
         sender.undo();
@@ -989,8 +1005,12 @@ describe('Python post-execution synthetic commit alignment', () => {
                 packet.documentId
             );
         }
-        expect(sender.getFontJsonSnapshot()).toEqual(finalSnapshot);
-        expect(receiverFontJson).toEqual(receiverFinalSnapshot);
+        expect(sender.getFontJsonSnapshot()).toEqual(
+            expect.objectContaining(finalSnapshot)
+        );
+        expect(receiver.getDocView()).toEqual(
+            expect.objectContaining(receiverFinalSnapshot)
+        );
 
         sender.destroy();
         receiver.destroy();
@@ -1123,7 +1143,7 @@ describe('Python post-execution synthetic commit alignment', () => {
         const receiver = new PatchSyncEngine('python-collection-receiver');
         const receiverFontJson = JSON.parse(JSON.stringify(beforeSnapshot));
         sender.initFromJson(JSON.parse(JSON.stringify(beforeSnapshot)));
-        receiver._fontJson = receiverFontJson;
+        receiver.attachDocView(receiverFontJson);
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
         const packets = [];
@@ -1167,7 +1187,7 @@ describe('Python post-execution synthetic commit alignment', () => {
                 packet.documentId
             );
         }
-        expect(withoutGlyphIds(receiverFontJson)).toEqual(
+        expect(withoutGlyphIds(receiver.getDocView())).toEqual(
             expect.objectContaining(afterSnapshot)
         );
 

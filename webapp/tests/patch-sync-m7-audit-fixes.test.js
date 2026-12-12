@@ -401,7 +401,7 @@ describe('Mega-Round 7 sync/model audit fixes', () => {
                 }
             ]);
 
-            expect(fontJson.glyphs[0].format_specific).toEqual({
+            expect(engine.getDocView().glyphs[0].format_specific).toEqual({
                 metric_left: '=B'
             });
         });

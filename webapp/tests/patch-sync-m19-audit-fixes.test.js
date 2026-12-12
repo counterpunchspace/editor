@@ -259,13 +259,15 @@ describe('Mega-Round 19 sync, font-model & live-drag fixes (#1135)', () => {
                 (s) => s.kind === 'dormant'
             ).length
         ).toBeGreaterThan(0);
-        engine._fontJson.glyphs = engine._fontJson.glyphs.filter(
-            (g) => g.name !== 'a'
-        );
+        engine.getDocView().glyphs = engine
+            .getDocView()
+            .glyphs.filter((g) => g.name !== 'a');
         engine._invalidateFontJsonGlyphIndex();
         engine.applyDocumentCatchUp(glyphADocId, glyphState);
         expect(afterSyncCount).toBe(1);
-        expect(engine._fontJson.glyphs.some((g) => g.name === 'a')).toBe(true);
+        expect(engine.getDocView().glyphs.some((g) => g.name === 'a')).toBe(
+            true
+        );
 
         // Direct applyDocumentCheckpoint still rehydrates explicitly (e.g. after direct yDoc mutation).
         engine.applyDocumentCheckpoint('font-core', coreState);

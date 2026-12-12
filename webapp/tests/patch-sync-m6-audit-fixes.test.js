@@ -525,7 +525,7 @@ describe('Mega-Round 6 sync, undo/redo, and Y.Doc audit fixes', () => {
 
         // Successful commit already reads back inside _commitOperationsInner
         expect(spy).not.toHaveBeenCalled();
-        expect(fontJson.glyphs[0].layers[0].width).toBe(680);
+        expect(engine.getDocView().glyphs[0].layers[0].width).toBe(680);
         spy.mockRestore();
         engine.destroy();
     });

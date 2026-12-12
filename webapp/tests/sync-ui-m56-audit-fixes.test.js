@@ -77,7 +77,7 @@ describe('Cycle 56 Sync, Model & UI Audit Fixes', () => {
             expect(glyphIdB).toBeTruthy();
 
             // Simulate a tombstoned catalog entry + deleted glyph doc
-            fontJson.glyphCatalog = {
+            engine.getDocView().glyphCatalog = {
                 [glyphIdB]: {
                     glyphId: glyphIdB,
                     name: '',

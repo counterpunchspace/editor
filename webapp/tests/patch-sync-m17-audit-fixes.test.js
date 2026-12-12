@@ -241,7 +241,7 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         engine._setLiveGlyphShard(id1, doc);
         engine._glyphNameById.set(id1, id1); // fallback id-only mapping
 
-        engine._fontJson.format_specific = {
+        engine.getDocView().format_specific = {
             'com.counterpunch.cloud': {
                 glyphCatalog: {
                     [id1]: { glyphId: id1, name: 'StaleName', deleted: false },
@@ -284,7 +284,7 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         expect(engine._glyphNameById.get('gid-steal')).toBe('gid-steal');
 
         // 4. Self-verifying _fontJson.glyphs index recovers from in-place rename.
-        const glyphs = engine._fontJson.glyphs;
+        const glyphs = engine.getDocView().glyphs;
         expect(engine._findFontJsonGlyphIndexByName(glyphs, 'B')).toBe(1);
         glyphs[1].name = 'B_renamed';
         expect(engine._findFontJsonGlyphIndexByName(glyphs, 'B')).toBe(-1);
@@ -398,8 +398,8 @@ describe('Mega-Round 17 sync, model & Y.Doc fixes (#1094)', () => {
         glyph.data.layers[2].format_specific = {};
         expect(glyph.drawings.map((d) => d.id)).toEqual(['M1', 'M2', 'free-1']);
 
-        // 5. Reordering stations in `font._data.masters` re-sorts `.drawings`.
-        font._data.masters.reverse();
+        // 5. Reordering stations in `font.getRustDocView().masters` re-sorts `.drawings`.
+        font.getRustDocView().masters.reverse();
         font._stationWrappers = null;
         expect(glyph.drawings.map((d) => d.id)).toEqual(['M2', 'free-1', 'M1']);
     });

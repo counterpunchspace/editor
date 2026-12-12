@@ -265,8 +265,8 @@ describe('Font.removeStationsByIds with a former free drawing', () => {
                 }
             ],
             mastersOperation: {
-                oldValue: font._data.masters,
-                newValue: [font._data.masters[0]]
+                oldValue: font.getRustDocView().masters,
+                newValue: [font.getRustDocView().masters[0]]
             }
         };
     }
@@ -520,7 +520,7 @@ describe('Font.removeStationsByIds with a former free drawing', () => {
             })
         );
         const engine = new PatchSyncEngine('former-free-drawing-undo');
-        engine.initFromJson(font._data);
+        engine.initFromJson(font.getRustDocView());
         const restoredDrawing = freeDrawingFromFormerFreeDrawing(
             markedStationDrawing(),
             'test'
@@ -542,7 +542,11 @@ describe('Font.removeStationsByIds with a former free drawing', () => {
         const glyphDocumentId = engine.documentIdForPath(['glyphs', 'B']);
         const coreDocumentId = engine.documentIdForPath(['masters']);
         const corePacket = packetFor(coreDocumentId, (doc) =>
-            setYPath(doc.getMap('font'), ['masters'], [font._data.masters[0]])
+            setYPath(
+                doc.getMap('font'),
+                ['masters'],
+                [font.getRustDocView().masters[0]]
+            )
         );
         const glyphPacket = packetFor(glyphDocumentId, (doc) =>
             setYPath(

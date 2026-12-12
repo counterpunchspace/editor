@@ -993,15 +993,19 @@ describe('lean cascading layer recomposition', () => {
                         () => new Set(['adieresisManual', 'adieresisAuto'])
                     ),
                     rebuildAutomaticCompositesForGlyphs: jest.fn(() => {
-                        fontJson.glyphs.find(
-                            (glyph) => glyph.name === 'adieresisAuto'
-                        ).layers[0].width = 560;
+                        bridge
+                            .getDocView()
+                            .glyphs.find(
+                                (glyph) => glyph.name === 'adieresisAuto'
+                            ).layers[0].width = 560;
                         return new Set(['adieresisAuto']);
                     }),
                     recomputeMetricsKeys: jest.fn(() => {
-                        fontJson.glyphs.find(
-                            (glyph) => glyph.name === 'n'
-                        ).layers[0].width = 540;
+                        bridge
+                            .getDocView()
+                            .glyphs.find(
+                                (glyph) => glyph.name === 'n'
+                            ).layers[0].width = 540;
                         return new Set(['n']);
                     })
                 }
@@ -1070,7 +1074,9 @@ describe('lean cascading layer recomposition', () => {
         const bridge = new ChangeBridge('lean-anchor-cascade-test');
         bridge.initFromJson(fontJson);
 
-        fontJson.glyphs[0].layers[0].anchors = [{ name: 'orphan', x: 9, y: 9 }];
+        bridge.getDocView().glyphs[0].layers[0].anchors = [
+            { name: 'orphan', x: 9, y: 9 }
+        ];
 
         const sourceDrawing = {
             id: 'a0',

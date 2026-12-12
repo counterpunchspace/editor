@@ -211,7 +211,7 @@ describe('multi-document worker commits', () => {
                 )
             ).toBe(true);
         }
-        expect(peerJson.glyphs.map((g) => g.layers[0].width)).toEqual([
+        expect(peer.getDocView().glyphs.map((g) => g.layers[0].width)).toEqual([
             640, 640, 640
         ]);
         engine.destroy();

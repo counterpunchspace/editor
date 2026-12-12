@@ -733,7 +733,7 @@ export async function loadCatalogGlyphs(page: Page): Promise<string[]> {
         const w = window as any;
         const bridge = w.patchSyncEngine;
         bridge?.refreshOwnedCatalogFromYDoc?.();
-        const fontJson = bridge?._fontJson;
+        const fontJson = bridge?.getDocView?.();
         const catalog =
             fontJson?.glyphCatalog ??
             fontJson?.format_specific?.['space.counterpunch.cloud']

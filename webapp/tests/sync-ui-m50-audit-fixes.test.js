@@ -83,7 +83,7 @@ describe('Cycle 50 sync & UI audit fixes', () => {
                 );
 
                 // Mark B as tombstoned in the catalog so recordGlyphRevisions hits skipDeletedFetch.
-                engine._fontJson.format_specific = {
+                engine.getDocView().format_specific = {
                     'com.counterpunch.cloud': {
                         glyphCatalog: {
                             [idB]: {

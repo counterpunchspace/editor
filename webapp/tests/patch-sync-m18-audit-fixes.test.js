@@ -183,7 +183,9 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
         expect(sourceB).toBeDefined();
 
         const dup = font.duplicateGlyph(sourceB, 'b.copy');
-        const dupRaw = fontJson.glyphs.find((g) => g.name === 'b.copy');
+        const dupRaw = font
+            .getRustDocView()
+            .glyphs.find((g) => g.name === 'b.copy');
         expect(dupRaw).toBeDefined();
         expect(dupRaw.layers).toHaveLength(2);
 
@@ -200,7 +202,9 @@ describe('Mega-Round 18 sync & model audit fixes', () => {
         // duplicateGlyphs preserves font order and remaps backgrounds too.
         const created = font.duplicateGlyphs(['b', 'a']);
         expect(created.map((g) => g.name)).toEqual(['a.001', 'b.001']);
-        const b001 = fontJson.glyphs.find((g) => g.name === 'b.001');
+        const b001 = font
+            .getRustDocView()
+            .glyphs.find((g) => g.name === 'b.001');
         const b001Fg = b001.layers.find((l) => !l.is_background);
         const b001Bg = b001.layers.find((l) => l.is_background === true);
         expect(b001Fg.background_layer_id).toBe(b001Bg.id);

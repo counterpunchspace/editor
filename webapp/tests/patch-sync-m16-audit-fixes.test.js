@@ -263,7 +263,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             // glyph-A must still be dormant (never woken) and still in _fontJson.glyphs.
             expect(engine.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
             expect(
-                engine._fontJson.glyphs.some((g) => g.id === 'glyph-A')
+                engine.getDocView().glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(true);
 
             // Unload glyph-C while glyph-A is dormant; glyph-A must remain dormant.
@@ -282,10 +282,10 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             expect(unloaded2).toEqual(['glyph-C']);
             expect(engine2.getGlyphShardState('glyph-A')?.kind).toBe('dormant');
             expect(
-                engine2._fontJson.glyphs.some((g) => g.id === 'glyph-A')
+                engine2.getDocView().glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(true);
             expect(
-                engine2._fontJson.glyphs.some((g) => g.id === 'glyph-C')
+                engine2.getDocView().glyphs.some((g) => g.id === 'glyph-C')
             ).toBe(false);
 
             engine.destroy();
@@ -327,7 +327,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
                 Y.encodeStateAsUpdate(coreClone)
             );
             expect(
-                engine._fontJson.glyphs.some((g) => g.id === 'glyph-A')
+                engine.getDocView().glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(false);
             engine.destroy();
         });
@@ -476,7 +476,7 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             engine.initFromJson(makeMinimalFont());
 
             // Simulate a second glyph entry sharing name 'A' with a new id.
-            engine._fontJson.glyphs.push({
+            engine.getDocView().glyphs.push({
                 name: 'A',
                 id: 'glyph-A-new',
                 layers: []
@@ -484,10 +484,10 @@ describe('Mega-Round 16 sync, model & cascade preview fixes', () => {
             engine._removeEmptiedGlyphFromFontJson('glyph-A', 'A');
 
             expect(
-                engine._fontJson.glyphs.some((g) => g.id === 'glyph-A')
+                engine.getDocView().glyphs.some((g) => g.id === 'glyph-A')
             ).toBe(false);
             expect(
-                engine._fontJson.glyphs.some((g) => g.id === 'glyph-A-new')
+                engine.getDocView().glyphs.some((g) => g.id === 'glyph-A-new')
             ).toBe(true);
             engine.destroy();
         });

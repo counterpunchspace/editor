@@ -168,12 +168,13 @@ describe('Mega-Round 20 sync, live-drag & cascade regression tests', () => {
         // Simulate catalog tombstone arriving on engineA BEFORE the shard catch-up.
         const glyphId = docId.slice('glyph:'.length);
         const fontJsonA = engineA.getFontJsonSnapshot();
-        const cloudNs =
-            fontJsonA.format_specific?.['com.counterpunch.cloud'] ??
-            (fontJsonA.format_specific = {
+        if (!fontJsonA.format_specific?.['com.counterpunch.cloud']) {
+            fontJsonA.format_specific = {
                 ...(fontJsonA.format_specific ?? {}),
                 'com.counterpunch.cloud': {}
-            })['com.counterpunch.cloud'];
+            };
+        }
+        const cloudNs = fontJsonA.format_specific['com.counterpunch.cloud'];
         cloudNs.glyphCatalog = {
             ...(cloudNs.glyphCatalog ?? {}),
             [glyphId]: { glyphId, name: 'a', deleted: true, generation: 2 }

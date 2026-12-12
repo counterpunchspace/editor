@@ -141,7 +141,7 @@ describe('PatchSyncEngine _syncRemoteJsonFromYDoc sibling/variation drawing sync
             { fromCollaborator: true }
         );
 
-        const pGlyph = receiverFont.glyphs.find((g) => g.name === 'p');
+        const pGlyph = receiver.getDocView().glyphs.find((g) => g.name === 'p');
         const varDrawing = pGlyph.layers.find((l) => l.id === 'var-1');
         expect(varDrawing.shapes[0].nodes[0].x).toBe(-128);
 

@@ -267,7 +267,7 @@ describe('Mega-Round 38 sync / model / font-info audit fixes', () => {
         expect(font.findGlyphByCodepoint(0x0041)?.name).toBe('A.dup');
 
         // Direct raw mutation fallback still stays accurate
-        font._data.glyphs[0].codepoints = [0x0045];
+        font.getRustDocView().glyphs[0].codepoints = [0x0045];
         expect(font.findGlyphByCodepoint(0x0044)).toBeUndefined();
         expect(font.findGlyphByCodepoint(0x0045)?.name).toBe('B');
     });

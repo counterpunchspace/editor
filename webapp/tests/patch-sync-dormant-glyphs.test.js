@@ -111,9 +111,9 @@ describe('PatchSyncEngine dormant glyph shards & LRU eviction', () => {
 
             // Undo & redo round-trip cleanly.
             engine.undo('g0', 'layer-0');
-            expect(fontJson.glyphs[0].layers[0].width).toBe(500);
+            expect(engine.getDocView().glyphs[0].layers[0].width).toBe(500);
             engine.redo('g0', 'layer-0');
-            expect(fontJson.glyphs[0].layers[0].width).toBe(650);
+            expect(engine.getDocView().glyphs[0].layers[0].width).toBe(650);
 
             peerDoc.destroy();
         } finally {
@@ -126,6 +126,7 @@ describe('PatchSyncEngine dormant glyph shards & LRU eviction', () => {
         try {
             const fontJson = makeFontJson(80);
             engine.initFromJson(fontJson);
+            const liveFontJson = engine.getDocView();
             expect(engine.getMemoryInspectionSnapshot().liveGlyphCount).toBe(
                 16
             );
@@ -135,7 +136,7 @@ describe('PatchSyncEngine dormant glyph shards & LRU eviction', () => {
 
             // Edit 75 distinct glyphs (cap is 64).
             for (let i = 0; i < 75; i++) {
-                fontJson.glyphs[i].layers[0].width = 700 + i;
+                liveFontJson.glyphs[i].layers[0].width = 700 + i;
                 engine.recordChange(
                     ['glyphs', `g${i}`, 'layers', `layer-${i}`],
                     'width',
@@ -152,14 +153,14 @@ describe('PatchSyncEngine dormant glyph shards & LRU eviction', () => {
             const stateBefore = engine.encodeDocumentState('glyph:id-g0');
             const svBefore = Y.encodeStateVectorFromUpdate(stateBefore);
 
-            fontJson.glyphs[0].layers[0].width = 812;
+            liveFontJson.glyphs[0].layers[0].width = 812;
             engine.recordChange(
                 ['glyphs', 'g0', 'layers', 'layer-0'],
                 'width',
                 700,
                 812
             );
-            expect(fontJson.glyphs[0].layers[0].width).toBe(812);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(812);
 
             const svAfter = engine.encodeDocumentStateVector('glyph:id-g0');
             expect(svAfter.byteLength).toBeGreaterThanOrEqual(
@@ -167,7 +168,7 @@ describe('PatchSyncEngine dormant glyph shards & LRU eviction', () => {
             );
 
             engine.undo('g0', 'layer-0');
-            expect(fontJson.glyphs[0].layers[0].width).toBe(700);
+            expect(liveFontJson.glyphs[0].layers[0].width).toBe(700);
         } finally {
             engine.destroy();
         }

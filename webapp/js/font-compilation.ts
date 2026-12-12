@@ -20,6 +20,7 @@
 import { fontInterpolation } from './font-interpolation';
 import { editorHealth } from './editor-health-monitor';
 import { Logger } from './logger';
+import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
 import {
     timelineMark,
     timelineSpanEnd,
@@ -2829,10 +2830,11 @@ export class FontCompilation {
             // Do not transfer applyYjsUpdate bytes. Yrs/Yjs encode
             // buffers are often reused; detaching them drops later
             // incremental packets (worker Y.Doc then lags the bridge).
+            const wireMessage = unwrapRustDocProxiesForStructuredClone(message);
             if (transferList.length > 0) {
-                this.worker!.postMessage(message, transferList);
+                this.worker!.postMessage(wireMessage, transferList);
             } else {
-                this.worker!.postMessage(message);
+                this.worker!.postMessage(wireMessage);
             }
         } catch (error) {
             this.pendingCompilations.delete(id);

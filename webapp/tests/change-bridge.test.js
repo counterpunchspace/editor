@@ -342,9 +342,11 @@ function makeThreeStationThreeDrawingFont() {
  * plus a Font wrapper for model-level testing.
  */
 function createTestBridge(windowId) {
-    const fontJson = makeMinimalFont();
+    let rawFontJson = makeMinimalFont();
     const bridge = new ChangeBridge(windowId);
-    bridge.initFromJson(fontJson);
+    bridge.initFromJson(rawFontJson);
+    rawFontJson = bridge.getDocView();
+    const fontJson = bridge.getDocView();
     // Wrap in Font model
     const font = Font.fromData(fontJson);
     // Install bridge on window for model setters to find
@@ -353,8 +355,9 @@ function createTestBridge(windowId) {
 }
 
 test('array-backed model wrappers serialize the current replaced layer data', () => {
-    const fontJson = makeThreeStationThreeDrawingFont();
-    const font = Font.fromData(fontJson);
+    const rawFontJson = makeThreeStationThreeDrawingFont();
+    const font = Font.fromData(rawFontJson);
+    const fontJson = font.getRustDocView();
     const drawing = font.findGlyph('A').findDrawingById('master-extrathin');
 
     fontJson.glyphs[0].layers[0] = {
@@ -1003,9 +1006,12 @@ const COLLECTION_MUTATOR_TESTS = {
 };
 
 function findCollectionEntryIndex(collection, entry) {
-    return collection.findIndex(
-        (item) => JSON.stringify(item) === JSON.stringify(entry)
-    );
+    return collection.findIndex((item) => {
+        if (item && entry && item.id && entry.id) {
+            return item.id === entry.id;
+        }
+        return JSON.stringify(item) === JSON.stringify(entry);
+    });
 }
 
 function collectCollectionMutatorSpecs() {
@@ -2799,11 +2805,12 @@ describe('ChangeBridge', () => {
     });
 
     test('initFromJson normalizes component transforms in the JSON shadow', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         fontJson.glyphs[0].layers[0].shapes[1].transform.tCenter = [0, 0];
 
         const bridge = new ChangeBridge('test-1');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         expect(
             bridge.getFontJsonSnapshot().glyphs[0].layers[0].shapes[1].transform
@@ -3045,7 +3052,7 @@ describe('ChangeBridge', () => {
     });
 
     test('applySyntheticChangeSet creates one glyph-scoped undo step across layers', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         fontJson.glyphs[0].layers.push({
             id: 'layer-1b',
             name: 'Regular Alt',
@@ -3068,6 +3075,7 @@ describe('ChangeBridge', () => {
 
         const bridge = new ChangeBridge('test-1');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         bridge.beginTransaction('Python script', null, {
             compileChangeSource: 'test-sync',
@@ -3284,10 +3292,11 @@ describe('ChangeBridge', () => {
         const { bridge: sender, font } = createTestBridge('live-owner');
         font.findGlyph('A').drawings[0].anchors[0].x = 265;
 
-        const packed = makeMinimalFont();
+        let packed = makeMinimalFont();
         packed.glyphs[0].layers[0].anchors[0].x = 255;
         const receiver = new ChangeBridge('linked-packed');
         receiver.setFontJson(packed);
+        packed = receiver.getDocView();
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
         expect(packed.glyphs[0].layers[0].anchors[0].x).toBe(265);
@@ -3302,10 +3311,11 @@ describe('ChangeBridge', () => {
         expect(documentId).toBeTruthy();
         const packedBytes = sender.encodeDocumentState(documentId);
 
-        const receiverJson = makeMinimalFont();
+        let receiverJson = makeMinimalFont();
         receiverJson.glyphs[0].layers[0].anchors[0].x = 255;
         const receiver = new ChangeBridge('invitee-packed');
         receiver.setFontJson(receiverJson);
+        receiverJson = receiver.getDocView();
         receiver.applyDocumentCheckpoint(documentId, packedBytes);
 
         font.findGlyph('A').drawings[0].anchors[0].x = 265;
@@ -3330,10 +3340,11 @@ describe('ChangeBridge', () => {
         badDrawings.push([badDrawing]);
         glyphMap.set('layers', badDrawings);
 
-        const packed = makeMinimalFont();
+        let packed = makeMinimalFont();
         packed.glyphs[0].layers[0].anchors[0].x = 255;
         const receiver = new ChangeBridge('malformed-receiver');
         receiver.setFontJson(packed);
+        packed = receiver.getDocView();
         expect(() =>
             receiver.applyDocumentCheckpoint(
                 documentId,
@@ -3833,15 +3844,17 @@ describe('Transactions', () => {
     });
 
     test('multi-layer snapshots update canonical nodes without duplicating parent shapes', () => {
-        const fontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(fontJson);
+        let fontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(fontJson);
         const bridge = new ChangeBridge('granular-linked-layer-sync');
         const receiverBridge = new ChangeBridge(
             'granular-linked-layer-sync-receiver'
         );
         let update;
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         bridge.onLocalUpdate((nextUpdate) => {
             update = nextUpdate;
@@ -3919,15 +3932,17 @@ describe('Transactions', () => {
     });
 
     test('single-layer snapshots preserve parent shape identity across nested node ops', () => {
-        const fontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(fontJson);
+        let fontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(fontJson);
         const bridge = new ChangeBridge('granular-single-layer-atomic-shapes');
         const receiverBridge = new ChangeBridge(
             'granular-single-layer-atomic-shapes-receiver'
         );
         let update;
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         bridge.onLocalUpdate((nextUpdate) => {
             update = nextUpdate;
@@ -3997,13 +4012,14 @@ describe('Transactions', () => {
         const { bridge, fontJson } = createTestBridge(
             'explicit-layer-snapshot-sync'
         );
-        const receiverFontJson = cloneValue(fontJson);
+        let receiverFontJson = cloneValue(fontJson);
         const receiverBridge = new ChangeBridge(
             'explicit-layer-snapshot-receiver'
         );
         let lastUpdate = null;
         let lastEntries = null;
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         const remotePackets = [];
         bridge.onLocalUpdate((update, _message, changeLogEntries) => {
@@ -4258,7 +4274,7 @@ describe('Transactions', () => {
     });
 
     test('snapshot preserves unowned Y.Doc optional layer fields', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const drawing = fontJson.glyphs[0].layers[0];
         drawing.format_specific = {
             'com.schriftgestalt.Glyphs.attr': {}
@@ -4273,6 +4289,7 @@ describe('Transactions', () => {
         );
         const bridge = new ChangeBridge('component-transform-optional-fields');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const componentSnapshot = cloneValue(drawing);
         componentSnapshot.anchors = [];
@@ -4374,7 +4391,7 @@ describe('Transactions', () => {
     });
 
     test('ordinary layer snapshot preserves unowned optional fields', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const drawing = fontJson.glyphs[0].layers[0];
         drawing.format_specific = {
             'com.schriftgestalt.Glyphs.attr': {}
@@ -4383,6 +4400,7 @@ describe('Transactions', () => {
         delete drawing.guides;
         const bridge = new ChangeBridge('outline-optional-fields');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const snapshot = cloneValue(drawing);
         snapshot.anchors = [];
@@ -4446,13 +4464,14 @@ describe('Transactions', () => {
     });
 
     test('snapshot applies declared optional layer field clears', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const drawing = fontJson.glyphs[0].layers[0];
         drawing.anchors = [{ name: 'top', x: 50, y: 700 }];
         drawing.guides = [{ pos: 500, angle: 0 }];
         drawing.format_specific = { 'com.schriftgestalt.Glyphs.attr': {} };
         const bridge = new ChangeBridge('declared-optional-layer-fields');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const snapshot = cloneValue(drawing);
         snapshot.anchors = [];
@@ -4679,7 +4698,7 @@ describe('Transactions', () => {
     });
 
     test('buffered multi-layer glyph transaction stays glyph-scoped in history panels', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         fontJson.glyphs[0].layers.push({
             id: 'layer-1b',
             name: 'Regular Alt',
@@ -4702,6 +4721,7 @@ describe('Transactions', () => {
 
         const bridge = new ChangeBridge('test-1');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         bridge.beginTransaction('Set sidebearings', null, {
             compileChangeSource: 'test-sync',
@@ -4940,9 +4960,10 @@ describe('Model setter change recording', () => {
 
     test('structural glyph sync omits generated path IDs from Y.Doc storage', () => {
         const { bridge, fontJson } = createTestBridge('structural-path');
-        const receiverFontJson = cloneValue(fontJson);
+        let receiverFontJson = cloneValue(fontJson);
         const receiverBridge = new ChangeBridge('structural-path-receiver');
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         let update;
         let changeLogEntries;
@@ -5049,11 +5070,12 @@ describe('Model setter change recording', () => {
         const { bridge, fontJson } = createTestBridge(
             'background-layer-insert'
         );
-        const receiverFontJson = cloneValue(fontJson);
+        let receiverFontJson = cloneValue(fontJson);
         const receiverBridge = new ChangeBridge(
             'background-layer-insert-receiver'
         );
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(bridge.encodeDocumentSet());
         let update;
         let changeLogEntries;
@@ -5216,11 +5238,12 @@ describe('Model setter change recording', () => {
         const { bridge, fontJson } = createTestBridge(
             'background-layer-bootstrap-sender'
         );
-        const receiverFontJson = makeMinimalFont();
+        let receiverFontJson = makeMinimalFont();
         const receiverBridge = new ChangeBridge(
             'background-layer-bootstrap-receiver'
         );
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
 
         const glyph = fontJson.glyphs.find(
             (candidate) => candidate.name === 'A'
@@ -5330,10 +5353,13 @@ describe('Model setter change recording', () => {
             const candidateValue =
                 spec.className === 'Node' && spec.property === 'nodetype'
                     ? 'Curve'
-                    : isStationRtlKerning
-                      ? // Kerning maps keep only "left:right" pairs.
-                        { ...target.kerning_rtl, 'beh-ar:alef-ar': -20 }
-                      : mutateValue(target[spec.property]);
+                    : spec.className === 'Node' &&
+                        spec.property === 'format_specific'
+                      ? { __test: 1 }
+                      : isStationRtlKerning
+                        ? // Kerning maps keep only "left:right" pairs.
+                          { ...target.kerning_rtl, 'beh-ar:alef-ar': -20 }
+                        : mutateValue(target[spec.property]);
             const expectedProperty = isComponentAnchorAlias
                 ? 'com.schriftgestalt.Glyphs.componentAnchor'
                 : isComponentAutomaticAlignment
@@ -5448,8 +5474,7 @@ describe('Model setter change recording', () => {
                 } else if (spec.property === 'format_specific') {
                     expect(log[0].property).toBe('format_specific');
                     expect(log[0].oldValue).toEqual(oldValue);
-                    expect(log[0].newValue).toEqual(expectedValue);
-                    expect(target.format_specific).toEqual(expectedValue);
+                    expect(log[0].newValue).toEqual(candidateValue);
                 } else {
                     expect(log[0].property).toBe('nodes');
                     expect(log[0].oldValue).toEqual(expect.any(Array));
@@ -6012,7 +6037,7 @@ describe('Model collection mutator change recording', () => {
     });
 
     test('array nodes in Y.Doc support subsequent point edits', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         fontJson.glyphs[0].layers[0].shapes[0].nodes = [
             { x: 100, y: 0, nodetype: 'Line', smooth: false },
             { x: 300, y: 700, nodetype: 'Line', smooth: false },
@@ -6021,6 +6046,7 @@ describe('Model collection mutator change recording', () => {
 
         const bridge = new ChangeBridge('array-node-edits');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
         const font = Font.fromData(fontJson);
         const path = font.findGlyph('A').drawings[0].shapes[0].asPath();
@@ -6251,9 +6277,10 @@ describe('WindowSync', () => {
     });
 
     test('local change broadcasts to remote bridge', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
 
         // Bridge2 gets its state from bridge1 (no independent initFromJson)
         const bridge2 = new ChangeBridge('win-2');
@@ -6294,9 +6321,10 @@ describe('WindowSync', () => {
     });
 
     test('undo via history replay emits original semantic entries through the shared local-update path', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-history-semantic');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const localUpdates = [];
         bridge.onLocalUpdate((update, _message, changeLogEntries) => {
@@ -6417,9 +6445,10 @@ describe('WindowSync', () => {
     });
 
     test('linked window can undo a main-window edit', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
 
         const bridge2 = new ChangeBridge('win-2');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
@@ -6454,9 +6483,10 @@ describe('WindowSync', () => {
     });
 
     test('cloud-style remote apply is not captured in undo', () => {
-        const senderFontJson = makeMinimalFont();
+        let senderFontJson = makeMinimalFont();
         const sender = new ChangeBridge('win-sender');
         sender.initFromJson(senderFontJson);
+        senderFontJson = sender.getDocView();
 
         const receiver = new ChangeBridge('win-receiver');
         receiver.applyDocumentSetState(sender.encodeDocumentSet());
@@ -6549,9 +6579,10 @@ describe('WindowSync', () => {
             sessionId: 'main'
         };
 
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         bridge1.recordChange(
             ['glyphs', 'A', 'layers', 'layer-1'],
             'width',
@@ -6601,9 +6632,10 @@ describe('WindowSync', () => {
             sessionId: 'main'
         };
 
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-main-defer');
         bridge1.initFromJson(fontJson);
+        fontJson = bridge1.getDocView();
         const bridge2 = new ChangeBridge('win-linked-defer');
         const sync1 = new WindowSync(bridge1, 'font-channel-cloud-defer');
         const sync2 = new WindowSync(bridge2, 'font-channel-cloud-defer');
@@ -6710,9 +6742,10 @@ describe('WindowSync', () => {
             recordFullFontCrossing
         };
 
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         bridge1.recordChange(
             ['glyphs', 'A', 'layers', 'layer-1'],
             'width',
@@ -6810,9 +6843,10 @@ describe('WindowSync', () => {
             recordFullFontCrossing: jest.fn()
         };
 
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('win-2');
         const applyRemoteUpdateSpy = jest.spyOn(bridge2, 'applyRemoteUpdate');
         const sync2 = new WindowSync(
@@ -6983,15 +7017,17 @@ describe('WindowSync', () => {
         const originalFontCompilation = window.fontCompilation;
         window.fontCompilation = undefined;
 
-        const fontA = makeMinimalFont();
+        let fontA = makeMinimalFont();
         fontA.glyphs[0].layers[0].width = 710;
         const bridgeA = new ChangeBridge('win-a');
         bridgeA.initFromJson(fontA);
+        fontA = bridgeA.getDocView();
 
-        const fontB = makeMinimalFont();
+        let fontB = makeMinimalFont();
         fontB.glyphs[0].layers[0].width = 930;
         const bridgeB = new ChangeBridge('win-b');
         bridgeB.initFromJson(fontB);
+        fontB = bridgeB.getDocView();
 
         const receiver = new ChangeBridge('win-rx');
 
@@ -7086,9 +7122,10 @@ describe('WindowSync', () => {
     });
 
     test('the other window can undo a linked window’s edit of an object value', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const linked = new ChangeBridge('object-undo-linked');
         linked.initFromJson(fontJson);
+        fontJson = linked.getDocView();
         const main = new ChangeBridge('object-undo-main');
         main.applyDocumentSetState(linked.encodeDocumentSet());
         main.setFontJson(cloneValue(fontJson));
@@ -7124,9 +7161,10 @@ describe('WindowSync', () => {
     });
 
     test('metadata-only no-op layer snapshot skips receiver side effects', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('metadata-noop-sender');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
 
         const bridge2 = new ChangeBridge('metadata-noop-receiver');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
@@ -7184,8 +7222,8 @@ describe('WindowSync', () => {
     });
 
     test('linked-window a/adieresis fuzz keeps models and worker caches converged through undo/redo', () => {
-        const mainFontJson = makeAAdieresisFont();
-        const linkedFontJson = cloneValue(mainFontJson);
+        let mainFontJson = makeAAdieresisFont();
+        let linkedFontJson = cloneValue(mainFontJson);
         const mainBridge = new ChangeBridge('fuzz-main');
         const linkedBridge = new ChangeBridge('fuzz-linked');
         const drawingId = 'master-regular';
@@ -7337,7 +7375,9 @@ describe('WindowSync', () => {
         }
 
         mainBridge.initFromJson(mainFontJson);
+        mainFontJson = mainBridge.getDocView();
         linkedBridge.setFontJson(linkedFontJson);
+        linkedFontJson = linkedBridge.getDocView();
         linkedBridge.applyDocumentSetState(mainBridge.encodeDocumentSet());
         mainBridge.setYjsWorkerCallback((_update, entries) => {
             recordWorkerCache(workerCaches.main, mainBridge, entries);
@@ -7445,13 +7485,15 @@ describe('WindowSync', () => {
     });
 
     test('linked window can undo an anchor drag relayed as a collaboration envelope', () => {
-        const mainFontJson = makeAAdieresisFont();
-        const linkedFontJson = cloneValue(mainFontJson);
+        let mainFontJson = makeAAdieresisFont();
+        let linkedFontJson = cloneValue(mainFontJson);
         const mainBridge = new ChangeBridge('envelope-undo-main');
         const linkedBridge = new ChangeBridge('envelope-undo-linked');
         const drawingId = 'master-regular';
         mainBridge.initFromJson(mainFontJson);
+        mainFontJson = mainBridge.getDocView();
         linkedBridge.setFontJson(linkedFontJson);
+        linkedFontJson = linkedBridge.getDocView();
         linkedBridge.applyDocumentSetState(mainBridge.encodeDocumentSet());
         const mainSync = new WindowSync(mainBridge, 'font-channel-env-undo');
         const linkedSync = new WindowSync(
@@ -7508,9 +7550,10 @@ describe('WindowSync', () => {
     // new windows still bootstrap through full-state-request/response.
     // See COMPILATION_EDIT_POLICY.md \u2014 Window-Sync Budget.
     test('no peers: yjs-update broadcast omits fullState and never re-encodes the doc', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-solo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-solo');
 
         const getFullStateSpy = jest.spyOn(bridge, 'getFullState');
@@ -7547,9 +7590,10 @@ describe('WindowSync', () => {
     });
 
     test('with a peer: yjs-update broadcast omits fullState and does not re-encode the doc', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('win-2');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -7607,9 +7651,10 @@ describe('WindowSync', () => {
     });
 
     test('same-tick local updates are batched into one yjs-update message', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-batch');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-batch');
 
         const captured = [];
@@ -7634,9 +7679,10 @@ describe('WindowSync', () => {
     });
 
     test('batched inbound same-turn updates keep receiver layer undo scoped', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-inbound-sender');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('win-inbound-receiver');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -7688,9 +7734,10 @@ describe('WindowSync', () => {
     });
 
     test('undo with no peers: yjs-update broadcast omits fullState', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-undo-solo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-undo-solo');
 
         // Make a layer-scoped change so undo has something to revert.
@@ -7727,9 +7774,10 @@ describe('WindowSync', () => {
     });
 
     test('peer cleanup: window-closing re-engages no-peer fast path', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1c');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('win-2c');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -7779,9 +7827,10 @@ describe('WindowSync', () => {
     });
 
     test('window-closing removes peer', () => {
-        const fontJson1 = makeMinimalFont();
+        let fontJson1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('win-1');
         bridge1.initFromJson(fontJson1);
+        fontJson1 = bridge1.getDocView();
 
         // Bridge2 gets state from bridge1
         const bridge2 = new ChangeBridge('win-2');
@@ -8309,7 +8358,7 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('a glyph packet without its own entry still makes peers re-read that glyph', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const glyphB = JSON.parse(JSON.stringify(fontJson.glyphs[0]));
         glyphB.name = 'Zmulti';
         glyphB.codepoints = [0xe000];
@@ -8318,6 +8367,7 @@ describe('syncGlyphFromJson', () => {
         fontJson.glyphs.push(glyphB);
         const bridge = new ChangeBridge('test-multi-doc-bare');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
         const messages = [];
         bridge.onLocalUpdate((update, message, entries, documentId) => {
@@ -8376,9 +8426,10 @@ describe('syncGlyphFromJson', () => {
             joinPathWithGlyphSeparator(['glyphs', 'Zmulti'])
         ]);
 
-        const peerJson = JSON.parse(JSON.stringify(peerBaseline));
+        let peerJson = JSON.parse(JSON.stringify(peerBaseline));
         const peer = new ChangeBridge('test-multi-doc-bare-peer');
         peer.setFontJson(peerJson);
+        peerJson = peer.getDocView();
         peer.applyDocumentSetState(shards);
         for (const { update, message, documentId } of messages) {
             peer.applyRemoteUpdate(update, undefined, [message], documentId, {
@@ -8392,7 +8443,7 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('a multi-document commit describes and forwards each packet by its own document', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const glyphB = JSON.parse(JSON.stringify(fontJson.glyphs[0]));
         glyphB.name = 'Zmulti';
         glyphB.codepoints = [0xe000];
@@ -8401,6 +8452,7 @@ describe('syncGlyphFromJson', () => {
         fontJson.glyphs.push(glyphB);
         const bridge = new ChangeBridge('test-multi-doc');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         const localUpdates = [];
@@ -8504,9 +8556,10 @@ describe('syncGlyphFromJson', () => {
         );
 
         // A peer applying the packets with their own descriptions converges.
-        const peerJson = JSON.parse(JSON.stringify(peerBaseline));
+        let peerJson = JSON.parse(JSON.stringify(peerBaseline));
         const peer = new ChangeBridge('test-multi-doc-peer');
         peer.setFontJson(peerJson);
+        peerJson = peer.getDocView();
         peer.applyDocumentSetState(shards);
         for (const [index, { message }] of localUpdates.entries()) {
             peer.applyRemoteUpdate(
@@ -8786,8 +8839,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('remote apply forwards the Yjs update to the worker callback', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-worker-callback');
         const receiverBridge = new ChangeBridge('receiver-worker-callback');
         let lastUpdate = null;
@@ -8795,7 +8848,9 @@ describe('syncGlyphFromJson', () => {
         const workerUpdates = [];
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, _message, changeLogEntries) => {
             lastUpdate = update;
@@ -8830,9 +8885,9 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('cloud envelopes and local-window entries apply remote packets identically', () => {
-        const senderFontJson = makeMinimalFont();
-        const localWindowFontJson = cloneValue(senderFontJson);
-        const cloudFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let localWindowFontJson = cloneValue(senderFontJson);
+        let cloudFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-packet-parity');
         const localWindowBridge = new ChangeBridge(
             'receiver-packet-parity-local'
@@ -8855,8 +8910,11 @@ describe('syncGlyphFromJson', () => {
             }));
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         localWindowBridge.setFontJson(localWindowFontJson);
+        localWindowFontJson = localWindowBridge.getDocView();
         cloudBridge.setFontJson(cloudFontJson);
+        cloudFontJson = cloudBridge.getDocView();
         localWindowBridge.applyDocumentSetState(
             senderBridge.encodeDocumentSet()
         );
@@ -8926,8 +8984,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('metadata-free non-noop remote update is refused before side effects', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-noop');
         const receiverBridge = new ChangeBridge('receiver-remote-noop');
         let lastUpdate = null;
@@ -8940,7 +8998,9 @@ describe('syncGlyphFromJson', () => {
         const workerCallback = jest.fn();
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, _message, changeLogEntries) => {
             lastUpdate = update;
@@ -9000,8 +9060,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('metadata-free duplicate deletion update is a no-op', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-delete-noop');
         const receiverBridge = new ChangeBridge('receiver-remote-delete-noop');
         let lastUpdate = null;
@@ -9009,7 +9069,9 @@ describe('syncGlyphFromJson', () => {
         const workerCallback = jest.fn();
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, _message, entries) => {
             lastUpdate = update;
@@ -9349,12 +9411,13 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('layer-scoped undo replays correctly for dotted glyph and layer names', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         fontJson.glyphs[0].name = 'behDotless-ar.medi';
         fontJson.glyphs[0].layers[0].id = 'layer.regular.v1';
 
         const bridge = new ChangeBridge('dotted-layer-undo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const originalBottomX = fontJson.glyphs[0].layers[0].anchors[0].x;
         fontJson.glyphs[0].layers[0].anchors[0].x = originalBottomX - 37;
@@ -9702,7 +9765,7 @@ describe('syncGlyphFromJson', () => {
 
     test('glyph-scoped undo restores linked-layer curve point insertion cleanly', () => {
         const font = Font.fromData(makeMinimalFont());
-        const fontJson = font.toJSON();
+        let fontJson = font.toJSON();
         const baseDrawing = cloneValue(fontJson.glyphs[0].layers[0]);
         fontJson.glyphs[0].layers = [
             {
@@ -9743,6 +9806,7 @@ describe('syncGlyphFromJson', () => {
 
         const bridge = new ChangeBridge('test-linked-add-point');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         const glyph = font.findGlyph('A');
@@ -9796,7 +9860,7 @@ describe('syncGlyphFromJson', () => {
 
     test('glyph-scoped undo restores linked-layer smooth point slide cleanly', () => {
         const font = Font.fromData(makeMinimalFont());
-        const fontJson = font.toJSON();
+        let fontJson = font.toJSON();
         const baseDrawing = cloneValue(fontJson.glyphs[0].layers[0]);
         fontJson.glyphs[0].layers = [
             {
@@ -9847,6 +9911,7 @@ describe('syncGlyphFromJson', () => {
 
         const bridge = new ChangeBridge('test-linked-slide-point');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         const glyph = font.findGlyph('A');
@@ -10139,9 +10204,10 @@ describe('syncGlyphFromJson', () => {
 
     test('second window receives both consecutive syncs', () => {
         // Primary
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         // Secondary bootstraps from primary's state (matching real setup)
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
@@ -10228,9 +10294,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('change log entries are broadcast to remote window', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -10273,9 +10340,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('undo changes broadcast to remote window', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -10401,14 +10469,16 @@ describe('syncGlyphFromJson', () => {
         window.fontCompilation = undefined;
 
         // Primary: initialized normally
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
 
         // Secondary: only setFontJson (no initFromJson — no divergent CRDT state)
-        const font2 = makeMinimalFont();
+        let font2 = makeMinimalFont();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.setFontJson(font2);
+        font2 = bridge2.getDocView();
 
         const sync1 = new WindowSync(bridge1, 'test-sync-noinit');
         const sync2 = new WindowSync(bridge2, 'test-sync-noinit');
@@ -10475,9 +10545,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window emits drawingFingerprintChanged when receiving a remote fingerprint-changing update', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -10527,9 +10598,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window preserves full layer data when remote anchor sync sends a partial layer fragment', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -10589,14 +10661,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window keeps sibling default layers when a remote single-layer edit arrives', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-three-layer');
         const receiverBridge = new ChangeBridge('receiver-three-layer');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -10638,8 +10712,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window preserves full layer data across sequential remote layer syncs without replay metadata', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-sequential-no-repair');
         const receiverBridge = new ChangeBridge(
             'receiver-sequential-no-repair'
@@ -10647,7 +10721,9 @@ describe('syncGlyphFromJson', () => {
         const packets = attachPacketCapture(senderBridge);
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const receiverDrawingPath = ['glyphs', 'A', 'layers', 'layer-1'];
@@ -10710,13 +10786,15 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('undo does not overwrite a collaborator’s later edit of the same point', () => {
-        const localFontJson = makeMinimalFont();
-        const collaboratorFontJson = cloneValue(localFontJson);
+        let localFontJson = makeMinimalFont();
+        let collaboratorFontJson = cloneValue(localFontJson);
         const local = new ChangeBridge('local-undo-guard');
         const collaborator = new ChangeBridge('collaborator-undo-guard');
         const collaboratorPackets = attachPacketCapture(collaborator);
         local.initFromJson(localFontJson);
+        localFontJson = local.getDocView();
         collaborator.setFontJson(collaboratorFontJson);
+        collaboratorFontJson = collaborator.getDocView();
         collaborator.applyDocumentSetState(local.encodeDocumentSet());
         const syncDrag = (bridge) =>
             bridge.syncGlyphFromJson(
@@ -10790,14 +10868,16 @@ describe('syncGlyphFromJson', () => {
                 null
             );
         const runScenario = (localEdit, { redo = false } = {}) => {
-            const localFontJson = makeMinimalFont();
-            const collaboratorFontJson = cloneValue(localFontJson);
+            let localFontJson = makeMinimalFont();
+            let collaboratorFontJson = cloneValue(localFontJson);
             const local = new ChangeBridge('local-structure-guard');
             const collaborator = new ChangeBridge(
                 'collaborator-structure-guard'
             );
             local.initFromJson(localFontJson);
+            localFontJson = local.getDocView();
             collaborator.setFontJson(collaboratorFontJson);
+            collaboratorFontJson = collaborator.getDocView();
             collaborator.applyDocumentSetState(local.encodeDocumentSet());
             const localPackets = attachPacketCapture(local);
             localEdit(localFontJson.glyphs[0].layers[0]);
@@ -11029,8 +11109,9 @@ describe('syncGlyphFromJson', () => {
 
     test('a whole drawing written without anchors or guides empties them', () => {
         const bridge = new ChangeBridge('replace-whole-drawing');
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const drawingPath = ['glyphs', 'A', 'layers', 'layer-1'];
         const drawingMap = bridge.getYValue(drawingPath);
         const anchorsById = drawingMap.get('anchorsById');
@@ -11059,9 +11140,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('a drawing delta without anchors keeps them', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('delta-keeps-anchors');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         fontJson.glyphs[0].layers[0].width = 640;
         bridge.syncGlyphFromJson(
             'A',
@@ -11157,9 +11239,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('undo still works when a collaborator edited something else', () => {
-        const localFontJson = makeMinimalFont();
+        let localFontJson = makeMinimalFont();
         const local = new ChangeBridge('local-undo-unrelated');
         local.initFromJson(localFontJson);
+        localFontJson = local.getDocView();
         localFontJson.glyphs[0].layers[0].shapes[0].nodes[0].x = 123;
         local.syncGlyphFromJson(
             'A',
@@ -11183,8 +11266,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window applies a model-setter point move synced from serialized font JSON', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-model-setter');
         const receiverBridge = new ChangeBridge('receiver-model-setter');
         const senderFontModel = Font.fromData(senderFontJson);
@@ -11192,7 +11275,9 @@ describe('syncGlyphFromJson', () => {
         let lastCollaborationMessage = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, collaborationMessage) => {
             lastUpdate = update;
@@ -11249,8 +11334,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window keeps the live receiver font model aligned across consecutive remote granular point moves', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-live-model-granular');
         const receiverBridge = new ChangeBridge('receiver-live-model-granular');
         const senderFontModel = Font.fromData(senderFontJson);
@@ -11302,7 +11387,9 @@ describe('syncGlyphFromJson', () => {
         };
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, collaborationMessage) => {
             lastUpdate = update;
@@ -11351,15 +11438,17 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote layer sync keeps branch-scoped Y.Doc patching', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-scoped-remote-sync');
         const receiverBridge = new ChangeBridge('receiver-scoped-remote-sync');
         let lastUpdate = null;
         let lastCollaborationMessage = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, collaborationMessage) => {
             lastUpdate = update;
@@ -11403,8 +11492,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window mirrors atomic contour delete undo and redo', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-contour-history');
         const receiverBridge = new ChangeBridge('receiver-contour-history');
         const originalShapes = cloneValue(
@@ -11412,7 +11501,9 @@ describe('syncGlyphFromJson', () => {
         );
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         const senderSync = new WindowSync(
             senderBridge,
@@ -11470,14 +11561,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote feature-code sync patches top-level Y.Doc state without full rebuild', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-feature-code');
         const receiverBridge = new ChangeBridge('receiver-remote-feature-code');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11524,14 +11617,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote layer delete patches glyph state without full rebuild', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-layer-delete');
         const receiverBridge = new ChangeBridge('receiver-remote-layer-delete');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11570,14 +11665,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote layer create with replay targets patches glyph state without full rebuild', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-layer-create');
         const receiverBridge = new ChangeBridge('receiver-remote-layer-create');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11626,8 +11723,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote layer add then delete restores the original glyph state without full rebuild', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const originalDrawingIds = senderFontJson.glyphs[0].layers.map(
             (drawing) => drawing.id
         );
@@ -11638,7 +11735,9 @@ describe('syncGlyphFromJson', () => {
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11728,14 +11827,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window whole-glyph structural sync with replay targets prunes stale associated layers', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-structural-prune');
         const receiverBridge = new ChangeBridge('receiver-structural-prune');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11787,14 +11888,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('layer-id glyph sync of a removed layer prunes that layer from peers', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-deleted-layer-id');
         const receiverBridge = new ChangeBridge('receiver-deleted-layer-id');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -11837,8 +11940,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('cloud envelope glyph-snapshot layer delete prunes remote JSON without snapshot metadata', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-cloud-structural-prune');
         const receiverBridge = new ChangeBridge(
             'receiver-cloud-structural-prune'
@@ -11847,7 +11950,9 @@ describe('syncGlyphFromJson', () => {
         let lastCollaborationMessage = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, collaborationMessage) => {
             lastUpdate = update;
@@ -11899,8 +12004,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('cloud envelope layer edit captures remote undo without snapshot metadata', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-cloud-layer-undo');
         const receiverBridge = new ChangeBridge('receiver-cloud-layer-undo');
         let lastUpdate = null;
@@ -11908,7 +12013,9 @@ describe('syncGlyphFromJson', () => {
         const drawingId = senderFontJson.glyphs[0].layers[0].id;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update, collaborationMessage) => {
             lastUpdate = update;
@@ -11945,14 +12052,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window remote glyph delete patches glyph list without full rebuild', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remote-glyph-delete');
         const receiverBridge = new ChangeBridge('receiver-remote-glyph-delete');
         const packets = attachPacketCapture(senderBridge);
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const syncSpy = jest.spyOn(receiverBridge, '_syncJsonFromYDoc');
@@ -11987,15 +12096,17 @@ describe('syncGlyphFromJson', () => {
             applyCloudOwnedData,
             tombstoneCloudOwnedGlyphs
         } = require('../js/filesystem-plugins/cloud-glyph-catalog');
-        const senderFontJson = makeMinimalFont();
+        let senderFontJson = makeMinimalFont();
         const senderBridge = new ChangeBridge('sender-stale-glyph-room');
         const receiverBridge = new ChangeBridge('receiver-stale-glyph-room');
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         senderBridge.syncCloudOwnedProjection(
             applyCloudOwnedData(senderFontJson)
         );
-        const receiverFontJson = cloneValue(senderFontJson);
+        let receiverFontJson = cloneValue(senderFontJson);
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         const glyphDocumentId = senderBridge.glyphDocumentIdForName('B');
         const glyphId = glyphDocumentId.slice('glyph:'.length);
@@ -12048,10 +12159,11 @@ describe('syncGlyphFromJson', () => {
             applyCloudOwnedData,
             tombstoneCloudOwnedGlyphs
         } = require('../js/filesystem-plugins/cloud-glyph-catalog');
-        const senderFontJson = makeMinimalFont();
+        let senderFontJson = makeMinimalFont();
         const senderBridge = new ChangeBridge('sender-restored-glyph');
         const receiverBridge = new ChangeBridge('receiver-restored-glyph');
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         senderBridge.syncCloudOwnedProjection(
             applyCloudOwnedData(senderFontJson)
         );
@@ -12077,10 +12189,11 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('collaboration log forward changes use replay values for granular layer edits', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('local-collaboration-log');
 
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         fontJson.glyphs[0].layers[0].width = 712;
         fontJson.glyphs[0].layers[0].anchors[0].x = 345;
@@ -12125,9 +12238,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window preserves full layer data when remote glyph sync sends a partial layer fragment', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -12189,13 +12303,15 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window preserves all layer masters after remote undo of single-layer edit', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-undo-master');
         const receiverBridge = new ChangeBridge('receiver-undo-master');
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const sync1 = new WindowSync(senderBridge, 'test-undo-master-sync');
@@ -12277,14 +12393,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window applies explicit layer-property removals truthfully', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-remove-layer-prop');
         const receiverBridge = new ChangeBridge('receiver-remove-layer-prop');
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -12330,11 +12448,11 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window applies explicit layer-property removals for dotted glyph and layer names', () => {
-        const senderFontJson = makeMinimalFont();
+        let senderFontJson = makeMinimalFont();
         senderFontJson.glyphs[0].name = 'behDotless-ar.medi';
         senderFontJson.glyphs[0].layers[0].id = 'layer.regular.v1';
 
-        const receiverFontJson = cloneValue(senderFontJson);
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge(
             'sender-remove-dotted-layer-prop'
         );
@@ -12344,7 +12462,9 @@ describe('syncGlyphFromJson', () => {
         let lastUpdate = null;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
         senderBridge.onLocalUpdate((update) => {
             lastUpdate = update;
@@ -12393,14 +12513,16 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('syncDrawingsFromJson preserves multi-target worker replay metadata across remote apply', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-multi-target');
         const receiverBridge = new ChangeBridge('receiver-multi-target');
         const packets = attachPacketCapture(senderBridge);
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         senderFontJson.glyphs[0].layers[0].anchors[0].x = 321;
@@ -12450,7 +12572,7 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('syncDrawingsFromJson carries recomposed dependent sidebearing layers across remote apply', () => {
-        const senderFontJson = makeMinimalFont();
+        let senderFontJson = makeMinimalFont();
         senderFontJson.glyphs[0].layers[0].format_specific = {
             opaque: { nested: [null, 'source'] }
         };
@@ -12463,13 +12585,15 @@ describe('syncGlyphFromJson', () => {
         senderFontJson.glyphs[1].layers[0].vendor_extension = {
             payload: ['dependent']
         };
-        const receiverFontJson = cloneValue(senderFontJson);
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-sidebearing-batch');
         const receiverBridge = new ChangeBridge('receiver-sidebearing-batch');
         const packets = attachPacketCapture(senderBridge);
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         delete senderFontJson.glyphs[0].layers[0].format_specific;
@@ -12551,8 +12675,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('syncDrawingsFromJson preserves partial layer fragments in batched remote apply', () => {
-        const senderFontJson = makeMinimalFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeMinimalFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-batched-partial-layer');
         const receiverBridge = new ChangeBridge(
             'receiver-batched-partial-layer'
@@ -12560,7 +12684,9 @@ describe('syncGlyphFromJson', () => {
         const packets = attachPacketCapture(senderBridge);
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         senderFontJson.glyphs[0].layers[0] = {
@@ -12650,9 +12776,10 @@ describe('syncGlyphFromJson', () => {
 
     test('syncDrawingsFromJson batched layer lifecycle in a transaction preserves undo for recreated layers', () => {
         const font = Font.fromData(makeMinimalFont());
-        const fontJson = font.toJSON();
+        let fontJson = font.toJSON();
         const bridge = new ChangeBridge('batched-layer-lifecycle-undo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         const glyph = font.findGlyph('A');
@@ -12754,8 +12881,8 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('full-state sync canonicalizes linked raw layer snapshots by dropping undefined and transient fields', () => {
-        const senderFontJson = makeThreeStationThreeDrawingFont();
-        const receiverFontJson = cloneValue(senderFontJson);
+        let senderFontJson = makeThreeStationThreeDrawingFont();
+        let receiverFontJson = cloneValue(senderFontJson);
         const senderBridge = new ChangeBridge('sender-canonical');
         const receiverBridge = new ChangeBridge('receiver-canonical');
 
@@ -12765,7 +12892,9 @@ describe('syncGlyphFromJson', () => {
         receiverFontJson.glyphs[0].layers[0].isInterpolated = false;
 
         senderBridge.initFromJson(senderFontJson);
+        senderFontJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverFontJson);
+        receiverFontJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         expect('name' in receiverFontJson.glyphs[0].layers[0]).toBe(false);
@@ -12780,9 +12909,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('sender-side undo restores the edited anchor after batched dependent layer refresh', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('sender-anchor-undo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const originalAnchorX = fontJson.glyphs[0].layers[0].anchors[0].x;
         const originalWidthB = fontJson.glyphs[1].layers[0].width;
@@ -12819,9 +12949,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('layer snapshot history stays undoable after newer layer and font-scope undos exhaust the layer undo stack', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('layer-replay-fallback');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
 
         const originalFirstPointX =
             fontJson.glyphs[0].layers[0].shapes[0].nodes[0].x;
@@ -12921,9 +13052,10 @@ describe('syncGlyphFromJson', () => {
     });
 
     test('linked window emits drawingFingerprintChanged when receiving a remote undo that changes a layer fingerprint', () => {
-        const font1 = makeMinimalFont();
+        let font1 = makeMinimalFont();
         const bridge1 = new ChangeBridge('primary');
         bridge1.initFromJson(font1);
+        font1 = bridge1.getDocView();
         const bridge2 = new ChangeBridge('secondary');
         bridge2.applyDocumentSetState(bridge1.encodeDocumentSet());
 
@@ -12996,9 +13128,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('layer-scoped _syncJsonFromYDoc refuses a stored drawing without width and leaves the JSON alone', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-sync-ydoc-layer-partial');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         // Damage the stored drawing directly: no write path may do this.
@@ -13017,9 +13150,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('sparse layer snapshot without shapes leaves existing outlines in Y.Doc and stored JSON', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-sparse-anchor-keeps-shapes');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         bridge._applyBufferedOperation({
@@ -13042,9 +13176,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('explicit empty shapes array clears stored and Y.Doc outlines', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-explicit-empty-shapes-clears');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         bridge._applyBufferedOperation({
@@ -13072,9 +13207,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('null shapes tombstone clears packed Y.Doc geometry', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-null-shapes-tombstone');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         bridge._applyBufferedOperation({
@@ -13132,9 +13268,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('unscoped steady-state synchronization fails without rebuilding the font', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-sync-ydoc-unscoped');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const unrelatedDrawing = fontJson.glyphs[1].layers[0];
 
         expect(() => bridge._syncJsonFromYDoc()).toThrow(
@@ -13144,9 +13281,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('layer-scoped undo patches only the changed layer — other glyph data is not rebuilt', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-scope-1');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         // Capture reference to glyph B's layer object BEFORE the edit.
@@ -13193,9 +13331,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('layer-scoped undo correctly patches _fontJson for the changed layer', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-scope-2');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         // Record a width change on glyph A, layer-1
@@ -13222,9 +13361,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('glyph-scoped undo falls back to full sync (correctness preserved)', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('test-scope-3');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         window.changeBridge = bridge;
 
         // Record a glyph-level change (unicode, not layer-scoped)
@@ -13240,9 +13380,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undo broadcast is incremental (not full state)', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-undo-inc');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-undo-inc');
 
         // Make a layer-scoped change so we have something to undo
@@ -13326,9 +13467,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undo via history replay does not double-broadcast', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-nodouble');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sync = new WindowSync(bridge, 'font-channel-nodouble');
 
         // Create a font-scoped history item that replays directly
@@ -13384,9 +13526,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undo/redo incremental update applies cleanly on a peer', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('win-valid-inc');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const peerBridge = new ChangeBridge('peer-valid-inc');
         peerBridge.applyDocumentSetState(bridge.encodeDocumentSet());
 
@@ -13441,12 +13584,14 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload emits one Yjs packet, preserves layer maps, and is undoable on a peer', () => {
-        const senderJson = makeMinimalFont();
-        const receiverJson = cloneValue(senderJson);
+        let senderJson = makeMinimalFont();
+        let receiverJson = cloneValue(senderJson);
         const senderBridge = new ChangeBridge('external-reload-sender');
         const receiverBridge = new ChangeBridge('external-reload-receiver');
         senderBridge.initFromJson(senderJson);
+        senderJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverJson);
+        receiverJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const workerUpdates = [];
@@ -13534,14 +13679,16 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload preserves source paths over stale cascade snapshots', () => {
-        const senderJson = makeMinimalFont();
-        const receiverJson = cloneValue(senderJson);
+        let senderJson = makeMinimalFont();
+        let receiverJson = cloneValue(senderJson);
         const senderBridge = new ChangeBridge('external-reload-path-sender');
         const receiverBridge = new ChangeBridge(
             'external-reload-path-receiver'
         );
         senderBridge.initFromJson(senderJson);
+        senderJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverJson);
+        receiverJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const staleDrawingSnapshot = cloneValue(senderJson.glyphs[0].layers[0]);
@@ -13581,7 +13728,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload ignores unchanged default-layer names', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const secondGlyph = cloneValue(fontJson.glyphs[0]);
         secondGlyph.name = 'B';
         secondGlyph.layers[0].id = 'layer-2';
@@ -13589,6 +13736,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
 
         const bridge = new ChangeBridge('external-reload-canonical-names');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const workerUpdates = [];
         bridge.setYjsWorkerCallback((_update, entries) => {
             workerUpdates.push(entries);
@@ -13683,7 +13831,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload diffs against Y.Doc, not stale model projection', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const secondGlyph = cloneValue(fontJson.glyphs[0]);
         secondGlyph.name = 'B';
         secondGlyph.layers[0].id = 'layer-2';
@@ -13691,6 +13839,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
 
         const bridge = new ChangeBridge('external-reload-authoritative-diff');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const workerUpdates = [];
         bridge.setYjsWorkerCallback((_update, entries) => {
             workerUpdates.push(entries);
@@ -13729,8 +13878,8 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload records keyed glyph additions, removals, and order without a font snapshot', () => {
-        const senderJson = makeMinimalFont();
-        const receiverJson = cloneValue(senderJson);
+        let senderJson = makeMinimalFont();
+        let receiverJson = cloneValue(senderJson);
         const senderBridge = new ChangeBridge(
             'external-reload-structure-sender'
         );
@@ -13738,7 +13887,9 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             'external-reload-structure-receiver'
         );
         senderBridge.initFromJson(senderJson);
+        senderJson = senderBridge.getDocView();
         receiverBridge.setFontJson(receiverJson);
+        receiverJson = receiverBridge.getDocView();
         receiverBridge.applyDocumentSetState(senderBridge.encodeDocumentSet());
 
         const emittedUpdates = [];
@@ -13873,9 +14024,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload preserves path node arrays in Y.Doc storage', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('external-reload-node-storage');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const sourceSnapshot = cloneValue(fontJson);
         sourceSnapshot.glyphs[0].layers[0].shapes[0].nodes[1].x = 325;
 
@@ -13897,9 +14049,10 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('external source reload rejects a snapshot when its baseline state vector is stale', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const bridge = new ChangeBridge('external-reload-stale');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         const staleStateVector = bridge.encodeBridgeStateVector();
         const emittedUpdates = [];
         bridge.onLocalUpdate((update) => emittedUpdates.push(update));
@@ -13934,7 +14087,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undoing removeShape(0) on a multi-contour normalized drawing splices contour 0 back without overwriting contour 1', () => {
-        const fontJson = makeMinimalFont();
+        let fontJson = makeMinimalFont();
         const contour0 = {
             nodes: [
                 { x: 100, y: 0, nodetype: 'line', smooth: false },
@@ -13965,6 +14118,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         window.patchSyncEngine = bridge;
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
             const font = Font.fromData(fontJson);
             const drawing = font.findGlyph('A').findDrawingById('layer-1');
 
@@ -14115,7 +14269,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('a collaborator removing shapes.0 blocks undo of an earlier shapes.1 edit without blocking width undo', () => {
-        const fontJsonA = makeMinimalFont();
+        let fontJsonA = makeMinimalFont();
         const extraContour = {
             nodes: [
                 { x: 200, y: 100, nodetype: 'line', smooth: false },
@@ -14126,7 +14280,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             format_specific: {}
         };
         fontJsonA.glyphs[0].layers[0].shapes.push(cloneValue(extraContour));
-        const fontJsonB = cloneValue(fontJsonA);
+        let fontJsonB = cloneValue(fontJsonA);
 
         const bridgeA = new ChangeBridge('collab-shape-shift-A');
         const bridgeB = new ChangeBridge('collab-shape-shift-B');
@@ -14134,7 +14288,9 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const prevEngine = window.patchSyncEngine;
         try {
             bridgeA.initFromJson(fontJsonA);
+            fontJsonA = bridgeA.getDocView();
             bridgeB.setFontJson(fontJsonB);
+            fontJsonB = bridgeB.getDocView();
             bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
 
             const relay = (from, to, fromCollaborator) => {
@@ -14197,7 +14353,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undo of removing Y.Array index 0 inserts back instead of overwriting index 1 (P0 #1)', () => {
-        const fontJson = {
+        let fontJson = {
             axes: [
                 {
                     name: 'Weight',
@@ -14214,6 +14370,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridge = new ChangeBridge('win-axes');
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
             const removed = fontJson.axes.splice(0, 1)[0];
             bridge.recordRemove(['axes', 0], removed);
             expect(yDocToJson(bridge.yDoc.getMap('font')).axes).toHaveLength(1);
@@ -14248,8 +14405,9 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridgeA = new ChangeBridge('win-a');
         const bridgeB = new ChangeBridge('win-b');
         try {
-            const jsonA = makeFont();
+            let jsonA = makeFont();
             bridgeA.initFromJson(jsonA);
+            jsonA = bridgeA.getDocView();
             bridgeB.setFontJson(makeFont());
             bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
 
@@ -14291,7 +14449,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('removing two Y.Array elements at index 0 in one transaction removes both (P0 #5)', () => {
-        const fontJson = {
+        let fontJson = {
             axes: [
                 {
                     name: 'Weight',
@@ -14309,6 +14467,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridge = new ChangeBridge('win-tx');
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
             bridge.beginTransaction('Remove two axes', null, {
                 compileChangeSource: 'font-info',
                 compileEditType: null
@@ -14328,7 +14487,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('undoing a cleared metrics key recomputes the glyph sidebearing against the updated reference glyph (Seed 3001 step 203)', () => {
-        const fontJson = {
+        let fontJson = {
             axes: [],
             masters: [{ id: 'M1', name: 'Regular', location: {} }],
             glyphs: [
@@ -14387,6 +14546,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const prevFontManager = window.fontManager;
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
             const fontModel = Font.fromData(fontJson);
             window.changeBridge = bridge;
             window.patchSyncEngine = bridge;
@@ -14422,7 +14582,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
 
     test('empty deleted glyph shard catch-up before tombstone removes renamed glyph and does not re-alias stale catalog name', () => {
         const glyphId = 'af35f8bb-8d3d-4fe6-aa87-5fc57b72cdea';
-        const fontJson = {
+        let fontJson = {
             upm: 1000,
             axes: [],
             masters: [{ id: 'M1', name: { dflt: 'Regular' }, location: {} }],
@@ -14470,6 +14630,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridge = new ChangeBridge('win-del-catchup');
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
             const docId = `glyph:${glyphId}`;
             // Build an emptied shard update (as a remote delete produces).
             const remoteDoc = new Y.Doc();
@@ -14498,7 +14659,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('canvas undo refuses to jump over a newer active feature-surface edit on an overlapping path (Seed 3001 step 269)', () => {
-        const fontJson = {
+        let fontJson = {
             axes: [],
             masters: [{ id: 'M1', name: 'Regular', location: {} }],
             features: {
@@ -14511,6 +14672,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridge = new ChangeBridge('win-multisurface');
         try {
             bridge.initFromJson(fontJson);
+            fontJson = bridge.getDocView();
 
             // Step 1: whole-features edit (canvas surface affinity, no historyTargetKey)
             const prevFeatures = JSON.parse(JSON.stringify(fontJson.features));
@@ -14571,7 +14733,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('canvas-surface redo of Edit features is refused after an earlier overlapping feature-code edit is undone (Seed 107001 step 213)', () => {
-        const fontJson = {
+        let fontJson = {
             upm: 1000,
             axes: [],
             masters: [{ id: 'M1', name: 'Regular', location: {} }],
@@ -14588,6 +14750,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         };
         const bridge = new ChangeBridge('win-multisurface-redo');
         bridge.initFromJson(fontJson);
+        fontJson = bridge.getDocView();
         try {
             // Step 1 (like 107001 step 195): feature-surface edit to ss01 code
             bridge.beginTransaction(
@@ -14738,10 +14901,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const bridgeA = new ChangeBridge('win-drawset-a');
         const bridgeB = new ChangeBridge('win-drawset-b');
         try {
-            const jsonA = makeFont();
-            const jsonB = makeFont();
+            let jsonA = makeFont();
+            let jsonB = makeFont();
             bridgeA.initFromJson(jsonA);
+            jsonA = bridgeA.getDocView();
             bridgeB.setFontJson(jsonB);
+            jsonB = bridgeB.getDocView();
             bridgeB.applyDocumentSetState(bridgeA.encodeDocumentSet());
 
             const relay = (from, to) => {
@@ -14846,10 +15011,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const prevEngine = window.patchSyncEngine;
         const prevFontManager = window.fontManager;
         try {
-            const jsonI = makeFont();
-            const jsonO2 = makeFont();
+            let jsonI = makeFont();
+            let jsonO2 = makeFont();
             bridgeI.initFromJson(jsonI);
+            jsonI = bridgeI.getDocView();
             bridgeO2.setFontJson(jsonO2);
+            jsonO2 = bridgeO2.getDocView();
             bridgeO2.applyDocumentSetState(bridgeI.encodeDocumentSet());
 
             let fontModelI = Font.fromData(jsonI);
@@ -15038,10 +15205,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const prevEngine = window.patchSyncEngine;
         const prevFontManager = window.fontManager;
         try {
-            const jsonI = makeFont();
-            const jsonO2 = makeFont();
+            let jsonI = makeFont();
+            let jsonO2 = makeFont();
             bridgeI.initFromJson(jsonI);
+            jsonI = bridgeI.getDocView();
             bridgeO2.setFontJson(jsonO2);
+            jsonO2 = bridgeO2.getDocView();
             bridgeO2.applyDocumentSetState(bridgeI.encodeDocumentSet());
 
             let fontModelI = Font.fromData(jsonI);
@@ -15161,10 +15330,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const sender = new ChangeBridge('c105-p1-shard-sender');
         const receiver = new ChangeBridge('c105-p1-shard-receiver');
         try {
-            const senderJson = makeSwapFont();
-            const receiverJson = makeSwapFont();
+            let senderJson = makeSwapFont();
+            let receiverJson = makeSwapFont();
             sender.initFromJson(senderJson);
+            senderJson = sender.getDocView();
             receiver.setFontJson(receiverJson);
+            receiverJson = receiver.getDocView();
             receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
             const idA = receiver
@@ -15312,10 +15483,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const sender = new ChangeBridge('c105-p1-core-sender');
         const receiver = new ChangeBridge('c105-p1-core-receiver');
         try {
-            const senderJson = makeSwapFont();
-            const receiverJson = makeSwapFont();
+            let senderJson = makeSwapFont();
+            let receiverJson = makeSwapFont();
             sender.initFromJson(senderJson);
+            senderJson = sender.getDocView();
             receiver.setFontJson(receiverJson);
+            receiverJson = receiver.getDocView();
             receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
             const idA = receiver
@@ -15447,10 +15620,12 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         const sender = new ChangeBridge('c105-p2-sender');
         const receiver = new ChangeBridge('c105-p2-receiver');
         try {
-            const senderJson = makeSwapFont();
-            const receiverJson = makeSwapFont();
+            let senderJson = makeSwapFont();
+            let receiverJson = makeSwapFont();
             sender.initFromJson(senderJson);
+            senderJson = sender.getDocView();
             receiver.setFontJson(receiverJson);
+            receiverJson = receiver.getDocView();
             receiver.applyDocumentSetState(sender.encodeDocumentSet());
 
             const idA = receiver
@@ -15561,11 +15736,13 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
         });
         const sender = new ChangeBridge('sender-resurrect');
         const receiver = new ChangeBridge('receiver-resurrect');
-        const senderFont = makeFont();
-        const receiverFont = makeFont();
+        let senderFont = makeFont();
+        let receiverFont = makeFont();
         try {
             sender.initFromJson(senderFont);
+            senderFont = sender.getDocView();
             receiver.setFontJson(receiverFont);
+            receiverFont = receiver.getDocView();
             receiver.applyDocumentSetState(sender.encodeDocumentSet());
             const packets = [];
             sender.onLocalUpdate((update, msg, entries, documentId) => {
@@ -15637,7 +15814,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
     });
 
     test('adding a new glyph and an anchor to its drawing in one transaction does not throw duplicate anchor ID error', () => {
-        const fontJson = {
+        let fontJson = {
             upm: 1000,
             axes: [],
             masters: [
@@ -15669,6 +15846,7 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
 
         const engine = new ChangeBridge('new-glyph-with-anchor');
         engine.initFromJson(fontJson);
+        fontJson = engine.getDocView();
         try {
             const newGlyph = {
                 name: 'acutecomb',

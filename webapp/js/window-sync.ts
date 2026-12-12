@@ -24,6 +24,7 @@ import {
     noticeReadOnlyRefusal
 } from './glyph-canvas/edit-refusal-notice';
 import { recordCollabTrace } from './collab-trace';
+import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
 import { Logger } from './logger';
 import APP_SETTINGS from './settings';
 import {
@@ -2390,7 +2391,9 @@ export class WindowSync {
                 windowId: this._bridge.windowId,
                 sessionId: this._sessionId
             };
-            this._channel.postMessage(wire);
+            this._channel.postMessage(
+                unwrapRustDocProxiesForStructuredClone(wire)
+            );
             return true;
         } catch (error) {
             console.warn('WindowSync: failed to postMessage', error);

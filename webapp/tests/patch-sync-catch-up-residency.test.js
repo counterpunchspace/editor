@@ -60,30 +60,30 @@ afterEach(() => {
 describe('unloading glyphs with a catch-up', () => {
     test('a glyph with a catch-up in flight stays until the catch-up ends', () => {
         const engine = setup('catch-up-in-flight');
-        const [glyphA, glyphB, glyphC] = engine._fontJson.glyphs;
+        const [idA, idB, idC] = engine.getDocView().glyphs.map((g) => g.id);
         const documentB = engine.documentIdForPath(['glyphs', 'B']);
         engine.noteGlyphCatchUpInFlight(documentB, true);
         expect(engine.hasGlyphCatchUp(documentB)).toBe(true);
 
-        const unloaded = engine.unloadCleanGlyphDocuments([glyphA.id], {
+        const unloaded = engine.unloadCleanGlyphDocuments([idA], {
             ignorePeers: true
         });
-        expect(unloaded).toEqual([glyphC.id]);
+        expect(unloaded).toEqual([idC]);
         expect(engine.hasResidentGlyphDocument(documentB)).toBe(true);
 
         engine.noteGlyphCatchUpInFlight(documentB, false);
         expect(
-            engine.unloadCleanGlyphDocuments([glyphA.id], {
+            engine.unloadCleanGlyphDocuments([idA], {
                 ignorePeers: true
             })
-        ).toEqual([glyphB.id]);
+        ).toEqual([idB]);
         expect(engine.hasResidentGlyphDocument(documentB)).toBe(false);
         engine.destroy();
     });
 
     test('a glyph whose catch-up is queued to run again stays', () => {
         const engine = setup('catch-up-pending');
-        const [glyphA] = engine._fontJson.glyphs;
+        const [glyphA] = engine.getDocView().glyphs;
         const documentB = engine.documentIdForPath(['glyphs', 'B']);
         const documentC = engine.documentIdForPath(['glyphs', 'C']);
         engine.noteGlyphCatchUpPending(documentC, true);
@@ -250,7 +250,7 @@ describe('restoring unsent edits', () => {
 
     test('an unloaded glyph no longer counts as loaded', () => {
         const engine = setup('wal-unloaded');
-        const [glyphA] = engine._fontJson.glyphs;
+        const [glyphA] = engine.getDocView().glyphs;
         const documentB = engine.documentIdForPath(['glyphs', 'B']);
         expect(engine.hasLoadedDocumentState('font-core')).toBe(true);
         expect(engine.hasLoadedDocumentState(documentB)).toBe(true);
@@ -268,7 +268,7 @@ describe('restoring unsent edits', () => {
         );
         receiver.applySnapshotBytes(shardsBefore);
 
-        const [glyphA] = receiver._fontJson.glyphs;
+        const [glyphA] = receiver.getDocView().glyphs;
         const cascadeEnvelope = {
             ...row.collaborationMessage,
             label: 'Settle collaborator cascade',

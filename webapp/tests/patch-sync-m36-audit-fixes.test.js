@@ -217,7 +217,7 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
         // Remove BG1 from both Y.Doc and _fontJson so live lookup returns false.
         const glyphMap = local._glyphMapForName('a');
         glyphMap.get('layers').delete('BG1');
-        const glyphJson = local._fontJson.glyphs.find((g) => g.name === 'a');
+        const glyphJson = local.getDocView().glyphs.find((g) => g.name === 'a');
         glyphJson.layers = glyphJson.layers.filter((l) => l.id !== 'BG1');
 
         // Verify undo of the free-drawing add is NOT falsely blocked by the
@@ -375,13 +375,13 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             expect(renameGlyphs.mock.calls[0][0]).toEqual([
                 { oldName: 'a', newName: 'a.alt' }
             ]);
-            expect(font._data.features.classes['@letters'].code).toBe(
-                'a.alt b'
-            );
-            expect(font._data.features.features[0][1].code).toBe(
+            expect(
+                font.getRustDocView().features.classes['@letters'].code
+            ).toBe('a.alt b');
+            expect(font.getRustDocView().features.features[0][1].code).toBe(
                 'sub a.alt b by a.alt;'
             );
-            expect(font._data.features.prefixes.pref.code).toBe(
+            expect(font.getRustDocView().features.prefixes.pref.code).toBe(
                 'lookup test { sub a.alt by b; } test;'
             );
         } finally {
@@ -422,11 +422,12 @@ describe('Mega-Round 36 sync/model audit fixes', () => {
             ],
             anchors: []
         });
-        new Font(fontData).findGlyph('b').leftMetricsKey = '=a';
+        const tmpFont = new Font(fontData);
+        tmpFont.findGlyph('b').leftMetricsKey = '=a';
 
         const engine = new PatchSyncEngine('win-bg-metrics');
-        engine.initFromJson(fontData);
-        const font = new Font(engine._fontJson);
+        engine.initFromJson(tmpFont.getRustDocView());
+        const font = new Font(engine.getDocView());
 
         // Background drawing must not appear in metrics-key dependency entries.
         const depEntries = font.collectMetricsKeyDependencyEntries();

@@ -97,7 +97,12 @@ function getCurrentFontGlyphs(): FindableGlyph[] {
     const fontJson =
         (window.fontManager?.currentFont?.babelfontData as
             Record<string, unknown> | null | undefined) ??
-        fontModel?._data ??
+        (
+            fontModel as
+                | { getRustDocView?: () => Record<string, unknown> }
+                | null
+                | undefined
+        )?.getRustDocView?.() ??
         null;
     if (!fontJson && hydratedGlyphs.length === 0) {
         return [];
