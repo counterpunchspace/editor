@@ -42,6 +42,10 @@ export interface HarfrustCompatBlob {
 
 export interface HarfrustCompatFace {
     readonly blob: HarfrustCompatBlob;
+    reference_table(tag: string): Uint8Array | null;
+    collectUnicodes(): Set<number>;
+    listNames(): Array<{ nameId: number; language: string }>;
+    getName(nameId: number, language?: string): string;
     destroy(): void;
 }
 
@@ -54,18 +58,33 @@ export interface HarfrustCompatFont {
     destroy(): void;
 }
 
+export interface HarfrustGlyphInfo {
+    codepoint: number;
+    cluster: number;
+}
+
+export interface HarfrustGlyphPosition {
+    x_advance: number;
+    y_advance: number;
+    x_offset: number;
+    y_offset: number;
+}
+
 export interface HarfrustCompatBuffer {
     text: string;
     direction: string;
     script: string;
     language: string;
     result: HarfrustShapedGlyph[];
+    clearContents(): void;
     addText(text: string): void;
     guessSegmentProperties(): void;
     setDirection(dir: string): void;
     setScript(script: string): void;
     setLanguage(lang: string): void;
     json(): HarfrustShapedGlyph[];
+    getGlyphInfos(): HarfrustGlyphInfo[];
+    getGlyphPositions(): HarfrustGlyphPosition[];
     destroy(): void;
 }
 
@@ -96,6 +115,152 @@ export type RustKernelState =
 
 let kernelState: RustKernelState = { kind: 'uninitialized' };
 
+function parseSfntTables(bytes: Uint8Array): Map<string, Uint8Array> {
+    const tables = new Map<string, Uint8Array>();
+    if (bytes.byteLength < 12) return tables;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const numTables = view.getUint16(4, false);
+    for (let i = 0; i < numTables; i++) {
+        const rec = 12 + i * 16;
+        if (rec + 16 > bytes.byteLength) break;
+        const tag = String.fromCharCode(
+            bytes[rec],
+            bytes[rec + 1],
+            bytes[rec + 2],
+            bytes[rec + 3]
+        );
+        const offset = view.getUint32(rec + 8, false);
+        const length = view.getUint32(rec + 12, false);
+        if (offset + length <= bytes.byteLength) {
+            tables.set(tag, bytes.subarray(offset, offset + length));
+        }
+    }
+    return tables;
+}
+
+function collectCmapUnicodes(cmap: Uint8Array | null): Set<number> {
+    const unicodes = new Set<number>();
+    if (!cmap || cmap.byteLength < 4) return unicodes;
+    const view = new DataView(cmap.buffer, cmap.byteOffset, cmap.byteLength);
+    const numTables = view.getUint16(2, false);
+    for (let i = 0; i < numTables; i++) {
+        const rec = 4 + i * 8;
+        if (rec + 8 > cmap.byteLength) break;
+        const platformId = view.getUint16(rec, false);
+        const encodingId = view.getUint16(rec + 2, false);
+        const subOffset = view.getUint32(rec + 4, false);
+        const isUnicode =
+            platformId === 0 ||
+            (platformId === 3 && (encodingId === 1 || encodingId === 10));
+        if (!isUnicode || subOffset + 4 > cmap.byteLength) continue;
+        const format = view.getUint16(subOffset, false);
+        if (format === 4 && subOffset + 14 <= cmap.byteLength) {
+            const segCount = view.getUint16(subOffset + 6, false) >> 1;
+            const endCodesOff = subOffset + 14;
+            const startCodesOff = endCodesOff + segCount * 2 + 2;
+            const idDeltaOff = startCodesOff + segCount * 2;
+            const idRangeOff = idDeltaOff + segCount * 2;
+            if (idRangeOff + segCount * 2 > cmap.byteLength) continue;
+            for (let s = 0; s < segCount; s++) {
+                const endCode = view.getUint16(endCodesOff + s * 2, false);
+                const startCode = view.getUint16(startCodesOff + s * 2, false);
+                if (startCode === 0xffff && endCode === 0xffff) break;
+                const idDelta = view.getInt16(idDeltaOff + s * 2, false);
+                const idRangeOffset = view.getUint16(idRangeOff + s * 2, false);
+                for (let cp = startCode; cp <= endCode; cp++) {
+                    let gid = 0;
+                    if (idRangeOffset === 0) {
+                        gid = (cp + idDelta) & 0xffff;
+                    } else {
+                        const ro =
+                            idRangeOff +
+                            s * 2 +
+                            idRangeOffset +
+                            (cp - startCode) * 2;
+                        if (ro + 2 <= cmap.byteLength) {
+                            const glyphIdx = view.getUint16(ro, false);
+                            gid =
+                                glyphIdx === 0
+                                    ? 0
+                                    : (glyphIdx + idDelta) & 0xffff;
+                        }
+                    }
+                    if (gid !== 0) unicodes.add(cp);
+                }
+            }
+        } else if (format === 12 && subOffset + 16 <= cmap.byteLength) {
+            const numGroups = view.getUint32(subOffset + 12, false);
+            for (let g = 0; g < numGroups; g++) {
+                const go = subOffset + 16 + g * 12;
+                if (go + 12 > cmap.byteLength) break;
+                const startChar = view.getUint32(go, false);
+                const endChar = view.getUint32(go + 4, false);
+                const startGlyph = view.getUint32(go + 8, false);
+                for (let cp = startChar; cp <= endChar; cp++) {
+                    if (startGlyph + (cp - startChar) !== 0) {
+                        unicodes.add(cp);
+                    }
+                }
+            }
+        }
+    }
+    return unicodes;
+}
+
+function parseNameTable(
+    nameBytes: Uint8Array | null
+): Array<{ nameId: number; language: string; text: string }> {
+    const entries: Array<{ nameId: number; language: string; text: string }> =
+        [];
+    if (!nameBytes || nameBytes.byteLength < 6) return entries;
+    const view = new DataView(
+        nameBytes.buffer,
+        nameBytes.byteOffset,
+        nameBytes.byteLength
+    );
+    const count = view.getUint16(2, false);
+    const stringOffset = view.getUint16(4, false);
+    for (let i = 0; i < count; i++) {
+        const rec = 6 + i * 12;
+        if (rec + 12 > nameBytes.byteLength) break;
+        const platformId = view.getUint16(rec, false);
+        const encodingId = view.getUint16(rec + 2, false);
+        const languageId = view.getUint16(rec + 4, false);
+        const nameId = view.getUint16(rec + 6, false);
+        const length = view.getUint16(rec + 8, false);
+        const offset = stringOffset + view.getUint16(rec + 10, false);
+        if (offset + length > nameBytes.byteLength) continue;
+        const slice = nameBytes.subarray(offset, offset + length);
+        let text = '';
+        if (
+            platformId === 0 ||
+            (platformId === 3 && (encodingId === 1 || encodingId === 10))
+        ) {
+            const chars: string[] = [];
+            for (let j = 0; j + 1 < slice.byteLength; j += 2) {
+                chars.push(String.fromCharCode((slice[j] << 8) | slice[j + 1]));
+            }
+            text = chars.join('');
+        } else if (platformId === 1 && encodingId === 0) {
+            const chars: string[] = [];
+            for (let j = 0; j < slice.byteLength; j++) {
+                chars.push(String.fromCharCode(slice[j]));
+            }
+            text = chars.join('');
+        } else {
+            continue;
+        }
+        const language =
+            platformId === 3 && languageId === 0x0409
+                ? 'en'
+                : platformId === 1 && languageId === 0
+                  ? 'en'
+                  : String(languageId);
+        entries.push({ nameId, language, text });
+    }
+    return entries;
+}
+
 function buildHarfrustHbCompat(): HarfrustHbCompatApi {
     return {
         createBlob(fontBytes: Uint8Array): HarfrustCompatBlob {
@@ -107,10 +272,55 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
             };
         },
         createFace(blob: HarfrustCompatBlob): HarfrustCompatFace {
+            let tablesCache: Map<string, Uint8Array> | null = null;
+            let namesCache: Array<{
+                nameId: number;
+                language: string;
+                text: string;
+            }> | null = null;
+            const getTables = (): Map<string, Uint8Array> => {
+                if (!tablesCache) {
+                    tablesCache = parseSfntTables(blob.bytes);
+                }
+                return tablesCache;
+            };
+            const getNames = () => {
+                if (!namesCache) {
+                    namesCache = parseNameTable(
+                        getTables().get('name') ?? null
+                    );
+                }
+                return namesCache;
+            };
             return {
                 blob,
+                reference_table(tag: string): Uint8Array | null {
+                    return getTables().get(tag) ?? null;
+                },
+                collectUnicodes(): Set<number> {
+                    return collectCmapUnicodes(getTables().get('cmap') ?? null);
+                },
+                listNames(): Array<{ nameId: number; language: string }> {
+                    return getNames().map(({ nameId, language }) => ({
+                        nameId,
+                        language
+                    }));
+                },
+                getName(nameId: number, language?: string): string {
+                    const all = getNames();
+                    if (language) {
+                        const exact = all.find(
+                            (e) =>
+                                e.nameId === nameId && e.language === language
+                        );
+                        if (exact) return exact.text;
+                    }
+                    const fallback = all.find((e) => e.nameId === nameId);
+                    return fallback ? fallback.text : '';
+                },
                 destroy() {
-                    // No-op
+                    tablesCache = null;
+                    namesCache = null;
                 }
             };
         },
@@ -152,6 +362,13 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 script: '',
                 language: '',
                 result: [],
+                clearContents() {
+                    this.text = '';
+                    this.direction = '';
+                    this.script = '';
+                    this.language = '';
+                    this.result = [];
+                },
                 addText(text: string) {
                     this.text += text;
                 },
@@ -169,6 +386,20 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 },
                 json(): HarfrustShapedGlyph[] {
                     return this.result;
+                },
+                getGlyphInfos(): HarfrustGlyphInfo[] {
+                    return this.result.map((g) => ({
+                        codepoint: g.g,
+                        cluster: g.cl
+                    }));
+                },
+                getGlyphPositions(): HarfrustGlyphPosition[] {
+                    return this.result.map((g) => ({
+                        x_advance: g.ax,
+                        y_advance: g.ay,
+                        x_offset: g.dx,
+                        y_offset: g.dy
+                    }));
                 },
                 destroy() {
                     this.result = [];
