@@ -1683,8 +1683,9 @@ class Font:
         return sorted(fetched_sids)
 
     def push(self) -> dict[str, Any]:
-        """Pull remote updates for dirty shards, re-settle automatics, and push
-        minimal incremental Yjs v1 updates to the live Counterpunch collab room.
+        """Encode minimal local Yjs v1 diffs against our pre-pull base, push them
+        to the live Counterpunch collab room, and pull back any concurrent remote
+        updates on the pushed shards so both sides converge via CRDT merge.
         """
         if not self._cloud_context or "session" not in self._cloud_context:
             raise RuntimeError("Font is not connected to a live cloud session")
@@ -1692,22 +1693,28 @@ class Font:
             raise PermissionError("Cannot push changes from a read-only cloud font")
         session = self._cloud_context["session"]
 
-        # 1. Pull latest remote state for any dirty shards so we CRDT-merge first
-        dirty_shards = _core.cloud_dirty_shard_ids(self._handle)
-        if dirty_shards:
-            remote = session.fetch_pack_shards(dirty_shards)
-            if remote:
-                _core.apply_cloud_remote_updates(self._handle, list(remote.items()))
-
-        # 2. Encode minimal incremental Yjs v1 diffs and push each shard
+        # 1. CT-13: Encode minimal incremental Yjs v1 diffs BEFORE pulling remote
+        #    updates so only fields actually modified locally emit Yjs ops
+        #    (pulling first would diff stale local values against remote values
+        #    and clobber concurrent remote edits on sibling fields).
         updates = _core.export_cloud_push_updates(self._handle)
         pushed: list[str] = []
         for shard_id, raw_update in updates:
             session.push_shard_update(shard_id, bytes(raw_update))
             pushed.append(shard_id)
 
-        # 3. Commit local delta only after the server accepted every shard
+        # 2. Commit local delta only after the server accepted every shard
         _core.commit_cloud_push(self._handle)
+
+        # 3. Pull latest remote state for pushed shards so our local handle
+        #    immediately reflects the CRDT-merged state of local + concurrent remote edits.
+        if pushed:
+            if hasattr(session, "fetch_shard_updates"):
+                remote_updates = list(session.fetch_shard_updates(pushed))
+            else:
+                remote_updates = list(session.fetch_pack_shards(pushed).items())
+            if remote_updates:
+                _core.apply_cloud_remote_updates(self._handle, remote_updates)
         return {"pushed_shards": pushed}
 
     # ── Lifecycle & O(1) Copy-on-Write Branching ─────────────────────────────
