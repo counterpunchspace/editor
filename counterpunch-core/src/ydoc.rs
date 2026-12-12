@@ -1838,10 +1838,36 @@ fn get_or_insert_child_map(txn: &mut TransactionMut<'_>, parent: &MapRef, key: &
     parent.insert(txn, key, MapPrelim::<Any>::new())
 }
 
+fn json_values_numerically_equal(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::Number(na), JsonValue::Number(nb)) => {
+            na == nb
+                || match (na.as_f64(), nb.as_f64()) {
+                    (Some(fa), Some(fb)) => fa == fb,
+                    _ => false,
+                }
+        }
+        (JsonValue::Array(aa), JsonValue::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| json_values_numerically_equal(x, y))
+        }
+        (JsonValue::Object(oa), JsonValue::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_numerically_equal(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
 fn set_if_changed_any(txn: &mut TransactionMut<'_>, map: &MapRef, key: &str, value: Any) {
     let desired_json = any_to_json(value.clone());
     if let Some(existing) = map.get(txn, key) {
-        if yval_to_json(txn, existing) == desired_json {
+        if json_values_numerically_equal(&yval_to_json(txn, existing), &desired_json) {
             return;
         }
     }
@@ -1867,7 +1893,7 @@ fn set_if_changed_ytype(
             ) => true,
             _ => false,
         };
-        if same_container && yval_to_json(txn, existing) == *val {
+        if same_container && json_values_numerically_equal(&yval_to_json(txn, existing), val) {
             return;
         }
     }
