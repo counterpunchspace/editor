@@ -16538,7 +16538,10 @@ export class Font extends ModelBase {
      * glyph = font.findGlyphByCodepoint(0x0041)  # Find 'A'
      */
     findGlyphByCodepoint(codepoint: number): Glyph | undefined {
-        const glyphsData: Unsafe[] = this._doc().glyphs;
+        const glyphsData: Unsafe[] | undefined = this._doc().glyphs;
+        if (!Array.isArray(glyphsData)) {
+            return undefined;
+        }
         const entry = glyphCodepointIndexCache.get(this);
         const indexIsCurrent = !!entry && entry.source === glyphsData;
         const cached = indexIsCurrent ? entry.index.get(codepoint) : undefined;

@@ -1954,11 +1954,23 @@ export class PatchSyncEngine {
     private _attachDoc(
         fontJson: Record<string, Unsafe> | null | undefined
     ): void {
-        this._releaseOwnedDocHandle();
         if (!fontJson) {
+            this._releaseOwnedDocHandle();
             return;
         }
         const existingHandle = getRustDocHandle(fontJson);
+        if (existingHandle !== null && existingHandle === this._docHandle) {
+            // Re-attaching the same RustDoc handle (e.g. shared with Font on a
+            // linked window): never close it, just drop sole ownership.
+            this._ownsDocHandle = false;
+            if (!this._docRootView) {
+                this._docRootView = createRustDocRootView<
+                    Record<string, Unsafe>
+                >(this._docHandle);
+            }
+            return;
+        }
+        this._releaseOwnedDocHandle();
         if (existingHandle !== null) {
             this._docHandle = existingHandle;
             this._ownsDocHandle = false;
@@ -8000,6 +8012,10 @@ export class PatchSyncEngine {
         this._canonicalizeFullStateRawFontJson();
         this._evictIdleLiveGlyphDocs(PatchSyncEngine.MAX_LIVE_GLYPH_DOCS);
         this._emitAfterSync();
+        // Handing out `_docView()` shares `_docHandle` with callers (such as
+        // `Font.fromData` in `adoptResidentFont`), so this engine is no longer
+        // its sole owner.
+        this._ownsDocHandle = false;
         return this._docView()!;
     }
 
