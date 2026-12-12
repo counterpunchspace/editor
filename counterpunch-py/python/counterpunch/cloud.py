@@ -42,17 +42,19 @@ ROOM_TOKEN_REFRESH_AGE_SECONDS = 12 * 60.0
 def decode_collab_live_frames(data: bytes) -> list[bytes]:
     """Decode binary framed response from `GET /room/:id/shards/:path/live`.
 
-    Each frame is a 16-byte big-endian header `(u32 type, u64 logId, u32 len)`
+    Each outer frame is a 16-byte big-endian header `(u32 type, u64 logId, u32 len)`
     followed by `len` bytes of payload:
       - type 1: checkpoint metadata JSON (ignored here)
-      - type 2: raw Yjs v1 update payload
+      - type 2: tail chunk frame with 12-byte header `(u32 chunkIndex, u32 totalChunks, u32 txnLen)`
+        + `txnLen`-byte UTF-8 transaction ID + raw Yjs v1 update chunk bytes
       - type 3: terminal frame
     """
     updates: list[bytes] = []
+    pending_chunks: dict[str, tuple[list[bytes | None], int]] = {}
     pos = 0
     n = len(data)
     while pos + 16 <= n:
-        frame_type, _log_id, payload_len = struct.unpack_from(">IQI", data, pos)
+        frame_type, log_id, payload_len = struct.unpack_from(">IQI", data, pos)
         pos += 16
         end = pos + payload_len
         if end > n:
@@ -62,7 +64,38 @@ def decode_collab_live_frames(data: bytes) -> list[bytes]:
         payload = data[pos:end]
         pos = end
         if frame_type == 2 and payload:
-            updates.append(payload)
+            if len(payload) < 12:
+                raise RuntimeError(
+                    f"Collab live tail row {log_id} shorter than 12-byte chunk header ({len(payload)} bytes)"
+                )
+            chunk_index, total_chunks_raw, txn_len = struct.unpack_from(">III", payload, 0)
+            total_chunks = max(1, total_chunks_raw)
+            if 12 + txn_len > len(payload):
+                raise RuntimeError(
+                    f"Collab live tail row {log_id} txnLen {txn_len} exceeds payload length {len(payload)}"
+                )
+            if chunk_index >= total_chunks:
+                raise RuntimeError(
+                    f"Collab live tail row {log_id} has chunkIndex {chunk_index} >= totalChunks {total_chunks}"
+                )
+            txn_id = payload[12 : 12 + txn_len].decode("utf-8", errors="replace")
+            blob = payload[12 + txn_len :]
+            if total_chunks <= 1:
+                if blob:
+                    updates.append(blob)
+            else:
+                key = txn_id or str(log_id)
+                chunks, received = pending_chunks.get(key, ([None] * total_chunks, 0))
+                if chunks[chunk_index] is None:
+                    chunks[chunk_index] = blob
+                    received += 1
+                if received == total_chunks:
+                    pending_chunks.pop(key, None)
+                    assembled = b"".join(c for c in chunks if c is not None)
+                    if assembled:
+                        updates.append(assembled)
+                else:
+                    pending_chunks[key] = (chunks, received)
         elif frame_type == 3:
             break
     return updates
