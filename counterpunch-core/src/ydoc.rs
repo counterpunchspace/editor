@@ -553,7 +553,7 @@ impl CloudRoomState {
         // 3. Write font-core (and Room Layout 2 `features`, `catalog:*`, `kerning:*` shards)
         if touched_core {
             // CT-7: serialize only header fields — never `serde_json::to_value(font)` over all glyphs!
-            let header_obj = serialize_font_header_fields(font)?;
+            let mut header_obj = serialize_font_header_fields(font)?;
             let glyph_order: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
 
             // Room Layout 2: sync `catalog:<n>`, `features`, and `kerning:<n>` shards
@@ -665,6 +665,18 @@ impl CloudRoomState {
 
             // Sync `font-core`
             let is_layout2 = self.room_layout.is_some();
+            if is_layout2 {
+                // CT-16: Room Layout 2 keeps kerning exclusively in `kerning:<n>`
+                // shards; strip `kerning` / `kerning_rtl` from `font-core.masters`.
+                if let Some(JsonValue::Array(masters)) = header_obj.get_mut("masters") {
+                    for master in masters.iter_mut() {
+                        if let Some(mobj) = master.as_object_mut() {
+                            mobj.remove("kerning");
+                            mobj.remove("kerning_rtl");
+                        }
+                    }
+                }
+            }
             let core_doc = self
                 .docs
                 .entry("font-core".to_string())
