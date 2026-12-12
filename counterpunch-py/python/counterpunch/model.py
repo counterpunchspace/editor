@@ -1617,10 +1617,46 @@ class Font:
         if not self._cloud_context or "session" not in self._cloud_context:
             raise RuntimeError("Font is not connected to a live cloud session")
         session = self._cloud_context["session"]
-        target_ids = list(shard_ids) if shard_ids is not None else _core.cloud_shard_ids(self._handle)
+        discover_new = shard_ids is None
+        if discover_new:
+            known_ids = list(_core.cloud_shard_ids(self._handle))
+            if "font-core" not in known_ids:
+                known_ids.insert(0, "font-core")
+            target_ids = known_ids
+        else:
+            target_ids = list(shard_ids)
         if not target_ids:
             return []
+
         fetched = session.fetch_pack_shards(target_ids)
+
+        # CT-5: When pulling the whole room (`shard_ids is None`), discover and
+        # fetch any newly created remote `catalog:*`, `kerning:*`, `features`,
+        # and `glyph:<uuid>` shards before applying updates.
+        if discover_new and "font-core" in fetched:
+            discovered = json.loads(_core.discover_cloud_core_shards(fetched["font-core"]))
+            layout_ids = [
+                sid
+                for sid in discovered.get("layout_shard_ids", [])
+                if sid not in fetched
+            ]
+            if layout_ids:
+                fetched.update(session.fetch_pack_shards(layout_ids))
+
+            glyph_ids: list[str] = list(discovered.get("glyph_shard_ids", []))
+            catalog_docs = [
+                (sid, raw)
+                for sid, raw in fetched.items()
+                if sid.startswith("catalog:") and raw
+            ]
+            if catalog_docs:
+                cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
+                glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
+
+            missing_glyph_ids = [sid for sid in glyph_ids if sid not in fetched]
+            if missing_glyph_ids:
+                fetched.update(session.fetch_pack_shards(missing_glyph_ids))
+
         updates = list(fetched.items())
         if updates:
             _core.apply_cloud_remote_updates(self._handle, updates)

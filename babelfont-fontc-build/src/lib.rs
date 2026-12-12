@@ -2272,6 +2272,12 @@ pub(crate) fn worker_memory_cache_stats() -> WorkerMemoryCacheStats {
 /// Synchronize worker derived caches after main-thread `DOC_STORE` updated
 /// `SHARED_ACTIVE_FONT` in unified 1-copy shared-memory mode.
 /// Leaves `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty.
+///
+/// CW-5: When `!meta_changed` and only specific `changed_glyphs` changed,
+/// patches `SUBSET_FONT_CACHE` in place and preserves `LAST_COMPILED_TTF_CACHE`
+/// on off-subset edits (and keeps `SUBSET_FONT_CACHE` warm for in-subset edits
+/// while invalidating `LAST_COMPILED_TTF_CACHE` so the post-commit compile runs
+/// full `fontc`, preserving 100% Overlay-to-Full-Compile Point-Identity).
 #[wasm_bindgen]
 pub fn sync_shared_font_on_worker(
     changed_glyphs_json: &str,
@@ -2290,23 +2296,136 @@ pub fn sync_shared_font_on_worker(
     // Ensure duplicate worker caches stay empty in unified mode.
     *lock_unpoisoned(&FONT_CACHE) = None;
     *lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE) = None;
-    *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
-    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-    *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
-    invalidate_last_compiled_ttf();
-    if meta_changed || changed_glyphs.is_empty() {
+
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    if meta_changed || changed_glyphs.is_empty() || shared_guard.is_none() {
+        *lock_unpoisoned(&SUBSET_FONT_CACHE) = None;
+        SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+        invalidate_last_compiled_ttf();
         invalidate_feature_and_closure_caches();
         glyph_outlines::clear_outline_cache();
-    } else {
-        glyph_outlines::clear_outline_cache_for_glyphs(
-            changed_glyphs.iter().map(String::as_str),
-        );
+        let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+        rotate_debug_font_caches_for_document_epoch(next_epoch);
+        clear_preview_overlay_internal();
+
+        return Ok(format!(
+            r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{}}}"#,
+            changed_glyphs.len()
+        ));
     }
-    let next_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-    FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
-    FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
-    rotate_debug_font_caches_for_document_epoch(next_epoch);
+
+    let shared = shared_guard.as_deref().unwrap();
+    let collect_component_refs = |glyph: &babelfont::Glyph| -> Vec<SmolStr> {
+        let mut refs: Vec<SmolStr> = glyph
+            .layers
+            .iter()
+            .filter(|layer| !layer.is_background)
+            .flat_map(|layer| layer.shapes.iter())
+            .filter_map(|shape| match shape {
+                babelfont::Shape::Component(comp) => Some(comp.reference.clone()),
+                _ => None,
+            })
+            .collect();
+        refs.sort();
+        refs.dedup();
+        refs
+    };
+
+    // CW-05: acquire SUBSET_FONT_CACHE alone, patch in-place or drop, then release.
+    let (subset_cache_was_warm, subset_cleared, patched_subset, components_changed) = {
+        let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
+        match subset_guard.as_mut() {
+            Some((_, ref mut cached_epoch, ref mut subset_font)) => {
+                let mut must_clear = false;
+                let mut components_changed = false;
+                let mut patches: Vec<&babelfont::Glyph> = Vec::new();
+                for name in &changed_glyphs {
+                    let Some(subset_glyph) = subset_font.glyphs.get(name.as_str()) else {
+                        continue;
+                    };
+                    let Some(new_glyph) = shared.get_glyph(name.as_str()) else {
+                        // Glyph was deleted from SHARED_ACTIVE_FONT
+                        must_clear = true;
+                        break;
+                    };
+                    if subset_glyph.exported != new_glyph.exported {
+                        must_clear = true;
+                        break;
+                    }
+                    if collect_component_refs(subset_glyph) != collect_component_refs(new_glyph) {
+                        components_changed = true;
+                        must_clear = true;
+                        break;
+                    }
+                    patches.push(new_glyph);
+                }
+                if !must_clear
+                    && !patches.is_empty()
+                    && subset_lacks_any_station(
+                        subset_font,
+                        std::iter::empty(),
+                        patches.iter().copied(),
+                    )
+                {
+                    must_clear = true;
+                }
+                if must_clear {
+                    *subset_guard = None;
+                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
+                    (true, true, false, components_changed)
+                } else if !patches.is_empty() {
+                    for new_glyph in patches {
+                        if let Some(slot) = subset_font.glyphs.get_mut(new_glyph.name.as_str()) {
+                            *slot = new_glyph.clone();
+                        }
+                    }
+                    let next_subset_epoch =
+                        SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+                    *cached_epoch = next_subset_epoch;
+                    SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_subset_epoch, Ordering::Relaxed);
+                    (true, false, true, false)
+                } else {
+                    (true, false, false, false)
+                }
+            }
+            None => (false, false, false, false),
+        }
+    };
+
+    glyph_outlines::clear_outline_cache_for_glyphs(changed_glyphs.iter().map(String::as_str));
     clear_preview_overlay_internal();
+
+    // CW-05: check FILTERED_FONT_CACHE sequentially after dropping SUBSET_FONT_CACHE.
+    let filtered_cache_touched = {
+        let guard = lock_unpoisoned(&FILTERED_FONT_CACHE);
+        guard.as_ref().is_some_and(|entry| {
+            changed_glyphs
+                .iter()
+                .any(|name| entry.font.glyphs.get(name.as_str()).is_some())
+        })
+    };
+
+    let subset_untouched =
+        subset_cache_was_warm && !subset_cleared && !patched_subset && !filtered_cache_touched;
+
+    let prev_epoch = FONT_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed);
+    let next_epoch = prev_epoch + 1;
+    FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
+    rotate_debug_font_caches_for_document_epoch(next_epoch);
+
+    if subset_untouched {
+        reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
+    } else {
+        *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
+        invalidate_last_compiled_ttf();
+        if components_changed {
+            clear_layout_closure_caches();
+        }
+        FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
 
     Ok(format!(
         r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{}}}"#,
@@ -5722,6 +5841,98 @@ fn get_or_build_gsub_closure_graph(
     }
 }
 
+/// Zero-clone GSUB layout-closure + transitive component-dependency expansion
+/// directly over `&SharedUnifiedFont` (CW-6: avoids `materialize_full()` deep
+/// cloning every glyph in unified 1-copy mode).
+fn close_and_expand_glyph_names_from_shared(
+    shared: &counterpunch_core::doc_store::SharedUnifiedFont,
+    glyph_set: HashSet<SmolStr>,
+    filter_to_loaded: bool,
+    fallback_to_seeds_on_err: bool,
+) -> Result<Vec<String>, JsValue> {
+    let _close_layout_span = PerfSpan::start("layout_closure_cached.compute.close_layout");
+    let graph_opt = {
+        let existing = lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE).clone();
+        if let Some(graph) = existing {
+            Some(graph)
+        } else {
+            let mut seen: HashSet<String> =
+                HashSet::with_capacity(shared.glyph_universe.len().max(shared.glyphs.len()));
+            let mut universe_names: Vec<String> = Vec::with_capacity(seen.capacity());
+            for name in &shared.glyph_universe {
+                let s = name.to_string();
+                if seen.insert(s.clone()) {
+                    universe_names.push(s);
+                }
+            }
+            for g in &shared.glyphs {
+                let s = g.name.to_string();
+                if seen.insert(s.clone()) {
+                    universe_names.push(s);
+                }
+            }
+            if let Ok(graph) =
+                gsub_closure::GsubClosureGraph::build_with_universe(&shared.header, &universe_names)
+            {
+                let arc = Arc::new(graph);
+                *lock_unpoisoned(&GSUB_CLOSURE_GRAPH_CACHE) = Some(Arc::clone(&arc));
+                Some(arc)
+            } else {
+                None
+            }
+        }
+    };
+
+    let closure_set = if let Some(graph) = graph_opt {
+        graph.close(&glyph_set)
+    } else {
+        // Rare fallback for unparseable FEA: build stub font with header + empty glyph names
+        let mut stub = (*shared.header).clone();
+        let mut seen: HashSet<SmolStr> = HashSet::with_capacity(shared.glyphs.len());
+        for g in &shared.glyphs {
+            if seen.insert(g.name.clone()) {
+                stub.glyphs.push(Glyph::new(g.name.as_str()));
+            }
+        }
+        for name in &shared.glyph_universe {
+            if seen.insert(name.clone()) {
+                stub.glyphs.push(Glyph::new(name.as_str()));
+            }
+        }
+        if fallback_to_seeds_on_err {
+            match babelfont::close_layout(&stub, glyph_set.clone()) {
+                Ok(set) => set,
+                Err(_) => glyph_set,
+            }
+        } else {
+            babelfont::close_layout(&stub, glyph_set).map_err(|e| {
+                JsValue::from_str(&format!("Layout closure computation failed: {:?}", e))
+            })?
+        }
+    };
+    drop(_close_layout_span);
+
+    let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
+    let lookup = |name: &str| -> Option<&babelfont::Glyph> { shared.get_glyph(name) };
+    let mut result: Vec<String> = if filter_to_loaded {
+        closure_set
+            .into_iter()
+            .filter(|name| lookup(name.as_str()).is_some())
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        closure_set.into_iter().map(|s| s.to_string()).collect()
+    };
+    let _component_deps_span = PerfSpan::start("layout_closure_cached.normalize.component_deps");
+    expand_closure_with_component_deps_lookup(lookup, &mut result);
+    drop(_component_deps_span);
+
+    result.sort();
+    result.dedup();
+    drop(_normalize_span);
+    Ok(result)
+}
+
 fn compute_layout_closure_cached_internal(
     font_revision: &str,
     glyph_names_json: &str,
@@ -5746,16 +5957,23 @@ fn compute_layout_closure_cached_internal(
     }
     drop(_lookup_span);
 
-    let _cache_read_span = PerfSpan::start("layout_closure_cached.cache_read_font");
-    let font = get_or_rebuild_font_cache()?;
-    drop(_cache_read_span);
-
     let _to_set_span = PerfSpan::start("layout_closure_cached.to_set");
     let glyph_set: HashSet<SmolStr> = glyph_names.into_iter().map(SmolStr::from).collect();
     drop(_to_set_span);
 
     let _compute_span = PerfSpan::start("layout_closure_cached.compute");
-    let result = close_and_expand_glyph_names(&font, glyph_set, true, true)?;
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let result = if let Some(shared) = shared_guard.as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            close_and_expand_glyph_names_from_shared(shared, glyph_set, true, true)?
+        } else {
+            let font = get_or_rebuild_font_cache()?;
+            close_and_expand_glyph_names(&font, glyph_set, true, true)?
+        }
+    } else {
+        let font = get_or_rebuild_font_cache()?;
+        close_and_expand_glyph_names(&font, glyph_set, true, true)?
+    };
     drop(_compute_span);
 
     let _store_span = PerfSpan::start("layout_closure_cached.store");
@@ -10868,6 +11086,18 @@ pub fn interpolate_glyph(
         );
     }
 
+    if crate::model_bridge::SHARED_ACTIVE_FONT.load().is_some()
+        && lock_unpoisoned(&FONT_CACHE).is_none()
+    {
+        let interpolation_font = generation_font_for_glyphs(&[glyph_name])?;
+        return glyph_outlines::interpolate_glyph_json_cached(
+            &interpolation_font,
+            glyph_name,
+            location_json,
+            extrapolate,
+        );
+    }
+
     let font = get_or_rebuild_font_cache()?;
     glyph_outlines::interpolate_glyph_json_cached(&font, glyph_name, location_json, extrapolate)
 }
@@ -11703,10 +11933,6 @@ fn native_font_glyph_names(font: &babelfont::Font) -> Vec<String> {
 pub fn get_layout_closure(glyph_names_json: &str) -> Result<String, JsValue> {
     let _closure_total_span = PerfSpan::start("get_layout_closure.total");
 
-    let _cache_read_span = PerfSpan::start("get_layout_closure.cache_read");
-    let font = get_or_rebuild_font_cache()?;
-    drop(_cache_read_span);
-
     // Parse input glyph names from JSON array
     let _parse_span = PerfSpan::start("get_layout_closure.parse_input");
     let glyph_names: Vec<String> = serde_json::from_str(glyph_names_json)
@@ -11719,9 +11945,21 @@ pub fn get_layout_closure(glyph_names_json: &str) -> Result<String, JsValue> {
     drop(_to_set_span);
 
     // Compute the layout closure using the precomputed GSUB closure graph cache
-    // (<0.1 ms), falling back to `babelfont::close_layout` only on unparseable FEA.
+    // (<0.1 ms), reading directly from SHARED_ACTIVE_FONT in unified mode without
+    // deep-cloning all glyphs.
     let _compute_span = PerfSpan::start("get_layout_closure.compute");
-    let result = close_and_expand_glyph_names(&font, glyph_set, false, false)?;
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let result = if let Some(shared) = shared_guard.as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            close_and_expand_glyph_names_from_shared(shared, glyph_set, false, false)?
+        } else {
+            let font = get_or_rebuild_font_cache()?;
+            close_and_expand_glyph_names(&font, glyph_set, false, false)?
+        }
+    } else {
+        let font = get_or_rebuild_font_cache()?;
+        close_and_expand_glyph_names(&font, glyph_set, false, false)?
+    };
     drop(_compute_span);
 
     let _result_span = PerfSpan::start("get_layout_closure.result_serialize");

@@ -190,6 +190,9 @@ impl SessionArena {
                 }
             }
         }
+        for sid in state.pending_push_shard_ids() {
+            shards.insert(sid);
+        }
         Ok(shards.into_iter().collect())
     }
 
@@ -245,26 +248,27 @@ impl SessionArena {
         &mut self,
         handle: FontHandle,
     ) -> CoreResult<Vec<(String, Vec<u8>)>> {
-        let (report, font) = {
+        let (report, font, has_pending) = {
             let slot = self.slot(handle)?;
             if slot.options.read_only {
                 return Err(CoreError::ReadOnly(
                     "Cannot push changes from a read-only cloud font".into(),
                 ));
             }
-            if slot.cloud_state.is_none() {
+            let Some(state) = slot.cloud_state.as_ref() else {
                 return Err(CoreError::InvalidArgument(
                     "Font was not opened from cloud".into(),
                 ));
-            }
+            };
             let report = slot.layer.dirty_report();
+            let has_pending = state.has_pending_push();
+            if report.is_empty() && !has_pending {
+                return Ok(Vec::new());
+            }
             let font = slot.layer.materialize_font(None);
-            (report, font)
+            (report, font, has_pending)
         };
-
-        if report.is_empty() {
-            return Ok(Vec::new());
-        }
+        let _ = has_pending;
 
         let dirty_glyphs: Vec<String> = report
             .modified_glyphs
@@ -292,13 +296,16 @@ impl SessionArena {
     }
 
     /// Mark pending local cloud edits as pushed (re-bases the CoW layer so
-    /// `dirty_report()` is clean again).
+    /// `dirty_report()` is clean again and clears staged `yrs` push state).
     #[cfg(feature = "ydoc")]
     pub fn commit_cloud_push(&mut self, handle: FontHandle) -> CoreResult<()> {
         let slot = self.slot_mut_unchecked(handle)?;
         let font = slot.layer.materialize_font(None);
         slot.layer = FontLayer::from_base(Arc::new(font));
         slot.pending_changes.clear();
+        if let Some(state) = slot.cloud_state.as_mut() {
+            state.commit_push();
+        }
         Ok(())
     }
 

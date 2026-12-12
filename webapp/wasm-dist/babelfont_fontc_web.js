@@ -518,16 +518,6 @@ export function doc_drawing_bounds(handle, glyph_idx, layer_idx, include_anchors
 /**
  * @param {number} handle
  * @param {number} glyph_idx
- * @returns {number}
- */
-export function doc_drawing_count(handle, glyph_idx) {
-    const ret = wasm.doc_drawing_count(handle, glyph_idx);
-    return ret;
-}
-
-/**
- * @param {number} handle
- * @param {number} glyph_idx
  * @param {number} layer_idx
  * @returns {number}
  */
@@ -841,16 +831,6 @@ export function doc_open_json(json) {
 }
 
 /**
- * @param {number} handle
- */
-export function doc_publish_shared(handle) {
-    const ret = wasm.doc_publish_shared(handle);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
  * Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
  * cached header `Arc` to `SHARED_ACTIVE_FONT` lock-free (~2 µs on glyph edits).
  * When `merge_into_existing` is true (sparse local open where `SHARED_ACTIVE_FONT`
@@ -962,29 +942,6 @@ export function doc_shape(handle, text, location_json, features_json) {
     } finally {
         wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
     }
-}
-
-/**
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @returns {number}
- */
-export function doc_shape_count(handle, glyph_idx, layer_idx) {
-    const ret = wasm.doc_shape_count(handle, glyph_idx, layer_idx);
-    return ret;
-}
-
-/**
- * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @param {number} shape_idx
- * @returns {boolean}
- */
-export function doc_shape_is_path(handle, glyph_idx, layer_idx, shape_idx) {
-    const ret = wasm.doc_shape_is_path(handle, glyph_idx, layer_idx, shape_idx);
-    return ret !== 0;
 }
 
 /**
@@ -1507,7 +1464,7 @@ export function get_stylistic_set_names(font_bytes) {
 }
 
 /**
- * Register compiled TTF bytes in the `harfrust` font store. Returns a font ID.
+ * Register compiled TTF bytes in the `harfrust` font store. Returns a monotonic font ID.
  * @param {Uint8Array} ttf_bytes
  * @returns {number}
  */
@@ -1538,6 +1495,25 @@ export function harfrust_destroy_font(font_id) {
 export function harfrust_glyph_h_advance(font_id, glyph_id) {
     const ret = wasm.harfrust_glyph_h_advance(font_id, glyph_id);
     return ret;
+}
+
+/**
+ * Return glyph name for `glyph_id` from the `post` table (matching `hbFont.glyphName(gid)`).
+ * @param {number} font_id
+ * @param {number} glyph_id
+ * @returns {string}
+ */
+export function harfrust_glyph_name(font_id, glyph_id) {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.harfrust_glyph_name(font_id, glyph_id);
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
 }
 
 /**
@@ -1574,43 +1550,34 @@ export function harfrust_set_variations(font_id, variations_json) {
 }
 
 /**
- * Shape `text` using `harfrust` and return a JSON array of `{g, cl, ax, ay, dx, dy}`
- * matching `harfbuzz.js` `buffer.json()` 100%.
+ * Shape `text` using the cached `harfrust` font and return a packed `Int32Array`
+ * of `[g, cl, ax, ay, dx, dy, ...]` with UTF-16 code-unit cluster offsets.
  * @param {number} font_id
  * @param {string} text
  * @param {string} features_str
  * @param {string} direction
  * @param {string} script
  * @param {string} language
- * @returns {string}
+ * @returns {Int32Array}
  */
 export function harfrust_shape(font_id, text, features_str, direction, script, language) {
-    let deferred7_0;
-    let deferred7_1;
-    try {
-        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(features_str, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(direction, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ptr3 = passStringToWasm0(script, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len3 = WASM_VECTOR_LEN;
-        const ptr4 = passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len4 = WASM_VECTOR_LEN;
-        const ret = wasm.harfrust_shape(font_id, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
-        var ptr6 = ret[0];
-        var len6 = ret[1];
-        if (ret[3]) {
-            ptr6 = 0; len6 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred7_0 = ptr6;
-        deferred7_1 = len6;
-        return getStringFromWasm0(ptr6, len6);
-    } finally {
-        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
+    const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(features_str, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(direction, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(script, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ptr4 = passStringToWasm0(language, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ret = wasm.harfrust_shape(font_id, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
     }
+    var v6 = getArrayI32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+    return v6;
 }
 
 export function init() {
@@ -1863,676 +1830,6 @@ export function load_ufo_glyphs(layout_entries_json, glifs_json, glyph_names_jso
  */
 export function merge_ydoc_set_into_font_cache() {
     const ret = wasm.merge_ydoc_set_into_font_cache();
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {string} name
- * @param {number} x
- * @param {number} y
- * @returns {string}
- */
-export function model_add_anchor(handle, glyph_name, drawing_id, name, x, y) {
-    let deferred5_0;
-    let deferred5_1;
-    try {
-        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.model_add_anchor(handle, ptr0, len0, ptr1, len1, ptr2, len2, x, y);
-        var ptr4 = ret[0];
-        var len4 = ret[1];
-        if (ret[3]) {
-            ptr4 = 0; len4 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred5_0 = ptr4;
-        deferred5_1 = len4;
-        return getStringFromWasm0(ptr4, len4);
-    } finally {
-        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
-    }
-}
-
-/**
- * Merge a speculative `source_handle` delta into `target_handle` as one atomic batch.
- * @param {number} target_handle
- * @param {number} source_handle
- * @returns {string}
- */
-export function model_apply_delta(target_handle, source_handle) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.model_apply_delta(target_handle, source_handle);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * Apply a batch of remote Y.Doc glyph upserts/removals directly into `SessionArena`
- * (`track_changes = false`) and republish the shared `Arc<babelfont::Font>` snapshot.
- * @param {number} handle
- * @param {string} patch_json
- * @returns {number}
- */
-export function model_apply_remote_patch(handle, patch_json) {
-    const ptr0 = passStringToWasm0(patch_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_apply_remote_patch(handle, ptr0, len0);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] >>> 0;
-}
-
-/**
- * Close and free a `FontHandle` and clear its shared worker slot.
- * @param {number} handle
- * @returns {boolean}
- */
-export function model_close_font(handle) {
-    const ret = wasm.model_close_font(handle);
-    return ret !== 0;
-}
-
-/**
- * Compile a font handle directly on the current thread (used for speculative
- * `font.copy()` compiles in Pyodide/AI trials or single-threaded fallback).
- * @param {number} handle
- * @param {string} options_json
- * @returns {Uint8Array}
- */
-export function model_compile_handle(handle, options_json) {
-    const ptr0 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_compile_handle(handle, ptr0, len0);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
-    }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
-}
-
-/**
- * Compile a font from the lock-free `SHARED_FONT_SLOTS` directly on the
- * compile worker thread with zero JS/JSON serialization.
- * @param {number} handle
- * @param {string} options_json
- * @returns {Uint8Array}
- */
-export function model_compile_shared_handle(handle, options_json) {
-    const ptr0 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_compile_shared_handle(handle, ptr0, len0);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
-    }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
-}
-
-/**
- * O(1) copy-on-write clone of an open font (`FontDelta` layer, `track_changes = false`).
- * @param {number} handle
- * @returns {number}
- */
-export function model_copy_font(handle) {
-    const ret = wasm.model_copy_font(handle);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] >>> 0;
-}
-
-/**
- * Fast main-thread subset TTF compile directly from `SessionArena` for live
- * outline previews without worker round-trip overhead.
- * @param {number} handle
- * @param {string} subset_glyphs_json
- * @param {boolean} skip_features
- * @returns {Uint8Array}
- */
-export function model_fast_ttf_patch(handle, subset_glyphs_json, skip_features) {
-    const ptr0 = passStringToWasm0(subset_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_fast_ttf_patch(handle, ptr0, len0, skip_features);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
-    }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @returns {number}
- */
-export function model_get_drawing_lsb(handle, glyph_name, drawing_id) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_get_drawing_lsb(handle, ptr0, len0, ptr1, len1);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0];
-}
-
-/**
- * Pack a drawing's contours/nodes into a flat `Float64Array` for zero-allocation
- * 60fps canvas rendering:
- * `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`
- * `typeCode`: 0 = Move, 1 = Line, 2 = OffCurve, 3 = Curve, 4 = QCurve.
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @returns {Float64Array}
- */
-export function model_get_drawing_render_buffer(handle, glyph_name, drawing_id) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_get_drawing_render_buffer(handle, ptr0, len0, ptr1, len1);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
-    }
-    var v3 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
-    return v3;
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @returns {number}
- */
-export function model_get_drawing_rsb(handle, glyph_name, drawing_id) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_get_drawing_rsb(handle, ptr0, len0, ptr1, len1);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0];
-}
-
-/**
- * Fast summary of top-level font metadata (without serializing glyphs).
- * @param {number} handle
- * @returns {string}
- */
-export function model_get_font_meta_json(handle) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.model_get_font_meta_json(handle);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @returns {string}
- */
-export function model_get_glyph_json(handle, glyph_name) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.model_get_glyph_json(handle, ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
- * @param {number} handle
- * @returns {string}
- */
-export function model_get_glyph_names(handle) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.model_get_glyph_names(handle);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} plugin_id
- * @param {string} setting_id
- * @returns {string}
- */
-export function model_get_plugin_setting(handle, plugin_id, setting_id) {
-    let deferred4_0;
-    let deferred4_1;
-    try {
-        const ptr0 = passStringToWasm0(plugin_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(setting_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.model_get_plugin_setting(handle, ptr0, len0, ptr1, len1);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
-        if (ret[3]) {
-            ptr3 = 0; len3 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
-    } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-    }
-}
-
-/**
- * Read the glyph count of a published shared font slot (callable from any
- * thread attached to the shared `WebAssembly.Memory`).
- * @param {number} handle
- * @returns {number}
- */
-export function model_get_shared_font_glyph_count(handle) {
-    const ret = wasm.model_get_shared_font_glyph_count(handle);
-    return ret >>> 0;
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} shape_index
- * @param {number} node_index
- * @param {number} x
- * @param {number} y
- * @param {string} nodetype
- * @param {boolean} smooth
- * @returns {string}
- */
-export function model_insert_node(handle, glyph_name, drawing_id, shape_index, node_index, x, y, nodetype, smooth) {
-    let deferred5_0;
-    let deferred5_1;
-    try {
-        const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(nodetype, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.model_insert_node(handle, ptr0, len0, ptr1, len1, shape_index, node_index, x, y, ptr2, len2, smooth);
-        var ptr4 = ret[0];
-        var len4 = ret[1];
-        if (ret[3]) {
-            ptr4 = 0; len4 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred5_0 = ptr4;
-        deferred5_1 = len4;
-        return getStringFromWasm0(ptr4, len4);
-    } finally {
-        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
-    }
-}
-
-/**
- * Open a Babelfont JSON string into the Rust `SessionArena` and publish a
- * lock-free shared snapshot for the compile worker. Returns `FontHandle(u32)`.
- * @param {string} json
- * @param {boolean} automatics
- * @returns {number}
- */
-export function model_open_font_json(json, automatics) {
-    const ptr0 = passStringToWasm0(json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_open_font_json(ptr0, len0, automatics);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] >>> 0;
-}
-
-/**
- * Explicitly publish the latest materialized `Arc<babelfont::Font>` for
- * `handle` to the lock-free shared worker slot.
- * @param {number} handle
- */
-export function model_publish_shared(handle) {
-    const ret = wasm.model_publish_shared(handle);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} anchor_index
- */
-export function model_remove_anchor(handle, glyph_name, drawing_id, anchor_index) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_remove_anchor(handle, ptr0, len0, ptr1, len1, anchor_index);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * Remove a glyph by name from `SessionArena` without emitting local `ChangeOp`s
- * (used for inbound remote Y.Doc deletions).
- * @param {number} handle
- * @param {string} glyph_name
- * @returns {boolean}
- */
-export function model_remove_glyph_remote(handle, glyph_name) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_remove_glyph_remote(handle, ptr0, len0);
-    if (ret[2]) {
-        throw takeFromExternrefTable0(ret[1]);
-    }
-    return ret[0] !== 0;
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} shape_index
- * @param {number} node_index
- */
-export function model_remove_node(handle, glyph_name, drawing_id, shape_index, node_index) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_remove_node(handle, ptr0, len0, ptr1, len1, shape_index, node_index);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} lsb
- */
-export function model_set_drawing_lsb(handle, glyph_name, drawing_id, lsb) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_drawing_lsb(handle, ptr0, len0, ptr1, len1, lsb);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} rsb
- */
-export function model_set_drawing_rsb(handle, glyph_name, drawing_id, rsb) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_drawing_rsb(handle, ptr0, len0, ptr1, len1, rsb);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} width
- */
-export function model_set_drawing_width(handle, glyph_name, drawing_id, width) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_drawing_width(handle, ptr0, len0, ptr1, len1, width);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} station_id
- * @param {string} pair_key
- * @param {any} value
- */
-export function model_set_kerning_pair(handle, station_id, pair_key, value) {
-    const ptr0 = passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(pair_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_kerning_pair(handle, ptr0, len0, ptr1, len1, value);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} shape_index
- * @param {number} node_index
- * @param {number} x
- * @param {number} y
- */
-export function model_set_node_position(handle, glyph_name, drawing_id, shape_index, node_index, x, y) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_node_position(handle, ptr0, len0, ptr1, len1, shape_index, node_index, x, y);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} plugin_id
- * @param {string} setting_id
- * @param {string} value_json
- */
-export function model_set_plugin_setting(handle, plugin_id, setting_id, value_json) {
-    const ptr0 = passStringToWasm0(plugin_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(setting_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ptr2 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len2 = WASM_VECTOR_LEN;
-    const ret = wasm.model_set_plugin_setting(handle, ptr0, len0, ptr1, len1, ptr2, len2);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} text
- * @param {string} location_json
- * @param {string} features_json
- * @returns {string}
- */
-export function model_shape_font(handle, text, location_json, features_json) {
-    let deferred5_0;
-    let deferred5_1;
-    try {
-        const ptr0 = passStringToWasm0(text, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(location_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(features_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.model_shape_font(handle, ptr0, len0, ptr1, len1, ptr2, len2);
-        var ptr4 = ret[0];
-        var len4 = ret[1];
-        if (ret[3]) {
-            ptr4 = 0; len4 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred5_0 = ptr4;
-        deferred5_1 = len4;
-        return getStringFromWasm0(ptr4, len4);
-    } finally {
-        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
-    }
-}
-
-/**
- * Drain pending `ChangeOp` records emitted by mutations on `handle` as JSON.
- * @param {number} handle
- * @returns {string}
- */
-export function model_take_change_ops_json(handle) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.model_take_change_ops_json(handle);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * Serialize a `FontHandle` back to Babelfont JSON.
- * @param {number} handle
- * @returns {string}
- */
-export function model_to_json(handle) {
-    let deferred2_0;
-    let deferred2_1;
-    try {
-        const ret = wasm.model_to_json(handle);
-        var ptr1 = ret[0];
-        var len1 = ret[1];
-        if (ret[3]) {
-            ptr1 = 0; len1 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred2_0 = ptr1;
-        deferred2_1 = len1;
-        return getStringFromWasm0(ptr1, len1);
-    } finally {
-        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
-    }
-}
-
-/**
- * @param {number} handle
- * @param {string} glyph_name
- * @param {string} drawing_id
- * @param {number} anchor_index
- * @param {any} name
- * @param {any} x
- * @param {any} y
- */
-export function model_update_anchor(handle, glyph_name, drawing_id, anchor_index, name, x, y) {
-    const ptr0 = passStringToWasm0(glyph_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ptr1 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len1 = WASM_VECTOR_LEN;
-    const ret = wasm.model_update_anchor(handle, ptr0, len0, ptr1, len1, anchor_index, name, x, y);
-    if (ret[1]) {
-        throw takeFromExternrefTable0(ret[0]);
-    }
-}
-
-/**
- * Upsert a single glyph JSON into `SessionArena` without emitting local `ChangeOp`s
- * (used for sparse hydration and inbound remote Y.Doc updates).
- * @param {number} handle
- * @param {string} glyph_json
- */
-export function model_upsert_glyph_json(handle, glyph_json) {
-    const ptr0 = passStringToWasm0(glyph_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-    const len0 = WASM_VECTOR_LEN;
-    const ret = wasm.model_upsert_glyph_json(handle, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -2990,6 +2287,12 @@ export function store_font(babelfont_json) {
  * Synchronize worker derived caches after main-thread `DOC_STORE` updated
  * `SHARED_ACTIVE_FONT` in unified 1-copy shared-memory mode.
  * Leaves `FONT_CACHE`, `Y_DOC`, `GLYPH_DOCS`, and `DORMANT_GLYPH_STATES` empty.
+ *
+ * CW-5: When `!meta_changed` and only specific `changed_glyphs` changed,
+ * patches `SUBSET_FONT_CACHE` in place and preserves `LAST_COMPILED_TTF_CACHE`
+ * on off-subset edits (and keeps `SUBSET_FONT_CACHE` warm for in-subset edits
+ * while invalidating `LAST_COMPILED_TTF_CACHE` so the post-commit compile runs
+ * full `fontc`, preserving 100% Overlay-to-Full-Compile Point-Identity).
  * @param {string} changed_glyphs_json
  * @param {boolean} meta_changed
  * @returns {string}
@@ -3167,12 +2470,6 @@ function __wbg_get_imports(memory) {
         __wbg___wbindgen_is_undefined_1296fcc83c2da07a: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
-        },
-        __wbg___wbindgen_number_get_3330675b4e5c3680: function(arg0, arg1) {
-            const obj = arg1;
-            const ret = typeof(obj) === 'number' ? obj : undefined;
-            getDataViewMemory0().setFloat64(arg0 + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
-            getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
         },
         __wbg___wbindgen_string_get_7b8bc463f6cbeefe: function(arg0, arg1) {
             const obj = arg1;

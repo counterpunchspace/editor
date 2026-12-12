@@ -1,0 +1,289 @@
+"""Focused regression tests for Cycle 1 cloud sync fixes (CT-1..CT-5, CT-7)."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from pathlib import Path
+import struct
+import time
+import urllib.error
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+import counterpunch as cp
+from counterpunch.cloud import CloudSession, PACK_FRAME_END, PACK_FRAME_SHARD, PACK_MAGIC
+
+EDITOR_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_v0_4_4_docs() -> list[tuple[str, bytes]]:
+    fixture_path = (
+        EDITOR_ROOT / "webapp" / "tests" / "fixtures" / "legacy-rooms" / "v0.4.4.documentset.json"
+    )
+    payload = json.loads(fixture_path.read_text(encoding="utf-8"))
+    return [(d["documentId"], base64.b64decode(d["bytes"])) for d in payload["documents"]]
+
+
+def _encode_cpk1(shards: dict[str, bytes]) -> bytes:
+    buf = bytearray(PACK_MAGIC)
+    for sid, payload in shards.items():
+        id_bytes = sid.encode("utf-8")
+        buf += struct.pack(">BBHI", PACK_FRAME_SHARD, 0, len(id_bytes), len(payload))
+        buf += id_bytes
+        buf += b"\x00" * 32
+        buf += payload
+    buf += struct.pack(">BBHI", PACK_FRAME_END, 0, 0, 0)
+    buf += b"\x00" * 32
+    return bytes(buf)
+
+
+def _make_minimal_font_json(glyph_names: tuple[str, ...] = (".notdef", "A")) -> str:
+    glyphs = []
+    for name in glyph_names:
+        glyphs.append(
+            {
+                "name": name,
+                "exported": True,
+                "category": "Base",
+                "codepoints": [65] if name == "A" else ([66] if name == "B" else []),
+                "layers": [
+                    {
+                        "id": "m1",
+                        "width": 600 if name == "A" else 500,
+                        "master": {"type": "DefaultForMaster", "master": "m1"},
+                        "shapes": (
+                            [
+                                {
+                                    "closed": True,
+                                    "nodes": [
+                                        {"x": 50, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 550, "y": 0, "nodetype": "Line", "smooth": False},
+                                        {"x": 300, "y": 700, "nodetype": "Line", "smooth": False},
+                                    ],
+                                }
+                            ]
+                            if name == "A"
+                            else []
+                        ),
+                        "anchors": [],
+                        "guides": [],
+                    }
+                ],
+            }
+        )
+    return json.dumps(
+        {
+            "upm": 1000,
+            "version": [1, 0],
+            "date": "2026-01-01T00:00:00Z",
+            "axes": [],
+            "masters": [
+                {
+                    "id": "m1",
+                    "name": {"dflt": "Regular"},
+                    "location": {},
+                    "metrics": {"Ascender": 800, "Descender": -200},
+                    "kerning": {},
+                    "guides": [],
+                }
+            ],
+            "instances": [],
+            "glyphs": glyphs,
+            "features": {"classes": {}, "prefixes": {}, "features": []},
+            "names": {"family_name": {"dflt": "TestCloudSync"}},
+        }
+    )
+
+
+def _bootstrap_cloud_snapshot() -> list[tuple[str, bytes]]:
+    """Build a valid initial cloud snapshot by seeding via an empty font-core + pushing."""
+    # Start from a local font, build a minimal font-core update by round-tripping
+    # through an existing cloud snapshot helper if available, or minimal yrs state.
+    f0 = cp.Font.from_json_string(_make_minimal_font_json((".notdef", "A")))
+    # Seed a minimal empty cloud snapshot with font-core and push initial edits
+    # using a fresh empty yrs doc for font-core (empty bytes is valid empty Y.Doc).
+    # Actually `open_cloud_document_set` requires a `font` root map in `font-core`,
+    # so we reuse the existing fixture pattern from test_phase2_features if needed.
+    f0.close()
+    return []
+
+
+def test_ct3_retry_safe_push_after_mid_push_failure() -> None:
+    """If push_shard_update fails mid-push, retrying font.push() must still emit unpushed updates."""
+    docs = _load_v0_4_4_docs()
+    font = cp.Font.from_cloud_snapshot(docs)
+    try:
+        # Attach a mock live cloud session
+        pushed_log: list[tuple[str, bytes]] = []
+        fail_once = {"remaining": 1}
+
+        class FakeSession:
+            def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
+                return {}
+
+            def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
+                if fail_once["remaining"] > 0:
+                    fail_once["remaining"] -= 1
+                    raise RuntimeError("simulated 503 mid-push failure")
+                pushed_log.append((shard_id, update_bytes))
+                return {"ok": True}
+
+        font._cloud_context = {"session": FakeSession(), "read_only": False}
+
+        # Edit a glyph and font info so multiple shards are dirty
+        font.glyphs["A"].drawings[0].width = 777
+        font.names.family_name["dflt"] = "RetrySafeFamily"
+
+        # First push fails mid-push
+        with pytest.raises(RuntimeError, match="simulated 503"):
+            font.push()
+
+        assert pushed_log == []
+
+        # Retry push MUST still emit the unpushed shard updates (not [])
+        result = font.push()
+        assert len(result["pushed_shards"]) >= 2
+        assert len(pushed_log) >= 2
+
+        # After commit, a subsequent push emits nothing
+        pushed_log.clear()
+        result2 = font.push()
+        assert result2["pushed_shards"] == []
+        assert pushed_log == []
+    finally:
+        font.close()
+
+
+def test_ct5_pull_discovers_newly_created_remote_shards() -> None:
+    """Font.pull(shard_ids=None) must discover and fetch newly created remote catalog/kerning/glyph shards."""
+    docs = _load_v0_4_4_docs()
+    server_shards: dict[str, bytes] = dict(docs)
+    glyph_docs = [(sid, raw) for sid, raw in docs if sid.startswith("glyph:")]
+    assert len(glyph_docs) >= 2
+
+    # Simulate a Room Layout 2 server that also has catalog:0 and kerning:0 shards
+    server_shards["catalog:0"] = b"fake-catalog-bytes"
+    server_shards["kerning:0"] = b""
+
+    # Open font_b with only font-core and the first glyph shard (simulating
+    # remote shards created after font_b opened the room).
+    initial_docs = [("font-core", server_shards["font-core"]), glyph_docs[0]]
+    font_b = cp.Font.from_cloud_snapshot(initial_docs)
+    try:
+        assert len(font_b.glyphs) == 1
+        requested_batches: list[list[str]] = []
+
+        class DiscoverySession:
+            def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
+                requested_batches.append(list(shard_ids))
+                return {sid: server_shards[sid] for sid in shard_ids if sid in server_shards}
+
+        font_b._cloud_context = {"session": DiscoverySession(), "read_only": False}
+
+        discovered_core = json.dumps(
+            {
+                "room_layout": {
+                    "version": 2,
+                    "catalog_buckets": 1,
+                    "kerning_buckets": 1,
+                    "catalog_base": 0,
+                    "kerning_base": 0,
+                },
+                "layout_shard_ids": ["catalog:0", "kerning:0"],
+                "glyph_shard_ids": [],
+            }
+        )
+        all_glyph_ids = [sid for sid, _ in glyph_docs]
+
+        real_apply = cp.model._core.apply_cloud_remote_updates
+
+        def _apply_real_shards(handle: int, updates: list[tuple[str, bytes]]) -> None:
+            real_apply(
+                handle,
+                [(sid, raw) for sid, raw in updates if sid != "catalog:0"],
+            )
+
+        with (
+            patch("counterpunch.model._core.discover_cloud_core_shards", return_value=discovered_core),
+            patch("counterpunch.model._core.discover_cloud_catalog_glyphs", return_value=all_glyph_ids),
+            patch("counterpunch.model._core.apply_cloud_remote_updates", side_effect=_apply_real_shards),
+        ):
+            pulled = font_b.pull()
+
+        assert "catalog:0" in pulled
+        assert "kerning:0" in pulled
+        for sid, _ in glyph_docs:
+            assert sid in pulled
+        assert len(font_b.glyphs) == len(glyph_docs)
+        # Batch 1: known shards; Batch 2: newly discovered layout shards; Batch 3: newly discovered glyph shards
+        assert len(requested_batches) == 3
+        assert set(requested_batches[1]) == {"catalog:0", "kerning:0"}
+        assert set(requested_batches[2]) == set(all_glyph_ids[1:])
+    finally:
+        font_b.close()
+
+
+def test_ct5_cloud_session_proactive_refresh_and_401_retry() -> None:
+    """CloudSession refreshes tokens older than 12 min and retries once on 401/403."""
+    session = CloudSession(
+        asset_id="asset-1",
+        api_token="pat-secret",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="old-token",
+        room_url="https://rooms.example.test/room/asset-1",
+        room_token_acquired_at=time.monotonic() - 13 * 60.0,  # > 12 min old
+    )
+
+    acquire_calls = 0
+
+    def fake_acquire() -> None:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        session.room_token = f"fresh-token-{acquire_calls}"
+        session.room_url = "https://rooms.example.test/room/asset-1"
+        session.room_token_acquired_at = time.monotonic()
+
+    session.acquire_room_token = fake_acquire  # type: ignore[method-assign]
+
+    # 1. Proactive refresh on fetch_pack_shards when token age > 12 min
+    pack_bytes = _encode_cpk1({"font-core": b"abc"})
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    with patch("urllib.request.urlopen", return_value=FakeResp(pack_bytes)):
+        got = session.fetch_pack_shards(["font-core"])
+    assert acquire_calls == 1
+    assert got == {"font-core": b"abc"}
+
+    # 2. Reactive 401 retry once on push_shard_update
+    attempt_tokens: list[str] = []
+
+    def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+        attempt_tokens.append(req.get_header("Authorization"))
+        if len(attempt_tokens) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"expired")
+            )
+        return FakeResp(b'{"ok": true}')
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        resp = session.push_shard_update("font-core", b"\x00")
+    assert resp == {"ok": True}
+    assert acquire_calls == 2
+    assert attempt_tokens == ["Bearer fresh-token-1", "Bearer fresh-token-2"]

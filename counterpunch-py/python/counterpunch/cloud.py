@@ -16,6 +16,7 @@ import json
 import os
 import ssl
 import struct
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -34,6 +35,7 @@ PACK_FRAME_END = 4
 PACK_FRAME_DEFERRED = 5
 PACK_DIGEST_BYTES = 32
 PACK_BATCH_SIZE = 256
+ROOM_TOKEN_REFRESH_AGE_SECONDS = 12 * 60.0
 
 
 def resolve_api_token(token: str | None = None) -> str:
@@ -107,6 +109,15 @@ class CloudSession:
     role: str = ""
     client_id: str = field(default_factory=lambda: f"cp-py-{uuid.uuid4().hex[:12]}")
     seq: int = 0
+    room_token_acquired_at: float = 0.0
+
+    def _ensure_fresh_room_token(self) -> None:
+        if (
+            not self.room_token
+            or not self.room_url
+            or (time.monotonic() - self.room_token_acquired_at) > ROOM_TOKEN_REFRESH_AGE_SECONDS
+        ):
+            self.acquire_room_token()
 
     def acquire_room_token(self) -> None:
         base = self.api_url.rstrip("/")
@@ -143,47 +154,55 @@ class CloudSession:
         self.room_token = str(token)
         self.room_url = str(room_url).rstrip("/")
         self.role = str(payload.get("role", ""))
+        self.room_token_acquired_at = time.monotonic()
 
     def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
         if not shard_ids:
             return {}
-        if not self.room_token or not self.room_url:
-            self.acquire_room_token()
+        self._ensure_fresh_room_token()
 
         pending = list(dict.fromkeys(shard_ids))
         collected: dict[str, bytes] = {}
-        url = f"{self.room_url}/pack"
 
         while pending:
             batch = pending[:PACK_BATCH_SIZE]
             pending = pending[PACK_BATCH_SIZE:]
             body = json.dumps({"ids": batch}).encode("utf-8")
-            req = urllib.request.Request(
-                url,
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {self.room_token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/vnd.counterpunch.shard-pack",
-                    "User-Agent": "counterpunch-py/0.1.0",
-                },
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(
-                    req, timeout=60, context=_make_ssl_context(url)
-                ) as resp:
-                    raw = resp.read()
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")
-                if exc.code in (401, 403):
-                    raise PermissionError(
-                        f"Counterpunch collab pack auth failed ({exc.code}): {err_body}"
-                    ) from exc
-                raise RuntimeError(
-                    f"Counterpunch collab pack request failed ({exc.code}): {err_body}"
-                ) from exc
 
+            raw: bytes | None = None
+            for attempt in range(2):
+                url = f"{self.room_url}/pack"
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {self.room_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/vnd.counterpunch.shard-pack",
+                        "User-Agent": "counterpunch-py/0.1.0",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(
+                        req, timeout=60, context=_make_ssl_context(url)
+                    ) as resp:
+                        raw = resp.read()
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    if exc.code in (401, 403):
+                        if attempt == 0:
+                            self.acquire_room_token()
+                            continue
+                        raise PermissionError(
+                            f"Counterpunch collab pack auth failed ({exc.code}): {err_body}"
+                        ) from exc
+                    raise RuntimeError(
+                        f"Counterpunch collab pack request failed ({exc.code}): {err_body}"
+                    ) from exc
+
+            assert raw is not None
             got, deferred = parse_cpk1_pack(raw)
             collected.update(got)
             if deferred:
@@ -221,12 +240,10 @@ class CloudSession:
 
     def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
         """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`."""
-        if not self.room_token or not self.room_url:
-            self.acquire_room_token()
+        self._ensure_fresh_room_token()
 
         self.seq += 1
         shard_path = shard_id.replace(":", "/")
-        url = f"{self.room_url}/shards/{shard_path}/live"
         body = json.dumps(
             {
                 "clientId": self.client_id,
@@ -234,30 +251,37 @@ class CloudSession:
                 "update": base64.b64encode(update_bytes).decode("ascii"),
             }
         ).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers={
-                "Authorization": f"Bearer {self.room_token}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "counterpunch-py/0.1.0",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=60, context=_make_ssl_context(url)) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {"ok": True}
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            if exc.code in (401, 403):
-                raise PermissionError(
-                    f"Counterpunch collab push denied ({exc.code}) on shard '{shard_id}': {err_body}"
+
+        for attempt in range(2):
+            url = f"{self.room_url}/shards/{shard_path}/live"
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {self.room_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": "counterpunch-py/0.1.0",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60, context=_make_ssl_context(url)) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return json.loads(raw) if raw.strip() else {"ok": True}
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if exc.code in (401, 403):
+                    if attempt == 0:
+                        self.acquire_room_token()
+                        continue
+                    raise PermissionError(
+                        f"Counterpunch collab push denied ({exc.code}) on shard '{shard_id}': {err_body}"
+                    ) from exc
+                raise RuntimeError(
+                    f"Counterpunch collab push failed ({exc.code}) on shard '{shard_id}': {err_body}"
                 ) from exc
-            raise RuntimeError(
-                f"Counterpunch collab push failed ({exc.code}) on shard '{shard_id}': {err_body}"
-            ) from exc
+        raise RuntimeError(f"Counterpunch collab push failed on shard '{shard_id}'")
 
 
 def fetch_cloud_room_documents(

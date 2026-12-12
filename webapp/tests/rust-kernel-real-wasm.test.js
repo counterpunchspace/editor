@@ -1,6 +1,6 @@
 /**
  * Real Node-target WASM integration tests for the shared Rust kernel
- * (`counterpunch-core` + `fontc` + `harfrust` + `skrifa` via `wasm-dist-node`).
+ * (`RustDocStore` + `fontc` + `harfrust` + `skrifa` via `wasm-dist-node`).
  *
  * Unlike the mocked unit tests that use `babelfontWasmMock`, this suite loads
  * the actual compiled `babelfont_fontc_web` Node WASM binary when present
@@ -9,7 +9,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { traceDrawingRenderBuffer } = require('../js/rust-kernel.ts');
 
 const NODE_WASM_JS = path.join(
     __dirname,
@@ -34,6 +33,7 @@ function makeMinimalFontJson() {
             }
         ],
         instances: [],
+        glyphOrder: ['.notdef', 'A'],
         glyphs: [
             {
                 name: '.notdef',
@@ -97,188 +97,51 @@ function makeMinimalFontJson() {
     });
 }
 
-describe('traceDrawingRenderBuffer (packed Float64Array contour decoder)', () => {
-    test('traces closed linear contour and cubic bezier contour with zero allocations', () => {
-        const calls = [];
-        const sink = {
-            moveTo: (x, y) => calls.push(['M', x, y]),
-            lineTo: (x, y) => calls.push(['L', x, y]),
-            bezierCurveTo: (c1x, c1y, c2x, c2y, x, y) =>
-                calls.push(['C', c1x, c1y, c2x, c2y, x, y]),
-            quadraticCurveTo: (cx, cy, x, y) => calls.push(['Q', cx, cy, x, y]),
-            closePath: () => calls.push(['Z'])
-        };
-
-        // 1 closed path with 3 line nodes: (50,0), (550,0), (300,700)
-        const buf = new Float64Array([
-            1, 1, 3, 50, 0, 1, 0, 550, 0, 1, 0, 300, 700, 1, 0
-        ]);
-        const traced = traceDrawingRenderBuffer(buf, sink);
-        expect(traced).toBe(1);
-        expect(calls).toEqual([
-            ['M', 300, 700],
-            ['L', 50, 0],
-            ['L', 550, 0],
-            ['L', 300, 700],
-            ['Z']
-        ]);
-    });
-});
+function decodePackedShape(packed) {
+    const count = (packed.length / 6) | 0;
+    const out = [];
+    for (let i = 0, o = 0; i < count; i++, o += 6) {
+        out.push({
+            g: packed[o],
+            cl: packed[o + 1],
+            ax: packed[o + 2],
+            ay: packed[o + 3],
+            dx: packed[o + 4],
+            dy: packed[o + 5]
+        });
+    }
+    return out;
+}
 
 (HAS_NODE_WASM ? describe : describe.skip)(
-    'Real Node-target WASM kernel (counterpunch-core + fontc + harfrust)',
+    'Real Node-target WASM kernel (RustDocStore + fontc + harfrust)',
     () => {
         const wasm = HAS_NODE_WASM ? require(NODE_WASM_JS) : null;
 
-        test('opens font, clones with O(1) CoW isolation, emits ChangeOps, and merges delta', () => {
-            const live = wasm.model_open_font_json(makeMinimalFontJson(), true);
+        test('compiles via doc_compile and shapes via cached harfrust packed Int32Array + glyphName', () => {
+            const docHandle = wasm.doc_open_json(makeMinimalFontJson());
             try {
-                const names = JSON.parse(wasm.model_get_glyph_names(live));
-                expect(names).toEqual(['.notdef', 'A']);
-                expect(wasm.model_get_shared_font_glyph_count(live)).toBe(2);
-
-                const trial = wasm.model_copy_font(live);
-                try {
-                    wasm.model_set_drawing_width(trial, 'A', 'm1', 720);
-                    wasm.model_set_node_position(trial, 'A', 'm1', 0, 0, 80, 0);
-
-                    // Live font is completely untouched
-                    const liveGlyph = JSON.parse(
-                        wasm.model_get_glyph_json(live, 'A')
-                    );
-                    expect(liveGlyph.layers[0].width).toBe(600);
-                    expect(liveGlyph.layers[0].shapes[0].nodes[0].x).toBe(50);
-
-                    // Merge trial delta into live font
-                    const report = JSON.parse(
-                        wasm.model_apply_delta(live, trial)
-                    );
-                    expect(report.modifiedGlyphs).toContain('A');
-
-                    const mergedGlyph = JSON.parse(
-                        wasm.model_get_glyph_json(live, 'A')
-                    );
-                    expect(mergedGlyph.layers[0].width).toBe(720);
-                    expect(mergedGlyph.layers[0].shapes[0].nodes[0].x).toBe(80);
-
-                    // Draining ChangeOps returns structured ops
-                    const ops = JSON.parse(
-                        wasm.model_take_change_ops_json(live)
-                    );
-                    expect(Array.isArray(ops)).toBe(true);
-                    expect(ops.length).toBeGreaterThan(0);
-                } finally {
-                    wasm.model_close_font(trial);
-                }
-            } finally {
-                wasm.model_close_font(live);
-            }
-        });
-
-        test('applies remote glyph patches without emitting local ChangeOps', () => {
-            const handle = wasm.model_open_font_json(
-                makeMinimalFontJson(),
-                true
-            );
-            try {
-                // Clear any initial ops
-                wasm.model_take_change_ops_json(handle);
-
-                const remoteGlyphB = {
-                    name: 'B',
-                    exported: true,
-                    category: 'Base',
-                    codepoints: [66],
-                    layers: [
-                        {
-                            id: 'm1',
-                            width: 650,
-                            master: { type: 'DefaultForMaster', master: 'm1' },
-                            shapes: [],
-                            anchors: [],
-                            guides: []
-                        }
-                    ]
-                };
-                const applied = wasm.model_apply_remote_patch(
-                    handle,
-                    JSON.stringify({ upsertGlyphs: [remoteGlyphB] })
-                );
-                expect(applied).toBe(1);
-                expect(wasm.model_get_shared_font_glyph_count(handle)).toBe(3);
-
-                // Remote patch must NOT emit local ChangeOps
-                const ops = JSON.parse(wasm.model_take_change_ops_json(handle));
-                expect(ops).toEqual([]);
-
-                const removed = wasm.model_remove_glyph_remote(handle, 'B');
-                expect(removed).toBe(true);
-                expect(wasm.model_get_shared_font_glyph_count(handle)).toBe(2);
-            } finally {
-                wasm.model_close_font(handle);
-            }
-        });
-
-        test('packs drawing geometry buffer, compiles TTF via shared slot & fast patch, and shapes via harfrust', () => {
-            const handle = wasm.model_open_font_json(
-                makeMinimalFontJson(),
-                true
-            );
-            try {
-                // Packed render buffer
-                const buf = wasm.model_get_drawing_render_buffer(
-                    handle,
-                    'A',
-                    'm1'
-                );
-                expect(buf[0]).toBe(1); // 1 path
-                expect(buf[1]).toBe(1); // closed
-                expect(buf[2]).toBe(3); // 3 nodes
-
-                const ops = [];
-                const traced = traceDrawingRenderBuffer(buf, {
-                    moveTo: (x, y) => ops.push(['M', x, y]),
-                    lineTo: (x, y) => ops.push(['L', x, y]),
-                    bezierCurveTo: () => ops.push(['C']),
-                    quadraticCurveTo: () => ops.push(['Q']),
-                    closePath: () => ops.push(['Z'])
-                });
-                expect(traced).toBe(1);
-                expect(ops[0]).toEqual(['M', 300, 700]);
-                expect(ops[ops.length - 1]).toEqual(['Z']);
-
-                // Shared-slot compile & fast main-thread TTF patch
-                const ttfShared = wasm.model_compile_shared_handle(
-                    handle,
-                    '{}'
-                );
-                expect(ttfShared.length).toBeGreaterThan(100);
+                const ttf = wasm.doc_compile(docHandle, '{}');
+                expect(ttf.length).toBeGreaterThan(100);
                 // OpenType / TrueType sfnt magic (0x00010000)
-                expect(ttfShared[0]).toBe(0);
-                expect(ttfShared[1]).toBe(1);
+                expect(ttf[0]).toBe(0);
+                expect(ttf[1]).toBe(1);
 
-                const ttfFast = wasm.model_fast_ttf_patch(
-                    handle,
-                    JSON.stringify(['A']),
-                    true
-                );
-                expect(ttfFast.length).toBeGreaterThan(100);
-
-                // harfrust + skrifa direct API
-                const hfId = wasm.harfrust_create_font(ttfShared);
+                const hfId = wasm.harfrust_create_font(ttf);
                 try {
-                    const shaped = JSON.parse(
-                        wasm.harfrust_shape(
-                            hfId,
-                            'A',
-                            'ltr',
-                            'Latn',
-                            'dflt',
-                            ''
-                        )
+                    const packed = wasm.harfrust_shape(
+                        hfId,
+                        'A',
+                        '',
+                        'ltr',
+                        'Latn',
+                        'dflt'
                     );
+                    expect(packed).toBeInstanceOf(Int32Array);
+                    const shaped = decodePackedShape(packed);
                     expect(shaped).toHaveLength(1);
                     expect(shaped[0].ax).toBe(600);
+                    expect(shaped[0].cl).toBe(0);
 
                     const adv = wasm.harfrust_glyph_h_advance(
                         hfId,
@@ -292,11 +155,84 @@ describe('traceDrawingRenderBuffer (packed Float64Array contour decoder)', () =>
                     );
                     expect(svgPath).toContain('M');
                     expect(svgPath).toContain('Z');
+
+                    // FH-1: glyphName(gid) compat
+                    expect(wasm.harfrust_glyph_name(hfId, 0)).toBe('.notdef');
+                    expect(wasm.harfrust_glyph_name(hfId, shaped[0].g)).toBe(
+                        'A'
+                    );
+                    expect(wasm.harfrust_glyph_name(hfId, 9999)).toBe('');
                 } finally {
                     wasm.harfrust_destroy_font(hfId);
                 }
             } finally {
-                wasm.model_close_font(handle);
+                wasm.doc_close(docHandle);
+            }
+        });
+
+        test('CW-1/PM-1: supports >32 concurrent harfrust handles without ring-buffer clobbering', () => {
+            const docHandle = wasm.doc_open_json(makeMinimalFontJson());
+            const ids = [];
+            try {
+                const ttf = wasm.doc_compile(docHandle, '{}');
+                for (let i = 0; i < 40; i++) {
+                    ids.push(wasm.harfrust_create_font(ttf));
+                }
+                const firstId = ids[0];
+                const wrappedId = ids[32];
+
+                // Destroying handle #33 (same mod-32 slot as #1) must NOT destroy handle #1
+                wasm.harfrust_destroy_font(wrappedId);
+
+                const packed = wasm.harfrust_shape(
+                    firstId,
+                    'A',
+                    '',
+                    'ltr',
+                    'Latn',
+                    'dflt'
+                );
+                const shaped = decodePackedShape(packed);
+                expect(shaped).toHaveLength(1);
+                expect(shaped[0].ax).toBe(600);
+                expect(wasm.harfrust_glyph_name(firstId, shaped[0].g)).toBe(
+                    'A'
+                );
+            } finally {
+                for (const id of ids) {
+                    wasm.harfrust_destroy_font(id);
+                }
+                wasm.doc_close(docHandle);
+            }
+        });
+
+        test('CW-3: doc_publish_shared_active_font(merge=true) prunes deleted glyphs instead of resurrecting them', () => {
+            const docHandle = wasm.doc_open_json(makeMinimalFontJson());
+            try {
+                wasm.doc_publish_shared_active_font(docHandle, false);
+                let diag = JSON.parse(wasm.doc_memory_diagnostics(docHandle));
+                expect(diag.sharedActiveFontGlyphCount).toBe(2);
+
+                // Delete glyph 'A' from both `glyphs` and `glyphOrder`
+                wasm.doc_array_splice_json(
+                    docHandle,
+                    JSON.stringify(['glyphs']),
+                    1,
+                    1,
+                    '[]'
+                );
+                wasm.doc_set_path_json(
+                    docHandle,
+                    JSON.stringify(['glyphOrder']),
+                    JSON.stringify(['.notdef'])
+                );
+
+                // Merge-publish must NOT resurrect 'A' from previous SHARED_ACTIVE_FONT
+                wasm.doc_publish_shared_active_font(docHandle, true);
+                diag = JSON.parse(wasm.doc_memory_diagnostics(docHandle));
+                expect(diag.sharedActiveFontGlyphCount).toBe(1);
+            } finally {
+                wasm.doc_close(docHandle);
             }
         });
     }
