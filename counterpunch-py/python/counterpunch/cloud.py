@@ -461,10 +461,52 @@ class CloudSession:
 
         self.seq += 1
         shard_path = shard_id.replace(":", "/")
+        txn_id = f"{self.client_id}:{self.seq}:{uuid.uuid4().hex[:8]}"
+        is_glyph_shard = shard_id.startswith("glyph:")
+        changes: list[dict[str, object]] = []
+        if not is_glyph_shard:
+            if shard_id == "features":
+                changes.append({"path": "features", "op": "replace"})
+            elif shard_id.startswith("kerning:"):
+                changes.append({"path": "masters", "op": "replace"})
+            elif shard_id.startswith("catalog:"):
+                changes.append({"path": "glyphCatalog", "op": "replace"})
+            else:
+                changes.append({"path": "font", "op": "replace"})
+        envelope: dict[str, object] = {
+            "schemaVersion": 1,
+            "transactionId": txn_id,
+            "localSequence": self.seq,
+            "roomSequence": None,
+            "baseRevision": None,
+            "changes": changes,
+            "metadata": {
+                "editType": "outline" if is_glyph_shard else "font",
+                "editSource": "counterpunch-py",
+                "compileChangeSource": "remote",
+                "changedGlyphNames": [],
+                "changedLayerIds": [],
+                "workerReplayTargets": [],
+                "historyItemId": txn_id,
+                "historyAction": "edit",
+                "undoScope": "glyph" if is_glyph_shard else "font",
+                "allGlyphsChanged": True,
+            },
+            "source": "counterpunch-py",
+            "label": "Python edit",
+            "summary": f"counterpunch-py update ({shard_id})",
+            "windowId": self.client_id,
+            "timestamp": int(time.time() * 1000),
+        }
+        if is_glyph_shard:
+            envelope["glyphRevision"] = txn_id
+
         body = json.dumps(
             {
                 "clientId": self.client_id,
                 "seq": self.seq,
+                "clientTransactionId": txn_id,
+                "collaborationMessages": [envelope],
                 "update": base64.b64encode(update_bytes).decode("ascii"),
             }
         ).encode("utf-8")
