@@ -466,13 +466,39 @@ class CloudSession:
         changes: list[dict[str, object]] = []
         if not is_glyph_shard:
             if shard_id == "features":
-                changes.append({"path": "features", "op": "replace"})
+                changes.append({"path": "features", "op": "set"})
             elif shard_id.startswith("kerning:"):
-                changes.append({"path": "masters", "op": "replace"})
+                changes.append({"path": "masters", "op": "set"})
             elif shard_id.startswith("catalog:"):
-                changes.append({"path": "glyphCatalog", "op": "replace"})
+                changes.append({"path": "glyphCatalog", "op": "set"})
+                changes.append({"path": "glyphOrder", "op": "set"})
             else:
-                changes.append({"path": "font", "op": "replace"})
+                for key in (
+                    "masters",
+                    "names",
+                    "axes",
+                    "instances",
+                    "glyphOrder",
+                    "first_kern_groups",
+                    "second_kern_groups",
+                    "upm",
+                    "version",
+                    "features",
+                ):
+                    changes.append({"path": key, "op": "set"})
+        metadata: dict[str, object] = {
+            "editType": "outline" if is_glyph_shard else "font",
+            "editSource": "counterpunch-py",
+            "compileChangeSource": "remote",
+            "changedGlyphNames": [],
+            "changedLayerIds": [],
+            "workerReplayTargets": [],
+            "historyItemId": txn_id,
+            "historyAction": "edit",
+            "undoScope": "glyph" if is_glyph_shard else "font",
+        }
+        if is_glyph_shard:
+            metadata["allGlyphsChanged"] = True
         envelope: dict[str, object] = {
             "schemaVersion": 1,
             "transactionId": txn_id,
@@ -480,18 +506,7 @@ class CloudSession:
             "roomSequence": None,
             "baseRevision": None,
             "changes": changes,
-            "metadata": {
-                "editType": "outline" if is_glyph_shard else "font",
-                "editSource": "counterpunch-py",
-                "compileChangeSource": "remote",
-                "changedGlyphNames": [],
-                "changedLayerIds": [],
-                "workerReplayTargets": [],
-                "historyItemId": txn_id,
-                "historyAction": "edit",
-                "undoScope": "glyph" if is_glyph_shard else "font",
-                "allGlyphsChanged": True,
-            },
+            "metadata": metadata,
             "source": "counterpunch-py",
             "label": "Python edit",
             "summary": f"counterpunch-py update ({shard_id})",
