@@ -44,6 +44,8 @@ export interface HarfrustCompatFace {
     readonly blob: HarfrustCompatBlob;
     reference_table(tag: string): Uint8Array | null;
     collectUnicodes(): Set<number>;
+    getTableFeatureTags(tableTag: string): string[];
+    getTableScriptTags(tableTag: string): string[];
     listNames(): Array<{ nameId: number; language: string }>;
     getName(nameId: number, language?: string): string;
     destroy(): void;
@@ -261,6 +263,39 @@ function parseNameTable(
     return entries;
 }
 
+function readOtLayoutTagList(
+    tableBytes: Uint8Array | null,
+    headerListOffsetPos: number
+): string[] {
+    if (!tableBytes || tableBytes.byteLength < headerListOffsetPos + 2) {
+        return [];
+    }
+    const view = new DataView(
+        tableBytes.buffer,
+        tableBytes.byteOffset,
+        tableBytes.byteLength
+    );
+    const listOffset = view.getUint16(headerListOffsetPos, false);
+    if (listOffset === 0 || listOffset + 2 > tableBytes.byteLength) {
+        return [];
+    }
+    const count = view.getUint16(listOffset, false);
+    const tags: string[] = [];
+    for (let i = 0; i < count; i++) {
+        const rec = listOffset + 2 + i * 6;
+        if (rec + 6 > tableBytes.byteLength) break;
+        tags.push(
+            String.fromCharCode(
+                tableBytes[rec],
+                tableBytes[rec + 1],
+                tableBytes[rec + 2],
+                tableBytes[rec + 3]
+            )
+        );
+    }
+    return tags;
+}
+
 function buildHarfrustHbCompat(): HarfrustHbCompatApi {
     return {
         createBlob(fontBytes: Uint8Array): HarfrustCompatBlob {
@@ -299,6 +334,18 @@ function buildHarfrustHbCompat(): HarfrustHbCompatApi {
                 },
                 collectUnicodes(): Set<number> {
                     return collectCmapUnicodes(getTables().get('cmap') ?? null);
+                },
+                getTableScriptTags(tableTag: string): string[] {
+                    return readOtLayoutTagList(
+                        getTables().get(tableTag) ?? null,
+                        4
+                    );
+                },
+                getTableFeatureTags(tableTag: string): string[] {
+                    return readOtLayoutTagList(
+                        getTables().get(tableTag) ?? null,
+                        6
+                    );
                 },
                 listNames(): Array<{ nameId: number; language: string }> {
                     return getNames().map(({ nameId, language }) => ({
