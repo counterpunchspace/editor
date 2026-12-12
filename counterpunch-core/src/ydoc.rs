@@ -553,7 +553,7 @@ impl CloudRoomState {
         // 3. Write font-core (and Room Layout 2 `features`, `catalog:*`, `kerning:*` shards)
         if touched_core {
             // CT-7: serialize only header fields — never `serde_json::to_value(font)` over all glyphs!
-            let mut header_obj = serialize_font_header_fields(font)?;
+            let header_obj = serialize_font_header_fields(font)?;
             let glyph_order: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
 
             // Room Layout 2: sync `catalog:<n>`, `features`, and `kerning:<n>` shards
@@ -663,20 +663,9 @@ impl CloudRoomState {
                 }
             }
 
-            // Sync `font-core`
+            // Sync `font-core` (in Layout 2, `sync_core_font_into_ymap` strips
+            // `kerning` and `kerning_rtl` from `masters`).
             let is_layout2 = self.room_layout.is_some();
-            if is_layout2 {
-                // CT-16: Room Layout 2 keeps kerning exclusively in `kerning:<n>`
-                // shards; strip `kerning` / `kerning_rtl` from `font-core.masters`.
-                if let Some(JsonValue::Array(masters)) = header_obj.get_mut("masters") {
-                    for master in masters.iter_mut() {
-                        if let Some(mobj) = master.as_object_mut() {
-                            mobj.remove("kerning");
-                            mobj.remove("kerning_rtl");
-                        }
-                    }
-                }
-            }
             let core_doc = self
                 .docs
                 .entry("font-core".to_string())
@@ -1757,8 +1746,11 @@ fn sync_core_font_into_ymap(
                 }
                 let mut cloned = m.clone();
                 if let Some(mobj) = cloned.as_object_mut() {
-                    mobj.insert("kerning".to_string(), JsonValue::Object(JsonMap::new()));
-                    mobj.insert("kerning_rtl".to_string(), JsonValue::Object(JsonMap::new()));
+                    // CT-16b: Room Layout 2 keeps kerning exclusively in
+                    // `kerning:<n>` shards; omit `kerning` / `kerning_rtl` keys
+                    // from `font-core.masters` (never write empty `{}` maps).
+                    mobj.remove("kerning");
+                    mobj.remove("kerning_rtl");
                 }
                 cloned
             })
@@ -2624,12 +2616,27 @@ mod stage4b_tests {
         let updates_after_commit = state.encode_push_updates(&font, &[], &[], false).unwrap();
         assert!(updates_after_commit.is_empty());
 
-        // CT-1: Verify font-core nested fields are Y.Map / Y.Array, NEVER Any::Map / Any::Array
+        // CT-1 & CT-16b: Verify font-core nested fields are Y.Map / Y.Array, NEVER Any::Map / Any::Array,
+        // and Layout 2 masters strip `kerning` / `kerning_rtl` keys completely.
         {
             let cdoc = &state.docs["font-core"];
             let txn = cdoc.transact();
             let fmap = txn.get_map("font").unwrap();
             assert!(matches!(fmap.get(&txn, "masters"), Some(Value::YArray(_))));
+            if let Some(Value::YArray(masters_arr)) = fmap.get(&txn, "masters") {
+                for mval in masters_arr.iter(&txn) {
+                    if let Value::YMap(mmap) = mval {
+                        assert!(
+                            mmap.get(&txn, "kerning").is_none(),
+                            "Layout 2 font-core master must not carry a kerning key"
+                        );
+                        assert!(
+                            mmap.get(&txn, "kerning_rtl").is_none(),
+                            "Layout 2 font-core master must not carry a kerning_rtl key"
+                        );
+                    }
+                }
+            }
             assert!(matches!(fmap.get(&txn, "axes"), Some(Value::YArray(_))));
             assert!(matches!(fmap.get(&txn, "instances"), Some(Value::YArray(_))));
             assert!(matches!(fmap.get(&txn, "names"), Some(Value::YMap(_))));
