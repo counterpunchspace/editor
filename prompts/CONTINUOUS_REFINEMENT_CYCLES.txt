@@ -1,4 +1,4 @@
-Run continuous **Zero-Quota Bugfix & Speed Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) until either the user tells you to stop **OR** we reach the empirical stopping gate below.
+Run continuous **Zero-Quota Bugfix, Post-Rewrite Legacy Cleanup (Cycles 1–2), & Speed Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) **exhaustively until the user tells you to stop** (do **not** stop automatically at `Clean Streak: 5 / 5`).
 
 ---
 
@@ -23,16 +23,16 @@ Counterpunch has just undergone a major architectural rewrite that moved the fon
 
 ---
 
-### Empirical Stopping Gate (`Clean Streak: 5 / 5`)
+### Clean Streak Tracking (Exhaustive Mode — Do Not Auto-Stop)
 
-Stop automatically once we achieve **5 consecutive clean cycles** (`Clean Streak: 5 / 5`), where **each** consecutive cycle satisfies both:
+Track **`Clean Streak`** continuously (with `5 / 5` as a milestone, **not** an auto-stop — keep cycling exhaustively until the user tells you to stop). A cycle increments `Clean Streak` when it satisfies both:
 1. **`0 P0 / 0 P1`** across all read-only code auditors (`Collab`, `Compile`, `App`), **AND**
-2. **`4/4 × 375` fresh seeds pass with `0` fuzz-caught app bugs** on the **exact same frozen build** (20 consecutive fresh 375-step seeds with zero bugs, including `counterpunch-py` as an active fuzz peer).
+2. **`4/4 × 375` fresh seeds pass with `0` fuzz-caught app bugs** on the **exact same frozen build** (including `counterpunch-py` as an active fuzz peer).
 
 During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
-- Do **not** edit production code or fuzz specs (skip `Fuzz-Gap` folds and `P2`-only churn) so the build stays 100% frozen.
+- Do **not** edit production code or fuzz specs (skip `Fuzz-Gap` folds, legacy cleanup, and `P2`-only churn) so the build stays 100% frozen.
 - Skip `--build-only` and skip `--steps 1` smoke — go straight into `--no-build` `4 × 375` on fresh seeds while running fresh read-only audits in parallel.
-- Any `P0`, `P1`, or fuzz-caught app bug resets `Clean Streak` to `0 / 5`.
+- Any `P0`, `P1`, or fuzz-caught app bug resets `Clean Streak` to `0`.
 
 ---
 
@@ -55,19 +55,21 @@ Use native subagents (never `/swarm` unless the user explicitly invokes it) with
    - **`Collab Auditor` (`CT-*`):** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, `patch-sync-engine.ts`, `ydoc-integrity.ts`, `counterpunch-core/` `yrs` shard encoding & sync, and `counterpunch-py/` bidirectional `yrs` cloud sync.
    - **`Compile & Rust-Core Auditor` (`CW-*`):** Audits `counterpunch-core/`, `babelfont-fontc-build/src/*.rs`, `webapp/js/rust-doc-store.ts`, `webapp/js/rust-kernel.ts`, `fontc-worker.ts`, `font-compilation.ts`, `font-interpolation.ts`, `auto-compile-manager.ts`, `compile-filter-host.ts` (`CompileFilter v3`), `font-manager.ts`, `babelfont-model.ts`, `harfrust` shaping, and shared-memory hydration/lifetime safety.
    - **`App & Speed Auditor` (`PM-*`):** Audits `glyph-canvas.ts`, `glyph-canvas/outline-editor.ts`, `glyph-canvas/textrun.ts`, `glyph-overview*.ts`, `change-bridge*.ts`, `keyboard-navigation.ts`, `save-button.ts`, `binary-font-export.ts`, and general UI/storage/plugin paths — hunting both real bugs (`Gate A`) and high-impact app-wide speedups (`Gate C`).
+   - **`Legacy Cleanup Auditor` (`PM-*`/`CW-*`/`CT-*`, Cycles 1–2 only — auto-off once entering a clean streak):** Hunts provably dead pre-rewrite JS-era scaffolding left behind by the `v0.5.0` Rust-core rewrite (obsolete `_fontJson`/`_data` fallbacks, unused adapters, unreachable branches, redundant Rust↔JS migration glue). Strictly zero-quota; never proposes stylistic rewrites or new generic abstractions.
    - **`Fuzz-Gap & Speed Auditor` (`FH-*`):** Runs when not on a frozen-build clean streak. Hunts genuine uncovered real-user, real-network-ordering, Rust-core, and `counterpunch-py` peer scenarios plus assertion-preserving fuzz speedups (strictly obeying the **Noise-Trimming Rule** below).
 5. **Fresh Implementation Workers (`self` subagents):** Spawned when audits or fuzz failures find real bugs or speed wins. Run `cargo test` + WASM build (if Rust changed), `counterpunch-py` tests (if Python client changed), `npx tsc --noEmit`, and focused Jest unit tests, then commit locally on `main` (never push).
 
 ---
 
-### Research Gates (Zero Quota — Gate B Is Dropped)
+### Research Gates (Zero Quota — General Gate B Dropped; Scoped Legacy Cleanup in Cycles 1–2)
 
-There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal. **Gate B (opportunistic LOC-reduction refactors) is DROPPED**: never run a simplifier auditor and never perform non-bugfix/non-speed refactors that risk re-introducing regressions.
+There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal. **General Gate B (opportunistic LOC-reduction refactors, stylistic rewrites, or extracting new generic abstractions) remains DROPPED**: never perform speculative refactors that risk re-introducing regressions.
 
-Every proposed change MUST pass one of two strict gates:
+Every proposed change MUST pass one of three strict gates:
 
 1. **Gate A — Confirmed Real Bug:** Concrete trigger sequence and user-visible or data-integrity impact, reproducible by a failing Rust/Python/Jest test or fuzz scenario. Classify honestly: **`P0`** (data loss / corruption / crash / shared-memory UB / Overlay-to-Full-Compile point-identity), **`P1`** (state leak / hang / wrong UI / broken sync / lost edit), **`P2`** (rare edge case — fix when already touching the area, never break a frozen clean streak solely for a `P2`).
 2. **Gate C — Real App & Fuzzing Performance Win (Zero Assertion Weakening):** Measurable speedups across startup, Rust↔JS boundary crossings, shared-memory hydration, live compilation/`fast_ttf_patch`, `harfrust` shaping, Glyph Overview rendering, `yrs` sync, or fuzzing `s/step` while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
+3. **Scoped Legacy Cleanup (Cycles 1–2 only, auto-off during clean streaks):** Deleting provably dead pre-rewrite code, obsolete `_fontJson`/`_data` shims or fallbacks, unused adapters, unreachable branches, and redundant Rust↔JS migration glue. Never stylistic rewrites, never new abstractions, never touching working code solely to lower LOC.
 
 **Noise-Trimming Rule (`Fuzz-Gap`):**
 - **NO synthetic spy-heavy phases** that monkey-patch private internal methods.
