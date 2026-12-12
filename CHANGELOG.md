@@ -1,6 +1,10 @@
 # Unreleased
 
-- **Add items here** for the next release (Replace this comment)
+- **Single shared Rust font model in memory**: The editor, the compiler worker, and Python now read and write one canonical typed Rust font in shared WebAssembly memory instead of keeping separate JavaScript and worker copies. On real variable fonts, full font hydration is **8.2× faster** on `Fustat.glyphs` (4,486 ms → 549 ms, −38% JS heap) and **4.5× faster** on `Archivo.glyphs` (9,071 ms → 2,009 ms, −77% JS heap), full font read traversal is **2.2×–2.3× faster**, and duplicate worker caches are eliminated (0 bytes).
+- **HarfRust replaces HarfBuzz.js**: OpenType shaping in the editor now runs on HarfRust compiled into the shared Rust WebAssembly module, unifying shaping across the browser editor and the standalone Python package.
+- **Copy-on-write font forks (`font.copy()`)**: Scripts and the Assistant can cheaply fork a font in memory (storing only deltas from the main font), test edits, compile, and shape speculatively without touching the live font, undo history, or cloud collaboration state.
+- **Compile filter plugins receive real Python objects**: Compile filters (contract 3) now receive the full Python `Font`, `Glyph`, and `Drawing` objects rather than raw JSON, giving plugins full access to the font model identically in the browser editor and headless Python.
+- **Standalone `counterpunch` Python package and CLI**: Open, inspect, edit, compile (with byte-identical FIP001 subtraction support), shape with HarfRust, and sparsely save `.ufo`, `.designspace`, `.glyphs`, `.glyphspackage`, and `.babelfont` sources from standard CPython or the command line, including full cloud font hydration, pull, and push authenticated via API tokens created on the website.
 
 # v0.5.0
 
