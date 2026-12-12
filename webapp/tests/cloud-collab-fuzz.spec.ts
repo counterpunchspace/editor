@@ -31780,13 +31780,91 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `anchor pointer drag (FH-213a / PM-393): M drags top anchor on ${dragGlyph}/M1 while O2 commits width +7, then M continues drag with second mouse.move and commits`
                     );
-                    await mainPage.mouse.down();
-                    mouseDown = true;
-                    await mainPage.mouse.move(
-                        anchorStartX + 25,
-                        anchorStartY + 12,
-                        { steps: 5 }
-                    );
+                    // FH-7: If a deferred viewport/pan settle shifts the canvas
+                    // between the hover check and mouse.down(), mouse.down()
+                    // lands on empty canvas and starts a marquee (dragType null).
+                    // Detect that immediately, release the marquee, re-center/re-hover
+                    // the top anchor, and start the real anchor drag cleanly.
+                    for (let attempt = 0; attempt < 3; attempt++) {
+                        await mainPage.mouse.down();
+                        mouseDown = true;
+                        await mainPage.mouse.move(
+                            anchorStartX + 25,
+                            anchorStartY + 12,
+                            { steps: 5 }
+                        );
+                        const startedAnchor = await mainPage.evaluate(() => {
+                            const oe = (window as any).glyphCanvas
+                                ?.outlineEditor;
+                            return oe?._dragType === 'anchor';
+                        });
+                        if (startedAnchor) {
+                            break;
+                        }
+                        await mainPage.mouse.up();
+                        mouseDown = false;
+                        const recentered = await mainPage.evaluate(() => {
+                            const w = window as any;
+                            const gc = w.glyphCanvas;
+                            const oe = gc?.outlineEditor;
+                            const vm = gc?.viewportManager;
+                            const anchor = (
+                                oe?.drawingData?.anchors ?? []
+                            ).find((a: any) => a?.name === 'top');
+                            if (
+                                !gc?.canvas ||
+                                !oe ||
+                                !vm ||
+                                !anchor ||
+                                typeof gc.toGlyphLocal !== 'function'
+                            ) {
+                                return null;
+                            }
+                            const origin = oe.getActiveGlyphRunOrigin?.() ?? {
+                                x: 0,
+                                y: 0
+                            };
+                            const fontX = origin.x + Number(anchor.x);
+                            const fontY = (origin.y || 0) + Number(anchor.y);
+                            const rect = gc.canvas.getBoundingClientRect();
+                            const frame = gc.getCanvasContentFrame?.() ?? {
+                                left: 0,
+                                top: 0,
+                                width: rect.width,
+                                height: rect.height
+                            };
+                            const sc = vm.fontToScreenCoordinates(fontX, fontY);
+                            vm.panX += frame.left + frame.width * 0.5 - sc.x;
+                            vm.panY += frame.top + frame.height * 0.5 - sc.y;
+                            gc.render();
+                            const p0 = gc.toGlyphLocal(0, 0);
+                            const px = gc.toGlyphLocal(100, 0);
+                            const py = gc.toGlyphLocal(0, 100);
+                            const dx = px.glyphX - p0.glyphX;
+                            const dy = py.glyphY - p0.glyphY;
+                            if (!dx || !dy) return null;
+                            return {
+                                clientX:
+                                    rect.left +
+                                    ((Number(anchor.x) - p0.glyphX) / dx) * 100,
+                                clientY:
+                                    rect.top +
+                                    ((Number(anchor.y) - p0.glyphY) / dy) * 100
+                            };
+                        });
+                        if (recentered) {
+                            anchorStartX = recentered.clientX;
+                            anchorStartY = recentered.clientY;
+                            await mainPage.mouse.move(
+                                anchorStartX - 3,
+                                anchorStartY - 3
+                            );
+                            await mainPage.mouse.move(
+                                anchorStartX,
+                                anchorStartY
+                            );
+                        }
+                    }
 
                     let midDragAnchorCoords: { x: number; y: number } | null =
                         null;
