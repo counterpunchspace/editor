@@ -1,4 +1,25 @@
-Run continuous **Zero-Quota Bugfix Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) until either the user tells you to stop **OR** we reach the empirical stopping gate below.
+Run continuous **Zero-Quota Bugfix & Speed Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) until either the user tells you to stop **OR** we reach the empirical stopping gate below.
+
+---
+
+### New Architecture Context (Post-`v0.5.0` Rust-Core Rewrite)
+
+Counterpunch has just undergone a major architectural rewrite that moved the font model and hot paths into a unified Rust workspace at the root of `editor/`:
+
+- **Root Cargo workspace (`Cargo.toml`):** `counterpunch-core/`, `counterpunch-py/`, and `babelfont-fontc-build/`.
+- **Single shared typed Rust font copy (`RustDocStore`):** `webapp/js/rust-doc-store.ts` and `webapp/js/rust-kernel.ts` replace the old JS `_data` and `_fontJson` copies with a single shared typed Rust store.
+- **Shared-memory WASM & native hot paths:** Lock-free shared-memory hydration, native Rust model hot paths, native `yrs` glyph shard encoder, `harfrust` shaping, `CompileFilter v3`, and `fast_ttf_patch` binary TTF splicing.
+- **Standalone native Python API & CLI (`counterpunch-py/`):** Native Python client with bidirectional `yrs` cloud sync against Counterpunch cloud rooms.
+
+---
+
+### Core Objectives for This Era
+
+1. **Bug-free Rust-core + Cloud Collab + Editor (`Gate A`):** Find and fix real bugs across shared-memory `RustDocStore`, lock-free hydration, `yrs` shard encoding, `harfrust` shaping, `CompileFilter v3`, cloud collab, linked windows, undo/redo, and UI/editing.
+2. **Across-the-board App Speed (`Gate C`):** Actively hunt and land genuine, measurable performance improvements across the entire app — font open & hydration, Rust↔JS boundary crossings, shared-memory reads/writes, live compilation & binary splicing, `harfrust` shaping, Glyph Overview rendering, `yrs` sync/encoding, and fuzzing `s/step` — with **zero** assertion weakening.
+3. **First-Class Standalone Python API (`counterpunch-py`) Fuzzing:** Incorporate `counterpunch-py` directly into `webapp/tests/cloud-collab-fuzz.spec.ts` as a live collaborating peer alongside the browser windows:
+   - `counterpunch-py` must **keep up with live cloud changes** made by browser windows (and be checked for convergence alongside browser windows).
+   - `counterpunch-py` must **trigger its own cloud edits** (outline, node, anchor, width/sidebearing, kerning, catalog, and station/metadata mutations via bidirectional `yrs` sync), and browser windows must receive, hydrate, render, compile, and converge on those edits cleanly.
 
 ---
 
@@ -6,7 +27,7 @@ Run continuous **Zero-Quota Bugfix Refinement Cycles** on Counterpunch (`/Users/
 
 Stop automatically once we achieve **5 consecutive clean cycles** (`Clean Streak: 5 / 5`), where **each** consecutive cycle satisfies both:
 1. **`0 P0 / 0 P1`** across all read-only code auditors (`Collab`, `Compile`, `App`), **AND**
-2. **`4/4 × 375` fresh seeds pass with `0` fuzz-caught app bugs** on the **exact same frozen build** (20 consecutive fresh 375-step seeds with zero bugs).
+2. **`4/4 × 375` fresh seeds pass with `0` fuzz-caught app bugs** on the **exact same frozen build** (20 consecutive fresh 375-step seeds with zero bugs, including `counterpunch-py` as an active fuzz peer).
 
 During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
 - Do **not** edit production code or fuzz specs (skip `Fuzz-Gap` folds and `P2`-only churn) so the build stays 100% frozen.
@@ -15,18 +36,11 @@ During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
 
 ---
 
-### Continuity & Starting Point (Fresh Chat Handoff)
+### Fresh Start & Cycle 1 Kickoff
 
-- **Seed the anti-flip-flop ledger first:** Copy `/Users/yanone/.gemini/antigravity/brain/a60458fb-18b8-4f9e-9101-8d57de0edf9f/scratch/fix-ledger.md` (**1,366 entries** across **502 commits** through `editor` `4c054812` and `collab/collab` `e4faa85`; latest IDs: `CT-362` | `PM-429` | `CW-264` | `FH-219b`) into this conversation’s `scratch/fix-ledger.md` before spawning `fix-ledger`, so zero hard-won invariants are ever reversed.
-- **Seed the cycle-history chart:** Copy `/Users/yanone/.gemini/antigravity/brain/a60458fb-18b8-4f9e-9101-8d57de0edf9f/cycle-history-chart.html` (Cycles 43–124) into this conversation’s artifact directory so the continuous chart appends seamlessly from Cycle 125 onward.
-- **Starting cycle & seeds:** Start at **Cycle 125** with brand-new seeds `128001`–`128004` (advance by `+1000` per cycle: `129001`–`129004` for Cycle 126, etc.).
-- **Starting build state:** `editor` `HEAD` (`4c054812`, prod `dist/` from `d8756355`) already passed `4/4 × 375` in Cycle 124 AND passed all three read-only audits (`Compile`, `Collab`, `App`) at **`0 P0 / 0 P1 / 0 P2`**. Unless you commit a change first, Cycle 125 can start straight on the frozen-build clean streak (`Clean Streak: 1 / 5` → `5 / 5`) using `--no-build` and no smoke.
-- **Baseline cumulative Scoreboard (Cycles 1–124):**
-  - Cycles 1–54: `1,357` items; Cycles 55–124 zero-quota: **`36 P0` / `237 P1` / `42 P2`**
-  - App bugs caught by fuzzing: **`110`** (`124` incl. Pre-M1/CI)
-  - Oracle/harness fixes: **`180`**
-  - Prod App LOC Δ (Cycles 50–124): **`−4,261`**
-  - Verification: **`~188,500+` steps green**
+- **Fresh bug ledger:** Start a brand-new `scratch/fix-ledger.md` in this conversation’s scratch directory (do **not** carry over the pre-rewrite JS-era ledger). Seed its header with the **Non-Negotiable Invariants** below and start fresh ID counters (`CT-1`, `PM-1`, `CW-1`, `FH-1`).
+- **Fresh chart & cycle counter:** Start a fresh `cycle-history-chart.html` at **Cycle 1** with seeds `1001`–`1004` (advance by `+1000` per cycle: `2001`–`2004` for Cycle 2, etc.).
+- **Cycle 1 calibration + `counterpunch-py` onboarding:** Before running the first `4 × 375` sweep, run a `--steps 1` smoke (`1000`) to catch any harness assertions that still touch removed `_fontJson`/`_data` internals, and wire `counterpunch-py` into `cloud-collab-fuzz.spec.ts` as an active bidirectional peer.
 
 ---
 
@@ -35,29 +49,29 @@ During a frozen-build clean streak (`0 P0 / 0 P1` already confirmed on `HEAD`):
 Use native subagents (never `/swarm` unless the user explicitly invokes it) with reactive wakeups (never poll in a loop; use `schedule` with `TimerCondition` for watchdogs so timers cancel immediately on completion or failure):
 
 1. **Coordinator (you):** Orchestrates cycles, triages failures, updates `cycle-history-chart.html`, prints the Scoreboard after every completed cycle, and enforces all invariants and stopping-gate rules.
-2. **`fix-ledger` (persistent `self` subagent — never kill):** Maintains `scratch/fix-ledger.md` across cycles, records every commit SHA and ID (`CT-*` Collab/Sync, `PM-*` App/UI/OutlineEditor/Undo, `CW-*` Compile/WASM, `FH-*` Fuzz/Harness), and prevents flip-flops against prior invariants.
+2. **`fix-ledger` (persistent `self` subagent — never kill):** Maintains `scratch/fix-ledger.md` across cycles, records every commit SHA and ID (`CT-*` Collab/Sync/`yrs`/`counterpunch-py`, `PM-*` App/UI/OutlineEditor/Undo/Perf, `CW-*` Compile/Rust-Core/WASM/`harfrust`/`RustDocStore`, `FH-*` Fuzz/Harness), and prevents flip-flops against prior invariants.
 3. **`verifier` (persistent `self` subagent — never kill):** Runs `--build-only` (when needed), `--steps 1` smoke (when needed), and **`4 × 375`-step fuzzing with adaptive 2-wide concurrency**. Reports per-seed wall time, `s/step`, edit counts, memory/swap telemetry, and immediate failure logs/paths.
 4. **Fresh Read-Only Auditors per Cycle (`research` subagents — strictly read-only, never edit/build/commit):**
-   - **`Collab Auditor` (`CT-*`):** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, `patch-sync-engine.ts`, and `ydoc-integrity.ts`.
-   - **`Compile Auditor` (`CW-*`):** Audits `babelfont-fontc-build/src/*.rs`, `fontc-worker.ts`, `font-compilation.ts`, `font-interpolation.ts`, `auto-compile-manager.ts`, `compile-filter-host.ts`, `font-json-fingerprint.ts`, `font-manager.ts`, and `babelfont-model.ts`.
-   - **`App Auditor` (`PM-*`):** Audits `glyph-canvas.ts`, `glyph-canvas/outline-editor.ts`, `glyph-canvas/textrun.ts`, `change-bridge*.ts`, `keyboard-navigation.ts`, `save-button.ts`, `binary-font-export.ts`, and general UI/storage/plugin paths.
-   - **`Fuzz-Gap Auditor` (`FH-*`):** Runs only when not on a frozen-build clean streak. Hunts genuine uncovered real-user or real-network-ordering failure modes and assertion-preserving speedups (strictly obeying the **Noise-Trimming Rule** below).
-5. **Fresh Implementation Workers (`self` subagents):** Spawned only when audits or fuzz failures find real bugs to fix. Run `npx tsc --noEmit`, Rust tests + `./build-fontc-wasm.sh` (if Rust changed), and focused Jest unit tests, then commit locally on `main` (never push).
+   - **`Collab Auditor` (`CT-*`):** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, `patch-sync-engine.ts`, `ydoc-integrity.ts`, `counterpunch-core/` `yrs` shard encoding & sync, and `counterpunch-py/` bidirectional `yrs` cloud sync.
+   - **`Compile & Rust-Core Auditor` (`CW-*`):** Audits `counterpunch-core/`, `babelfont-fontc-build/src/*.rs`, `webapp/js/rust-doc-store.ts`, `webapp/js/rust-kernel.ts`, `fontc-worker.ts`, `font-compilation.ts`, `font-interpolation.ts`, `auto-compile-manager.ts`, `compile-filter-host.ts` (`CompileFilter v3`), `font-manager.ts`, `babelfont-model.ts`, `harfrust` shaping, and shared-memory hydration/lifetime safety.
+   - **`App & Speed Auditor` (`PM-*`):** Audits `glyph-canvas.ts`, `glyph-canvas/outline-editor.ts`, `glyph-canvas/textrun.ts`, `glyph-overview*.ts`, `change-bridge*.ts`, `keyboard-navigation.ts`, `save-button.ts`, `binary-font-export.ts`, and general UI/storage/plugin paths — hunting both real bugs (`Gate A`) and high-impact app-wide speedups (`Gate C`).
+   - **`Fuzz-Gap & Speed Auditor` (`FH-*`):** Runs when not on a frozen-build clean streak. Hunts genuine uncovered real-user, real-network-ordering, Rust-core, and `counterpunch-py` peer scenarios plus assertion-preserving fuzz speedups (strictly obeying the **Noise-Trimming Rule** below).
+5. **Fresh Implementation Workers (`self` subagents):** Spawned when audits or fuzz failures find real bugs or speed wins. Run `cargo test` + WASM build (if Rust changed), `counterpunch-py` tests (if Python client changed), `npx tsc --noEmit`, and focused Jest unit tests, then commit locally on `main` (never push).
 
 ---
 
 ### Research Gates (Zero Quota — Gate B Is Dropped)
 
-There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal. **Gate B (LOC reduction / opportunistic simplification) is DROPPED**: never run a simplifier auditor and never perform non-bugfix refactors that risk re-introducing regressions.
+There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal. **Gate B (opportunistic LOC-reduction refactors) is DROPPED**: never run a simplifier auditor and never perform non-bugfix/non-speed refactors that risk re-introducing regressions.
 
 Every proposed change MUST pass one of two strict gates:
 
-1. **Gate A — Confirmed Real Bug:** Concrete trigger sequence and user-visible or data-integrity impact, reproducible by a failing Rust/Jest test or fuzz scenario. Classify honestly: **`P0`** (data loss / corruption / crash / Overlay-to-Full-Compile point-identity), **`P1`** (state leak / hang / wrong UI / broken sync / lost edit), **`P2`** (rare edge case — fix when already touching the area, never break a frozen clean streak solely for a `P2`).
-2. **Gate C — Real Performance Win (Product & Fuzzing, Zero Assertion Weakening):** Genuine speedups (lower `s/step`, fewer redundant CDP hops/recompiles/clones) while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
+1. **Gate A — Confirmed Real Bug:** Concrete trigger sequence and user-visible or data-integrity impact, reproducible by a failing Rust/Python/Jest test or fuzz scenario. Classify honestly: **`P0`** (data loss / corruption / crash / shared-memory UB / Overlay-to-Full-Compile point-identity), **`P1`** (state leak / hang / wrong UI / broken sync / lost edit), **`P2`** (rare edge case — fix when already touching the area, never break a frozen clean streak solely for a `P2`).
+2. **Gate C — Real App & Fuzzing Performance Win (Zero Assertion Weakening):** Measurable speedups across startup, Rust↔JS boundary crossings, shared-memory hydration, live compilation/`fast_ttf_patch`, `harfrust` shaping, Glyph Overview rendering, `yrs` sync, or fuzzing `s/step` while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
 
 **Noise-Trimming Rule (`Fuzz-Gap`):**
 - **NO synthetic spy-heavy phases** that monkey-patch private internal methods.
-- Only add genuine real-user or real-network-ordering failure modes, **folded into existing phases with zero extra `checkAll()` calls** whenever possible, plus assertion-preserving speedups.
+- Only add genuine real-user, real-network-ordering, Rust-core, or `counterpunch-py` peer scenarios — **folded into existing phases with zero extra `checkAll()` calls** whenever possible — plus assertion-preserving speedups.
 
 ---
 
@@ -68,13 +82,13 @@ Every proposed change MUST pass one of two strict gates:
   - If **`memory_pressure` free `≥ 35%`** AND **`vm.swapusage` used `< 7168 MB` (7 GB)**: run **2-wide** (`+20s` stagger between slots: seed 1 & 2, then seed 3 & 4).
   - Drop to **solo** (`1` seed at a time) only if `memory_pressure` free `< 35%` OR swap used `≥ 7168 MB`.
 - **Build & Smoke Policy:**
-  - **Rust/WASM or fuzz spec/helpers (`cloud-collab-fuzz.spec.ts`, `fuzz-binary-checks.ts`) changed:** run `--build-only` (if prod code changed) + `--no-build --steps 1` smoke before full seeds.
-  - **TS-only prod changes (no Rust/WASM, no fuzz spec/helper changes):** run `--build-only` + Jest, **skip `--steps 1` smoke**, and go straight into 2-wide `4 × 375`.
+  - **Rust/WASM, `counterpunch-py`, or fuzz spec/helpers (`cloud-collab-fuzz.spec.ts`, `fuzz-binary-checks.ts`) changed:** rebuild affected artifacts + run `--no-build --steps 1` smoke before full seeds.
+  - **TS-only prod changes (no Rust/WASM, no `counterpunch-py`, no fuzz spec/helper changes):** run `--build-only` + Jest, **skip `--steps 1` smoke**, and go straight into 2-wide `4 × 375`.
   - **Test-only spec edits (zero prod changes):** **skip `--build-only`**; run `--no-build --steps 1` smoke → 2-wide `4 × 375`.
   - **Frozen-build clean-streak cycles (zero edits):** **skip both `--build-only` and `--steps 1` smoke**; go straight into `--no-build` 2-wide `4 × 375`.
 - **Never re-run already-green seeds in the same cycle:** Keep parallel slots filled from remaining unrun/failed seeds; once a seed passes in Cycle `N`, never re-run it in Cycle `N`.
 - **Fold rapid audit-caught regressions before burning `4 × 375`:** If a fresh post-commit audit immediately surfaces a `P0`/`P1` on the new commit (or smoke fails fast), fix it before running the full `4 × 375` sweep so we verify one clean build instead of wasting 35–40 minutes on a known-buggy commit.
-- **Watch `s/step` and total cycle time:** Track both on every seed and cycle so regressions in test runtime are spotted immediately.
+- **Watch `s/step` and total cycle time:** Track both on every seed and cycle so speed regressions are caught immediately.
 
 ---
 
@@ -88,7 +102,7 @@ Every proposed change MUST pass one of two strict gates:
   2. Update `cycle-history-chart.html` and embed it inline via `<agent-embed src="file:///.../cycle-history-chart.html"></agent-embed>`.
   3. **Chart format (7 lanes):**
      - Lane 1: **`P0 / P1 / P2`** (triple-color stacked bars)
-     - Lane 2: **`CT / PM / CW`** (triple-color stacked single-line bar lane separating Collab `CT`, App/UI `PM`, Compile/WASM `CW`)
+     - Lane 2: **`CT / PM / CW`** (triple-color stacked single-line bar lane separating Collab/`yrs`/`counterpunch-py` `CT`, App/UI/Perf `PM`, Compile/Rust-Core/WASM `CW`)
      - Lane 3: **`Fuzz-caught (CT / PM / CW)`** (triple-color stacked bar lane showing **real app bugs caught by fuzzing minus harness issues**, separated by `CT`/`PM`/`CW`)
      - Lane 4: **`Oracle / Harness`** (separate lane so harness/test fixes never inflate the fuzz-caught app-bug count)
      - Lane 5: **`Prod LOC Δ`** (green negative / orange positive)
@@ -101,6 +115,6 @@ Every proposed change MUST pass one of two strict gates:
 
 ### Non-Negotiable Invariants
 
-- Follow `editor/AGENTS.md` and `editor/APP.md` (Overlay-to-Full-Compile 100% Point-Identity, stored-room backward compatibility, `recordCollabTrace` hooks, author-only undo, `#[wasm_bindgen]` exports & JSON keys, non-nested Rust mutex discipline, typographic punctuation `’`/`“…”` in user-facing prose, Counterpunch type-design terms: station / drawing / free drawing / background drawing / variation / instance / layer).
+- Follow `editor/AGENTS.md` and `editor/APP.md` (Overlay-to-Full-Compile 100% Point-Identity, stored-room backward compatibility, `recordCollabTrace` hooks, author-only undo, `#[wasm_bindgen]` exports & JSON keys, non-nested Rust mutex discipline, shared-memory lifetime safety, typographic punctuation `’`/`“…”` in user-facing prose, Counterpunch type-design terms: station / drawing / free drawing / background drawing / variation / instance / layer).
 - Never weaken fuzz assertions or silently bypass a failing check.
 - Never `git push`, release, or modify `collab/collab/` Durable Object rooms without explicit user permission.
