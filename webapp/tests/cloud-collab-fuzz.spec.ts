@@ -26648,8 +26648,14 @@ test.describe('cloud collaboration fuzz', () => {
                             cacheEpoch: cacheState?.epoch ?? -1,
                             cacheReplaceEpoch: cacheState?.replaceEpoch ?? -1,
                             mirrorKind: mirrorState?.kind ?? null,
+                            isUnifiedMode: Boolean(
+                                fc?.isSharedMemoryUnifiedMode?.()
+                            ),
                             ydocNotInitCount: spy?.ydocNotInitCount ?? 0,
                             seedYdocCount: spy?.seedYdocCount ?? 0,
+                            syncSharedFontCount: spy?.syncSharedFontCount ?? 0,
+                            syncSharedFontMetaCount:
+                                spy?.syncSharedFontMetaCount ?? 0,
                             ackReseedCount: spy?.ackReseedCount ?? 0
                         };
                     });
@@ -26678,12 +26684,19 @@ test.describe('cloud collaboration fuzz', () => {
                         origAckReseed,
                         ydocNotInitCount: 0,
                         seedYdocCount: 0,
+                        syncSharedFontCount: 0,
+                        syncSharedFontMetaCount: 0,
                         ackReseedCount: 0
                     };
                     w.__fg1WorkerRecoverySpy = spy;
                     fc.sendMessage = function (data: any, ...rest: any[]) {
                         if (data?.type === 'seedYdoc') {
                             spy.seedYdocCount += 1;
+                        } else if (data?.type === 'syncSharedFont') {
+                            spy.syncSharedFontCount += 1;
+                            if (data?.metaChanged === true) {
+                                spy.syncSharedFontMetaCount += 1;
+                            }
                         }
                         const res = origSendMessage.apply(this, [
                             data,
@@ -26806,26 +26819,51 @@ test.describe('cloud collaboration fuzz', () => {
                         });
 
                     const partAAfter = await readO2WorkerState();
-                    expect(
-                        partAAfter.ydocNotInitCount,
-                        'worker recovery Part A (FG-1): O2 observed exactly 1 ydoc_not_initialized applyYjsUpdate response'
-                    ).toBe(1);
-                    expect(
-                        partAAfter.seedYdocCount,
-                        'worker recovery Part A (FG-1): O2 issued exactly 1 recovery seedYdoc'
-                    ).toBe(1);
-                    expect(
-                        partAAfter.ackReseedCount,
-                        'worker recovery Part A (FG-1): O2 invoked acknowledgeWorkerBridgeReseed at least once'
-                    ).toBeGreaterThanOrEqual(1);
-                    expect(
-                        partAAfter.cacheEpoch,
-                        'worker recovery Part A (FG-1): O2 workerDocCacheState.epoch stayed at post-clearCache epoch'
-                    ).toBe(partABefore.cacheEpoch + 1);
-                    expect(
-                        partAAfter.cacheReplaceEpoch,
-                        'worker recovery Part A (FG-1): O2 workerDocCacheState.replaceEpoch advanced through clearCache + seedYdoc'
-                    ).toBeGreaterThanOrEqual(partABefore.cacheReplaceEpoch + 2);
+                    if (partAAfter.isUnifiedMode) {
+                        expect(
+                            partAAfter.syncSharedFontMetaCount,
+                            'worker recovery Part A (FG-1, unified): O2 self-healed via syncSharedFont(metaChanged=true)'
+                        ).toBeGreaterThanOrEqual(
+                            partABefore.syncSharedFontMetaCount + 1
+                        );
+                        expect(
+                            partAAfter.ydocNotInitCount,
+                            'worker recovery Part A (FG-1, unified): zero ydoc_not_initialized errors in shared-memory unified mode'
+                        ).toBe(0);
+                        expect(
+                            partAAfter.cacheEpoch,
+                            'worker recovery Part A (FG-1, unified): O2 workerDocCacheState.epoch stayed at post-clearCache epoch'
+                        ).toBe(partABefore.cacheEpoch + 1);
+                        expect(
+                            partAAfter.cacheReplaceEpoch,
+                            'worker recovery Part A (FG-1, unified): O2 workerDocCacheState.replaceEpoch advanced through clearCache'
+                        ).toBeGreaterThanOrEqual(
+                            partABefore.cacheReplaceEpoch + 1
+                        );
+                    } else {
+                        expect(
+                            partAAfter.ydocNotInitCount,
+                            'worker recovery Part A (FG-1): O2 observed exactly 1 ydoc_not_initialized applyYjsUpdate response'
+                        ).toBe(1);
+                        expect(
+                            partAAfter.seedYdocCount,
+                            'worker recovery Part A (FG-1): O2 issued exactly 1 recovery seedYdoc'
+                        ).toBe(1);
+                        expect(
+                            partAAfter.ackReseedCount,
+                            'worker recovery Part A (FG-1): O2 invoked acknowledgeWorkerBridgeReseed at least once'
+                        ).toBeGreaterThanOrEqual(1);
+                        expect(
+                            partAAfter.cacheEpoch,
+                            'worker recovery Part A (FG-1): O2 workerDocCacheState.epoch stayed at post-clearCache epoch'
+                        ).toBe(partABefore.cacheEpoch + 1);
+                        expect(
+                            partAAfter.cacheReplaceEpoch,
+                            'worker recovery Part A (FG-1): O2 workerDocCacheState.replaceEpoch advanced through clearCache + seedYdoc'
+                        ).toBeGreaterThanOrEqual(
+                            partABefore.cacheReplaceEpoch + 2
+                        );
+                    }
 
                     const partAClockGapIssues = (
                         await Promise.all(
@@ -26957,10 +26995,17 @@ test.describe('cloud collaboration fuzz', () => {
                         });
 
                     const partBAfterFirst = await readO2WorkerState();
-                    expect(
-                        partBAfterFirst.seedYdocCount,
-                        'worker recovery Part B (FG-1): O2 issued exactly 1 recovery seedYdoc for quarantined mirror'
-                    ).toBe(partBStart.seedYdocCount + 1);
+                    if (partBAfterFirst.isUnifiedMode) {
+                        expect(
+                            partBAfterFirst.syncSharedFontMetaCount,
+                            'worker recovery Part B (FG-1, unified): O2 issued exactly 1 recovery syncSharedFont(metaChanged=true) for quarantined mirror'
+                        ).toBe(partBStart.syncSharedFontMetaCount + 1);
+                    } else {
+                        expect(
+                            partBAfterFirst.seedYdocCount,
+                            'worker recovery Part B (FG-1): O2 issued exactly 1 recovery seedYdoc for quarantined mirror'
+                        ).toBe(partBStart.seedYdocCount + 1);
+                    }
                     expect(
                         partBAfterFirst.ackReseedCount,
                         'worker recovery Part B (FG-1): O2 invoked acknowledgeWorkerBridgeReseed after quarantined reseed'
@@ -27011,10 +27056,21 @@ test.describe('cloud collaboration fuzz', () => {
                     ).toBe(beforeBehWidth + 10);
 
                     const partBAfterSecond = await readO2WorkerState();
-                    expect(
-                        partBAfterSecond.seedYdocCount,
-                        'worker recovery Part B (FG-1): post-recovery incremental edit applied without any further seedYdoc'
-                    ).toBe(partBStart.seedYdocCount + 1);
+                    if (partBAfterSecond.isUnifiedMode) {
+                        expect(
+                            partBAfterSecond.syncSharedFontMetaCount,
+                            'worker recovery Part B (FG-1, unified): post-recovery incremental edit applied without any further metaChanged=true reseed'
+                        ).toBe(partBStart.syncSharedFontMetaCount + 1);
+                        expect(
+                            partBAfterSecond.syncSharedFontCount,
+                            'worker recovery Part B (FG-1, unified): post-recovery incremental edit dispatched incremental syncSharedFont'
+                        ).toBeGreaterThan(partBAfterFirst.syncSharedFontCount);
+                    } else {
+                        expect(
+                            partBAfterSecond.seedYdocCount,
+                            'worker recovery Part B (FG-1): post-recovery incremental edit applied without any further seedYdoc'
+                        ).toBe(partBStart.seedYdocCount + 1);
+                    }
                     expect(
                         partBAfterSecond.mirrorKind,
                         'worker recovery Part B (FG-1): O2 workerMirrorState remains synced after incremental follow-up'
