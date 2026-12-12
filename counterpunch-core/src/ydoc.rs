@@ -1364,10 +1364,14 @@ fn sync_drawing_geometry_into_ymap(
 
             let mut comp_data = JsonMap::new();
             for (k, v) in sobj {
-                if k != "id" {
+                if k != "id" && k != "transform" {
                     comp_data.insert(k.clone(), v.clone());
                 }
             }
+            comp_data.insert(
+                "transform".to_string(),
+                canonicalize_component_transform(sobj.get("transform")),
+            );
             desired_shape_data.insert(shape_id.clone(), comp_data);
             next_shapes.push(TopologyShape::Component {
                 id: shape_id,
@@ -1836,6 +1840,41 @@ fn get_or_insert_child_map(txn: &mut TransactionMut<'_>, parent: &MapRef, key: &
         return existing;
     }
     parent.insert(txn, key, MapPrelim::<Any>::new())
+}
+
+fn canonicalize_component_transform(raw: Option<&JsonValue>) -> JsonValue {
+    let obj = raw.and_then(|v| v.as_object());
+    let pair = |key: &str, default: [f64; 2], forbid_zero: bool| -> JsonValue {
+        if let Some(arr) = obj.and_then(|o| o.get(key)).and_then(|v| v.as_array()) {
+            if arr.len() == 2 {
+                if let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                    if a.is_finite()
+                        && b.is_finite()
+                        && (!forbid_zero || (a != 0.0 && b != 0.0))
+                    {
+                        return serde_json::json!([a, b]);
+                    }
+                }
+            }
+        }
+        serde_json::json!(default)
+    };
+    let rotation = obj
+        .and_then(|o| o.get("rotation"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let order = match obj.and_then(|o| o.get("order")).and_then(|v| v.as_str()) {
+        Some("Glyphs") => "Glyphs",
+        _ => "RestOfTheWorld",
+    };
+    let mut out = JsonMap::new();
+    out.insert("translation".to_string(), pair("translation", [0.0, 0.0], false));
+    out.insert("scale".to_string(), pair("scale", [1.0, 1.0], true));
+    out.insert("rotation".to_string(), serde_json::json!(rotation));
+    out.insert("skew".to_string(), pair("skew", [0.0, 0.0], false));
+    out.insert("order".to_string(), JsonValue::String(order.to_string()));
+    JsonValue::Object(out)
 }
 
 fn json_values_numerically_equal(a: &JsonValue, b: &JsonValue) -> bool {
