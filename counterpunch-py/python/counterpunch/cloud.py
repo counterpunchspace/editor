@@ -18,6 +18,7 @@ import ssl
 import struct
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -36,6 +37,35 @@ PACK_FRAME_DEFERRED = 5
 PACK_DIGEST_BYTES = 32
 PACK_BATCH_SIZE = 256
 ROOM_TOKEN_REFRESH_AGE_SECONDS = 12 * 60.0
+
+
+def decode_collab_live_frames(data: bytes) -> list[bytes]:
+    """Decode binary framed response from `GET /room/:id/shards/:path/live`.
+
+    Each frame is a 16-byte big-endian header `(u32 type, u64 logId, u32 len)`
+    followed by `len` bytes of payload:
+      - type 1: checkpoint metadata JSON (ignored here)
+      - type 2: raw Yjs v1 update payload
+      - type 3: terminal frame
+    """
+    updates: list[bytes] = []
+    pos = 0
+    n = len(data)
+    while pos + 16 <= n:
+        frame_type, _log_id, payload_len = struct.unpack_from(">IQI", data, pos)
+        pos += 16
+        end = pos + payload_len
+        if end > n:
+            raise RuntimeError(
+                f"Truncated collab live frame at byte {pos - 16} (claimed {payload_len} bytes)"
+            )
+        payload = data[pos:end]
+        pos = end
+        if frame_type == 2 and payload:
+            updates.append(payload)
+        elif frame_type == 3:
+            break
+    return updates
 
 
 def resolve_api_token(token: str | None = None) -> str:
@@ -58,16 +88,19 @@ def _make_ssl_context(url: str) -> ssl.SSLContext | None:
     return ssl.create_default_context()
 
 
-def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:
+def parse_cpk1_pack_with_receipts(
+    data: bytes,
+) -> tuple[dict[str, bytes], dict[str, int], list[str]]:
     """Parse a Counterpunch `CPK1` binary shard-pack response.
 
-    Returns `(shards_by_id, deferred_shard_ids)`.
+    Returns `(shards_by_id, through_log_id_by_shard, deferred_shard_ids)`.
     """
     if len(data) < 4 or data[:4] != PACK_MAGIC:
         raise RuntimeError(f"Invalid CPK1 pack response (header={data[:4]!r})")
     pos = 4
     n = len(data)
     shards: dict[str, bytes] = {}
+    receipts: dict[str, int] = {}
     deferred: list[str] = []
 
     while pos + 8 <= n:
@@ -85,6 +118,15 @@ def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:
             missing = bool(flags & 1)
             if not missing:
                 shards[shard_id] = payload
+        elif frame_type == PACK_FRAME_RECEIPT:
+            try:
+                info = json.loads(payload.decode("utf-8"))
+                through = info.get("throughLogId")
+                sid = str(info.get("shardId") or shard_id)
+                if sid and isinstance(through, int) and through >= 0:
+                    receipts[sid] = through
+            except Exception:
+                pass
         elif frame_type == PACK_FRAME_DEFERRED:
             info = json.loads(payload.decode("utf-8"))
             for sid in info.get("shardIds", []):
@@ -95,6 +137,15 @@ def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:
         elif frame_type == PACK_FRAME_END:
             break
 
+    return shards, receipts, deferred
+
+
+def parse_cpk1_pack(data: bytes) -> tuple[dict[str, bytes], list[str]]:
+    """Parse a Counterpunch `CPK1` binary shard-pack response.
+
+    Returns `(shards_by_id, deferred_shard_ids)`.
+    """
+    shards, _receipts, deferred = parse_cpk1_pack_with_receipts(data)
     return shards, deferred
 
 
@@ -203,40 +254,173 @@ class CloudSession:
                     ) from exc
 
             assert raw is not None
-            got, deferred = parse_cpk1_pack(raw)
+            got, _receipts, deferred = parse_cpk1_pack_with_receipts(raw)
             collected.update(got)
             if deferred:
                 pending = deferred + pending
 
         return collected
 
+    def fetch_live_tail(self, shard_id: str, after_log_id: int = 0) -> list[bytes]:
+        """Fetch uncompacted live Durable Object updates for `shard_id` after `after_log_id`."""
+        self._ensure_fresh_room_token()
+        encoded_shard = urllib.parse.quote(shard_id, safe="")
+        for attempt in range(2):
+            url = (
+                f"{self.room_url}/shards/{encoded_shard}/live"
+                f"?afterLogId={int(after_log_id)}&rebaseline=state"
+            )
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": f"Bearer {self.room_token}",
+                    "Accept": "application/octet-stream, application/json",
+                    "User-Agent": "counterpunch-py/0.1.0",
+                },
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(
+                    req, timeout=60, context=_make_ssl_context(url)
+                ) as resp:
+                    raw = resp.read()
+                    catch_up = (resp.headers.get("X-Catch-Up") or "").lower()
+                    content_type = (resp.headers.get("Content-Type") or "").lower()
+                if catch_up == "state":
+                    return [raw] if raw else []
+                if "application/octet-stream" in content_type:
+                    return decode_collab_live_frames(raw)
+                if raw:
+                    payload = json.loads(raw.decode("utf-8"))
+                    b64 = payload.get("update")
+                    if isinstance(b64, str) and b64:
+                        return [base64.b64decode(b64)]
+                return []
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if exc.code in (404, 501):
+                    return []
+                if exc.code in (401, 403) and attempt == 0:
+                    self.acquire_room_token()
+                    continue
+                if exc.code in (401, 403):
+                    raise PermissionError(
+                        f"Counterpunch collab live-tail auth failed ({exc.code}): {err_body}"
+                    ) from exc
+                raise RuntimeError(
+                    f"Counterpunch collab live-tail request failed for {shard_id!r} ({exc.code}): {err_body}"
+                ) from exc
+        return []
+
+    def fetch_shard_updates(self, shard_ids: list[str]) -> list[tuple[str, bytes]]:
+        """Fetch compacted checkpoints via `/pack` plus uncompacted DO live tails for non-glyph shards.
+
+        `/pack` folds the DO journal tail for `glyph:*` shards automatically,
+        but serves only R2 checkpoints for `font-core`, `features`, `catalog:*`,
+        and `kerning:*`. Fetching `/live?afterLogId=<throughLogId>` for non-glyph
+        shards ensures live uncompacted browser edits are always seen.
+        """
+        if not shard_ids:
+            return []
+        self._ensure_fresh_room_token()
+
+        requested = list(dict.fromkeys(shard_ids))
+        pending = list(requested)
+        checkpoints: dict[str, bytes] = {}
+        receipts: dict[str, int] = {}
+
+        while pending:
+            batch = pending[:PACK_BATCH_SIZE]
+            pending = pending[PACK_BATCH_SIZE:]
+            body = json.dumps({"ids": batch}).encode("utf-8")
+
+            raw: bytes | None = None
+            for attempt in range(2):
+                url = f"{self.room_url}/pack"
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {self.room_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/vnd.counterpunch.shard-pack",
+                        "User-Agent": "counterpunch-py/0.1.0",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(
+                        req, timeout=60, context=_make_ssl_context(url)
+                    ) as resp:
+                        raw = resp.read()
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    if exc.code in (401, 403):
+                        if attempt == 0:
+                            self.acquire_room_token()
+                            continue
+                        raise PermissionError(
+                            f"Counterpunch collab pack auth failed ({exc.code}): {err_body}"
+                        ) from exc
+                    raise RuntimeError(
+                        f"Counterpunch collab pack request failed ({exc.code}): {err_body}"
+                    ) from exc
+
+            assert raw is not None
+            got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
+            checkpoints.update(got)
+            receipts.update(got_receipts)
+            if deferred:
+                pending = deferred + pending
+
+        updates: list[tuple[str, bytes]] = []
+        for sid in requested:
+            ckpt = checkpoints.get(sid)
+            if ckpt:
+                updates.append((sid, ckpt))
+            if not sid.startswith("glyph:"):
+                tail_updates = self.fetch_live_tail(sid, receipts.get(sid, 0))
+                for tail_bytes in tail_updates:
+                    if tail_bytes:
+                        updates.append((sid, tail_bytes))
+        return updates
+
     def hydrate_all_shards(self) -> list[tuple[str, bytes]]:
         """Hydrate `font-core`, any Room Layout 2 shards, and all `glyph:<uuid>` shards."""
         self.acquire_room_token()
-        shards = self.fetch_pack_shards(["font-core"])
-        core_bytes = shards.get("font-core")
-        if not core_bytes:
+        all_updates: list[tuple[str, bytes]] = []
+        core_updates = self.fetch_shard_updates(["font-core"])
+        if not core_updates:
             raise RuntimeError(f"Cloud room '{self.asset_id}' has no 'font-core' shard")
+        all_updates.extend(core_updates)
 
-        discovered = json.loads(_core.discover_cloud_core_shards(core_bytes))
-        layout_ids: list[str] = list(discovered.get("layout_shard_ids", []))
-        glyph_ids: list[str] = list(discovered.get("glyph_shard_ids", []))
+        layout_ids: list[str] = []
+        glyph_ids: list[str] = []
+        for _sid, raw in core_updates:
+            discovered = json.loads(_core.discover_cloud_core_shards(raw))
+            for lid in discovered.get("layout_shard_ids", []):
+                if lid not in layout_ids:
+                    layout_ids.append(lid)
+            for gid in discovered.get("glyph_shard_ids", []):
+                if gid not in glyph_ids:
+                    glyph_ids.append(gid)
 
         if layout_ids:
-            layout_shards = self.fetch_pack_shards(layout_ids)
-            shards.update(layout_shards)
+            layout_updates = self.fetch_shard_updates(layout_ids)
+            all_updates.extend(layout_updates)
             catalog_docs = [
-                (sid, raw) for sid, raw in layout_shards.items() if sid.startswith("catalog:")
+                (sid, raw) for sid, raw in layout_updates if sid.startswith("catalog:")
             ]
             if catalog_docs:
                 cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
                 glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
 
         if glyph_ids:
-            glyph_shards = self.fetch_pack_shards(glyph_ids)
-            shards.update(glyph_shards)
+            glyph_updates = self.fetch_shard_updates(glyph_ids)
+            all_updates.extend(glyph_updates)
 
-        return list(shards.items())
+        return all_updates
 
     def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
         """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`."""

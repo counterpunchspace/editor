@@ -1628,39 +1628,59 @@ class Font:
         if not target_ids:
             return []
 
-        fetched = session.fetch_pack_shards(target_ids)
+        if hasattr(session, "fetch_shard_updates"):
+            updates: list[tuple[str, bytes]] = list(session.fetch_shard_updates(target_ids))
+        else:
+            updates = list(session.fetch_pack_shards(target_ids).items())
 
-        # CT-5: When pulling the whole room (`shard_ids is None`), discover and
+        fetched_sids: set[str] = {sid for sid, _ in updates}
+
+        # CT-5 / CT-9: When pulling the whole room (`shard_ids is None`), discover and
         # fetch any newly created remote `catalog:*`, `kerning:*`, `features`,
-        # and `glyph:<uuid>` shards before applying updates.
-        if discover_new and "font-core" in fetched:
-            discovered = json.loads(_core.discover_cloud_core_shards(fetched["font-core"]))
-            layout_ids = [
-                sid
-                for sid in discovered.get("layout_shard_ids", [])
-                if sid not in fetched
-            ]
-            if layout_ids:
-                fetched.update(session.fetch_pack_shards(layout_ids))
+        # and `glyph:<uuid>` shards (including those added in live DO tails).
+        if discover_new and "font-core" in fetched_sids:
+            layout_ids: list[str] = []
+            glyph_ids: list[str] = []
+            for sid, raw in updates:
+                if sid != "font-core" or not raw:
+                    continue
+                discovered = json.loads(_core.discover_cloud_core_shards(raw))
+                for lid in discovered.get("layout_shard_ids", []):
+                    if lid not in fetched_sids and lid not in layout_ids:
+                        layout_ids.append(lid)
+                for gid in discovered.get("glyph_shard_ids", []):
+                    if gid not in glyph_ids:
+                        glyph_ids.append(gid)
 
-            glyph_ids: list[str] = list(discovered.get("glyph_shard_ids", []))
+            if layout_ids:
+                if hasattr(session, "fetch_shard_updates"):
+                    extra_layout = list(session.fetch_shard_updates(layout_ids))
+                else:
+                    extra_layout = list(session.fetch_pack_shards(layout_ids).items())
+                updates.extend(extra_layout)
+                fetched_sids.update(sid for sid, _ in extra_layout)
+
             catalog_docs = [
                 (sid, raw)
-                for sid, raw in fetched.items()
+                for sid, raw in updates
                 if sid.startswith("catalog:") and raw
             ]
             if catalog_docs:
                 cat_glyphs = _core.discover_cloud_catalog_glyphs(catalog_docs)
                 glyph_ids = list(dict.fromkeys(glyph_ids + cat_glyphs))
 
-            missing_glyph_ids = [sid for sid in glyph_ids if sid not in fetched]
+            missing_glyph_ids = [sid for sid in glyph_ids if sid not in fetched_sids]
             if missing_glyph_ids:
-                fetched.update(session.fetch_pack_shards(missing_glyph_ids))
+                if hasattr(session, "fetch_shard_updates"):
+                    extra_glyphs = list(session.fetch_shard_updates(missing_glyph_ids))
+                else:
+                    extra_glyphs = list(session.fetch_pack_shards(missing_glyph_ids).items())
+                updates.extend(extra_glyphs)
+                fetched_sids.update(sid for sid, _ in extra_glyphs)
 
-        updates = list(fetched.items())
         if updates:
             _core.apply_cloud_remote_updates(self._handle, updates)
-        return sorted(fetched.keys())
+        return sorted(fetched_sids)
 
     def push(self) -> dict[str, Any]:
         """Pull remote updates for dirty shards, re-settle automatics, and push
