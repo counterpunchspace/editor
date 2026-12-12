@@ -125,15 +125,21 @@ pub fn discover_shards_from_core(font_core_bytes: &[u8]) -> CoreResult<Discovere
 }
 
 /// Inspect Room Layout 2 `catalog:<n>` Yjs updates to discover all live `glyph:<uuid>` shard IDs.
+/// Multiple updates for the same `catalog:<n>` (e.g. checkpoint + live DO tail frames)
+/// are merged into a single `yrs::Doc` so parent links and tombstones resolve accurately.
 pub fn discover_glyph_shards_from_catalogs(
     catalog_docs: &[(&str, &[u8])],
 ) -> CoreResult<Vec<String>> {
-    let mut ids = Vec::new();
+    let mut grouped: HashMap<&str, Vec<&[u8]>> = HashMap::new();
     for &(doc_id, bytes) in catalog_docs {
         if !doc_id.starts_with("catalog:") || bytes.is_empty() {
             continue;
         }
-        let doc = hydrate_ydoc_from_updates(&[bytes])?;
+        grouped.entry(doc_id).or_default().push(bytes);
+    }
+    let mut ids = Vec::new();
+    for (_doc_id, updates) in grouped {
+        let doc = hydrate_ydoc_from_updates(&updates)?;
         let txn = doc.transact();
         if let Some(cat_map) = txn.get_map("catalog") {
             for (gid, val) in cat_map.iter(&txn) {

@@ -412,7 +412,7 @@ class CloudSession:
             ckpt = checkpoints.get(sid)
             if ckpt:
                 updates.append((sid, ckpt))
-            if not sid.startswith("glyph:"):
+            if not sid.startswith("glyph:") or not ckpt:
                 tail_updates = self.fetch_live_tail(sid, receipts.get(sid, 0))
                 for tail_bytes in tail_updates:
                     if tail_bytes:
