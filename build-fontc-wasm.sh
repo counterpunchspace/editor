@@ -8,6 +8,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WEBAPP_DIR="$SCRIPT_DIR/webapp"
 WASM_DIR="$SCRIPT_DIR/babelfont-fontc-build"
 
+BUILD_NODE_WASM="${BUILD_NODE_WASM:-0}"
+SKIP_WASM_OPT="${SKIP_WASM_OPT:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --with-node) BUILD_NODE_WASM=1 ;;
+        --no-opt|--dev) SKIP_WASM_OPT=1 ;;
+        *)
+            echo "❌ Unknown option: $arg (supported: --with-node, --no-opt, --dev)"
+            exit 1
+            ;;
+    esac
+done
+
 # Check if Rust is installed
 if ! command -v rustc &> /dev/null; then
     echo "❌ Rust is not installed. Please install it from https://rustup.rs/"
@@ -101,19 +114,23 @@ wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/release/babelfont_fontc_
     --typescript \
     --target web
 
-# Optimize WASM binary size with wasm-opt when available (system or wasm-pack cache)
-WASM_OPT_BIN="$(command -v wasm-opt || find "$HOME/.cache/.wasm-pack" "$HOME/Library/Caches/.wasm-pack" -name wasm-opt 2>/dev/null | head -n 1 || true)"
-if [ -n "$WASM_OPT_BIN" ] && [ -x "$WASM_OPT_BIN" ]; then
-    echo "🗜️  Optimizing WASM size with $WASM_OPT_BIN -Os..."
-    "$WASM_OPT_BIN" -Os \
-        --enable-threads \
-        --enable-bulk-memory \
-        --enable-mutable-globals \
-        --enable-nontrapping-float-to-int \
-        --enable-sign-ext \
-        -o "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" \
-        "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
-    mv "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
+# Optimize WASM binary size with wasm-opt for release builds (skip with --no-opt / --dev / SKIP_WASM_OPT=1)
+if [ "$SKIP_WASM_OPT" = "1" ]; then
+    echo "⚡ Skipping wasm-opt (dev build: --no-opt / SKIP_WASM_OPT=1)"
+else
+    WASM_OPT_BIN="$(command -v wasm-opt || find "$HOME/.cache/.wasm-pack" "$HOME/Library/Caches/.wasm-pack" -name wasm-opt 2>/dev/null | head -n 1 || true)"
+    if [ -n "$WASM_OPT_BIN" ] && [ -x "$WASM_OPT_BIN" ]; then
+        echo "🗜️  Optimizing WASM size with $WASM_OPT_BIN -Os..."
+        "$WASM_OPT_BIN" -Os \
+            --enable-threads \
+            --enable-bulk-memory \
+            --enable-mutable-globals \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            -o "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" \
+            "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
+        mv "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm.opt" "$WASM_DIR/pkg/babelfont_fontc_web_bg.wasm"
+    fi
 fi
 
 if [ $? -eq 0 ]; then
@@ -128,7 +145,7 @@ if [ $? -eq 0 ]; then
 
     # Also build a standard (non-shared-memory) Node-target WASM bundle for Jest
     # unit/integration tests when --with-node is passed (or BUILD_NODE_WASM=1).
-    if [ "${1:-}" = "--with-node" ] || [ "${BUILD_NODE_WASM:-0}" = "1" ]; then
+    if [ "$BUILD_NODE_WASM" = "1" ]; then
         echo ""
         echo "🔨 Building Node-target WASM module for Jest (webapp/wasm-dist-node)..."
         rustup run nightly cargo rustc --release --lib --target wasm32-unknown-unknown

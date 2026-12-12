@@ -804,8 +804,23 @@ fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
         }
     }
 
+    if let Some(JsonValue::Array(masters)) = obj.get_mut("masters") {
+        for master in masters.iter_mut() {
+            if let Some(mobj) = master.as_object_mut() {
+                mobj.entry("kerning".to_string())
+                    .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+                mobj.entry("metrics".to_string())
+                    .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+            }
+        }
+    }
+
     if let Some(feat) = obj.get_mut("features") {
         normalize_features_json(feat);
+    } else {
+        let mut default_feat = JsonValue::Object(JsonMap::new());
+        normalize_features_json(&mut default_feat);
+        obj.insert("features".to_string(), default_feat);
     }
 }
 
@@ -813,6 +828,10 @@ fn normalize_features_json(val: &mut JsonValue) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    obj.entry("classes".to_string())
+        .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+    obj.entry("prefixes".to_string())
+        .or_insert_with(|| JsonValue::Object(JsonMap::new()));
     let order: Vec<String> = obj
         .remove("featureOrder")
         .and_then(|v| v.as_array().cloned())
@@ -839,6 +858,9 @@ fn normalize_features_json(val: &mut JsonValue) {
             }
         }
         obj.insert("features".to_string(), JsonValue::Array(features));
+    } else {
+        obj.entry("features".to_string())
+            .or_insert_with(|| JsonValue::Array(Vec::new()));
     }
 }
 
