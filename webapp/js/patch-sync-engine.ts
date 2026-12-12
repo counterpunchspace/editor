@@ -17307,6 +17307,40 @@ export class PatchSyncEngine {
             this._patchDrawingFromYDoc(target);
         }
         this._syncPatchedDrawingsIntoObjectModel(targets);
+        // CW-13: In shared-memory unified mode, an interleaved remote commit
+        // during a live preview can publish the previewed DOC_STORE into
+        // SHARED_ACTIVE_FONT. Re-sync the reverted glyphs so SHARED_ACTIVE_FONT
+        // and the worker's derived caches drop the cancelled preview.
+        const changedGlyphs = [
+            ...new Set(
+                targets
+                    .map((target) => target.glyphName)
+                    .filter(
+                        (name): name is string =>
+                            typeof name === 'string' && name.length > 0
+                    )
+            )
+        ];
+        const fc =
+            typeof window !== 'undefined'
+                ? (window as Unsafe).fontCompilation
+                : undefined;
+        if (
+            changedGlyphs.length > 0 &&
+            fc?.isSharedMemoryUnifiedMode?.() === true
+        ) {
+            void fc
+                .syncSharedFont({
+                    changedGlyphs,
+                    metaChanged: false
+                })
+                .catch((err: unknown) => {
+                    console.warn(
+                        '[PatchSyncEngine] syncSharedFont after revertLivePreviewDrawings failed:',
+                        err
+                    );
+                });
+        }
     }
 
     private _syncPatchedDrawingsIntoObjectModel(
