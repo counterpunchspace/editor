@@ -32303,11 +32303,15 @@ test.describe('cloud collaboration fuzz', () => {
                             ? (changeLog[changeLog.length - 1]?.historyItemId ??
                               null)
                             : null;
+                    const undoCount = new Set(
+                        changeLog.map((entry: any) => entry?.historyItemId)
+                    ).size;
                     return {
                         clientX: rect.left + sc.x,
                         clientY: rect.top + sc.y,
                         width0: Number(drawing.width),
-                        lastHistoryItemId
+                        lastHistoryItemId,
+                        undoCount
                     };
                 }, dragGlyph);
                 expect(
@@ -32318,6 +32322,7 @@ test.describe('cloud collaboration fuzz', () => {
                 let startY = preDrag!.clientY;
                 const width0 = preDrag!.width0;
                 const lastHistoryItemIdBefore = preDrag!.lastHistoryItemId;
+                const undoCountBefore = preDrag!.undoCount;
 
                 let mouseDown = false;
                 try {
@@ -32454,10 +32459,64 @@ test.describe('cloud collaboration fuzz', () => {
 
                     const { contourIndex, nodeIndex, x0, y0 } = draggedRef!;
 
+                    // FH-34 (PM-46): zero-movement click on the hovered node must
+                    // not snap, mutate coordinates, leave a drag/transaction open,
+                    // or create an undo entry.
                     await mainPage.mouse.down();
                     mouseDown = true;
+                    await mainPage.mouse.up();
+                    mouseDown = false;
+                    const zeroMoveState = await mainPage.evaluate(
+                        async ({ name, ci, ni }) => {
+                            await new Promise<void>((resolve) =>
+                                requestAnimationFrame(() => resolve())
+                            );
+                            const w = window as any;
+                            const oe = w.glyphCanvas?.outlineEditor;
+                            const bridge = w.patchSyncEngine;
+                            const modelNode = w.currentFontModel
+                                ?.findGlyph?.(name)
+                                ?.findDrawingById?.('M1')
+                                ?.shapes?.[ci]?.asPath?.()?.nodes?.[ni];
+                            const uiNode =
+                                oe?.drawingData?.shapes?.[ci]?.nodes?.[ni];
+                            const changeLog = bridge?.getChangeLog?.() ?? [];
+                            const undoCount = new Set(
+                                changeLog.map(
+                                    (entry: any) => entry?.historyItemId
+                                )
+                            ).size;
+                            return {
+                                inTransaction: bridge?.inTransaction === true,
+                                isDraggingPoint: oe?.isDraggingPoint === true,
+                                x: modelNode ? Number(modelNode.x) : null,
+                                y: modelNode ? Number(modelNode.y) : null,
+                                uiX: uiNode ? Number(uiNode.x) : null,
+                                uiY: uiNode ? Number(uiNode.y) : null,
+                                undoCount
+                            };
+                        },
+                        { name: dragGlyph, ci: contourIndex, ni: nodeIndex }
+                    );
+                    expect(
+                        zeroMoveState,
+                        `committed pointer drag (FH-34/PM-46): zero-movement click on ${dragGlyph}/M1 node (${contourIndex}, ${nodeIndex}) must not snap, commit, or leave transaction/drag open`
+                    ).toEqual({
+                        inTransaction: false,
+                        isDraggingPoint: false,
+                        x: x0,
+                        y: y0,
+                        uiX: x0,
+                        uiY: y0,
+                        undoCount: undoCountBefore
+                    });
+
+                    await mainPage.mouse.down();
+                    mouseDown = true;
+                    // FH-34 (PM-45): single-frame coalesced drag exercises
+                    // seedDragBaseline() deterministically on every seed.
                     await mainPage.mouse.move(startX + 35, startY + 15, {
-                        steps: 5
+                        steps: 1
                     });
 
                     let draggedCoords: { x: number; y: number } | null = null;
