@@ -1439,6 +1439,28 @@ export async function readFuzzConvergeState(
                             return Object.fromEntries(
                                 keys.map((k) => [k, rawOt[k]])
                             );
+                        })(),
+                        format_specific: (() => {
+                            const rawFs = plainDefined(
+                                fontRaw?.format_specific
+                            ) as Record<string, unknown> | null;
+                            if (!rawFs || typeof rawFs !== 'object') {
+                                return null;
+                            }
+                            const keys = Object.keys(rawFs)
+                                .filter(
+                                    (k) =>
+                                        k !== 'com.counterpunch.cloud' &&
+                                        k !== 'space.counterpunch.cloud' &&
+                                        rawFs[k] !== null
+                                )
+                                .sort();
+                            if (!keys.length) {
+                                return null;
+                            }
+                            return Object.fromEntries(
+                                keys.map((k) => [k, rawFs[k]])
+                            );
                         })()
                     }
                 };

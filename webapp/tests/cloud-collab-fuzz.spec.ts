@@ -1482,6 +1482,7 @@ test.describe('cloud collaboration fuzz', () => {
                     convergedSnapshot?: FuzzSnapshot;
                     expectChange?: boolean;
                     expectedHash?: string | null;
+                    onConverged?: (snapshot: FuzzSnapshot) => void;
                 }
             ) => {
                 const snapshot =
@@ -1490,6 +1491,7 @@ test.describe('cloud collaboration fuzz', () => {
                         expectChange: options?.expectChange,
                         expectedHash: options?.expectedHash
                     }));
+                options?.onConverged?.(snapshot);
                 for (const window of windows) {
                     if (window.errors.length) {
                         // Is a layer without a width still in the shared
@@ -4268,12 +4270,22 @@ test.describe('cloud collaboration fuzz', () => {
                     fullSweep?: boolean;
                     step?: number;
                     pySnapshot?: FuzzSnapshot | null;
+                    prestartedPyVerify?: {
+                        promise: Promise<unknown>;
+                        scoped: boolean;
+                        trafficSig: string;
+                    } | null;
                 }
             ) => {
                 // A room closes a socket whose token expired, and the window
                 // reconnects and syncs again: a long run outlives its room
                 // tokens. That traffic is not the edit's.
                 if (lastTokenExpiryAt >= measured.startedAt - 60000) {
+                    if (options?.prestartedPyVerify) {
+                        await options.prestartedPyVerify.promise.catch(
+                            () => {}
+                        );
+                    }
                     record(
                         `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
                     );
@@ -4302,7 +4314,9 @@ test.describe('cloud collaboration fuzz', () => {
                 // every 10th step (step % 10 === 0), fullSweep, or any step
                 // with polling or post-converge traffic. Overlap both
                 // `readSenderPending()` and `pyPeer.pullAndVerify()` with
-                // `remainingWaitMs` so neither adds serially on top of the wait.
+                // `remainingWaitMs` (or with `readSenderPending()` +
+                // `readRoomCounters()` when `remainingWaitMs === 0`) so neither
+                // adds serially on top of the wait.
                 const tSleep = performance.now();
                 const preSleepTrafficSig =
                     roomTrafficQuietSignature(roomTraffic);
@@ -4317,43 +4331,54 @@ test.describe('cloud collaboration fuzz', () => {
                     0,
                     quietWindowMs - (Date.now() - lastConvergedAt)
                 );
-                const preSleepStepSinceCounts = measured.mark.map(
-                    ([frames, requests, sockets]) => ({
-                        frames,
-                        requests,
-                        sockets
-                    })
-                );
-                const preSleepRoomDocSet = new Set(Object.keys(measured.rooms));
-                const preSleepTouched = extractTouchedRoomDocs(
-                    preSleepStepSinceCounts,
-                    preSleepRoomDocSet
-                );
-                const canUseScopedPyPull =
-                    !options?.fullSweep &&
-                    preSleepTouched.allUrlsMapped &&
-                    options?.step !== undefined &&
-                    options.step % 10 !== 0 &&
-                    !preSleepTouched.touchedDocIds.has('font-core') &&
-                    ![...preSleepTouched.touchedDocIds].some(
-                        (id) =>
-                            id.startsWith('catalog:') || !(id in measured.rooms)
+                let pyVerifyPromise: Promise<unknown> | null = null;
+                let pyVerifyScoped = false;
+                let pyVerifyTrafficSig = preSleepTrafficSig;
+                if (options?.prestartedPyVerify) {
+                    pyVerifyPromise = options.prestartedPyVerify.promise;
+                    pyVerifyScoped = options.prestartedPyVerify.scoped;
+                    pyVerifyTrafficSig = options.prestartedPyVerify.trafficSig;
+                } else if (pyPeer && options?.pySnapshot) {
+                    const preSleepStepSinceCounts = measured.mark.map(
+                        ([frames, requests, sockets]) => ({
+                            frames,
+                            requests,
+                            sockets
+                        })
                     );
-                const scopedPyShardIds = canUseScopedPyPull
-                    ? [...preSleepTouched.touchedDocIds].filter(
-                          (id) => id !== 'font-deps'
-                      )
-                    : undefined;
-                const pyVerifyPromise =
-                    pyPeer && options?.pySnapshot
-                        ? pyPeer.pullAndVerify(
-                              options.pySnapshot,
-                              label,
-                              scopedPyShardIds !== undefined
-                                  ? { shardIds: scopedPyShardIds }
-                                  : undefined
+                    const preSleepRoomDocSet = new Set(
+                        Object.keys(measured.rooms)
+                    );
+                    const preSleepTouched = extractTouchedRoomDocs(
+                        preSleepStepSinceCounts,
+                        preSleepRoomDocSet
+                    );
+                    const canUseScopedPyPull =
+                        !options?.fullSweep &&
+                        preSleepTouched.allUrlsMapped &&
+                        options?.step !== undefined &&
+                        options.step % 10 !== 0 &&
+                        !preSleepTouched.touchedDocIds.has('font-core') &&
+                        ![...preSleepTouched.touchedDocIds].some(
+                            (id) =>
+                                id.startsWith('catalog:') ||
+                                !(id in measured.rooms)
+                        );
+                    const scopedPyShardIds = canUseScopedPyPull
+                        ? [...preSleepTouched.touchedDocIds].filter(
+                              (id) => id !== 'font-deps'
                           )
-                        : null;
+                        : undefined;
+                    pyVerifyScoped = scopedPyShardIds !== undefined;
+                    pyVerifyPromise = pyPeer.pullAndVerify(
+                        options.pySnapshot,
+                        label,
+                        scopedPyShardIds !== undefined
+                            ? { shardIds: scopedPyShardIds }
+                            : undefined
+                    );
+                }
+                let pyVerifyAwaited = false;
                 let overlappedPending: number | null = null;
                 if (remainingWaitMs > 0) {
                     const [pendingResult] = await Promise.all([
@@ -4363,46 +4388,24 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         pyVerifyPromise ?? Promise.resolve()
                     ]);
+                    pyVerifyAwaited = true;
                     if (
                         roomTrafficQuietSignature(roomTraffic) ===
                         preSleepTrafficSig
                     ) {
                         overlappedPending = pendingResult;
-                    } else {
-                        if (useShortQuietWindow) {
-                            // Traffic arrived during the shortened quiet floor:
-                            // finish the full 1000ms quiet window.
-                            const extraWaitMs = Math.max(
-                                0,
-                                1000 - (Date.now() - lastConvergedAt)
-                            );
-                            if (extraWaitMs > 0) {
-                                await new Promise<void>((resolve) =>
-                                    setTimeout(resolve, extraWaitMs)
-                                );
-                            }
-                        }
-                        if (
-                            scopedPyShardIds !== undefined &&
-                            pyPeer &&
-                            options?.pySnapshot
-                        ) {
-                            await pyPeer.pullAndVerify(
-                                options.pySnapshot,
-                                label
+                    } else if (useShortQuietWindow) {
+                        // Traffic arrived during the shortened quiet floor:
+                        // finish the full 1000ms quiet window.
+                        const extraWaitMs = Math.max(
+                            0,
+                            1000 - (Date.now() - lastConvergedAt)
+                        );
+                        if (extraWaitMs > 0) {
+                            await new Promise<void>((resolve) =>
+                                setTimeout(resolve, extraWaitMs)
                             );
                         }
-                    }
-                } else if (pyVerifyPromise) {
-                    await pyVerifyPromise;
-                    if (
-                        scopedPyShardIds !== undefined &&
-                        roomTrafficQuietSignature(roomTraffic) !==
-                            preSleepTrafficSig &&
-                        pyPeer &&
-                        options?.pySnapshot
-                    ) {
-                        await pyPeer.pullAndVerify(options.pySnapshot, label);
                     }
                 }
                 if (activeProfile) {
@@ -4411,6 +4414,9 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                 }
                 if (lastTokenExpiryAt >= measured.startedAt - 60000) {
+                    if (!pyVerifyAwaited && pyVerifyPromise) {
+                        await pyVerifyPromise.catch(() => {});
+                    }
                     record(
                         `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
                     );
@@ -4458,8 +4464,12 @@ test.describe('cloud collaboration fuzz', () => {
                         readMainRoomMeta(),
                         overlappedPending !== null
                             ? Promise.resolve(overlappedPending)
-                            : readSenderPending()
+                            : readSenderPending(),
+                        !pyVerifyAwaited && pyVerifyPromise
+                            ? pyVerifyPromise
+                            : Promise.resolve()
                     ]);
+                    pyVerifyAwaited = true;
                     namesAfter = metaAfter.names;
                     layoutIdsAfter = metaAfter.layoutIds;
                     senderPending = pendingCount;
@@ -4523,18 +4533,23 @@ test.describe('cloud collaboration fuzz', () => {
                 const tFetch = performance.now();
                 let polledRooms: Record<string, RoomCounters>;
                 if (deferPendingToRoomRead) {
-                    // FG-6: when `remainingWaitMs === 0`, overlap the sender
-                    // pending-sync CDP check with Node's `readRoomCounters`
-                    // fetch instead of running them serially. If any pending
-                    // write is detected, drain and re-read counters (FH-47).
+                    // FG-6 / FH-16: when `remainingWaitMs === 0`, overlap the
+                    // sender pending-sync CDP check, Node's `readRoomCounters`
+                    // fetch, and any in-flight `pyPeer.pullAndVerify()` instead
+                    // of running them serially. If any pending write is
+                    // detected, drain and re-read counters (FH-47).
                     const [pendingCount, initialPolled] = await Promise.all([
                         readSenderPending(),
                         readRoomCounters(
                             mainPage,
                             scopedDocs,
                             cachedMainRoomSession
-                        )
+                        ),
+                        !pyVerifyAwaited && pyVerifyPromise
+                            ? pyVerifyPromise
+                            : Promise.resolve()
                     ]);
+                    pyVerifyAwaited = true;
                     senderPending = pendingCount;
                     if (uploaderWindow && senderPending > 0) {
                         await waitForCloudLiveIdle(uploaderWindow.page);
@@ -4548,11 +4563,31 @@ test.describe('cloud collaboration fuzz', () => {
                         polledRooms = initialPolled;
                     }
                 } else {
-                    polledRooms = await readRoomCounters(
-                        mainPage,
-                        scopedDocs,
-                        cachedMainRoomSession
-                    );
+                    const [initialPolled] = await Promise.all([
+                        readRoomCounters(
+                            mainPage,
+                            scopedDocs,
+                            cachedMainRoomSession
+                        ),
+                        !pyVerifyAwaited && pyVerifyPromise
+                            ? pyVerifyPromise
+                            : Promise.resolve()
+                    ]);
+                    pyVerifyAwaited = true;
+                    polledRooms = initialPolled;
+                }
+                if (
+                    pyVerifyScoped &&
+                    pyVerifyPromise &&
+                    roomTrafficQuietSignature(roomTraffic) !==
+                        pyVerifyTrafficSig &&
+                    pyPeer &&
+                    options?.pySnapshot
+                ) {
+                    // Traffic arrived after convergence (during checkAll,
+                    // quiet wait, or counter read): re-verify with a full pull
+                    // so scoped pull never misses a late shard update.
+                    await pyPeer.pullAndVerify(options.pySnapshot, label);
                 }
                 const afterRooms =
                     scopedDocs === roomDocsAfter
@@ -4879,9 +4914,71 @@ test.describe('cloud collaboration fuzz', () => {
                     appliedHistoryMeta.postCommitHash !== lastConvergedMainHash
                         ? appliedHistoryMeta.postCommitHash
                         : null;
-                snapshot = await checkAll(`step ${step} (${description})`, {
+                const stepLabel = `step ${step} (${description})`;
+                const stepFullSweep = step % 50 === 0 || step === STEPS - 1;
+                let prestartedPyVerify: {
+                    promise: Promise<unknown>;
+                    scoped: boolean;
+                    trafficSig: string;
+                } | null = null;
+                snapshot = await checkAll(stepLabel, {
                     expectChange: !isUndoOrRedo,
-                    expectedHash: senderExpectedHash
+                    expectedHash: senderExpectedHash,
+                    onConverged: (convergedSnap) => {
+                        // FH-16: kick off Python's pull + snapshot build the
+                        // moment converge() completes so it overlaps with
+                        // checkAll()'s ~500–900ms compile/tile/binary checks.
+                        if (
+                            !pyPeer ||
+                            lastTokenExpiryAt >= measured.startedAt - 60000
+                        ) {
+                            return;
+                        }
+                        const convergedTrafficSig =
+                            roomTrafficQuietSignature(roomTraffic);
+                        const stepSinceCounts = measured.mark.map(
+                            ([frames, requests, sockets]) => ({
+                                frames,
+                                requests,
+                                sockets
+                            })
+                        );
+                        const roomDocSet = new Set(Object.keys(measured.rooms));
+                        const touched = extractTouchedRoomDocs(
+                            stepSinceCounts,
+                            roomDocSet
+                        );
+                        const canUseScoped =
+                            !stepFullSweep &&
+                            touched.allUrlsMapped &&
+                            step % 10 !== 0 &&
+                            !touched.touchedDocIds.has('font-core') &&
+                            ![...touched.touchedDocIds].some(
+                                (id) =>
+                                    id.startsWith('catalog:') ||
+                                    !(id in measured.rooms)
+                            );
+                        const scopedShardIds = canUseScoped
+                            ? [...touched.touchedDocIds].filter(
+                                  (id) => id !== 'font-deps'
+                              )
+                            : undefined;
+                        const promise = pyPeer.pullAndVerify(
+                            convergedSnap,
+                            stepLabel,
+                            scopedShardIds !== undefined
+                                ? { shardIds: scopedShardIds }
+                                : undefined
+                        );
+                        // Attach a no-op rejection handler so an early throw
+                        // inside checkAll never triggers UnhandledPromiseRejection.
+                        promise.catch(() => {});
+                        prestartedPyVerify = {
+                            promise,
+                            scoped: scopedShardIds !== undefined,
+                            trafficSig: convergedTrafficSig
+                        };
+                    }
                 });
                 if (prof)
                     prof.checkAllMs = Math.round(performance.now() - tCheck);
@@ -4898,7 +4995,7 @@ test.describe('cloud collaboration fuzz', () => {
                             snapshotBefore,
                             snapshot
                         ),
-                        `step ${step} (${description}): the edit in the compiled font`
+                        `${stepLabel}: the edit in the compiled font`
                     ).toBeNull();
                 }
                 const after = flatten(snapshot);
@@ -4907,16 +5004,12 @@ test.describe('cloud collaboration fuzz', () => {
                     prof.confirmMs = Math.round(performance.now() - tConfirm);
                 }
                 const tExpTraffic = performance.now();
-                await expectMinimalStepTraffic(
-                    `step ${step} (${description})`,
-                    window,
-                    measured,
-                    {
-                        fullSweep: step % 50 === 0 || step === STEPS - 1,
-                        step,
-                        pySnapshot: snapshot
-                    }
-                );
+                await expectMinimalStepTraffic(stepLabel, window, measured, {
+                    fullSweep: stepFullSweep,
+                    step,
+                    pySnapshot: snapshot,
+                    prestartedPyVerify
+                });
                 if (prof)
                     prof.expectTrafficMs = Math.round(
                         performance.now() - tExpTraffic
@@ -9659,6 +9752,7 @@ test.describe('cloud collaboration fuzz', () => {
                 }
 
                 // 2. Anchor + composite cascade (top anchor on `a` → auto-aligned composite cascades)
+                let pyDependentGlyph = 'adieresis';
                 {
                     // FH-10: Random Phase 1 steps may toggle automatic alignment
                     // off on `adieresis/M1`. Pick an auto-aligned composite of `a`
@@ -9699,6 +9793,7 @@ test.describe('cloud collaboration fuzz', () => {
                         dependentGlyph = 'adieresis';
                         reenabledAlignViaMain = true;
                     }
+                    pyDependentGlyph = dependentGlyph;
                     const beforeFlat = flatten(snapshot);
                     record(
                         `Phase 2f-py (2/7): anchor + composite cascade (a -> ${dependentGlyph})`
@@ -9736,11 +9831,12 @@ test.describe('cloud collaboration fuzz', () => {
                     step++;
                 }
 
-                // 3. Width/LSB + metrics-key cascade
+                // 3. Width/LSB + metrics-key cascade + FH-15 (CW-15 relative
+                //    `=+15`/`=-10` automatic composite compile parity)
                 {
                     const beforeFlat = flatten(snapshot);
                     record(
-                        'Phase 2f-py (3/7): width/LSB + metrics-key cascade'
+                        `Phase 2f-py (3/7): width/LSB + metrics-key cascade + relative composite keys on ${pyDependentGlyph}/M1`
                     );
                     const editRes = await pyPeer.applyBidirectionalEdit(
                         'width_lsb_cascade',
@@ -9756,13 +9852,51 @@ test.describe('cloud collaboration fuzz', () => {
                         editRes.push.pushed_shards.length,
                         'Phase 2f-py (3/7): Python pushed width/LSB cascade'
                     ).toBeGreaterThan(0);
+                    // FH-15 (CW-15): set relative left/right metrics keys on
+                    // the auto-aligned composite `pyDependentGlyph/M1` before
+                    // the single checkAll so Python's shape() verifies relative
+                    // `=+15`/`=-10` automatic composite compile parity.
+                    await mainPage.evaluate((glyphName) => {
+                        const w = window as any;
+                        const glyph =
+                            w.currentFontModel?.findGlyph?.(glyphName);
+                        const drawing = glyph?.findDrawingById?.('M1');
+                        if (!drawing) {
+                            throw new Error(
+                                `Phase 2f-py (3/7): ${glyphName}/M1 missing`
+                            );
+                        }
+                        drawing.leftMetricsKey = '=+15';
+                        drawing.rightMetricsKey = '=-10';
+                    }, pyDependentGlyph);
+                    await waitForCloudLiveIdle(mainPage);
                     snapshot = await checkAll(
                         'Phase 2f-py (3/7): width/LSB + metrics-key cascade',
                         { expectChange: true }
                     );
-                    await pyPeer.pullAndVerify(
-                        snapshot,
-                        'Phase 2f-py (3/7): width/LSB parity'
+                    const [pyRes, mainCompiled] = await Promise.all([
+                        pyPeer.pullAndVerify(
+                            snapshot,
+                            'Phase 2f-py (3/7): width/LSB parity',
+                            {
+                                shapeText: FUZZ_TEXT,
+                                shapeLocation: FUZZ_COMPARE_LOCATION
+                            }
+                        ),
+                        readCompiledOutlines(mainPage, {
+                            skipFreshCompile: true,
+                            skipSeedHash: true
+                        })
+                    ]);
+                    expect(
+                        (pyRes.shaped ?? []).map((g) =>
+                            Math.round(g.x_advance)
+                        ),
+                        `Phase 2f-py (3/7): counterpunch-py shape() advances with relative metrics keys on ${pyDependentGlyph}/M1 match M editing compile`
+                    ).toEqual(
+                        (mainCompiled.editing ?? []).map((g) =>
+                            Math.round(g.advance)
+                        )
                     );
                     recordPyChange(beforeFlat, snapshot);
                     step++;
@@ -9915,27 +10049,54 @@ test.describe('cloud collaboration fuzz', () => {
                 }
 
                 // 7. Concurrent browser-vs-Python CRDT conflict merge:
-                // Browser M edits `o` width while Python edits `o` anchor
-                // without pulling first -> font.push() -> both edits survive!
+                // Browser M edits `o` width, `font.names.designer.de` (FH-13 /
+                // CT-21), and `font.format_specific['com.counterpunch.fuzz-meta']`
+                // (FH-14 / CT-19) while Python concurrently edits `o` anchor
+                // and `font.names.designer["dflt"]` without pulling first ->
+                // font.push() -> all sibling edits survive!
                 {
                     const beforeFlat = flatten(snapshot);
                     record(
-                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge on o'
+                        'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge on o + names.designer + format_specific'
                     );
                     const prevWidth = (snapshot.glyphs.o as any)?.M1?.width;
                     const nextWidth = Math.round(Number(prevWidth ?? 500) + 17);
-                    await mainPage.evaluate((targetWidth) => {
-                        const w = window as any;
-                        const glyph = w.currentFontModel?.findGlyph?.('o');
-                        const drawing = glyph?.findDrawingById?.('M1');
-                        if (!drawing) {
-                            throw new Error('Phase 2f-py (7/7): o/M1 missing');
+                    const browserDesignerDe = `Browser DE ${runId}`;
+                    const pyDesignerDflt = `Python DFLT ${runId}`;
+                    const fuzzMetaValue = `fuzz-${runId}`;
+                    await mainPage.evaluate(
+                        ({ targetWidth, designerDe, fuzzMeta }) => {
+                            const w = window as any;
+                            const font = w.currentFontModel;
+                            const glyph = font?.findGlyph?.('o');
+                            const drawing = glyph?.findDrawingById?.('M1');
+                            if (!drawing) {
+                                throw new Error(
+                                    'Phase 2f-py (7/7): o/M1 missing'
+                                );
+                            }
+                            drawing.width = targetWidth;
+                            if (!font.names.designer) {
+                                font.names.designer = {};
+                            }
+                            font.names.designer.de = designerDe;
+                            if (!font.format_specific) {
+                                font.format_specific = {};
+                            }
+                            font.format_specific['com.counterpunch.fuzz-meta'] =
+                                fuzzMeta;
+                        },
+                        {
+                            targetWidth: nextWidth,
+                            designerDe: browserDesignerDe,
+                            fuzzMeta: fuzzMetaValue
                         }
-                        drawing.width = targetWidth;
-                    }, nextWidth);
+                    );
                     await waitForCloudLiveIdle(mainPage);
-                    // Python edits `o` anchor on its pre-M-edit local state
-                    // (skipPull: true) and pushes; CRDT merge keeps both!
+                    // Python edits `o` anchor + `font.names.designer["dflt"]`
+                    // on its pre-M-edit local state (skipPull: true) and pushes;
+                    // CRDT merge keeps both sibling keys and preserves M's
+                    // `format_specific`!
                     const pyMergeRes = await pyPeer.applyBidirectionalEdit(
                         'concurrent_anchor_only',
                         {
@@ -9943,13 +10104,14 @@ test.describe('cloud collaboration fuzz', () => {
                             drawing: 'M1',
                             anchor: 'fuzz_py_concurrent',
                             x: 265,
-                            y: 545
+                            y: 545,
+                            designer_dflt: pyDesignerDflt
                         },
                         { skipPull: true }
                     );
                     expect(
                         pyMergeRes.push.pushed_shards.length,
-                        'Phase 2f-py (7/7): Python pushed concurrent anchor edit'
+                        'Phase 2f-py (7/7): Python pushed concurrent anchor + designer edit'
                     ).toBeGreaterThan(0);
                     snapshot = await checkAll(
                         'Phase 2f-py (7/7): concurrent browser-vs-Python CRDT merge',
@@ -9969,6 +10131,26 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'Phase 2f-py (7/7): Python anchor edit survived CRDT merge'
                     ).toBe(true);
+                    const mergedInfo = snapshot.font?.info as
+                        | {
+                              designer?: Record<string, string>;
+                              format_specific?: Record<string, unknown>;
+                          }
+                        | undefined;
+                    expect(
+                        mergedInfo?.designer?.de,
+                        'Phase 2f-py (7/7): FH-13 Browser M names.designer.de survived nested Y.Map merge'
+                    ).toBe(browserDesignerDe);
+                    expect(
+                        mergedInfo?.designer?.dflt,
+                        'Phase 2f-py (7/7): FH-13 Python names.designer.dflt survived nested Y.Map merge'
+                    ).toBe(pyDesignerDflt);
+                    expect(
+                        mergedInfo?.format_specific?.[
+                            'com.counterpunch.fuzz-meta'
+                        ],
+                        'Phase 2f-py (7/7): FH-14 Browser M format_specific survived concurrent Python font-core push'
+                    ).toBe(fuzzMetaValue);
                     await pyPeer.pullAndVerify(
                         snapshot,
                         'Phase 2f-py (7/7): concurrent CRDT merge parity'

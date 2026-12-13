@@ -277,10 +277,87 @@ def _normalize_names(names: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+_EXCLUDED_FONT_FORMAT_SPECIFIC_KEYS = frozenset(
+    {"com.counterpunch.cloud", "space.counterpunch.cloud"}
+)
+
+
+def _normalize_format_specific(raw_fs: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_fs, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in sorted(raw_fs.keys()):
+        skey = str(key)
+        if skey in _EXCLUDED_FONT_FORMAT_SPECIFIC_KEYS:
+            continue
+        val = raw_fs[key]
+        if val is not None:
+            out[skey] = val
+    return out if out else None
+
+
+def _normalize_features(
+    raw_features: Any,
+    feature_tag: str = "ss01",
+) -> tuple[str | None, dict[str, Any]]:
+    feat_obj = raw_features if isinstance(raw_features, dict) else {}
+    feature_list = feat_obj.get("features") or []
+    target_feature = next(
+        (
+            entry
+            for entry in feature_list
+            if isinstance(entry, list) and len(entry) >= 2 and entry[0] == feature_tag
+        ),
+        None,
+    )
+    features_code: str | None = (
+        target_feature[1].get("code")
+        if target_feature and isinstance(target_feature[1], dict)
+        else None
+    )
+    feature_set = {
+        "tags": [
+            entry[0]
+            for entry in feature_list
+            if isinstance(entry, list) and len(entry) >= 1
+        ],
+        "code": {
+            str(entry[0]): (
+                entry[1].get("code")
+                if isinstance(entry[1], dict) and entry[1].get("code") is not None
+                else ""
+            )
+            for entry in feature_list
+            if isinstance(entry, list) and len(entry) >= 2 and entry[0] != feature_tag
+        },
+        "automatic": {
+            str(entry[0]): (
+                bool(entry[1].get("automatic"))
+                if isinstance(entry[1], dict)
+                else False
+            )
+            for entry in feature_list
+            if isinstance(entry, list) and len(entry) >= 2
+        },
+        "prefixes": {
+            str(name): val.get("code")
+            for name, val in (feat_obj.get("prefixes") or {}).items()
+            if isinstance(val, dict) and val.get("code") is not None
+        },
+        "classes": {
+            str(name): val.get("code")
+            for name, val in (feat_obj.get("classes") or {}).items()
+            if isinstance(val, dict) and val.get("code") is not None
+        },
+    }
+    return features_code, feature_set
+
+
 def _build_snapshot(
     font: Font,
     glyph_names: list[str],
     new_prefix: str = "fuzz.",
+    feature_tag: str = "ss01",
 ) -> dict[str, Any]:
     raw = json.loads(font.toJSONString())
     raw_glyphs_list = raw.get("glyphs") or []
@@ -320,18 +397,24 @@ def _build_snapshot(
     kerning: dict[str, dict[str, Any]] = {}
     kerning_rtl: dict[str, dict[str, Any]] = {}
     station_metrics: dict[str, dict[str, Any]] = {}
-    for st in font.stations:
-        sid = st.id
-        kerning[sid] = _sorted_pairs(dict(st.kerning))
-        kerning_rtl[sid] = _sorted_pairs(dict(st.kerning_rtl))
-        station_metrics[sid] = _normalize_metrics(dict(st.metrics))
+    for master in raw.get("masters") or []:
+        sid = str(master.get("id", ""))
+        if not sid:
+            continue
+        kerning[sid] = _sorted_pairs(master.get("kerning"))
+        kerning_rtl[sid] = _sorted_pairs(master.get("kerning_rtl"))
+        station_metrics[sid] = _normalize_metrics(master.get("metrics"))
 
     groups = {
-        "first": _sorted_groups(font.first_kern_groups),
-        "second": _sorted_groups(font.second_kern_groups),
+        "first": _sorted_groups(raw.get("first_kern_groups")),
+        "second": _sorted_groups(raw.get("second_kern_groups")),
     }
 
-    names = _normalize_names(font.names.as_dict())
+    names = _normalize_names(raw.get("names"))
+    format_specific = _normalize_format_specific(raw.get("format_specific"))
+    features_code, feature_set = _normalize_features(
+        raw.get("features"), feature_tag=feature_tag
+    )
 
     return {
         "glyphs": glyphs,
@@ -341,6 +424,9 @@ def _build_snapshot(
         "groups": groups,
         "stationMetrics": station_metrics,
         "names": names,
+        "formatSpecific": format_specific,
+        "features": features_code,
+        "featureSet": feature_set,
     }
 
 
@@ -594,6 +680,10 @@ def _apply_edit(
         else:
             d.addAnchor(ax, ay, anchor_name)
         detail["anchor"] = [anchor_name, _round3(ax), _round3(ay)]
+        designer_dflt = params.get("designer_dflt")
+        if designer_dflt is not None:
+            font.names.designer["dflt"] = str(designer_dflt)
+            detail["designer_dflt"] = str(designer_dflt)
 
     else:
         raise ValueError(f"Unknown edit kind: {kind!r}")

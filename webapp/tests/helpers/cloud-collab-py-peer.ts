@@ -41,6 +41,15 @@ export type PyPeerSnapshot = {
     };
     stationMetrics: Record<string, Record<string, number>>;
     names: Record<string, Record<string, string> | string>;
+    formatSpecific: Record<string, unknown> | null;
+    features: string | null;
+    featureSet: {
+        tags: string[];
+        code: Record<string, string>;
+        automatic: Record<string, boolean>;
+        prefixes: Record<string, string>;
+        classes: Record<string, string>;
+    };
 };
 
 export type PyPeerEditKind =
@@ -325,6 +334,17 @@ export function diffPySnapshotAgainstBrowser(
     );
     const pyDesigner = normalizeNameEntry(py.names?.designer);
     check('names:designer', browserDesigner, pyDesigner);
+
+    // 7. Font format_specific (CT-19, excluding cloud metadata keys)
+    const browserFormatSpecific =
+        (browser.font?.info as Record<string, unknown> | undefined)
+            ?.format_specific ?? null;
+    const pyFormatSpecific = py.formatSpecific ?? null;
+    check('font:format_specific', browserFormatSpecific, pyFormatSpecific);
+
+    // 8. Features and featureSet (CT-4)
+    check('features', browser.features ?? null, py.features ?? null);
+    check('featureSet', browser.featureSet ?? null, py.featureSet ?? null);
 
     return diffs;
 }
