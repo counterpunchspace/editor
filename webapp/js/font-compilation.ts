@@ -1352,7 +1352,8 @@ export class FontCompilation {
                 !documentId.startsWith('glyph:');
             return this.syncSharedFont({
                 changedGlyphs,
-                metaChanged
+                metaChanged,
+                skipPublish: message.skipPublish === true
             }).then(() => {});
         }
         return this.enqueueSerializedWorkerDocumentMutation(
@@ -1741,20 +1742,23 @@ export class FontCompilation {
         metaChanged?: boolean;
         mergeIntoExisting?: boolean;
         skipSyncTracking?: boolean;
+        skipPublish?: boolean;
     }): Promise<boolean> {
         const handle = this.getActiveRustDocHandle();
         if (handle === null || !this.isSharedMemoryUnifiedMode()) {
             return false;
         }
-        const mergeIntoExisting =
-            options?.mergeIntoExisting ??
-            (this._ownsLocalSparseFontCache &&
-                window.fontManager?.isLocalSparseFont?.() === true);
-        publishRustDocToSharedActiveFont(
-            handle,
-            mergeIntoExisting,
-            options?.metaChanged ? undefined : options?.changedGlyphs
-        );
+        if (!options?.skipPublish) {
+            const mergeIntoExisting =
+                options?.mergeIntoExisting ??
+                (this._ownsLocalSparseFontCache &&
+                    window.fontManager?.isLocalSparseFont?.() === true);
+            publishRustDocToSharedActiveFont(
+                handle,
+                mergeIntoExisting,
+                options?.metaChanged ? undefined : options?.changedGlyphs
+            );
+        }
         const { epoch, replaceEpoch: rep } = this._workerDocCacheState;
         const syncWork = (async () => {
             await this.ensureInitialized();

@@ -2903,12 +2903,9 @@ function applyLocalUndoRedoVisualSync(
         drawingId,
         deferUndoCanvasPaint
     );
-    const skipLayerDataFetch =
-        refreshedExactDrawing &&
-        (isSidebearingUndoRedo ||
-            historyItem.transactionLabel?.startsWith('Drag ') === true ||
-            (localCompileContext?.changeSource === 'keyboard-outline' &&
-                localCompileContext.editType === 'outline'));
+    // PM-29: When syncImmediateUndoOutlineDrawingFromModel succeeded, it
+    // already refreshed the exact edited drawing synchronously from the model.
+    const skipLayerDataFetch = refreshedExactDrawing;
     return {
         skipLayerDataFetch,
         deferAdvanceRefreshUntilCommittedCanvas
@@ -3706,7 +3703,7 @@ function initializeBridge(detail: FontModelReadyDetail): void {
     //     selected-drawing paths handle all post-edit/undo/redo cache refreshes.
     //   • For the next full compile, compileEditingFont rebuilds babelfontJson
     //     via syncBabelfontJsonFromCurrentModel() before invoking fontc.
-    bridge.onAfterSync(() => {
+    bridge.onAfterSync((options) => {
         const fm = window.fontManager;
         if (!fm?.currentFont) return;
 
@@ -3714,6 +3711,12 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         fm.clearEditingCompileContext?.();
         // Mark babelfontJson as stale; it will be rebuilt lazily (see comment above).
         fm.pendingBabelfontJsonSyncAfterDrag = true;
+
+        // CT-29: Drawing-scoped undo/redo already patched babelfontData and
+        // synced the touched drawings into the live fontModel in place.
+        if (options?.drawingScoped === true && fm.currentFont.fontModel) {
+            return;
+        }
 
         // Rebuild Font model from the patched babelfontData
         fm.currentFont.fontModel = Font.fromData(fm.currentFont.babelfontData);
@@ -3993,7 +3996,10 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 ...(drawingTargets.length
                     ? { layerTargets: drawingTargets }
                     : undefined),
-                documentId
+                documentId,
+                ...(options?.origin === 'local'
+                    ? { skipRestingCheck: true }
+                    : undefined)
             };
 
             const forwarded =
@@ -4007,24 +4013,38 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 'Failed to forward a Yjs update to the compile worker'
             );
 
-            // Queued behind the worker's seed and earlier updates: one it
-            // missed would leave every later update of that document pending.
-            void fullFontCompilation
-                .mirrorYjsUpdate({
+            // CT-32: In shared-memory unified mode, fontCompilation already
+            // publishes SHARED_ACTIVE_FONT for this update; wait for it and
+            // pass skipPublish: true so fullFontCompilation only invalidates
+            // its worker's derived caches without double-publishing.
+            const alreadyPublishingSharedFont =
+                Boolean(window.fontManager?.forwardWorkerYjsUpdate) &&
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true;
+            const mirrorUpdate = () =>
+                fullFontCompilation.mirrorYjsUpdate({
                     update,
                     changedGlyphs,
-                    ...workerUpdateOptions
-                })
-                .catch((error) => {
-                    // The worker’s copy is a compile cache; the next compile
-                    // reads the bridge’s documents whole. The failure itself
-                    // is shown, never swallowed.
-                    fullFontCompilation.setWorkerCacheDocumentReady(false);
-                    reportWorkerDocumentFailure(
-                        'Failed to mirror Yjs update to full compile worker',
-                        error
-                    );
+                    ...workerUpdateOptions,
+                    ...(alreadyPublishingSharedFont
+                        ? { skipPublish: true }
+                        : undefined)
                 });
+            // Queued behind the worker's seed and earlier updates: one it
+            // missed would leave every later update of that document pending.
+            void (
+                alreadyPublishingSharedFont
+                    ? forwarded.then(() => mirrorUpdate())
+                    : mirrorUpdate()
+            ).catch((error: unknown) => {
+                // The worker’s copy is a compile cache; the next compile
+                // reads the bridge’s documents whole. The failure itself
+                // is shown, never swallowed.
+                fullFontCompilation.setWorkerCacheDocumentReady(false);
+                reportWorkerDocumentFailure(
+                    'Failed to mirror Yjs update to full compile worker',
+                    error
+                );
+            });
         }
     );
 

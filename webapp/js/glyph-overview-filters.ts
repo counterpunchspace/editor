@@ -902,7 +902,13 @@ export class GlyphOverviewFilterManager {
         this.glyphDataCache = null;
 
         for (const plugin of this.getAllLoadedPlugins()) {
-            await this.applyCommittedChanges(plugin, batch.changes);
+            const changed = await this.applyCommittedChanges(
+                plugin,
+                batch.changes
+            );
+            if (!changed) {
+                continue;
+            }
             if (this.isActive(plugin)) {
                 this.applyCachedFilterResults(plugin);
             } else {
@@ -3039,7 +3045,7 @@ export class GlyphOverviewFilterManager {
     private async applyCommittedChanges(
         plugin: GlyphFilterPlugin,
         changes: readonly GlyphFilterChange[]
-    ): Promise<void> {
+    ): Promise<boolean> {
         const names = new Set<string>();
         for (const change of changes) {
             const glyphName = change.metadata.glyphName;
@@ -3054,6 +3060,9 @@ export class GlyphOverviewFilterManager {
                 }
             }
         }
+        if (names.size === 0) {
+            return false;
+        }
         const glyphsToClassify: object[] = [];
         for (const name of names) {
             const glyph = window.currentFontModel?.findGlyph(name);
@@ -3067,6 +3076,7 @@ export class GlyphOverviewFilterManager {
             this.classifyGlyphs(plugin, glyphsToClassify);
         }
         this.derivePluginResults(plugin);
+        return true;
     }
 
     /**

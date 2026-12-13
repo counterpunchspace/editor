@@ -1755,6 +1755,13 @@ export class GlyphOverviewView {
         });
     }
 
+    private isTileOutlineFresh(tile: GlyphTile | undefined): boolean {
+        return (
+            Boolean(tile?.cachedData) &&
+            tile!.outlineGeneration === this.outlineRenderGeneration
+        );
+    }
+
     private queueTileIfUncached(
         tile: GlyphTile,
         sharedLookup?: { fontKey: string; locationKey: string }
@@ -1767,8 +1774,7 @@ export class GlyphOverviewView {
         }
 
         if (
-            (tile.cachedData &&
-                tile.outlineGeneration === this.outlineRenderGeneration) ||
+            this.isTileOutlineFresh(tile) ||
             this.pendingGlyphIds.has(tile.glyphId)
         ) {
             return 'skip';
@@ -1943,7 +1949,10 @@ export class GlyphOverviewView {
                 tile.element.style.display = '';
             }
             this.touchTileViewed(tile);
-            if (!tile.cachedData && !this.pendingGlyphIds.has(glyphId)) {
+            if (
+                !this.isTileOutlineFresh(tile) &&
+                !this.pendingGlyphIds.has(glyphId)
+            ) {
                 if (this.isGlyphHydrated(tile.glyphName)) {
                     this.pendingGlyphIds.add(glyphId);
                     queuedVisibleTileCount += 1;
@@ -3028,7 +3037,7 @@ export class GlyphOverviewView {
                 return;
             }
 
-            if (tile.cachedData) {
+            if (this.isTileOutlineFresh(tile)) {
                 return;
             }
             if (!this.isGlyphHydrated(tile.glyphName)) {
@@ -3394,10 +3403,10 @@ export class GlyphOverviewView {
                             if (tile) {
                                 this.touchTileViewed(tile);
                             }
-                            // Only add if not already rendered (check for cachedData instead of canvas presence)
+                            // Only add if not already rendered for the current generation
                             if (
                                 tile &&
-                                !tile.cachedData &&
+                                !this.isTileOutlineFresh(tile) &&
                                 this.isGlyphHydrated(tile.glyphName)
                             ) {
                                 this.pendingGlyphIds.add(glyphId);
@@ -3464,8 +3473,8 @@ export class GlyphOverviewView {
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
         for (const glyphId of glyphIds) {
             const tile = this.tiles.get(glyphId);
-            // Check cachedData instead of canvas presence (canvas is now pre-created)
-            if (tile && !tile.cachedData) {
+            // Check outline freshness instead of canvas presence (canvas is now pre-created)
+            if (tile && !this.isTileOutlineFresh(tile)) {
                 if (!this.isGlyphHydrated(tile.glyphName)) {
                     this.applyUnhydratedTileAppearance(tile);
                     continue;
@@ -3597,6 +3606,7 @@ export class GlyphOverviewView {
                     if (!tile.cachedData) {
                         tile.cachedData = compileTileOutlineData(glyphData);
                     }
+                    tile.outlineGeneration = this.outlineRenderGeneration;
                 } else {
                     this.pendingGlyphIds.add(tile.glyphId);
                 }
@@ -3673,7 +3683,7 @@ export class GlyphOverviewView {
     ): Promise<void> {
         for (const glyphName of glyphNames) {
             const tile = glyphNameToTile.get(glyphName);
-            if (!tile || tile.cachedData) {
+            if (!tile || this.isTileOutlineFresh(tile)) {
                 continue;
             }
             try {
@@ -3701,10 +3711,12 @@ export class GlyphOverviewView {
                         glyphData,
                         dims.width,
                         dims.height
-                    ) &&
-                    !tile.cachedData
+                    )
                 ) {
-                    tile.cachedData = compileTileOutlineData(glyphData);
+                    if (!tile.cachedData) {
+                        tile.cachedData = compileTileOutlineData(glyphData);
+                    }
+                    tile.outlineGeneration = this.outlineRenderGeneration;
                 }
             } catch (inner) {
                 const innerMsg =

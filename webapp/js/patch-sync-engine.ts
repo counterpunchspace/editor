@@ -437,7 +437,10 @@ export type YjsWorkerCallback = (
     update: YjsUpdate,
     changeLogEntries: ChangeLogEntry[],
     documentId?: string,
-    options?: { renameBatch?: WorkerRenameBatchPart }
+    options?: {
+        renameBatch?: WorkerRenameBatchPart;
+        origin?: 'local' | 'remote';
+    }
 ) => void;
 
 export type CommittedChangeListener = (
@@ -2163,7 +2166,8 @@ export class PatchSyncEngine {
     /** Callback to trigger dirty marking on the font manager side */
     private _onDirty: (() => void) | null = null;
     /** Callback after _syncJsonFromYDoc (undo/redo/remote) for external resync */
-    private _onAfterSync: (() => void) | null = null;
+    private _onAfterSync:
+        ((options?: { drawingScoped?: boolean }) => void) | null = null;
     /** Nested HTTP hydrate applies one Font.fromData at the end, not per shard. */
     private _afterSyncDeferDepth = 0;
     private _afterSyncSkipped = false;
@@ -9226,12 +9230,18 @@ export class PatchSyncEngine {
             }
             if (options?.renameBatch) {
                 this._yjsWorkerCallback?.(update, emissionEntries, documentId, {
-                    renameBatch: options.renameBatch
+                    renameBatch: options.renameBatch,
+                    origin: 'local'
                 });
             } else {
                 // Every packet goes to the worker as it comes, in order, so
                 // the worker's document history stays complete.
-                this._yjsWorkerCallback?.(update, describedEntries, documentId);
+                this._yjsWorkerCallback?.(
+                    update,
+                    describedEntries,
+                    documentId,
+                    { origin: 'local' }
+                );
             }
             // This window's UI listeners coalesce a uiBatch and still see
             // the whole commit on every packet.
@@ -11004,7 +11014,7 @@ export class PatchSyncEngine {
     }
 
     /** Register a callback for after _syncJsonFromYDoc (undo/redo/remote). */
-    onAfterSync(cb: () => void): void {
+    onAfterSync(cb: (options?: { drawingScoped?: boolean }) => void): void {
         this._onAfterSync = cb;
     }
 
@@ -13962,12 +13972,14 @@ export class PatchSyncEngine {
                 let dependentTargets: WorkerReplayTarget[];
                 let dependentRollbacks: HistoryReplayDependentRollback[];
                 let failure: { error: unknown } | null = null;
+                const syncedTargets = new Set<string>();
                 try {
                     writtenTargets = this._applyHistoryItem(
                         historyItem,
                         historyAction,
                         prepared,
-                        committed
+                        committed,
+                        syncedTargets
                     );
                 } catch (error) {
                     failure = { error };
@@ -14011,7 +14023,15 @@ export class PatchSyncEngine {
                         combinedReplayTargets
                     );
                 if (drawingSyncTargets) {
-                    this._syncJsonFromYDoc(drawingSyncTargets);
+                    // CT-30: Skip re-syncing targets already synced from Y.Doc
+                    // during _applyHistoryItem and not subsequently mutated.
+                    const unsyncedDrawingTargets = drawingSyncTargets.filter(
+                        (t) =>
+                            !syncedTargets.has(`${t.glyphName}\0${t.layerId}`)
+                    );
+                    if (unsyncedDrawingTargets.length > 0) {
+                        this._syncJsonFromYDoc(unsyncedDrawingTargets);
+                    }
                 } else {
                     if (metadataEntries?.length) {
                         this._syncRemoteJsonFromYDoc(metadataEntries);
@@ -14028,7 +14048,9 @@ export class PatchSyncEngine {
                     }
                 }
 
-                this._onAfterSync?.();
+                this._onAfterSync?.(
+                    drawingSyncTargets ? { drawingScoped: true } : undefined
+                );
                 this._onDirty?.();
                 if (!this._isApplyingRemote) {
                     this._withGlyphRevisionCatchUp(
@@ -14517,7 +14539,8 @@ export class PatchSyncEngine {
             this._yjsWorkerCallback?.(
                 update,
                 effectiveRemoteEntries,
-                resolvedDocumentId
+                resolvedDocumentId,
+                { origin: 'remote' }
             );
             if (this._remoteAfterSyncBatch) {
                 this._remoteAfterSyncBatch.pending = true;
@@ -15336,6 +15359,14 @@ export class PatchSyncEngine {
             }
         }
         for (const [key, value] of Object.entries(source)) {
+            if (
+                (value === null || typeof value !== 'object') &&
+                target[key] === value &&
+                (value !== undefined ||
+                    Object.prototype.hasOwnProperty.call(target, key))
+            ) {
+                continue;
+            }
             target[key] = value;
         }
     }
@@ -17459,10 +17490,10 @@ export class PatchSyncEngine {
 
     private _syncPatchedDrawingTargetsFromYDoc(
         scopeHints: Array<{ glyphName: string; layerId: string }>
-    ): void {
+    ): Array<{ glyphName: string; layerId: string }> {
         const normalizedScopeHints = normalizeWorkerReplayTargets(scopeHints);
         if (!normalizedScopeHints.length || !this._docView()) {
-            return;
+            return [];
         }
 
         const previousFingerprintSnapshot =
@@ -17471,7 +17502,7 @@ export class PatchSyncEngine {
             this._patchDrawingFromYDoc(scopeHint)
         );
         if (!patchedScopeHints.length) {
-            return;
+            return [];
         }
 
         this._syncPatchedDrawingsIntoObjectModel(patchedScopeHints);
@@ -17479,6 +17510,30 @@ export class PatchSyncEngine {
             previousFingerprintSnapshot,
             this._collectDrawingFingerprintSnapshot(normalizedScopeHints)
         );
+        return patchedScopeHints;
+    }
+
+    private _syncPatchedDrawingTargetsOnce(
+        targets: Array<{ glyphName: string; layerId: string }>,
+        syncedTargets?: Set<string>
+    ): void {
+        if (!targets.length) {
+            return;
+        }
+        const unsynced = syncedTargets
+            ? targets.filter(
+                  (t) => !syncedTargets.has(`${t.glyphName}\0${t.layerId}`)
+              )
+            : targets;
+        if (!unsynced.length) {
+            return;
+        }
+        const patched = this._syncPatchedDrawingTargetsFromYDoc(unsynced);
+        if (syncedTargets) {
+            for (const t of patched) {
+                syncedTargets.add(`${t.glyphName}\0${t.layerId}`);
+            }
+        }
     }
 
     /** Explicit history wipe: drops every undo and redo target. Rebaseline must not call this implicitly. */
@@ -19321,7 +19376,8 @@ export class PatchSyncEngine {
         item: HistoryStackItem,
         direction: 'undo' | 'redo',
         prepared: PreparedHistoryReplay,
-        committed: Array<[string, ChangeLogEntry[]]>
+        committed: Array<[string, ChangeLogEntry[]]>,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         const { resettleDerivedDrawings } = prepared;
         this._replayHistoryEntries(prepared, direction, committed);
@@ -19335,16 +19391,27 @@ export class PatchSyncEngine {
         // first so dependent composites and metrics-key followers settle
         // against the updated origin outline/width rather than the
         // pre-recompose snapshot.
-        const recomposed =
-            this._recomposeStaleAutomaticDrawingsAfterReplay(item);
+        const recomposed = this._recomposeStaleAutomaticDrawingsAfterReplay(
+            item,
+            syncedTargets
+        );
         const originMetricsRecomputed =
-            this._recomputeOriginMetricsKeysAfterReplay(item);
+            this._recomputeOriginMetricsKeysAfterReplay(item, syncedTargets);
         const settled = resettleDerivedDrawings
-            ? this._resettleDerivedDrawingsAfterOriginReplay(item)
-            : this._reflowDependentsAfterReplay(item);
+            ? this._resettleDerivedDrawingsAfterOriginReplay(
+                  item,
+                  syncedTargets
+              )
+            : this._reflowDependentsAfterReplay(item, syncedTargets);
         const kerningRecomposed =
-            this._recomposeAutomaticLigaturesAfterKerningReplay(item);
-        const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(item);
+            this._recomposeAutomaticLigaturesAfterKerningReplay(
+                item,
+                syncedTargets
+            );
+        const metricsRecomputed = this._recomputeMetricsKeysAfterReplay(
+            item,
+            syncedTargets
+        );
         return recomposed.length ||
             originMetricsRecomputed.length ||
             kerningRecomposed.length ||
@@ -19367,7 +19434,8 @@ export class PatchSyncEngine {
      * trigger collaborator cascade-repair storms.
      */
     private _recomposeAutomaticLigaturesAfterKerningReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         const fontModel = this._getResettleFontModel() as Unsafe;
         if (
@@ -19440,6 +19508,7 @@ export class PatchSyncEngine {
                 return;
             }
             written.push(target);
+            syncedTargets?.delete(key);
             if (
                 !historyItemWritesDrawing(item, target) &&
                 this._historyReplaySession.kind === 'replaying'
@@ -19492,7 +19561,8 @@ export class PatchSyncEngine {
      * collaborators. Returns nothing when no dependent changed.
      */
     private _reflowDependentsAfterReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         if (!this._getResettleFontModel()) {
             return [];
@@ -19505,7 +19575,10 @@ export class PatchSyncEngine {
             this._historyReplaySession.kind === 'replaying'
                 ? this._historyReplaySession.dependentTargets.length
                 : 0;
-        const targets = this._resettleDerivedDrawingsAfterOriginReplay(item);
+        const targets = this._resettleDerivedDrawingsAfterOriginReplay(
+            item,
+            syncedTargets
+        );
         return this._historyReplaySession.kind === 'replaying' &&
             this._historyReplaySession.dependentTargets.length > before
             ? targets
@@ -19519,7 +19592,8 @@ export class PatchSyncEngine {
      * replayed automatic drawings, unrecorded, within the same replay.
      */
     private _recomposeStaleAutomaticDrawingsAfterReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         const fontModel = this._getResettleFontModel() as Unsafe;
         if (!fontModel) {
@@ -19532,7 +19606,7 @@ export class PatchSyncEngine {
         if (!targets.length) {
             return [];
         }
-        this._syncPatchedDrawingTargetsFromYDoc(targets);
+        this._syncPatchedDrawingTargetsOnce(targets, syncedTargets);
         const recomposed: WorkerReplayTarget[] = [];
         for (const target of targets) {
             const drawing = fontModel
@@ -19552,6 +19626,7 @@ export class PatchSyncEngine {
                 target.glyphName,
                 target.layerId
             );
+            syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
             recomposed.push(target);
         }
         return recomposed;
@@ -19565,7 +19640,8 @@ export class PatchSyncEngine {
      * dependents so both the origin drawing and its followers stay consistent.
      */
     private _recomputeOriginMetricsKeysAfterReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
             return [];
@@ -19608,6 +19684,15 @@ export class PatchSyncEngine {
                 this._patchGlyphFromYDoc(glyphName);
             }
             fontModel.invalidateMetricsKeyDependencyEntries?.();
+            if (syncedTargets) {
+                for (const target of originTargets) {
+                    if (metadataGlyphNames.has(target.glyphName)) {
+                        syncedTargets.add(
+                            `${target.glyphName}\0${target.layerId}`
+                        );
+                    }
+                }
+            }
         }
         const unpatchedTargets = metadataGlyphNames.size
             ? originTargets.filter(
@@ -19615,15 +19700,18 @@ export class PatchSyncEngine {
               )
             : originTargets;
         if (unpatchedTargets.length) {
-            this._syncPatchedDrawingTargetsFromYDoc(unpatchedTargets);
+            this._syncPatchedDrawingTargetsOnce(
+                unpatchedTargets,
+                syncedTargets
+            );
         }
 
         const eligibleTargets: WorkerReplayTarget[] = [];
         const originGlyphNames = new Set<string>();
+        let anyHasMetricsKey = false;
         for (const target of originTargets) {
-            const drawing = fontModel
-                .findGlyph?.(target.glyphName)
-                ?.findDrawingById?.(target.layerId);
+            const glyph = fontModel.findGlyph?.(target.glyphName);
+            const drawing = glyph?.findDrawingById?.(target.layerId);
             if (
                 !drawing ||
                 drawing.is_background ||
@@ -19634,8 +19722,18 @@ export class PatchSyncEngine {
             drawing.invalidateContentCaches?.();
             eligibleTargets.push(target);
             originGlyphNames.add(target.glyphName);
+            if (
+                drawing.leftMetricsKey ||
+                drawing.rightMetricsKey ||
+                drawing.widthMetricsKey ||
+                glyph?.leftMetricsKey ||
+                glyph?.rightMetricsKey ||
+                glyph?.widthMetricsKey
+            ) {
+                anyHasMetricsKey = true;
+            }
         }
-        if (!originGlyphNames.size) {
+        if (!originGlyphNames.size || !anyHasMetricsKey) {
             return [];
         }
 
@@ -19671,6 +19769,7 @@ export class PatchSyncEngine {
                 return;
             }
             written.push(target);
+            syncedTargets?.delete(key);
             if (
                 recordAsDependent &&
                 !historyItemWritesDrawing(item, target) &&
@@ -19711,7 +19810,8 @@ export class PatchSyncEngine {
      * updated drawings back into Y.Doc within the same replay packet.
      */
     private _recomputeMetricsKeysAfterReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         if (this._collectGlyphRenamesFromEntries(item.entries).length > 0) {
             return [];
@@ -19765,6 +19865,7 @@ export class PatchSyncEngine {
                 return;
             }
             written.push(target);
+            syncedTargets?.delete(key);
             if (this._historyReplaySession.kind === 'replaying') {
                 this._historyReplaySession.dependentTargets.push(target);
             }
@@ -20500,7 +20601,8 @@ export class PatchSyncEngine {
     }
 
     private _resettleDerivedDrawingsAfterOriginReplay(
-        item: HistoryStackItem
+        item: HistoryStackItem,
+        syncedTargets?: Set<string>
     ): WorkerReplayTarget[] {
         const fontModel = this._getResettleFontModel();
         const originEntries = this._getOriginHistoryEntries(item);
@@ -20513,7 +20615,7 @@ export class PatchSyncEngine {
         }
 
         if (originTargets.length) {
-            this._syncPatchedDrawingTargetsFromYDoc(originTargets);
+            this._syncPatchedDrawingTargetsOnce(originTargets, syncedTargets);
         }
 
         const editKinds = deriveEditKindsFromChangeLogEntries(originEntries);
@@ -20579,6 +20681,9 @@ export class PatchSyncEngine {
                 target.glyphName,
                 target.layerId
             );
+            if (changed) {
+                syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
+            }
             if (
                 changed &&
                 !historyItemWritesDrawing(item, target) &&

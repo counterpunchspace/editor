@@ -4673,8 +4673,11 @@ export class OutlineEditor {
                 !forceMetricsRecompute &&
                 this.hasVisibleOutlineCascadeDependents() &&
                 Boolean(window.fontCompilation?.isInitialized);
+            // PM-29: Keep flushPendingDragMetricsUpdate scoped to visible glyphs
+            // even on mouseUp commit — mouseUp immediately runs the single
+            // authoritative `scope: 'all'` computeRecompositionClosure pass.
             metricsUpdate = this.applyMetricsKeysToCurrentEditedDrawing(true, {
-                useVisibleDragScope: !forceMetricsRecompute,
+                useVisibleDragScope: true,
                 rebuildAutomaticComposites: true,
                 deferAdvanceRefreshUntilCompile
             });

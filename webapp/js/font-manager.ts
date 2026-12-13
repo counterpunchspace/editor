@@ -693,6 +693,7 @@ type ForwardWorkerYjsUpdateOptions = {
     nonGlyphChangeHints?: string[];
     glyphRenames?: Array<{ oldName: string; newName: string }>;
     documentId?: string;
+    skipRestingCheck?: boolean;
 };
 
 type SerializableGlyphRecord = {
@@ -986,8 +987,16 @@ export class OpenedFont {
      * The next read of `babelfontJson` serializes the model again.
      */
     syncJsonFromModel(): void {
-        assertBabelfontDrawingWidths(this.babelfontData, 'syncJsonFromModel');
-        this.normalizeComponentTransformsForRust(this.babelfontData.glyphs);
+        // PM-28: RustDoc already enforces finite widths and normalized
+        // component transforms in Rust at write time; skip the O(N) JS Proxy
+        // scan/writeback over every glyph and drawing.
+        if (getRustDocHandle(this.babelfontData) === null) {
+            assertBabelfontDrawingWidths(
+                this.babelfontData,
+                'syncJsonFromModel'
+            );
+            this.normalizeComponentTransformsForRust(this.babelfontData.glyphs);
+        }
 
         // `babelfontJson` backs bridge/worker seeding and must retain logical
         // automatic component placement. Rust owns physicalization at
@@ -1393,13 +1402,12 @@ function mergeFusedPreviewOverlay(
         layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
     }
     const layerUpdates = Array.from(layersByKey.values());
-    const sharedPreviewTargets =
-        layerUpdates.length === 0
-            ? normalizeWorkerReplayTargets([
-                  ...(base?.sharedPreviewTargets ?? []),
-                  ...(incoming.sharedPreviewTargets ?? [])
-              ])
-            : [];
+    // PM-25: Preserve non-overlapping sharedPreviewTargets when layerUpdates
+    // is non-empty, filtering out any target already covered by layerUpdates.
+    const sharedPreviewTargets = normalizeWorkerReplayTargets([
+        ...(base?.sharedPreviewTargets ?? []),
+        ...(incoming.sharedPreviewTargets ?? [])
+    ]).filter((t) => !layersByKey.has(`${t.glyphName}\0${t.layerId}`));
 
     const kerningByKey = new Map<string, FusedPreviewKerningUpdate>();
     for (const k of base?.kerningUpdates ?? []) {
@@ -1421,15 +1429,13 @@ function mergeFusedPreviewOverlay(
             ...(incoming.nonGlyphChangeHints ?? [])
         ])
     );
-    const effectiveTargets =
-        layerUpdates.length > 0
-            ? normalizeWorkerReplayTargets(
-                  layerUpdates.map((u) => ({
-                      glyphName: u.glyphName,
-                      layerId: u.layerId
-                  }))
-              )
-            : sharedPreviewTargets;
+    const effectiveTargets = normalizeWorkerReplayTargets([
+        ...layerUpdates.map((u) => ({
+            glyphName: u.glyphName,
+            layerId: u.layerId
+        })),
+        ...sharedPreviewTargets
+    ]);
 
     return {
         layerUpdates,
@@ -1586,6 +1592,7 @@ class FontManager {
 
     private resetSparseHydrationState(): void {
         this._sparseHydrationState = { kind: 'idle' };
+        this._sparseHydrationSetVersion += 1;
     }
 
     /** Invalidate cached sparse-hydration coverage after glyphs are unloaded. */
@@ -4209,9 +4216,12 @@ class FontManager {
         };
     }
 
+    private _sparseHydrationSetVersion = 0;
     private _derivedSubsetCache: {
         fontRef: WeakRef<object>;
         topologyVersion: number;
+        changeVersion: number;
+        sparseHydrationSetVersion: number;
         isHydrationSparse: boolean;
         hydratedCount: number;
         text: string;
@@ -4220,6 +4230,8 @@ class FontManager {
     private _constrainedSubsetCache: {
         fontRef: WeakRef<object>;
         topologyVersion: number;
+        changeVersion: number;
+        sparseHydrationSetVersion: number;
         isHydrationSparse: boolean;
         hydratedCount: number;
         inputKey: string;
@@ -4234,6 +4246,8 @@ class FontManager {
                 ?.topologyVersion === 'number'
                 ? (fontModel as { topologyVersion: number }).topologyVersion
                 : -1;
+        const changeVersion = this.currentFont?.changeVersion ?? 0;
+        const sparseHydrationSetVersion = this._sparseHydrationSetVersion;
         const hydratedList = this.getHydratedGlyphNames();
         const inputKey = glyphNames.join('\0');
         if (
@@ -4242,6 +4256,9 @@ class FontManager {
             this._constrainedSubsetCache &&
             this._constrainedSubsetCache.fontRef.deref() === fontModel &&
             this._constrainedSubsetCache.topologyVersion === topologyVersion &&
+            this._constrainedSubsetCache.changeVersion === changeVersion &&
+            this._constrainedSubsetCache.sparseHydrationSetVersion ===
+                sparseHydrationSetVersion &&
             this._constrainedSubsetCache.isHydrationSparse === isSparse &&
             this._constrainedSubsetCache.hydratedCount ===
                 hydratedList.length &&
@@ -4277,6 +4294,8 @@ class FontManager {
             this._constrainedSubsetCache = {
                 fontRef: new WeakRef(fontModel),
                 topologyVersion,
+                changeVersion,
+                sparseHydrationSetVersion,
                 isHydrationSparse: isSparse,
                 hydratedCount: hydratedList.length,
                 inputKey,
@@ -4513,6 +4532,7 @@ class FontManager {
             glyphNames: names,
             purpose: 'ui'
         });
+        this._sparseHydrationSetVersion += 1;
     }
 
     async hydrateAllLocalGlyphs(): Promise<void> {
@@ -4520,6 +4540,7 @@ class FontManager {
             return;
         }
         await this.localSparseHydrator.hydrateAll();
+        this._sparseHydrationSetVersion += 1;
     }
 
     async ensureSparseHydration(input: {
@@ -4528,7 +4549,10 @@ class FontManager {
         purpose?: 'ui' | 'compile';
     }): Promise<string[]> {
         if (this.localSparseHydrator?.isActive()) {
-            return this.localSparseHydrator.ensureHydrated(input);
+            const hydrated =
+                await this.localSparseHydrator.ensureHydrated(input);
+            this._sparseHydrationSetVersion += 1;
+            return hydrated;
         }
         const plugin = window.cloudPlugin as
             | {
@@ -4544,7 +4568,9 @@ class FontManager {
             typeof plugin?.ensureSparseHydration === 'function' &&
             plugin.activeAssetId
         ) {
-            return plugin.ensureSparseHydration(input);
+            const hydrated = await plugin.ensureSparseHydration(input);
+            this._sparseHydrationSetVersion += 1;
+            return hydrated;
         }
         return [];
     }
@@ -4663,6 +4689,7 @@ class FontManager {
             } else if (typeof plugin?.ensureSparseHydration === 'function') {
                 await plugin.ensureSparseHydration(request);
             }
+            this._sparseHydrationSetVersion += 1;
             // A font switch while hydration was in flight invalidates this run;
             // never stamp the old font's coverage onto the newly opened font.
             if (isSupersededSession()) {
@@ -5652,6 +5679,29 @@ class FontManager {
                     if (sourceGlyph?.category === 'Mark') {
                         return false;
                     }
+                    // CW-30: If any changed/composite-dependent glyph in the
+                    // overlay appears in the shaped run alongside a mark, anchor
+                    // GPOS positioning on that glyph can move the mark.
+                    const overlayChangedGlyphs =
+                        fusedPreviewOverlay?.changedGlyphs ??
+                        livePreviewForFilterMerge?.changedGlyphs ??
+                        [];
+                    if (overlayChangedGlyphs.length > 0) {
+                        const shapedSet = new Set(shapedNames);
+                        const hasMarkInShaped = shapedNames.some(
+                            (name) =>
+                                this.currentFont?.fontModel?.findGlyph?.(name)
+                                    ?.category === 'Mark'
+                        );
+                        if (
+                            hasMarkInShaped &&
+                            overlayChangedGlyphs.some((name) =>
+                                shapedSet.has(name)
+                            )
+                        ) {
+                            return false;
+                        }
+                    }
                     return true;
                 })();
                 const effectiveOptionOverrides = canSkipAnchorGposForLiveDrag
@@ -5884,6 +5934,8 @@ class FontManager {
                 ?.topologyVersion === 'number'
                 ? (fontModel as { topologyVersion: number }).topologyVersion
                 : -1;
+        const changeVersion = this.currentFont?.changeVersion ?? 0;
+        const sparseHydrationSetVersion = this._sparseHydrationSetVersion;
         const hydratedCount = isSparse
             ? this.getHydratedGlyphNames().length
             : (fontModel.glyphs?.length ?? 0);
@@ -5892,6 +5944,9 @@ class FontManager {
             this._derivedSubsetCache &&
             this._derivedSubsetCache.fontRef.deref() === fontModel &&
             this._derivedSubsetCache.topologyVersion === topologyVersion &&
+            this._derivedSubsetCache.changeVersion === changeVersion &&
+            this._derivedSubsetCache.sparseHydrationSetVersion ===
+                sparseHydrationSetVersion &&
             this._derivedSubsetCache.isHydrationSparse === isSparse &&
             this._derivedSubsetCache.hydratedCount === hydratedCount &&
             this._derivedSubsetCache.text === text
@@ -6041,6 +6096,8 @@ class FontManager {
             this._derivedSubsetCache = {
                 fontRef: new WeakRef(fontModel),
                 topologyVersion,
+                changeVersion,
+                sparseHydrationSetVersion,
                 isHydrationSparse: isSparse,
                 hydratedCount,
                 text,
@@ -6845,7 +6902,8 @@ class FontManager {
         nonGlyphChangeHints: string[] = [],
         drawingTargets: WorkerReplayTarget[] = [],
         glyphRenames: Array<{ oldName: string; newName: string }> = [],
-        documentId?: string
+        documentId?: string,
+        skipRestingCheck: boolean = false
     ): Promise<boolean> {
         const isSupersededSession = this.createSessionFence();
         const runSend = async (): Promise<boolean> => {
@@ -6929,7 +6987,14 @@ class FontManager {
 
             const normalizedDrawingTargets =
                 normalizeWorkerReplayTargets(drawingTargets);
+            // CT-31: In shared-memory unified mode, local commits were just
+            // validated by _assertDrawingInvariants; skip the redundant
+            // fromYDrawing resting-JSON re-read. Keep it for remote updates.
+            const skipRestingValidation =
+                skipRestingCheck &&
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true;
             if (
+                !skipRestingValidation &&
                 !this.workerDrawingTargetsAreResting(normalizedDrawingTargets)
             ) {
                 console.error(
@@ -7386,7 +7451,8 @@ class FontManager {
             normalizedNonGlyphChangeHints,
             normalizedDrawingTargets,
             options?.glyphRenames || [],
-            options?.documentId
+            options?.documentId,
+            options?.skipRestingCheck === true
         );
 
         if (!sent) {
@@ -7930,24 +7996,51 @@ class FontManager {
             return;
         }
 
-        const storedDrawing = this.syncSerializedDrawingIntoStoredFontData(
-            glyphName,
-            drawingId,
-            drawingDataCopy
+        const rustDocHandle = getRustDocHandle(this.currentFont?.babelfontData);
+        const modelDocHandle = getRustDocHandle(
+            this.currentFont?.fontModel?.toJSON?.()
         );
-        if (!storedDrawing) {
-            console.error(
-                '[FontManager]',
-                `Failed to commit stored drawing ${drawingId} in glyph ${glyphName}`
+        if (
+            rustDocHandle !== null &&
+            (modelDocHandle === null || modelDocHandle === rustDocHandle)
+        ) {
+            const layerIdx = glyph.layers.findIndex(
+                (drawing) => drawing.id === drawingId
             );
-            return;
-        }
+            if (layerIdx < 0) {
+                console.error(
+                    '[FontManager]',
+                    `Failed to commit stored drawing ${drawingId} in glyph ${glyphName}`
+                );
+                return;
+            }
+            // PM-27: Single RustDoc WASM write instead of ~30-40 Proxy field
+            // crossings across stored + model writeback.
+            glyph.layers[layerIdx] = drawingDataCopy;
+            const modelDrawing = this.currentFont?.fontModel
+                ?.findGlyph(glyphName)
+                ?.findDrawingById(drawingId);
+            modelDrawing?.invalidateContentCaches();
+        } else {
+            const storedDrawing = this.syncSerializedDrawingIntoStoredFontData(
+                glyphName,
+                drawingId,
+                drawingDataCopy
+            );
+            if (!storedDrawing) {
+                console.error(
+                    '[FontManager]',
+                    `Failed to commit stored drawing ${drawingId} in glyph ${glyphName}`
+                );
+                return;
+            }
 
-        this.syncSerializedDrawingIntoObjectModel(
-            glyphName,
-            drawingId,
-            storedDrawing
-        );
+            this.syncSerializedDrawingIntoObjectModel(
+                glyphName,
+                drawingId,
+                storedDrawing
+            );
+        }
 
         // Local drawing saves mutate the authoritative font object in place.
         // Re-point the bridge snapshot immediately so the subsequent Yjs sync
