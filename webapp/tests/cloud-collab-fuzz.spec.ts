@@ -918,7 +918,9 @@ test.describe('cloud collaboration fuzz', () => {
             const appTimings = {
                 commit: { sum: 0, count: 0 },
                 undo: { sum: 0, count: 0 },
-                redo: { sum: 0, count: 0 }
+                undoSync: { sum: 0, count: 0 },
+                redo: { sum: 0, count: 0 },
+                redoSync: { sum: 0, count: 0 }
             };
             const logAppTimings = () => {
                 const fmt = (bucket: { sum: number; count: number }) =>
@@ -926,7 +928,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ? `${(bucket.sum / bucket.count).toFixed(1)}ms (${bucket.count})`
                         : `0.0ms (0)`;
                 console.log(
-                    `[fuzz-app-timings] commit=${fmt(appTimings.commit)} undo=${fmt(appTimings.undo)} redo=${fmt(appTimings.redo)}`
+                    `[fuzz-app-timings] commit=${fmt(appTimings.commit)} undo=${fmt(appTimings.undo)} undoSync=${fmt(appTimings.undoSync)} redo=${fmt(appTimings.redo)} redoSync=${fmt(appTimings.redoSync)}`
                 );
             };
             let lastConvergedAt = 0;
@@ -4998,6 +5000,21 @@ test.describe('cloud collaboration fuzz', () => {
                               : appTimings.commit;
                     bucket.sum += appliedHistoryMeta.appDurationMs;
                     bucket.count += 1;
+                }
+                if (
+                    !crossUser &&
+                    typeof appliedHistoryMeta.syncDurationMs === 'number'
+                ) {
+                    const syncBucket =
+                        edit.kind === 'undo'
+                            ? appTimings.undoSync
+                            : edit.kind === 'redo'
+                              ? appTimings.redoSync
+                              : null;
+                    if (syncBucket) {
+                        syncBucket.sum += appliedHistoryMeta.syncDurationMs;
+                        syncBucket.count += 1;
+                    }
                 }
                 if (prof) prof.applyMs = Math.round(performance.now() - tApply);
                 const tCheck = performance.now();
@@ -10415,11 +10432,20 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     const prevWidth = (snapshot.glyphs.o as any)?.M1?.width;
                     const nextWidth = Math.round(Number(prevWidth ?? 500) + 17);
+                    const prevPWidth = (snapshot.glyphs.p as any)?.M1?.width;
+                    const nextPWidth = Math.round(
+                        Number(prevPWidth ?? 500) + 19
+                    );
                     const browserDesignerDe = `Browser DE ${runId}`;
                     const pyDesignerDflt = `Python DFLT ${runId}`;
                     const fuzzMetaValue = `fuzz-${runId}`;
                     await mainPage.evaluate(
-                        ({ targetWidth, designerDe, fuzzMeta }) => {
+                        ({
+                            targetWidth,
+                            targetPWidth,
+                            designerDe,
+                            fuzzMeta
+                        }) => {
                             const w = window as any;
                             const font = w.currentFontModel;
                             const glyph = font?.findGlyph?.('o');
@@ -10430,6 +10456,14 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             }
                             drawing.width = targetWidth;
+                            const glyphP = font?.findGlyph?.('p');
+                            const drawingP = glyphP?.findDrawingById?.('M1');
+                            if (!drawingP) {
+                                throw new Error(
+                                    'Phase 2f-py (7/7): p/M1 missing'
+                                );
+                            }
+                            drawingP.width = targetPWidth;
                             if (!font.names.designer) {
                                 font.names.designer = {};
                             }
@@ -10442,6 +10476,7 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         {
                             targetWidth: nextWidth,
+                            targetPWidth: nextPWidth,
                             designerDe: browserDesignerDe,
                             fuzzMeta: fuzzMetaValue
                         }
@@ -10466,6 +10501,33 @@ test.describe('cloud collaboration fuzz', () => {
                     expect(
                         pyMergeRes.push.pushed_shards.length,
                         'Phase 2f-py (7/7): Python pushed concurrent anchor + designer edit'
+                    ).toBeGreaterThan(0);
+                    // FH-30 / CW-33: `concurrent_anchor_only` only pulled `o` +
+                    // `font-core`, leaving `p` unpulled. Mutate `p/M1` locally
+                    // without pushing, call `font.pull()` while dirty, then
+                    // push so both M's width edit and Python's anchor survive.
+                    const pyDirtyPullRes = await pyPeer.applyBidirectionalEdit(
+                        'dirty_pull_then_push',
+                        {
+                            glyph: 'p',
+                            drawing: 'M1',
+                            anchor: 'fuzz_py_dirty_pull',
+                            x: 240,
+                            y: 520
+                        },
+                        { skipPull: true }
+                    );
+                    expect(
+                        pyDirtyPullRes.detail.afterPullWidth,
+                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() merged remote p/M1 width'
+                    ).toBe(nextPWidth);
+                    expect(
+                        pyDirtyPullRes.detail.afterPullHasAnchor,
+                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() preserved local p/M1 anchor'
+                    ).toBe(true);
+                    expect(
+                        pyDirtyPullRes.push.pushed_shards.length,
+                        'Phase 2f-py (7/7): FH-30 Python pushed dirty-pulled p/M1 anchor'
                     ).toBeGreaterThan(0);
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
@@ -10496,6 +10558,20 @@ test.describe('cloud collaboration fuzz', () => {
                                 a[2] === 545
                         ),
                         'Phase 2f-py (7/7): Python anchor edit survived CRDT merge'
+                    ).toBe(true);
+                    const mergedP = (snapshot.glyphs.p as any)?.M1;
+                    expect(
+                        mergedP?.width,
+                        'Phase 2f-py (7/7): FH-30 Browser M p/M1 width survived dirty pull + push'
+                    ).toBe(nextPWidth);
+                    expect(
+                        (mergedP?.anchors ?? []).some(
+                            (a: any) =>
+                                a[0] === 'fuzz_py_dirty_pull' &&
+                                a[1] === 240 &&
+                                a[2] === 520
+                        ),
+                        'Phase 2f-py (7/7): FH-30 Python p/M1 anchor survived dirty pull + push'
                     ).toBe(true);
                     const mergedInfo = snapshot.font?.info as
                         | {

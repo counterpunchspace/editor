@@ -2442,6 +2442,7 @@ export type FuzzEditHistoryMeta = {
     glyphWide: boolean;
     postCommitHash?: string | null;
     appDurationMs?: number;
+    syncDurationMs?: number;
 };
 
 export async function applyFuzzEdit(
@@ -2545,6 +2546,7 @@ async function applyFuzzEditUnguarded(
                     bridge.endTransaction();
                 }
             };
+            let syncDurationMs: number | undefined;
             if (step.kind === 'undo' || step.kind === 'redo') {
                 const compiled: string[] = [];
                 const onCompiled = (event: Event) => {
@@ -2554,6 +2556,22 @@ async function applyFuzzEditUnguarded(
                     );
                 };
                 window.addEventListener('editingFontCompiled', onCompiled);
+                const methodName = step.kind;
+                const origMethod = bridge?.[methodName];
+                const hadOwn = Boolean(
+                    bridge &&
+                    Object.prototype.hasOwnProperty.call(bridge, methodName)
+                );
+                if (typeof origMethod === 'function') {
+                    bridge[methodName] = function (this: any, ...args: any[]) {
+                        const t0 = performance.now();
+                        try {
+                            return origMethod.apply(this, args);
+                        } finally {
+                            syncDurationMs = performance.now() - t0;
+                        }
+                    };
+                }
                 try {
                     await w.runBridgeUndoRedo(
                         step.kind,
@@ -2568,6 +2586,13 @@ async function applyFuzzEditUnguarded(
                         `${error instanceof Error ? error.message : String(error)}; requested ${w.fontManager?.currentFont?.compileRequestVersion}; compiles seen: ${compiled.join(', ') || 'none'}; worker mirror ${w.fontManager?.workerMirrorState?.kind ?? 'unknown'}, compile in flight ${!!w.fontManager?.editingCompileInFlight}`
                     );
                 } finally {
+                    if (typeof origMethod === 'function') {
+                        if (hadOwn) {
+                            bridge[methodName] = origMethod;
+                        } else {
+                            delete bridge[methodName];
+                        }
+                    }
                     window.removeEventListener(
                         'editingFontCompiled',
                         onCompiled
@@ -2790,7 +2815,8 @@ async function applyFuzzEditUnguarded(
                     fontWide: false,
                     glyphWide: false,
                     postCommitHash,
-                    appDurationMs
+                    appDurationMs,
+                    syncDurationMs
                 };
             }
             const log: any[] = bridge?._changeLog ?? [];

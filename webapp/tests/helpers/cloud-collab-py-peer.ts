@@ -74,7 +74,8 @@ export type PyPeerEditKind =
     | 'kerning'
     | 'catalog_add_delete'
     | 'station_metadata'
-    | 'concurrent_anchor_only';
+    | 'concurrent_anchor_only'
+    | 'dirty_pull_then_push';
 
 export type PyPeerEditResult = {
     ok: true;

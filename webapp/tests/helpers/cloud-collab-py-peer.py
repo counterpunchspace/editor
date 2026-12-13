@@ -736,6 +736,55 @@ def _apply_edit(
             font.names.designer["dflt"] = str(designer_dflt)
             detail["designer_dflt"] = str(designer_dflt)
 
+    elif kind == "dirty_pull_then_push":
+        glyph_name = str(params.get("glyph", "p"))
+        drawing_id = str(params.get("drawing", "M1"))
+        anchor_name = str(params.get("anchor", "fuzz_py_dirty_pull"))
+        ax = float(params.get("x", 240))
+        ay = float(params.get("y", 520))
+        g = font.findGlyph(glyph_name)
+        if g is None:
+            raise ValueError(f"dirty_pull_then_push: glyph '{glyph_name}' not found")
+        d = g.findDrawingById(drawing_id) or g.findDrawingByStationId(drawing_id)
+        if d is None:
+            raise ValueError(
+                f"dirty_pull_then_push: drawing '{drawing_id}' not found on '{glyph_name}'"
+            )
+        existing = None
+        for a in d.anchors:
+            if a.name == anchor_name:
+                existing = a
+                break
+        if existing is not None:
+            existing.x = ax
+            existing.y = ay
+        else:
+            d.addAnchor(ax, ay, anchor_name)
+        detail["anchor"] = [anchor_name, _round3(ax), _round3(ay)]
+        # Exercise CW-33: pull remote updates while local edits are still dirty.
+        pulled = font.pull()
+        detail["pulledShards"] = pulled
+        g_after = font.findGlyph(glyph_name)
+        d_after = (
+            (
+                g_after.findDrawingById(drawing_id)
+                or g_after.findDrawingByStationId(drawing_id)
+            )
+            if g_after is not None
+            else None
+        )
+        if d_after is None:
+            raise ValueError(
+                f"dirty_pull_then_push: drawing '{drawing_id}' missing after pull on '{glyph_name}'"
+            )
+        detail["afterPullWidth"] = _round3(d_after.width)
+        detail["afterPullHasAnchor"] = any(
+            a.name == anchor_name
+            and _round3(a.x) == _round3(ax)
+            and _round3(a.y) == _round3(ay)
+            for a in d_after.anchors
+        )
+
     else:
         raise ValueError(f"Unknown edit kind: {kind!r}")
 

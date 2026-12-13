@@ -1,4 +1,4 @@
-Run continuous **Zero-Quota Bugfix, Post-Rewrite Legacy Cleanup (Cycles 1–2), & Speed Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) **exhaustively until the user tells you to stop** (do **not** stop automatically at `Clean Streak: 5 / 5`).
+Run continuous **Zero-Quota Bugfix, Code Simplification, & Speed Refinement Cycles** on Counterpunch (`/Users/yanone/Code/Counterpunch/editor`, local commits on `main` only — never `git push`, never release, and never modify `collab/collab/` Durable Object rooms without explicit user permission) **exhaustively until the user tells you to stop** (do **not** stop automatically at `Clean Streak: 5 / 5`).
 
 ---
 
@@ -55,21 +55,21 @@ Use native subagents (never `/swarm` unless the user explicitly invokes it) with
    - **`Collab Auditor` (`CT-*`):** Audits `cloud-adapter*.ts`, `cloud-live-session.ts`, `cloud-durable-wal*.ts`, `filesystem-plugins/plugins/cloud-plugin*.ts`, `window-sync.ts`, `patch-sync-engine.ts`, `ydoc-integrity.ts`, `counterpunch-core/` `yrs` shard encoding & sync, and `counterpunch-py/` bidirectional `yrs` cloud sync.
    - **`Compile & Rust-Core Auditor` (`CW-*`):** Audits `counterpunch-core/`, `counterpunch-py/src/` (PyO3 bindings) & `counterpunch-py/python/` (non-cloud model proxies, format I/O, `compile()`, `shape()`, CLI), `babelfont-fontc-build/src/*.rs`, `webapp/js/rust-doc-store.ts`, `webapp/js/rust-kernel.ts`, `fontc-worker.ts`, `font-compilation.ts`, `font-interpolation.ts`, `auto-compile-manager.ts`, `compile-filter-host.ts` (`CompileFilter v3`), `font-manager.ts`, `babelfont-model.ts`, `harfrust` shaping, and shared-memory hydration/lifetime safety.
    - **`App & Speed Auditor` (`PM-*`):** Audits `glyph-canvas.ts`, `glyph-canvas/outline-editor.ts`, `glyph-canvas/textrun.ts`, `glyph-overview*.ts`, `change-bridge*.ts`, `keyboard-navigation.ts`, `save-button.ts`, `binary-font-export.ts`, and general UI/storage/plugin paths — hunting both real bugs (`Gate A`) and high-impact app-wide speedups (`Gate C`).
-   - **`Legacy Cleanup Auditor` (`PM-*`/`CW-*`/`CT-*`, Cycles 1–2 only — auto-off once entering a clean streak):** Hunts provably dead pre-rewrite JS-era scaffolding left behind by the `v0.5.0` Rust-core rewrite (obsolete `_fontJson`/`_data` fallbacks, unused adapters, unreachable branches, redundant Rust↔JS migration glue). Strictly zero-quota; never proposes stylistic rewrites or new generic abstractions.
+   - **`Simplifier & Dead-Code Auditor` (`PM-*`/`CW-*`/`CT-*`, dedicated 5th read-only auditor every cycle from Cycle 8 onward — auto-off during frozen clean streaks):** Exclusively targets behavior-preserving **net-negative production LOC** across `webapp/js/`, `counterpunch-core/src/`, `babelfont-fontc-build/src/`, and `counterpunch-py/`: deleting provably dead code and obsolete pre-rewrite/non-unified fallback branches, consolidating duplicated helpers across `patch-sync-engine.ts` / `change-bridge-init.ts` / `outline-editor.ts` / `babelfont-model.ts` / `babelfont-fontc-build/src/lib.rs`, and trimming verbose boilerplate. Strictly zero-quota; never weakens invariants, never adds speculative new abstractions, and never breaks public APIs or stored-room compatibility.
    - **`Fuzz-Gap & Speed Auditor` (`FH-*`):** Runs when not on a frozen-build clean streak. Hunts genuine uncovered real-user, real-network-ordering, Rust-core, and `counterpunch-py` peer scenarios plus assertion-preserving fuzz speedups (strictly obeying the **Noise-Trimming Rule** below).
 5. **Fresh Implementation Workers (`self` subagents):** Spawned when audits or fuzz failures find real bugs or speed wins. Run `cargo test` + WASM build (if Rust changed), `counterpunch-py` tests (if Python client changed), `npx tsc --noEmit`, and focused Jest unit tests, then commit locally on `main` (never push).
 
 ---
 
-### Research Gates (Zero Quota — General Gate B Dropped; Scoped Legacy Cleanup in Cycles 1–2)
+### Research Gates (Zero Quota — Bugfix, Simplification, & Speed)
 
-There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal. **General Gate B (opportunistic LOC-reduction refactors, stylistic rewrites, or extracting new generic abstractions) remains DROPPED**: never perform speculative refactors that risk re-introducing regressions.
+There is **NO per-cycle item quota** — returning `0 P0 / 0 P1 / 0 P2` is valid and the goal.
 
 Every proposed change MUST pass one of three strict gates:
 
 1. **Gate A — Confirmed Real Bug:** Concrete trigger sequence and user-visible or data-integrity impact, reproducible by a failing Rust/Python/Jest test or fuzz scenario. Classify honestly: **`P0`** (data loss / corruption / crash / shared-memory UB / Overlay-to-Full-Compile point-identity), **`P1`** (state leak / hang / wrong UI / broken sync / lost edit), **`P2`** (rare edge case — fix when already touching the area, never break a frozen clean streak solely for a `P2`).
-2. **Gate C — Real App & Fuzzing Performance Win (Zero Assertion Weakening):** Measurable speedups across startup, Rust↔JS boundary crossings, shared-memory hydration, live compilation/`fast_ttf_patch`, `harfrust` shaping, Glyph Overview rendering, `yrs` sync, or fuzzing `s/step` while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
-3. **Scoped Legacy Cleanup (Cycles 1–2 only, auto-off during clean streaks):** Deleting provably dead pre-rewrite code, obsolete `_fontJson`/`_data` shims or fallbacks, unused adapters, unreachable branches, and redundant Rust↔JS migration glue. Never stylistic rewrites, never new abstractions, never touching working code solely to lower LOC.
+2. **Gate B — Behavior-Preserving Simplification & Dead-Code Removal (dedicated `Simplifier` auditor, auto-off during frozen clean streaks):** Concrete, net-negative production LOC reductions — deleting dead code, obsolete pre-rewrite/non-unified fallbacks, unreachable branches, duplicated helpers, or redundant glue. Must preserve 100% of invariants, tests, and stored-room compatibility; never speculative rewrites or unnecessary new abstractions.
+3. **Gate C — Real App & Fuzzing Performance Win (Zero Assertion Weakening):** Measurable speedups across startup, commit/undo/redo latency, Rust↔JS boundary crossings, shared-memory hydration, live compilation/`fast_ttf_patch`, `harfrust` shaping, Glyph Overview rendering, `yrs` sync, or fuzzing `s/step` while keeping every convergence, traffic, invariant, and binary-parity assertion 100% strict.
 
 **Noise-Trimming Rule (`Fuzz-Gap`):**
 - **NO synthetic spy-heavy phases** that monkey-patch private internal methods.
@@ -100,34 +100,36 @@ Every proposed change MUST pass one of three strict gates:
 
 ---
 
-### Status Updates, Scoreboard & 7-Lane Charting
+### Status Updates, Scoreboard & 8-Lane Charting
 
-- **10-minute status updates (when requested):** Keep a recurring `*/10 * * * *` `schedule` cron (`IsDaemon: false`) active during long runs and cancel it (`manage_task kill`) once stopped or when `Clean Streak: 5 / 5` is reached. Report a concise 3–5 line update with live step progress (`X / 375`), `memory_pressure` free %, `vm.swapusage` used, audit state, and `Clean Streak: X / 5`.
+- **10-minute status updates (when requested):** Keep a recurring `*/10 * * * *` `schedule` cron (`IsDaemon: false`) active during long runs and cancel it (`manage_task kill`) once stopped or when `Clean Streak: 5 / 5` is reached. Report a concise 3–5 line update with live step progress (`X / 375`), `memory_pressure` free %, `ΔSwapouts`, `sccache` hit %, audit/worker state, and `Clean Streak: X / 5`.
 - **On every failure or fix:** Briefly state what failed, the root cause, the fix, and whether it was a **real app bug** (`CT`/`PM`/`CW`) or a **harness/oracle issue** (`FH`).
 - **After EVERY completed cycle (mandatory):**
   1. Print the **Refinement Cycle Scoreboard** listing **at least the last 10 individual cycles in full**, plus the earlier-cycles summary row, cumulative row, total wall-clock cycle duration, and **`Clean Streak: X / 5`**:
-     `| Round | P0 / P1 / P2 Bugs Fixed | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Avg s/step | Verification |`
-  2. Update `cycle-history-chart.html` and embed it inline via `<agent-embed src="file:///.../cycle-history-chart.html"></agent-embed>`.
-  3. **Chart format (7 lanes):**
-     - Lane 1: **`P0 / P1 / P2`** (triple-color stacked bars)
-     - Lane 2: **`CT / PM / CW`** (triple-color stacked single-line bar lane separating Collab/`yrs`/`counterpunch-py` `CT`, App/UI/Perf `PM`, Compile/Rust-Core/WASM `CW`)
-     - Lane 3: **`Fuzz-caught (CT / PM / CW)`** (triple-color stacked bar lane showing **real app bugs caught by fuzzing minus harness issues**, separated by `CT`/`PM`/`CW`)
-     - Lane 4: **`Oracle / Harness`** (separate lane so harness/test fixes never inflate the fuzz-caught app-bug count)
-     - Lane 5: **`Prod LOC Δ`** (green negative / orange positive)
-     - Lane 6: **`Avg s/step`** (line)
+     `| Round | P0 / P1 / P2 Bugs Fixed | App Bugs Caught (Fuzz) | Oracle/Harness Fixes | Prod App LOC Δ | Eff. s/step | Commit/Undo/Redo ms | Verification |`
+  2. Measure **`Prod App LOC Δ`** on production source files **only** (`webapp/js/`, `counterpunch-core/src/`, `babelfont-fontc-build/src/`, `counterpunch-py/python/`, `counterpunch-py/src/` — excluding `tests/` and generated `wasm-dist/`).
+  3. Update `cycle-history-chart.html` and embed it inline via `<agent-embed src="file:///.../cycle-history-chart.html"></agent-embed>`.
+  4. **Chart format (8 lanes):**
+     - Lane 1: **`P0 / P1 / P2`** (triple-color stacked bars, `√` scale default with `√ / Lin` toggle)
+     - Lane 2: **`CT / PM / CW`** (triple-color stacked single-line bar lane separating Collab/`yrs`/`counterpunch-py` `CT`, App/UI/Perf `PM`, Compile/Rust-Core/WASM `CW`, `√` scale default)
+     - Lane 3: **`Fuzz-caught (CT / PM / CW)`** (triple-color stacked bar lane showing **real app bugs caught by fuzzing minus harness issues**, separated by `CT`/`PM`/`CW`, `√` scale default)
+     - Lane 4: **`Oracle / Harness`** (separate lane so harness/test fixes never inflate the fuzz-caught app-bug count, `√` scale default)
+     - Lane 5: **`Prod LOC Δ`** (green negative / orange positive, sqrt-scaled diverging bars, production source files only)
+     - Lane 6: **`Eff. s/step`** (apples-to-apples effective throughput `total fuzz wall time ÷ total steps`, line)
      - Lane 7: **`Cycle Time`** (minutes, line)
+     - Lane 8: **`Commit/Undo/Redo`** (triple-series ms line lane: `commitMs`, `undoMs`, `redoMs` from `[fuzz-app-timings]`)
      - **Empty-slot markers:** Render a subtle small baseline dot (`r: 1.5`, `var(--muted-foreground)`, `opacity: 0.45`) on every zero-value slot in the bar lanes so empty cycles are clearly countable.
-     - **Data schema:** `{ c, p0, p1, p2, ct, pm, cw, fuzz, fct, fpm, fcw, oracle, loc, s, m }`.
+     - **Data schema:** `{ c, p0, p1, p2, ct, pm, cw, fuzz, fct, fpm, fcw, oracle, loc, s, m, commitMs, undoMs, redoMs }`.
      - **Exact chart styling & layout rules (match Hardening 2):**
        - **Theme-native shell:** Load `https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`, use `<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">` (never hardcode dark-only card backgrounds), and use `--foreground`, `--muted-foreground`, and `--card-border` for all text/rules. Re-render on both `window.resize` and `window.themechange`.
-       - **Top live readout bar (`#readout`):** Single compact `flex flex-wrap items-center justify-between` bar with `border-b border-[var(--card-border)] text-xs font-mono tabular-nums` above the SVG (`#readout-title` in `font-sans font-semibold` + `#readout-metrics` in `text-[var(--muted-foreground)]`). Never use floating tooltips that obscure the bars.
-       - **Single aligned small-multiples SVG:** `height: 432px`, `min-width: 540px`, `leftPad = 114`, `rightPad = 56`, `topPad = 6`, `gap = 3`, lane heights `64 / 58 / 54 / 50 / 56 / 50 / 52`, `12px` typography throughout (`font-weight: 500` left lane titles, `font-weight: 600` right-side latest value, muted max scale at top-right).
+       - **Top live readout bar (`#readout`):** Single compact `flex flex-wrap items-center justify-between` bar with `border-b border-[var(--card-border)] text-xs font-mono tabular-nums` above the SVG (`#readout-title` in `font-sans font-semibold` + compact `√ / Lin` toggle + `#readout-metrics` in `text-[var(--muted-foreground)]`). Never use floating tooltips that obscure the bars.
+       - **Single aligned small-multiples SVG:** `height: 496px`, `min-width: 540px`, `leftPad = 118`, `rightPad = 78`, `topPad = 6`, `gap = 3`, lane heights `64 / 58 / 54 / 50 / 56 / 50 / 52 / 60`, `12px` typography throughout (`font-weight: 500` left lane titles, `font-weight: 600` right-side latest value, muted max scale at top-right).
        - **Bar lanes (1–3 & 5):** `barW = Math.max(4, Math.min(14, colW * 0.68))`, `rx: 1`, inline `7×7` (`rx: 1.5`) mini-legends at top-left of lanes 1–3; Lane 5 (`Prod LOC Δ`) uses sqrt-scaled diverging bars around `zeroY = innerY0 + innerH * 0.42`.
-       - **Line lanes (4, 6, 7):** Filled area (`opacity: 0.14`), `stroke-width: 2.2` rounded polyline, `r: 2.6` data dots (`speed` floor `2.0s`).
-       - **Synchronized hover crosshair:** Full-height translucent band (`fill: var(--foreground)`, `opacity: 0.08`) + vertical hairline (`stroke-width: 1.2`, `opacity: 0.55`) across all 7 lanes, updating `#readout` on `mouseenter` and restoring cumulative totals on `mouseleave`.
+       - **Line lanes (4, 6, 7, 8):** Filled area (`opacity: 0.14`) on 4/6/7, `stroke-width: 2.2` rounded polyline, `r: 2.6` data dots (`speed` floor `2.0s`); Lane 8 renders three series (`Cmt`, `Undo`, `Redo`) with inline legend.
+       - **Synchronized hover crosshair:** Full-height translucent band (`fill: var(--foreground)`, `opacity: 0.08`) + vertical hairline (`stroke-width: 1.2`, `opacity: 0.55`) across all 8 lanes, updating `#readout` on `mouseenter` and restoring cumulative totals on `mouseleave`.
        - **Light / Dark palette (`document.documentElement.classList.contains('light')`):**
-         - Light: `p0 #dc2626`, `p1 #1e293b`, `p2 #94a3b8`, `ct #4f46e5`, `pm #d97706`, `cw #0d9488`, `fuzz #1d4ed8`, `oracle #15803d`, `locNeg #15803d`, `locPos #c2410c`, `speed #0369a1`, `time #9d174d`.
-         - Dark: `p0 #ef4444`, `p1 #e2e8f0`, `p2 #64748b`, `ct #818cf8`, `pm #fbbf24`, `cw #2dd4bf`, `fuzz #60a5fa`, `oracle #4ade80`, `locNeg #4ade80`, `locPos #fb923c`, `speed #38bdf8`, `time #f472b6`.
+         - Light: `p0 #dc2626`, `p1 #1e293b`, `p2 #94a3b8`, `ct #4f46e5`, `pm #d97706`, `cw #0d9488`, `fuzz #1d4ed8`, `oracle #15803d`, `locNeg #15803d`, `locPos #c2410c`, `speed #0369a1`, `time #9d174d`, `commit #059669`, `undo #d97706`, `redo #7c3aed`.
+         - Dark: `p0 #ef4444`, `p1 #e2e8f0`, `p2 #64748b`, `ct #818cf8`, `pm #fbbf24`, `cw #2dd4bf`, `fuzz #60a5fa`, `oracle #4ade80`, `locNeg #4ade80`, `locPos #fb923c`, `speed #38bdf8`, `time #f472b6`, `commit #34d399`, `undo #fbbf24`, `redo #a78bfa`.
 
 ---
 
