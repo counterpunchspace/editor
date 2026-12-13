@@ -2441,6 +2441,7 @@ export type FuzzEditHistoryMeta = {
     fontWide: boolean;
     glyphWide: boolean;
     postCommitHash?: string | null;
+    appDurationMs?: number;
 };
 
 export async function applyFuzzEdit(
@@ -2527,6 +2528,7 @@ async function applyFuzzEditUnguarded(
             const w = window as any;
             const bridge = w.patchSyncEngine;
             const font = w.currentFontModel;
+            const appOpStart = performance.now();
             const transact = (
                 label: string,
                 source: string,
@@ -2773,6 +2775,7 @@ async function applyFuzzEditUnguarded(
                     );
                 }
             }
+            const appDurationMs = performance.now() - appOpStart;
             if (step.awaitCloud) {
                 await bridge.waitForPendingCloudCommits?.();
             }
@@ -2786,7 +2789,8 @@ async function applyFuzzEditUnguarded(
                     historyGlyph: null,
                     fontWide: false,
                     glyphWide: false,
-                    postCommitHash
+                    postCommitHash,
+                    appDurationMs
                 };
             }
             const log: any[] = bridge?._changeLog ?? [];
@@ -2804,7 +2808,8 @@ async function applyFuzzEditUnguarded(
                     historyGlyph: null,
                     fontWide: false,
                     glyphWide: false,
-                    postCommitHash
+                    postCommitHash,
+                    appDurationMs
                 };
             }
             const lastEntries = own.filter(
@@ -2820,7 +2825,8 @@ async function applyFuzzEditUnguarded(
                 historyGlyph: null,
                 fontWide: hasNonGlyphPath,
                 glyphWide,
-                postCommitHash
+                postCommitHash,
+                appDurationMs
             };
         },
         {
@@ -2858,6 +2864,7 @@ async function applyExtendedFuzzEdit(
             const w = window as any;
             const bridge = w.patchSyncEngine;
             const font = w.currentFontModel;
+            const appOpStart = performance.now();
             const plain = (value: unknown) =>
                 value === undefined
                     ? undefined
@@ -3724,6 +3731,7 @@ async function applyExtendedFuzzEdit(
                     });
                     break;
             }
+            const appDurationMs = performance.now() - appOpStart;
             if (wait) {
                 await bridge.waitForPendingCloudCommits?.();
             }
@@ -3747,7 +3755,8 @@ async function applyExtendedFuzzEdit(
                     historyGlyph: null,
                     fontWide: false,
                     glyphWide: false,
-                    postCommitHash
+                    postCommitHash,
+                    appDurationMs
                 };
             }
             const lastEntries = own.filter(
@@ -3771,7 +3780,8 @@ async function applyExtendedFuzzEdit(
                 historyGlyph,
                 fontWide: hasNonGlyphPath,
                 glyphWide,
-                postCommitHash
+                postCommitHash,
+                appDurationMs
             };
         },
         {
