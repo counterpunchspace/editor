@@ -167,8 +167,18 @@ export function diffPySnapshotAgainstBrowser(
         const expJson = JSON.stringify(canonicalize(expected));
         const actJson = JSON.stringify(canonicalize(actual));
         if (expJson !== actJson) {
+            let firstDiff = 0;
+            const minLen = Math.min(expJson.length, actJson.length);
+            while (
+                firstDiff < minLen &&
+                expJson[firstDiff] === actJson[firstDiff]
+            ) {
+                firstDiff++;
+            }
+            const start = Math.max(0, firstDiff - 120);
+            const prefix = start > 0 ? `...[@${firstDiff}] ` : '';
             diffs.push(
-                `${key}:\n  browser: ${expJson.slice(0, 400)}\n  python:  ${actJson.slice(0, 400)}`
+                `${key}:\n  browser: ${prefix}${expJson.slice(start, start + 400)}\n  python:  ${prefix}${actJson.slice(start, start + 400)}`
             );
         }
     };

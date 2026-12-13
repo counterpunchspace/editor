@@ -326,3 +326,71 @@ def test_ct17_fetch_shard_updates_always_reads_glyph_live_tail() -> None:
 
     assert live_calls == [("glyph:g-p", 0)]
     assert updates == [("glyph:g-p", b"ckpt-bytes"), ("glyph:g-p", b"tail-delete-layer")]
+
+
+def test_ct18_cloud_session_retries_transient_5xx_and_network_errors() -> None:
+    """CT-18: CloudSession retries transient 500/503/network errors on pack and push."""
+    session = CloudSession(
+        asset_id="asset-1",
+        api_token="pat-secret",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.example.test/room/asset-1",
+        room_token_acquired_at=time.monotonic(),
+    )
+    pack_bytes = _encode_cpk1({"font-core": b"core-ok"})
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    calls = 0
+
+    def flaky_pack(req: Any, **kwargs: Any) -> FakeResp:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 500, "Internal Server Error", {}, io.BytesIO(b"Network connection lost")
+            )
+        if calls == 2:
+            raise urllib.error.URLError("connection reset")
+        return FakeResp(pack_bytes)
+
+    with (
+        patch("urllib.request.urlopen", side_effect=flaky_pack),
+        patch("counterpunch.cloud.time.sleep", return_value=None),
+    ):
+        got = session.fetch_pack_shards(["font-core"])
+    assert calls == 3
+    assert got == {"font-core": b"core-ok"}
+
+    push_calls = 0
+
+    def flaky_push(req: Any, **kwargs: Any) -> FakeResp:
+        nonlocal push_calls
+        push_calls += 1
+        if push_calls == 1:
+            raise urllib.error.HTTPError(
+                req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"try again")
+            )
+        return FakeResp(b'{"ok": true}')
+
+    with (
+        patch("urllib.request.urlopen", side_effect=flaky_push),
+        patch("counterpunch.cloud.time.sleep", return_value=None),
+    ):
+        resp = session.push_shard_update("font-core", b"\x00")
+    assert push_calls == 2
+    assert resp == {"ok": True}

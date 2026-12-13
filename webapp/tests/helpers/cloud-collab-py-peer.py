@@ -29,7 +29,8 @@ def _round3(value: Any) -> Any:
     if isinstance(value, (int, float)):
         if not math.isfinite(value):
             return value
-        rounded = round(float(value) * 1000.0) / 1000.0
+        # Match JS Math.round(v * 1000) / 1000 (round half toward +infinity)
+        rounded = math.floor(float(value) * 1000.0 + 0.5) / 1000.0
         # Avoid -0.0 in JSON output
         if rounded == 0.0:
             return 0
