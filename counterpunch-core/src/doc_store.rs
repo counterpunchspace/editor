@@ -34,10 +34,6 @@ const FLAG_EMIT_SMOOTH_FALSE: u8 = 1 << 2;
 const FLAG_EMIT_EXPORTED_TRUE: u8 = 1 << 3;
 const FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC: u8 = 1 << 4;
 const FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC: u8 = 1 << 5;
-const FLAGS_RESTING_DEFAULT: u8 = FLAG_EMIT_EMPTY_ANCHORS
-    | FLAG_EMIT_EMPTY_GUIDES
-    | FLAG_EMIT_SMOOTH_FALSE
-    | FLAG_EMIT_EXPORTED_TRUE;
 
 /// A typed Babelfont glyph stored in `RustDoc` with lossless preservation of
 /// editor-only fields (`id` and any rare extra top-level keys).
@@ -53,15 +49,6 @@ pub struct TypedGlyph {
 }
 
 impl TypedGlyph {
-    pub fn from_arc(glyph: Arc<babelfont::Glyph>, id: Option<String>) -> Self {
-        Self {
-            glyph,
-            id,
-            extras: None,
-            json_flags: FLAGS_RESTING_DEFAULT,
-        }
-    }
-
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }
@@ -509,10 +496,6 @@ pub enum GlyphSlot {
 }
 
 impl GlyphSlot {
-    pub fn from_arc(glyph: Arc<babelfont::Glyph>, id: Option<String>) -> Self {
-        Self::Typed(TypedGlyph::from_arc(glyph, id))
-    }
-
     /// Ingest a JSON glyph into `GlyphSlot::Typed` whenever it is a valid
     /// `babelfont::Glyph` (preserving `id` and any extra top-level keys losslessly),
     /// falling back to `GlyphSlot::Raw` for partial/malformed test fixtures.
@@ -654,24 +637,6 @@ impl GlyphSlot {
         match self {
             Self::Typed(t) => t.id.as_deref(),
             Self::Raw(v) => v.get("id").and_then(Value::as_str),
-        }
-    }
-
-    pub fn set_id(&mut self, id: Option<String>) {
-        match self {
-            Self::Typed(t) => t.id = id,
-            Self::Raw(v) => {
-                if let Some(obj) = Arc::make_mut(v).as_object_mut() {
-                    match id {
-                        Some(s) => {
-                            obj.insert("id".to_string(), Value::String(s));
-                        }
-                        None => {
-                            obj.remove("id");
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -883,30 +848,6 @@ impl RustDoc {
         })
     }
 
-    /// Construct a `RustDoc` directly from a `SharedUnifiedFont` + editor metadata
-    /// map, sharing every `Arc<babelfont::Glyph>` pointer zero-copy!
-    pub fn from_shared_unified(
-        meta: Map<String, Value>,
-        shared: &SharedUnifiedFont,
-        glyph_ids: Option<&HashMap<String, String>>,
-    ) -> Self {
-        let mut glyphs = Vec::with_capacity(shared.glyphs.len());
-        let mut glyph_index = HashMap::with_capacity(shared.glyphs.len());
-        for (i, g_arc) in shared.glyphs.iter().enumerate() {
-            let id = glyph_ids.and_then(|m| m.get(g_arc.name.as_str()).cloned());
-            glyph_index.entry(g_arc.name.clone()).or_insert(i);
-            glyphs.push(GlyphSlot::from_arc(Arc::clone(g_arc), id));
-        }
-        Self {
-            meta: Arc::new(meta),
-            glyphs,
-            glyph_index,
-            revision: shared.revision,
-            meta_revision: 1,
-            cached_header: Some((1, Arc::clone(&shared.header))),
-        }
-    }
-
     /// Build or update a `SharedUnifiedFont` view sharing this doc's exact
     /// `Arc<babelfont::Glyph>` pointers. Reuses `cached_header` in O(1) when
     /// `meta` has not changed since the last publish.
@@ -1015,20 +956,6 @@ impl RustDoc {
                 self.glyph_index.entry(SmolStr::new(name)).or_insert(i);
             }
         }
-    }
-
-    /// O(1) insert or in-place replace of a typed glyph by `name`.
-    pub fn upsert_typed_glyph(&mut self, glyph: Arc<babelfont::Glyph>, id: Option<String>) {
-        let name = glyph.name.clone();
-        if let Some(&idx) = self.glyph_index.get(name.as_str()) {
-            self.glyphs[idx] = GlyphSlot::from_arc(glyph, id);
-            self.revision += 1;
-            return;
-        }
-        let idx = self.glyphs.len();
-        self.glyph_index.insert(name, idx);
-        self.glyphs.push(GlyphSlot::from_arc(glyph, id));
-        self.revision += 1;
     }
 
     /// O(1) insert or in-place replace of a glyph from JSON by `name`.
@@ -1500,18 +1427,6 @@ impl RustDoc {
     // Hot zero-string integer-indexed accessors (native typed fast path!)
     // ========================================================================
 
-    pub fn drawing_count(&self, glyph_idx: usize) -> i32 {
-        match self.glyphs.get(glyph_idx) {
-            Some(GlyphSlot::Typed(t)) => t.glyph.layers.len() as i32,
-            Some(GlyphSlot::Raw(g)) => g
-                .get("layers")
-                .and_then(Value::as_array)
-                .map(|a| a.len() as i32)
-                .unwrap_or(-1),
-            None => -1,
-        }
-    }
-
     pub fn drawing_get_width(&self, glyph_idx: usize, layer_idx: usize) -> f64 {
         match self.glyphs.get(glyph_idx) {
             Some(GlyphSlot::Typed(t)) => t
@@ -1566,26 +1481,6 @@ impl RustDoc {
         }
     }
 
-    pub fn shape_count(&self, glyph_idx: usize, layer_idx: usize) -> i32 {
-        match self.glyphs.get(glyph_idx) {
-            Some(GlyphSlot::Typed(t)) => t
-                .glyph
-                .layers
-                .get(layer_idx)
-                .map(|l| l.shapes.len() as i32)
-                .unwrap_or(-1),
-            Some(GlyphSlot::Raw(g)) => g
-                .get("layers")
-                .and_then(Value::as_array)
-                .and_then(|a| a.get(layer_idx))
-                .and_then(|l| l.get("shapes"))
-                .and_then(Value::as_array)
-                .map(|a| a.len() as i32)
-                .unwrap_or(-1),
-            None => -1,
-        }
-    }
-
     fn get_raw_shape_ref(&self, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> Option<&Value> {
         let GlyphSlot::Raw(g) = self.glyphs.get(glyph_idx)? else {
             return None;
@@ -1596,25 +1491,6 @@ impl RustDoc {
             .get("shapes")?
             .as_array()?
             .get(shape_idx)
-    }
-
-    pub fn shape_is_path(&self, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> bool {
-        match self.glyphs.get(glyph_idx) {
-            Some(GlyphSlot::Typed(t)) => matches!(
-                t.glyph
-                    .layers
-                    .get(layer_idx)
-                    .and_then(|l| l.shapes.get(shape_idx)),
-                Some(babelfont::Shape::Path(_))
-            ),
-            Some(GlyphSlot::Raw(_)) => {
-                let Some(s) = self.get_raw_shape_ref(glyph_idx, layer_idx, shape_idx) else {
-                    return false;
-                };
-                s.get("nodes").is_some() || s.get("Path").is_some()
-            }
-            None => false,
-        }
     }
 
     pub fn node_count(&self, glyph_idx: usize, layer_idx: usize, shape_idx: usize) -> i32 {

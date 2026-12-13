@@ -88,36 +88,6 @@ pub fn doc_open_json(json: &str) -> Result<u32, JsValue> {
     DOC_STORE.with(|cell| cell.borrow_mut().open_json(json).map_err(err_to_js))
 }
 
-/// Open a `RustDoc` on the main thread directly from `SHARED_ACTIVE_FONT`
-/// (populated by `fontc-worker` during `open_source_font_sparse` / `open_source_font`),
-/// sharing every `Arc<babelfont::Glyph>` pointer zero-copy!
-#[wasm_bindgen]
-pub fn doc_open_from_shared_active_font(
-    meta_json: &str,
-    glyph_ids_json: &str,
-) -> Result<u32, JsValue> {
-    let guard = SHARED_ACTIVE_FONT.load();
-    let Some(shared) = guard.as_deref() else {
-        return Err(JsValue::from_str("SHARED_ACTIVE_FONT is empty"));
-    };
-    let meta_val: serde_json::Value = serde_json::from_str(meta_json).map_err(err_to_js)?;
-    let mut meta = match meta_val {
-        serde_json::Value::Object(m) => m,
-        _ => return Err(JsValue::from_str("meta_json must be a JSON object")),
-    };
-    meta.remove("glyphs");
-    let glyph_ids: Option<HashMap<String, String>> = if glyph_ids_json.is_empty()
-        || glyph_ids_json == "{}"
-        || glyph_ids_json == "null"
-    {
-        None
-    } else {
-        Some(serde_json::from_str(glyph_ids_json).map_err(err_to_js)?)
-    };
-    let doc = RustDoc::from_shared_unified(meta, shared, glyph_ids.as_ref());
-    DOC_STORE.with(|cell| Ok(cell.borrow_mut().insert_doc(doc)))
-}
-
 /// Publish `DOC_STORE[handle]`'s current `Arc<babelfont::Glyph>` pointers and
 /// cached header `Arc` to `SHARED_ACTIVE_FONT` lock-free (~2 µs on glyph edits).
 /// When `merge_into_existing` is true (sparse local open where `SHARED_ACTIVE_FONT`

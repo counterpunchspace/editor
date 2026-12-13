@@ -543,4 +543,141 @@ mod tests {
         assert_eq!(trial_shaped[0].x_advance, 620);
         assert_eq!(trial_shaped[1].x_advance, 620);
     }
+
+    #[test]
+    fn cw15_to_compile_drawing_does_not_double_add_metrics_key_offsets_to_width() {
+        let mut arena = SessionArena::new();
+        let h = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::live_editable(true))
+            .unwrap();
+
+        // Add relative metrics keys (`=+20` left, `=+30` right) to `adieresis`
+        // whose resting width already includes the offsets (550 = 500 + 20 + 30).
+        {
+            let mut g = arena.layer(h).unwrap().get_glyph("adieresis").unwrap().clone();
+            g.layers[0].width = 550.0;
+            g.layers[0].format_specific.insert(
+                crate::metrics::DRAWING_METRIC_LEFT_KEY.to_string(),
+                serde_json::json!("=+20"),
+            );
+            g.layers[0].format_specific.insert(
+                crate::metrics::DRAWING_METRIC_RIGHT_KEY.to_string(),
+                serde_json::json!("=+30"),
+            );
+            arena.upsert_glyph_from_remote(h, g).unwrap();
+        }
+
+        let compiled = arena.to_compile_drawing(h, "adieresis", "ad-reg").unwrap();
+        // Width must stay 550.0 (NOT 600.0 from double-adding 20 + 30)
+        assert!((compiled.width as f64 - 550.0).abs() < 1e-6);
+        // Component X translation must have left_offset (+20) baked in
+        let Shape::Component(c0) = &compiled.shapes[0] else {
+            panic!("expected component");
+        };
+        assert!((c0.transform.translation.0 - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cw16_apply_delta_stops_at_lca_fork_point() {
+        let mut arena = SessionArena::new();
+        let live = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::live_editable(true))
+            .unwrap();
+
+        // Pre-fork edit on live: width of `A` = 610
+        arena.set_drawing_width(live, "A", "A-reg", 610.0).unwrap();
+
+        // Fork trial from live
+        let trial = arena.copy_font(live, None).unwrap();
+
+        // Post-fork edit on live: width of `A` = 720
+        arena.set_drawing_width(live, "A", "A-reg", 720.0).unwrap();
+        // Post-fork edit on trial: width of `V` = 580
+        arena.set_drawing_width(trial, "V", "V-reg", 580.0).unwrap();
+
+        // Promote trial onto live -> `V` updates to 580, while live's post-fork `A` (720) is NOT reverted to 610!
+        let report = arena.apply_delta(live, trial).unwrap();
+        assert!(report.modified_glyphs.contains("V"));
+        assert!(!report.modified_glyphs.contains("A"));
+        assert!((drawing_width(&arena, live, "V", "V-reg") - 580.0).abs() < 1e-6);
+        assert!((drawing_width(&arena, live, "A", "A-reg") - 720.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cw18_duplicate_glyph_remaps_bg_and_style_name_and_readonly_save() {
+        let mut arena = SessionArena::new();
+        let h = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::live_editable(true))
+            .unwrap();
+
+        // 1. Add background drawing on `a-reg`, duplicate `a` -> `a.copy`
+        let orig_bg_id = arena.add_background_drawing(h, "a", "a-reg").unwrap();
+        arena.duplicate_glyph(h, "a", "a.copy").unwrap();
+        let dup = arena.layer(h).unwrap().get_glyph("a.copy").unwrap();
+        let dup_fg = dup.layers.iter().find(|l| !l.is_background).unwrap();
+        let dup_bg = dup.layers.iter().find(|l| l.is_background).unwrap();
+        assert_ne!(dup_bg.id.as_deref(), Some(orig_bg_id.as_str()));
+        assert_eq!(dup_fg.background_layer_id, dup_bg.id);
+
+        // 2. set_font_name accepts both `style_name` and `typographic_subfamily`
+        arena
+            .set_font_name(h, "typographic_subfamily", "dflt", "Medium".into())
+            .unwrap();
+        assert_eq!(
+            arena
+                .layer(h)
+                .unwrap()
+                .names()
+                .typographic_subfamily
+                .get_default()
+                .map(String::as_str),
+            Some("Medium")
+        );
+        arena
+            .set_font_name(h, "style_name", "dflt", "Bold".into())
+            .unwrap();
+        assert_eq!(
+            arena
+                .layer(h)
+                .unwrap()
+                .names()
+                .typographic_subfamily
+                .get_default()
+                .map(String::as_str),
+            Some("Bold")
+        );
+
+        // 3. save_font in-place returns ReadOnly on read-only font
+        let mut ro_opts = FontOpenOptions::live_editable(true);
+        ro_opts.read_only = true;
+        ro_opts.source_path = Some(std::path::PathBuf::from("/tmp/should-not-write.babelfont"));
+        let ro = arena.open_json(&contract_fixture_json(), ro_opts).unwrap();
+        let err = arena.save_font(ro, None).unwrap_err();
+        assert!(matches!(err, CoreError::ReadOnly(_)));
+    }
+
+    #[cfg(all(feature = "compiler", feature = "shaping"))]
+    #[test]
+    fn cw18_compile_materialized_font_honors_subset_glyphs() {
+        let mut arena = SessionArena::new();
+        let h = arena
+            .open_json(&contract_fixture_json(), FontOpenOptions::live_editable(true))
+            .unwrap();
+        let full_font = arena.materialize_font(h, None).unwrap();
+        assert!(full_font.glyphs.get("V").is_some());
+
+        let req = crate::compile::CompileRequest {
+            subset_glyphs: Some(vec!["a".into()]),
+            skip_features: true,
+            ..Default::default()
+        };
+        let ttf = crate::compile::compile_materialized_font(full_font, &req).unwrap();
+        let shaped_a = crate::shaping::shape_ttf_bytes(&ttf, "a", &[], &[]).unwrap();
+        assert_eq!(shaped_a.len(), 1);
+        assert_ne!(shaped_a[0].glyph_id, 0);
+        // `V` was excluded by `subset_glyphs`, so shaping "V" maps to `.notdef` (gid 0)
+        let shaped_v = crate::shaping::shape_ttf_bytes(&ttf, "V", &[], &[]).unwrap();
+        assert_eq!(shaped_v.len(), 1);
+        assert_eq!(shaped_v[0].glyph_id, 0);
+    }
 }

@@ -206,28 +206,6 @@ pub fn get_font_features_with_tables(font_bytes: &[u8]) -> Result<String, JsValu
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize features: {}", e)))
 }
 
-/// Get all available features from compiled font bytes
-///
-/// Returns a JSON array of feature tags:
-/// ```json
-/// ["liga", "kern", "ss01", "ss02", "calt", ...]
-/// ```
-///
-/// # Arguments
-/// * `font_bytes` - Compiled TTF/OTF font bytes
-///
-/// # Returns
-/// * `String` - JSON array of feature tag strings
-#[wasm_bindgen]
-pub fn get_font_features(font_bytes: &[u8]) -> Result<String, JsValue> {
-    let font = FontRef::new(font_bytes)
-        .map_err(|e| JsValue::from_str(&format!("Failed to parse font: {:?}", e)))?;
-    let mut features_vec: Vec<String> = collect_font_feature_tables(&font).into_keys().collect();
-    features_vec.sort();
-    serde_json::to_string(&features_vec)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize features: {}", e)))
-}
-
 /// Get variation axes from compiled font bytes
 ///
 /// Returns a JSON array of axis objects:

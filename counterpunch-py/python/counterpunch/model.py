@@ -182,10 +182,10 @@ class _CodepointsProxy(MutableSequence[int]):
         self._glyph_name = glyph_name
 
     def _read(self) -> list[int]:
-        raw = _core.get_glyph_json(self._font._handle, self._glyph_name)
-        if raw is None:
+        g = self._font._glyph_json(self._glyph_name)
+        if g is None:
             raise KeyError(f"Glyph '{self._glyph_name}' not found")
-        return [int(cp) for cp in (json.loads(raw).get("codepoints") or [])]
+        return [int(cp) for cp in (g.get("codepoints") or [])]
 
     def _write(self, cps: list[int]) -> None:
         _core.set_glyph_codepoints(
@@ -332,11 +332,18 @@ class _FontNamesProxy:
     def __init__(self, font: Font) -> None:
         self._font = font
 
+    @staticmethod
+    def _canonical_field(field: str) -> str:
+        if field == "style_name":
+            return "typographic_subfamily"
+        return field
+
     def _field_proxy(self, field: str) -> _AttrDictProxy:
+        canonical = self._canonical_field(field)
         return _AttrDictProxy(
-            read_fn=lambda: self._font._summary()["names"].get(field) or {},
+            read_fn=lambda: self._font._summary()["names"].get(canonical) or {},
             write_fn=lambda lang, val: _core.set_font_name(
-                self._font._handle, field, lang, str(val)
+                self._font._handle, canonical, lang, str(val)
             ),
         )
 
@@ -349,6 +356,8 @@ class _FontNamesProxy:
         return self._field_proxy(str(key))
 
     def __contains__(self, key: object) -> bool:
+        if key == "style_name":
+            return "typographic_subfamily" in self.as_dict()
         return key in self.as_dict()
 
     def __iter__(self) -> Iterator[str]:
@@ -1326,10 +1335,10 @@ class Glyph:
         self._name = name
 
     def _data(self) -> dict[str, Any]:
-        raw = _core.get_glyph_json(self._font._handle, self._name)
-        if raw is None:
+        g = self._font._glyph_json(self._name)
+        if g is None:
             raise KeyError(f"Glyph '{self._name}' not found")
-        return json.loads(raw)
+        return g
 
     @property
     def name(self) -> str:
@@ -1502,6 +1511,9 @@ class Font:
         self._handle = int(_handle)
         self._closed = False
         self._cloud_context = _cloud_context
+        self._cache_rev: int = -1
+        self._summary_cache: dict[str, Any] | None = None
+        self._glyph_cache: dict[str, dict[str, Any] | None] = {}
 
     # ── Constructors ─────────────────────────────────────────────────────────
 
@@ -1635,22 +1647,21 @@ class Font:
 
         fetched_sids: set[str] = {sid for sid, _ in updates}
 
-        # CT-5 / CT-9: When pulling the whole room (`shard_ids is None`), discover and
-        # fetch any newly created remote `catalog:*`, `kerning:*`, `features`,
-        # and `glyph:<uuid>` shards (including those added in live DO tails).
+        # CT-5 / CT-9 / CT-20: When pulling the whole room (`shard_ids is None`),
+        # group all `font-core` updates (checkpoint + live DO tail frames) before
+        # discovering any newly created remote `catalog:*`, `kerning:*`, `features`,
+        # and `glyph:<uuid>` shards.
         if discover_new and "font-core" in fetched_sids:
-            layout_ids: list[str] = []
-            glyph_ids: list[str] = []
-            for sid, raw in updates:
-                if sid != "font-core" or not raw:
-                    continue
-                discovered = json.loads(_core.discover_cloud_core_shards(raw))
-                for lid in discovered.get("layout_shard_ids", []):
-                    if lid not in fetched_sids and lid not in layout_ids:
-                        layout_ids.append(lid)
-                for gid in discovered.get("glyph_shard_ids", []):
-                    if gid not in glyph_ids:
-                        glyph_ids.append(gid)
+            core_raws = [raw for sid, raw in updates if sid == "font-core" and raw]
+            discovered = (
+                json.loads(_core.discover_cloud_core_shards(core_raws)) if core_raws else {}
+            )
+            layout_ids: list[str] = [
+                lid
+                for lid in dict.fromkeys(discovered.get("layout_shard_ids", []))
+                if lid not in fetched_sids
+            ]
+            glyph_ids: list[str] = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
 
             if layout_ids:
                 if hasattr(session, "fetch_shard_updates"):
@@ -1735,6 +1746,8 @@ class Font:
         if not self._closed:
             _core.drop_font(self._handle)
             self._closed = True
+            self._summary_cache = None
+            self._glyph_cache.clear()
 
     def __enter__(self) -> Font:
         return self
@@ -1804,14 +1817,31 @@ class Font:
 
     # ── Internal Helpers ─────────────────────────────────────────────────────
 
+    def _sync_cache_rev(self) -> int:
+        rev = _core.font_revision(self._handle)
+        if rev != self._cache_rev:
+            self._cache_rev = rev
+            self._summary_cache = None
+            self._glyph_cache.clear()
+        return rev
+
     def _summary(self) -> dict[str, Any]:
-        return json.loads(_core.font_summary_json(self._handle))
+        self._sync_cache_rev()
+        if self._summary_cache is None:
+            self._summary_cache = json.loads(_core.font_summary_json(self._handle))
+        return self._summary_cache
+
+    def _glyph_json(self, glyph_name: str) -> dict[str, Any] | None:
+        self._sync_cache_rev()
+        if glyph_name not in self._glyph_cache:
+            raw = _core.get_glyph_json(self._handle, glyph_name)
+            self._glyph_cache[glyph_name] = json.loads(raw) if raw is not None else None
+        return self._glyph_cache[glyph_name]
 
     def _drawing_json(self, glyph_name: str, drawing_id: str) -> dict[str, Any]:
-        raw = _core.get_glyph_json(self._handle, glyph_name)
-        if raw is None:
+        g = self._glyph_json(glyph_name)
+        if g is None:
             raise KeyError(f"Glyph '{glyph_name}' not found")
-        g = json.loads(raw)
         for d in g.get("layers") or []:
             if d.get("id") == drawing_id:
                 return d
@@ -1880,7 +1910,7 @@ class Font:
         return None
 
     def findGlyph(self, name: str) -> Glyph | None:
-        if _core.get_glyph_json(self._handle, name) is None:
+        if self._glyph_json(name) is None:
             return None
         return Glyph(self, name)
 

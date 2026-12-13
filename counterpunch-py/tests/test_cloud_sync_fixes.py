@@ -394,3 +394,86 @@ def test_ct18_cloud_session_retries_transient_5xx_and_network_errors() -> None:
         resp = session.push_shard_update("font-core", b"\x00")
     assert push_calls == 2
     assert resp == {"ok": True}
+
+
+def test_ct19_ct23_push_paths_and_parallel_live_tail_order() -> None:
+    """CT-19: font-core push includes format_specific & glyphCatalog; CT-23: parallel fetch_live_tail preserves order."""
+    session = CloudSession(
+        asset_id="asset-1",
+        api_token="pat-secret",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.example.test/room/asset-1",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    captured_body: dict[str, Any] = {}
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    def capture_push(req: Any, **kwargs: Any) -> FakeResp:
+        captured_body.update(json.loads(req.data.decode("utf-8")))
+        return FakeResp(b'{"ok": true}')
+
+    with patch("urllib.request.urlopen", side_effect=capture_push):
+        session.push_shard_update("font-core", b"\x00")
+
+    paths = [c["path"] for c in captured_body["collaborationMessages"][0]["changes"]]
+    assert "format_specific" in paths
+    assert "glyphCatalog" in paths
+
+    # CT-23: Parallel fetch_live_tail preserves deterministic requested order
+    requested = [f"glyph:g-{i}" for i in range(6)]
+    pack_bytes = _encode_cpk1({sid: f"ckpt-{sid}".encode() for sid in requested})
+
+    def fake_tail(shard_id: str, after_log_id: int = 0) -> list[bytes]:
+        return [f"tail-{shard_id}".encode()]
+
+    session.fetch_live_tail = fake_tail  # type: ignore[method-assign]
+    with patch("urllib.request.urlopen", return_value=FakeResp(pack_bytes)):
+        updates = session.fetch_shard_updates(requested)
+
+    expected = []
+    for sid in requested:
+        expected.append((sid, f"ckpt-{sid}".encode()))
+        expected.append((sid, f"tail-{sid}".encode()))
+    assert updates == expected
+
+
+def test_cw18_cw19_style_name_alias_and_revision_cache() -> None:
+    """CW-18: style_name aliases typographic_subfamily; CW-19: revision-keyed cache invalidates on edit."""
+    font = cp.Font.from_json_string(_make_minimal_font_json((".notdef", "A")))
+    try:
+        font.names.style_name["dflt"] = "Semibold"
+        assert font.names.style_name["dflt"] == "Semibold"
+        assert font.names.typographic_subfamily["dflt"] == "Semibold"
+
+        font.names.typographic_subfamily["dflt"] = "Bold"
+        assert font.names.style_name["dflt"] == "Bold"
+
+        # CW-19: Repeated reads hit the revision-keyed cache and invalidate on mutation
+        rev0 = cp.model._core.font_revision(font._handle)
+        assert font.glyphs["A"].drawings[0].width == 600
+        assert font._summary_cache is not None
+        assert "A" in font._glyph_cache
+        assert cp.model._core.font_revision(font._handle) == rev0
+
+        font.glyphs["A"].drawings[0].width = 720
+        rev1 = cp.model._core.font_revision(font._handle)
+        assert rev1 > rev0
+        assert font.glyphs["A"].drawings[0].width == 720
+    finally:
+        font.close()

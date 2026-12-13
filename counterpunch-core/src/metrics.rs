@@ -283,20 +283,14 @@ pub fn apply_direct_rsb(layer: &FontLayer, drawing: &mut Layer, target_rsb: f64)
 
 /// Produce a compile-facing clone of `drawing`: for automatic composites with
 /// relative `=+/-=` metrics keys, bake the left offset into component X translations
-/// and both offsets into `width`, while resting `toJSON()` keeps the logical drawing.
+/// and anchor X coordinates, while resting `toJSON()` keeps the logical drawing.
+/// (`drawing.width` already includes `left_offset + right_offset` from recomposition.)
 pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) -> Layer {
     let mut out = drawing.clone();
     if !is_automatic {
         return out;
     }
     let left_offset = effective_metrics_key(glyph, drawing, SidebearingSide::Left)
-        .and_then(|k| parse_metrics_key(&k))
-        .and_then(|parsed| match parsed {
-            ParsedMetricsKey::RelativeOffset(v) => Some(v),
-            _ => None,
-        })
-        .unwrap_or(0.0);
-    let right_offset = effective_metrics_key(glyph, drawing, SidebearingSide::Right)
         .and_then(|k| parse_metrics_key(&k))
         .and_then(|parsed| match parsed {
             ParsedMetricsKey::RelativeOffset(v) => Some(v),
@@ -313,10 +307,6 @@ pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) ->
         for anchor in &mut out.anchors {
             anchor.x += left_offset;
         }
-    }
-    let total_delta = left_offset + right_offset;
-    if total_delta.abs() > 1e-6 {
-        out.width = round_metric(out.width as f64 + total_delta);
     }
     out
 }

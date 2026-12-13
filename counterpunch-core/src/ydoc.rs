@@ -98,10 +98,11 @@ fn is_catalog_entry_live<T: ReadTxn>(txn: &T, val: Value) -> bool {
     }
 }
 
-/// Inspect a `font-core` Yjs update to discover Room Layout 2 shards (`features`,
-/// `catalog:<n>`, `kerning:<n>`) and any Layout 1 `glyphCatalog` glyph shard IDs.
-pub fn discover_shards_from_core(font_core_bytes: &[u8]) -> CoreResult<DiscoveredCoreShards> {
-    let doc = hydrate_ydoc_from_updates(&[font_core_bytes])?;
+/// Inspect one or more `font-core` Yjs updates (e.g. checkpoint + live DO tail
+/// frames) to discover Room Layout 2 shards (`features`, `catalog:<n>`,
+/// `kerning:<n>`) and any Layout 1 `glyphCatalog` glyph shard IDs.
+pub fn discover_shards_from_core(updates: &[&[u8]]) -> CoreResult<DiscoveredCoreShards> {
+    let doc = hydrate_ydoc_from_updates(updates)?;
     let txn = doc.transact();
     let room_layout = parse_room_layout_from_doc(&txn);
     let layout_shard_ids = room_layout
@@ -415,6 +416,14 @@ impl CloudRoomState {
             }
         }
 
+        // CT-23: Prune remotely tombstoned `glyph:*` shards from `self.docs`
+        // unless they still have uncommitted local push state.
+        for doc_id in &tombstoned_shards {
+            if !self.pending_base_sv.contains_key(doc_id) {
+                self.docs.remove(doc_id);
+            }
+        }
+
         // Hydrate all live `glyph:<uuid>` shards
         let mut glyphs_by_name: HashMap<String, JsonValue> = HashMap::new();
         let mut extra_glyph_order: Vec<String> = Vec::new();
@@ -692,9 +701,28 @@ impl CloudRoomState {
         }
 
         // Emit diffs for every shard with uncommitted mutations relative to its
-        // pre-push base state vector (retry-safe across partial push failures).
+        // pre-push base state vector (retry-safe across partial push failures),
+        // ordered by dependency phase (CT-22): `glyph:*` first, then
+        // `kerning:*`/`features`, then `catalog:*`, then `font-core` last.
+        fn push_shard_phase(shard_id: &str) -> u8 {
+            if shard_id.starts_with("glyph:") {
+                0
+            } else if shard_id.starts_with("kerning:") || shard_id == "features" {
+                1
+            } else if shard_id.starts_with("catalog:") {
+                2
+            } else if shard_id == "font-core" {
+                3
+            } else {
+                2
+            }
+        }
         let mut pending_keys: Vec<String> = self.pending_base_sv.keys().cloned().collect();
-        pending_keys.sort();
+        pending_keys.sort_by(|a, b| {
+            push_shard_phase(a)
+                .cmp(&push_shard_phase(b))
+                .then_with(|| a.cmp(b))
+        });
         let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(pending_keys.len());
         for shard_id in pending_keys {
             let Some(base_sv) = self.pending_base_sv.get(&shard_id) else {
@@ -1590,6 +1618,15 @@ fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonV
         serde_json::to_value(&font.features)
             .map_err(|e| CoreError::Hydration(format!("Failed to serialize font.features: {e}")))?,
     );
+    // CT-19: Serialize `font.format_specific`, excluding `"com.counterpunch.cloud"`
+    // (matching `change-bridge-ydoc.ts`).
+    let mut fs_val = serde_json::to_value(&font.format_specific).map_err(|e| {
+        CoreError::Hydration(format!("Failed to serialize font.format_specific: {e}"))
+    })?;
+    if let Some(fs_obj) = fs_val.as_object_mut() {
+        fs_obj.remove("com.counterpunch.cloud");
+    }
+    header.insert("format_specific".to_string(), fs_val);
     Ok(header)
 }
 
@@ -1800,6 +1837,27 @@ fn sync_core_font_into_ymap(
         }
     }
 
+    // CT-19: Reconcile `format_specific` in place as a child Y.Map
+    // (excluding `"com.counterpunch.cloud"`, matching `change-bridge-ydoc.ts`).
+    if let Some(JsonValue::Object(fs_obj)) = font_obj.get("format_specific") {
+        if !fs_obj.is_empty() || font_map.get(txn, "format_specific").is_some() {
+            let fs_map = get_or_insert_child_map(txn, font_map, "format_specific");
+            let existing_keys: Vec<String> =
+                fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+            for ek in existing_keys {
+                if ek != "com.counterpunch.cloud" && !fs_obj.contains_key(&ek) {
+                    fs_map.remove(txn, ek.as_str());
+                }
+            }
+            for (fk, fv) in fs_obj {
+                if fk == "com.counterpunch.cloud" {
+                    continue;
+                }
+                set_if_changed_ytype(txn, &fs_map, fk, fv);
+            }
+        }
+    }
+
     // Update `glyphOrder`
     let existing_order: Vec<String> = match font_map.get(txn, "glyphOrder") {
         Some(Value::YArray(arr)) => arr
@@ -1932,8 +1990,22 @@ fn set_if_changed_ytype(
     val: &JsonValue,
 ) {
     if let Some(existing) = map.get(txn, key) {
+        // CT-21: Reconcile nested Y.Maps in place instead of replacing the whole
+        // container so concurrent edits to sibling keys merge cleanly in CRDT.
+        if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
+            let existing_keys: Vec<String> =
+                child_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+            for ek in existing_keys {
+                if !obj.contains_key(&ek) {
+                    child_map.remove(txn, ek.as_str());
+                }
+            }
+            for (k, v) in obj {
+                set_if_changed_ytype(txn, child_map, k, v);
+            }
+            return;
+        }
         let same_container = match (val, &existing) {
-            (JsonValue::Object(_), Value::YMap(_)) => true,
             (JsonValue::Array(_), Value::YArray(_)) => true,
             (
                 JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::String(_),
@@ -2744,5 +2816,202 @@ mod stage4b_tests {
                 "CT-17b: live item following a GC block in a merged DeleteSet range must be deleted"
             );
         }
+    }
+
+    #[test]
+    fn ct19_ct21_ct22_ct23_format_specific_inplace_map_order_and_tombstone_prune() {
+        // Seed a Layout 2 room with font-core + glyph:g-A + glyph:g-B + catalog:0
+        let core_doc = Doc::with_client_id(1);
+        {
+            let mut txn = core_doc.transact_mut();
+            let layout = txn.get_or_insert_map("layout");
+            layout.insert(&mut txn, "version", Any::Number(2.0));
+            layout.insert(&mut txn, "catalogBuckets", Any::Number(1.0));
+            layout.insert(&mut txn, "kerningBuckets", Any::Number(1.0));
+            layout.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            layout.insert(&mut txn, "kerningBase", Any::Number(0.0));
+
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "date", Any::String("2026-01-01T00:00:00Z".into()));
+            let names = font_map.insert(&mut txn, "names", MapPrelim::<Any>::new());
+            let fam = names.insert(&mut txn, "family_name", MapPrelim::<Any>::new());
+            fam.insert(&mut txn, "dflt", Any::String("Orig".into()));
+            fam.insert(&mut txn, "de", Any::String("Ursprung".into()));
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            let masters = font_map.insert(&mut txn, "masters", ArrayPrelim::from(Vec::<Any>::new()));
+            let m0 = masters.push_back(&mut txn, MapPrelim::<Any>::new());
+            m0.insert(&mut txn, "id", Any::String("m1".into()));
+            let mname = m0.insert(&mut txn, "name", MapPrelim::<Any>::new());
+            mname.insert(&mut txn, "dflt", Any::String("Regular".into()));
+            m0.insert(&mut txn, "location", MapPrelim::<Any>::new());
+            m0.insert(&mut txn, "metrics", MapPrelim::<Any>::new());
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                ArrayPrelim::from([Any::String("A".into()), Any::String("B".into())]),
+            );
+            let fs = font_map.insert(&mut txn, "format_specific", MapPrelim::<Any>::new());
+            fs.insert(&mut txn, "com.counterpunch.cloud", Any::String("keep-cloud".into()));
+            fs.insert(&mut txn, "com.example.old", Any::String("stale".into()));
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+
+        let mut g_a_json = serde_json::json!({
+            "name": "A", "exported": true, "category": "Base", "codepoints": [65],
+            "layers": [{"id": "m1", "width": 600, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": [], "guides": []}]
+        });
+        let g_a_bytes = encode_glyph_json_to_ydoc_v1(&mut g_a_json, 2).unwrap();
+
+        let mut g_b_json = serde_json::json!({
+            "name": "B", "exported": true, "category": "Base", "codepoints": [66],
+            "layers": [{"id": "m1", "width": 500, "master": {"type": "DefaultForMaster", "master": "m1"}, "shapes": [], "anchors": [], "guides": []}]
+        });
+        let g_b_bytes = encode_glyph_json_to_ydoc_v1(&mut g_b_json, 3).unwrap();
+
+        let cat_doc = Doc::with_client_id(4);
+        {
+            let mut txn = cat_doc.transact_mut();
+            let cmap = txn.get_or_insert_map("catalog");
+            cmap.insert(&mut txn, "g-A", MapPrelim::from([("name".to_string(), Any::String("A".into()))]));
+            cmap.insert(&mut txn, "g-B", MapPrelim::from([("name".to_string(), Any::String("B".into()))]));
+        }
+        let cat_bytes = encode_ydoc_state(&cat_doc);
+
+        let (mut state, mut font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("catalog:0", &cat_bytes),
+            ("glyph:g-A", &g_a_bytes),
+            ("glyph:g-B", &g_b_bytes),
+        ])
+        .unwrap();
+
+        // CT-19: Mutate font.format_specific (set plugin setting, remove stale key, add cloud key that must be excluded)
+        font.format_specific.remove("com.example.old");
+        font.format_specific.insert(
+            "com.counterpunch.plugin-settings".to_string(),
+            serde_json::json!({"my-plugin": {"enabled": true}}),
+        );
+        font.format_specific.insert(
+            "com.counterpunch.cloud".to_string(),
+            serde_json::json!({"localOnly": true}),
+        );
+
+        // CT-21: Also edit ONLY `names.family_name["dflt"]` while a remote peer concurrently edits `names.family_name["fr"]`
+        let peer_core = hydrate_ydoc_from_updates(&[&core_bytes]).unwrap();
+        {
+            let mut txn = peer_core.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Value::YMap(names) = font_map.get(&txn, "names").unwrap() else { panic!() };
+            let Value::YMap(fam) = names.get(&txn, "family_name").unwrap() else { panic!() };
+            fam.insert(&mut txn, "fr", Any::String("Origine".into()));
+        }
+        let peer_update = encode_ydoc_state(&peer_core);
+
+        font.names.family_name.set_default("Updated".to_string());
+        // CT-22: Touch glyph A, kerning, features, catalog (delete B), and font-core simultaneously
+        font.glyphs.get_mut("A").unwrap().layers[0].width = 650.0;
+        font.masters[0]
+            .kerning
+            .insert(("A".into(), "A".into()), -20);
+        font.features
+            .features
+            .push(("liga".into(), serde_json::from_value(serde_json::json!({"code": "sub a a by a;", "automatic": false})).unwrap()));
+        font.glyphs.0.retain(|g| g.name.as_str() != "B");
+
+        let pushed = state
+            .encode_push_updates(&font, &["A".to_string()], &["B".to_string()], true)
+            .unwrap();
+
+        // CT-22: Verify dependency phase ordering: glyph:* < kerning:*/features < catalog:* < font-core
+        let ids: Vec<&str> = pushed.iter().map(|(id, _)| id.as_str()).collect();
+        let pos = |pred: fn(&str) -> bool| ids.iter().position(|id| pred(id)).unwrap();
+        assert!(pos(|s| s.starts_with("glyph:")) < pos(|s| s == "features"));
+        assert!(pos(|s| s == "features") < pos(|s| s.starts_with("kerning:")));
+        assert!(pos(|s| s.starts_with("kerning:")) < pos(|s| s.starts_with("catalog:")));
+        assert_eq!(*ids.last().unwrap(), "font-core");
+
+        // CT-19: Verify format_specific synced to font-core without overwriting com.counterpunch.cloud
+        {
+            let cdoc = &state.docs["font-core"];
+            let txn = cdoc.transact();
+            let fmap = txn.get_map("font").unwrap();
+            let Value::YMap(fs_map) = fmap.get(&txn, "format_specific").unwrap() else {
+                panic!("format_specific must be YMap");
+            };
+            assert!(fs_map.get(&txn, "com.example.old").is_none());
+            assert_eq!(
+                yval_to_json(&txn, fs_map.get(&txn, "com.counterpunch.cloud").unwrap()),
+                serde_json::json!("keep-cloud")
+            );
+            assert_eq!(
+                yval_to_json(&txn, fs_map.get(&txn, "com.counterpunch.plugin-settings").unwrap()),
+                serde_json::json!({"my-plugin": {"enabled": true}})
+            );
+        }
+
+        // CT-21: Merge concurrent peer update on `names.family_name["fr"]` — BOTH "Updated" and "Origine" survive!
+        state.commit_push();
+        let merged = state
+            .apply_remote_updates(&[("font-core", &peer_update)])
+            .unwrap();
+        assert_eq!(merged.names.family_name.get_default().map(String::as_str), Some("Updated"));
+        assert_eq!(merged.names.family_name.0.get("fr").map(String::as_str), Some("Origine"));
+
+        // CT-23: Remote tombstone of `glyph:g-A` prunes `glyph:g-A` from `state.docs` during hydrate_font
+        assert!(state.docs.contains_key("glyph:g-A"));
+        let remote_cat = hydrate_ydoc_from_updates(&[&cat_bytes]).unwrap();
+        {
+            let mut txn = remote_cat.transact_mut();
+            let cmap = txn.get_or_insert_map("catalog");
+            let entry = get_or_insert_child_map(&mut txn, &cmap, "g-A");
+            entry.insert(&mut txn, "deleted", Any::Bool(true));
+        }
+        let remote_cat_bytes = encode_ydoc_state(&remote_cat);
+        let hydrated_after_tombstone = state
+            .apply_remote_updates(&[("catalog:0", &remote_cat_bytes)])
+            .unwrap();
+        assert!(hydrated_after_tombstone.glyphs.get("A").is_none());
+        assert!(
+            !state.docs.contains_key("glyph:g-A"),
+            "CT-23: remotely tombstoned glyph shard must be pruned from CloudRoomState.docs"
+        );
+    }
+
+    #[test]
+    fn ct20_discover_shards_from_core_merges_multiple_updates() {
+        // Checkpoint creates glyphCatalog["g1"] and ["g2"]; live tail tombstones "g2" and adds "g3".
+        let doc = Doc::with_client_id(50);
+        {
+            let mut txn = doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let cat = font_map.insert(&mut txn, "glyphCatalog", MapPrelim::<Any>::new());
+            cat.insert(&mut txn, "g1", MapPrelim::from([("name".to_string(), Any::String("A".into()))]));
+            cat.insert(&mut txn, "g2", MapPrelim::from([("name".to_string(), Any::String("B".into()))]));
+        }
+        let ckpt = encode_ydoc_state(&doc);
+        let sv_after_ckpt = doc.transact().state_vector();
+
+        {
+            let mut txn = doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Value::YMap(cat) = font_map.get(&txn, "glyphCatalog").unwrap() else { panic!() };
+            let entry = get_or_insert_child_map(&mut txn, &cat, "g2");
+            entry.insert(&mut txn, "deleted", Any::Bool(true));
+            cat.insert(&mut txn, "g3", MapPrelim::from([("name".to_string(), Any::String("C".into()))]));
+        }
+        let tail = doc.transact().encode_diff_v1(&sv_after_ckpt);
+
+        let discovered = discover_shards_from_core(&[&ckpt, &tail]).unwrap();
+        assert_eq!(
+            discovered.glyph_shard_ids,
+            vec!["glyph:g1".to_string(), "glyph:g3".to_string()]
+        );
     }
 }

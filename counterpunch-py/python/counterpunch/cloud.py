@@ -11,11 +11,13 @@ and pushes incremental `yrs` updates via `POST /room/:id/shards/:path/live`.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 from dataclasses import dataclass, field
 import json
 import os
 import ssl
 import struct
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -197,13 +199,18 @@ class CloudSession:
     client_id: str = field(default_factory=lambda: f"cp-py-{uuid.uuid4().hex[:12]}")
     seq: int = 0
     room_token_acquired_at: float = 0.0
+    _token_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
 
     def _ensure_fresh_room_token(self) -> None:
-        if (
-            not self.room_token
-            or not self.room_url
-            or (time.monotonic() - self.room_token_acquired_at) > ROOM_TOKEN_REFRESH_AGE_SECONDS
-        ):
+        with self._token_lock:
+            needs_refresh = (
+                not self.room_token
+                or not self.room_url
+                or (time.monotonic() - self.room_token_acquired_at) > ROOM_TOKEN_REFRESH_AGE_SECONDS
+            )
+        if needs_refresh:
             self.acquire_room_token()
 
     def _request_with_retry(
@@ -275,41 +282,42 @@ class CloudSession:
                 raise RuntimeError(f"{error_label} (network error): {exc}") from exc
 
     def acquire_room_token(self) -> None:
-        base = self.api_url.rstrip("/")
-        url = f"{base}/api/cloud/assets/{self.asset_id}/room-token"
-        body = json.dumps({"roomLayout": 2, "readOnly": self.read_only}).encode("utf-8")
+        with self._token_lock:
+            base = self.api_url.rstrip("/")
+            url = f"{base}/api/cloud/assets/{self.asset_id}/room-token"
+            body = json.dumps({"roomLayout": 2, "readOnly": self.read_only}).encode("utf-8")
 
-        def _make_req() -> urllib.request.Request:
-            return urllib.request.Request(
-                url,
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {self.api_token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": "counterpunch-py/0.1.0",
-                },
-                method="POST",
+            def _make_req() -> urllib.request.Request:
+                return urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Authorization": f"Bearer {self.api_token}",
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "User-Agent": "counterpunch-py/0.1.0",
+                    },
+                    method="POST",
+                )
+
+            res = self._request_with_retry(
+                _make_req,
+                allow_token_refresh=False,
+                error_label="Counterpunch room-token request failed",
+                auth_error_label="Counterpunch cloud auth failed",
             )
+            assert res is not None
+            raw, _headers = res
+            payload = json.loads(raw.decode("utf-8"))
 
-        res = self._request_with_retry(
-            _make_req,
-            allow_token_refresh=False,
-            error_label="Counterpunch room-token request failed",
-            auth_error_label="Counterpunch cloud auth failed",
-        )
-        assert res is not None
-        raw, _headers = res
-        payload = json.loads(raw.decode("utf-8"))
-
-        token = payload.get("token")
-        room_url = payload.get("roomUrl")
-        if not token or not room_url:
-            raise RuntimeError(f"Invalid room-token response: {payload}")
-        self.room_token = str(token)
-        self.room_url = str(room_url).rstrip("/")
-        self.role = str(payload.get("role", ""))
-        self.room_token_acquired_at = time.monotonic()
+            token = payload.get("token")
+            room_url = payload.get("roomUrl")
+            if not token or not room_url:
+                raise RuntimeError(f"Invalid room-token response: {payload}")
+            self.room_token = str(token)
+            self.room_url = str(room_url).rstrip("/")
+            self.role = str(payload.get("role", ""))
+            self.room_token_acquired_at = time.monotonic()
 
     def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
         if not shard_ids:
@@ -440,19 +448,30 @@ class CloudSession:
             if deferred:
                 pending = deferred + pending
 
+        # CT-17 / CT-23: Always fetch the uncompacted DO live tail after
+        # `throughLogId` for every shard (including `glyph:*`), using bounded
+        # parallel workers when fetching multiple shards while preserving
+        # deterministic `requested` order.
+        tails_by_sid: dict[str, list[bytes]] = {}
+        if len(requested) > 1:
+            max_workers = min(8, len(requested))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    sid: pool.submit(self.fetch_live_tail, sid, receipts.get(sid, 0))
+                    for sid in requested
+                }
+                for sid in requested:
+                    tails_by_sid[sid] = futures[sid].result()
+        elif len(requested) == 1:
+            sid = requested[0]
+            tails_by_sid[sid] = self.fetch_live_tail(sid, receipts.get(sid, 0))
+
         updates: list[tuple[str, bytes]] = []
         for sid in requested:
             ckpt = checkpoints.get(sid)
             if ckpt:
                 updates.append((sid, ckpt))
-            # CT-17: Always fetch the uncompacted DO live tail after `throughLogId`
-            # for every shard (including `glyph:*`). `/pack` can serve an R2-only
-            # checkpoint when `listLiveGlyphRooms` omits a shard or a live write
-            # lands right after the pack manifest read; when the tail is already
-            # folded through `throughLogId`, `/live?afterLogId=<throughLogId>`
-            # returns empty cleanly.
-            tail_updates = self.fetch_live_tail(sid, receipts.get(sid, 0))
-            for tail_bytes in tail_updates:
+            for tail_bytes in tails_by_sid.get(sid, ()):
                 if tail_bytes:
                     updates.append((sid, tail_bytes))
         return updates
@@ -466,16 +485,10 @@ class CloudSession:
             raise RuntimeError(f"Cloud room '{self.asset_id}' has no 'font-core' shard")
         all_updates.extend(core_updates)
 
-        layout_ids: list[str] = []
-        glyph_ids: list[str] = []
-        for _sid, raw in core_updates:
-            discovered = json.loads(_core.discover_cloud_core_shards(raw))
-            for lid in discovered.get("layout_shard_ids", []):
-                if lid not in layout_ids:
-                    layout_ids.append(lid)
-            for gid in discovered.get("glyph_shard_ids", []):
-                if gid not in glyph_ids:
-                    glyph_ids.append(gid)
+        core_raws = [raw for sid, raw in core_updates if sid == "font-core" and raw]
+        discovered = json.loads(_core.discover_cloud_core_shards(core_raws)) if core_raws else {}
+        layout_ids: list[str] = list(dict.fromkeys(discovered.get("layout_shard_ids", [])))
+        glyph_ids: list[str] = list(dict.fromkeys(discovered.get("glyph_shard_ids", [])))
 
         if layout_ids:
             layout_updates = self.fetch_shard_updates(layout_ids)
@@ -517,11 +530,13 @@ class CloudSession:
                     "axes",
                     "instances",
                     "glyphOrder",
+                    "glyphCatalog",
                     "first_kern_groups",
                     "second_kern_groups",
                     "upm",
                     "version",
                     "features",
+                    "format_specific",
                 ):
                     changes.append({"path": key, "op": "set"})
         metadata: dict[str, object] = {

@@ -94,6 +94,33 @@ pub struct DirtyReport {
 }
 
 impl DirtyReport {
+    pub fn from_delta(flat: &FontDelta) -> Self {
+        let mut report = Self {
+            glyph_order_dirty: flat.glyph_order.is_some(),
+            stations_dirty: flat.stations.is_some(),
+            axes_dirty: flat.axes.is_some(),
+            instances_dirty: flat.instances.is_some(),
+            features_dirty: flat.features.is_some(),
+            names_dirty: flat.names.is_some(),
+            kerning_groups_dirty: flat.first_kern_groups.is_some()
+                || flat.second_kern_groups.is_some(),
+            format_specific_dirty: flat.format_specific.is_some(),
+            font_info_dirty: flat.upm.is_some() || flat.version.is_some(),
+            ..Self::default()
+        };
+        for (name, entry) in &flat.glyphs {
+            match entry {
+                Some(_) => {
+                    report.modified_glyphs.insert(name.clone());
+                }
+                None => {
+                    report.deleted_glyphs.insert(name.clone());
+                }
+            }
+        }
+        report
+    }
+
     pub fn is_empty(&self) -> bool {
         self.modified_glyphs.is_empty()
             && self.deleted_glyphs.is_empty()
@@ -497,15 +524,19 @@ impl FontLayer {
         self.delta.version = Some(version);
     }
 
-    /// Compute the merged delta accumulated from the root `Base` up to `self`.
-    pub fn flatten_delta(&self) -> FontDelta {
-        let mut chain: Vec<&FontDelta> = Vec::new();
-        chain.push(&self.delta);
+    /// Collect raw pointers of all frozen `Arc<FontLayer>` ancestors of `self`
+    /// so `flatten_delta_until` can stop at the lowest common ancestor (CW-16).
+    pub fn ancestor_layer_ptrs(&self) -> HashSet<*const FontLayer> {
+        let mut ptrs = HashSet::new();
         let mut cursor = &self.parent;
         while let FontParent::Layer(layer) = cursor {
-            chain.push(&layer.delta);
+            ptrs.insert(Arc::as_ptr(layer));
             cursor = &layer.parent;
         }
+        ptrs
+    }
+
+    fn merge_delta_chain(chain: Vec<&FontDelta>) -> FontDelta {
         let mut merged = FontDelta::default();
         for d in chain.into_iter().rev() {
             for (name, val) in &d.glyphs {
@@ -548,33 +579,38 @@ impl FontLayer {
         merged
     }
 
+    /// Compute the merged delta accumulated from `self` down to (but not
+    /// including) the first frozen ancestor whose `Arc` pointer is in `stop_at`.
+    pub fn flatten_delta_until(&self, stop_at: &HashSet<*const FontLayer>) -> FontDelta {
+        let mut chain: Vec<&FontDelta> = Vec::new();
+        chain.push(&self.delta);
+        let mut cursor = &self.parent;
+        while let FontParent::Layer(layer) = cursor {
+            if stop_at.contains(&Arc::as_ptr(layer)) {
+                break;
+            }
+            chain.push(&layer.delta);
+            cursor = &layer.parent;
+        }
+        Self::merge_delta_chain(chain)
+    }
+
+    /// Compute the merged delta accumulated from the root `Base` up to `self`.
+    pub fn flatten_delta(&self) -> FontDelta {
+        let mut chain: Vec<&FontDelta> = Vec::new();
+        chain.push(&self.delta);
+        let mut cursor = &self.parent;
+        while let FontParent::Layer(layer) = cursor {
+            chain.push(&layer.delta);
+            cursor = &layer.parent;
+        }
+        Self::merge_delta_chain(chain)
+    }
+
     /// Build a `DirtyReport` summarizing what changed in this branch relative to `Base`.
     pub fn dirty_report(&self) -> DirtyReport {
         let flat = self.flatten_delta();
-        let mut report = DirtyReport {
-            glyph_order_dirty: flat.glyph_order.is_some(),
-            stations_dirty: flat.stations.is_some(),
-            axes_dirty: flat.axes.is_some(),
-            instances_dirty: flat.instances.is_some(),
-            features_dirty: flat.features.is_some(),
-            names_dirty: flat.names.is_some(),
-            kerning_groups_dirty: flat.first_kern_groups.is_some()
-                || flat.second_kern_groups.is_some(),
-            format_specific_dirty: flat.format_specific.is_some(),
-            font_info_dirty: flat.upm.is_some() || flat.version.is_some(),
-            ..DirtyReport::default()
-        };
-        for (name, entry) in flat.glyphs {
-            match entry {
-                Some(_) => {
-                    report.modified_glyphs.insert(name);
-                }
-                None => {
-                    report.deleted_glyphs.insert(name);
-                }
-            }
-        }
-        report
+        DirtyReport::from_delta(&flat)
     }
 
     /// Apply a `FontDelta` onto `self` (used when promoting a speculative clone to live).

@@ -27,7 +27,7 @@ use yrs::{Array as _, GetString, Map as _, ReadTxn, Transact};
 // Font reading module (using read-fonts/skrifa)
 mod font_reader;
 pub use font_reader::{
-    get_font_axes, get_font_features, get_font_features_with_tables, get_glyph_name,
+    get_font_axes, get_font_features_with_tables, get_glyph_name,
     get_glyph_order, get_stylistic_set_names,
 };
 
@@ -2428,7 +2428,7 @@ pub fn sync_shared_font_on_worker(
     }
 
     Ok(format!(
-        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{}}}"#,
+        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":{components_changed}}}"#,
         changed_glyphs.len()
     ))
 }
@@ -6097,12 +6097,6 @@ pub fn compile_babelfont(babelfont_json: &str, options: &JsValue) -> Result<Vec<
     drop(_ir_compile_span);
 
     Ok(compiled_font)
-}
-
-/// Legacy function for compatibility
-#[wasm_bindgen]
-pub fn compile_glyphs(_glyphs_json: &str) -> Result<Vec<u8>, JsValue> {
-    Err(JsValue::from_str("Please use compile_babelfont() instead."))
 }
 
 /// Get version information
@@ -12023,28 +12017,6 @@ pub fn close_layout_from_fea(
         .map_err(|e| JsValue::from_str(&e))?;
     serde_json::to_string(&result)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize closure result: {e}")))
-}
-
-/// Compute layout closure with Rust-side caching keyed by font revision + subset key.
-///
-/// Cache key format: `<font_revision>::<canonical_subset_key>`
-/// where canonical subset key is sorted+deduplicated input glyph names.
-#[wasm_bindgen]
-pub fn get_layout_closure_cached(
-    font_revision: &str,
-    glyph_names_json: &str,
-) -> Result<String, JsValue> {
-    let _closure_total_span = PerfSpan::start("get_layout_closure_cached.total");
-
-    let (_cache_key, result) =
-        compute_layout_closure_cached_internal(font_revision, glyph_names_json)?;
-
-    let _serialize_span = PerfSpan::start("get_layout_closure_cached.serialize");
-    let output = serde_json::to_string(&result)
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize closure result: {}", e)))?;
-    drop(_serialize_span);
-
-    Ok(output)
 }
 
 /// Prime Rust layout-closure cache and mark it as the current closure subset.

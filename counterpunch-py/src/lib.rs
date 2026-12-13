@@ -6,7 +6,9 @@
 //! directly to this Rust kernel.
 
 use babelfont::{GlyphCategory, LayerType, NodeType, Shape};
-use counterpunch_core::compile::{compile_font_handle, CompileRequest};
+use counterpunch_core::compile::{
+    compile_materialized_font, materialize_for_compile, CompileRequest,
+};
 use counterpunch_core::preflight::analyze_opentype_code;
 use counterpunch_core::recomposition::{
     is_component_automatic, recompose_cascade, recompose_for_kerning_group_membership,
@@ -103,9 +105,10 @@ fn open_cloud_document_set(docs: Vec<(String, Vec<u8>)>, read_only: bool) -> PyR
 }
 
 #[pyfunction]
-fn discover_cloud_core_shards(font_core_bytes: &[u8]) -> PyResult<String> {
+fn discover_cloud_core_shards(font_core_updates: Vec<Vec<u8>>) -> PyResult<String> {
+    let refs: Vec<&[u8]> = font_core_updates.iter().map(Vec::as_slice).collect();
     let discovered =
-        counterpunch_core::ydoc::discover_shards_from_core(font_core_bytes).map_err(map_err)?;
+        counterpunch_core::ydoc::discover_shards_from_core(&refs).map_err(map_err)?;
     serde_json::to_string(&discovered).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
@@ -247,10 +250,13 @@ fn compile_font<'py>(
         produce_varc_table,
         feature_overlay,
     };
-    let bytes = {
+    let font = {
         let arena = lock_arena();
-        compile_font_handle(&arena, FontHandle(handle), &req).map_err(map_err)?
+        materialize_for_compile(&arena, FontHandle(handle), &req).map_err(map_err)?
     };
+    let bytes = py
+        .allow_threads(|| compile_materialized_font(font, &req))
+        .map_err(map_err)?;
     Ok(PyBytes::new(py, &bytes))
 }
 
@@ -271,6 +277,13 @@ fn shape_ttf(
 }
 
 // ── Font-Level Queries & Mutations ───────────────────────────────────────────
+
+#[pyfunction]
+fn font_revision(handle: u32) -> PyResult<u64> {
+    lock_arena()
+        .font_revision(FontHandle(handle))
+        .map_err(map_err)
+}
 
 #[pyfunction]
 fn font_summary_json(handle: u32) -> PyResult<String> {
@@ -943,6 +956,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dirty_report_json, m)?)?;
     m.add_function(wrap_pyfunction!(compile_font, m)?)?;
     m.add_function(wrap_pyfunction!(shape_ttf, m)?)?;
+    m.add_function(wrap_pyfunction!(font_revision, m)?)?;
     m.add_function(wrap_pyfunction!(font_summary_json, m)?)?;
     m.add_function(wrap_pyfunction!(set_font_name, m)?)?;
     m.add_function(wrap_pyfunction!(get_plugin_setting, m)?)?;

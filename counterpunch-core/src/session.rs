@@ -36,6 +36,7 @@ struct FontSlot {
     layer: FontLayer,
     options: FontOpenOptions,
     pending_changes: Vec<ChangeOp>,
+    revision: u64,
     #[cfg(feature = "ydoc")]
     cloud_state: Option<crate::ydoc::CloudRoomState>,
 }
@@ -68,6 +69,7 @@ impl SessionArena {
             layer: FontLayer::from_base(Arc::new(font)),
             options,
             pending_changes: Vec::new(),
+            revision: 0,
             #[cfg(feature = "ydoc")]
             cloud_state: None,
         };
@@ -127,6 +129,7 @@ impl SessionArena {
             layer: FontLayer::from_base(Arc::new(font)),
             options: FontOpenOptions::cloud(read_only),
             pending_changes: Vec::new(),
+            revision: 0,
             cloud_state: Some(cloud_state),
         };
         self.fonts.insert(handle, slot);
@@ -231,6 +234,7 @@ impl SessionArena {
             next_layer.apply_delta(&local_delta);
         }
         slot.layer = next_layer;
+        slot.revision = slot.revision.wrapping_add(1);
 
         if automatics && !dirty.modified_glyphs.is_empty() {
             let seeds: Vec<SmolStr> = dirty.modified_glyphs.iter().cloned().collect();
@@ -320,6 +324,11 @@ impl SessionArena {
         let (dest, is_in_place, dirty, font) = {
             let slot = self.slot(handle)?;
             let is_in_place = target_path.is_none();
+            if is_in_place && slot.options.read_only {
+                return Err(CoreError::ReadOnly(
+                    "Cannot save a read-only font in place".into(),
+                ));
+            }
             let dest = match target_path {
                 Some(p) => p.to_path_buf(),
                 None => slot.options.source_path.clone().ok_or_else(|| {
@@ -380,6 +389,7 @@ impl SessionArena {
                 layer: live_cont,
                 options: slot.options,
                 pending_changes: slot.pending_changes,
+                revision: slot.revision,
                 #[cfg(feature = "ydoc")]
                 cloud_state: slot.cloud_state,
             },
@@ -392,6 +402,7 @@ impl SessionArena {
                 layer: clone_layer,
                 options: FontOpenOptions::speculative_clone(automatics),
                 pending_changes: Vec::new(),
+                revision: 0,
                 #[cfg(feature = "ydoc")]
                 cloud_state: None,
             },
@@ -399,20 +410,29 @@ impl SessionArena {
         Ok(clone_handle)
     }
 
-    /// Promote all changes accumulated in `source_handle` onto `target_handle`
-    /// as one atomic delta application.
+    /// Promote all changes accumulated in `source_handle` since its lowest common
+    /// fork ancestor with `target_handle` onto `target_handle` as one atomic delta.
     pub fn apply_delta(
         &mut self,
         target_handle: FontHandle,
         source_handle: FontHandle,
     ) -> CoreResult<DirtyReport> {
+        if target_handle == source_handle {
+            return Ok(DirtyReport::default());
+        }
+        let target_ancestors = self
+            .fonts
+            .get(&target_handle)
+            .ok_or(CoreError::FontNotFound(target_handle.0))?
+            .layer
+            .ancestor_layer_ptrs();
         let source_delta = self
             .fonts
             .get(&source_handle)
             .ok_or(CoreError::FontNotFound(source_handle.0))?
             .layer
-            .flatten_delta();
-        let report = self.fonts.get(&source_handle).unwrap().layer.dirty_report();
+            .flatten_delta_until(&target_ancestors);
+        let report = DirtyReport::from_delta(&source_delta);
 
         let target = self
             .fonts
@@ -424,6 +444,7 @@ impl SessionArena {
             ));
         }
         target.layer.apply_delta(&source_delta);
+        target.revision = target.revision.wrapping_add(1);
         if target.options.track_changes {
             for gname in &report.modified_glyphs {
                 target.pending_changes.push(ChangeOp::GlyphChanged {
@@ -474,6 +495,11 @@ impl SessionArena {
         Ok(std::mem::take(&mut slot.pending_changes))
     }
 
+    /// Monotonic per-handle mutation revision counter (used for cheap cache invalidation).
+    pub fn font_revision(&self, handle: FontHandle) -> CoreResult<u64> {
+        Ok(self.slot(handle)?.revision)
+    }
+
     /// Read-only access to the underlying `FontLayer`.
     pub fn layer(&self, handle: FontHandle) -> CoreResult<&FontLayer> {
         Ok(&self.slot(handle)?.layer)
@@ -519,6 +545,7 @@ impl SessionArena {
         if slot.options.read_only {
             return Err(CoreError::ReadOnly(op.to_string()));
         }
+        slot.revision = slot.revision.wrapping_add(1);
         Ok(slot)
     }
 
@@ -1473,8 +1500,18 @@ impl SessionArena {
             .clone();
         cloned.name = SmolStr::new(new_name);
         cloned.codepoints.clear();
+        let mut id_map: HashMap<String, String> = HashMap::with_capacity(cloned.layers.len());
         for d in &mut cloned.layers {
-            d.id = Some(generate_stable_id());
+            let new_id = generate_stable_id();
+            if let Some(old_id) = d.id.take() {
+                id_map.insert(old_id, new_id.clone());
+            }
+            d.id = Some(new_id);
+        }
+        for d in &mut cloned.layers {
+            if let Some(old_bg_id) = d.background_layer_id.as_deref() {
+                d.background_layer_id = id_map.get(old_bg_id).cloned();
+            }
         }
         slot.layer.put_glyph(cloned, None);
         Self::record_glyph_change(slot, new_name, None);
@@ -1878,7 +1915,7 @@ impl SessionArena {
             "version" => &mut names.version,
             "trademark" => &mut names.trademark,
             "license" => &mut names.license,
-            "style_name" => &mut names.typographic_subfamily,
+            "style_name" | "typographic_subfamily" => &mut names.typographic_subfamily,
             _ => {
                 return Err(CoreError::InvalidArgument(format!(
                     "Unknown font name field '{field}'"
@@ -1957,6 +1994,7 @@ impl SessionArena {
             .get_mut(&handle)
             .ok_or(CoreError::FontNotFound(handle.0))?;
         slot.layer.put_glyph(glyph, None);
+        slot.revision = slot.revision.wrapping_add(1);
         Ok(())
     }
 
@@ -1970,6 +2008,10 @@ impl SessionArena {
             .fonts
             .get_mut(&handle)
             .ok_or(CoreError::FontNotFound(handle.0))?;
-        Ok(slot.layer.remove_glyph(glyph_name))
+        let removed = slot.layer.remove_glyph(glyph_name);
+        if removed {
+            slot.revision = slot.revision.wrapping_add(1);
+        }
+        Ok(removed)
     }
 }

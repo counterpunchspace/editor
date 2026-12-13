@@ -32,12 +32,14 @@ pub struct CompileRequest {
     pub feature_overlay: Option<String>,
 }
 
-/// Compile a live font or speculative `FontDelta` clone directly to binary TTF bytes.
-pub fn compile_font_handle(
+/// Materialize a `babelfont::Font` snapshot from `arena` for compilation
+/// (pre-subsetting with `.notdef` and component closure when `request.subset_glyphs`
+/// is set) so callers can drop any arena lock / Python GIL before running `fontc`.
+pub fn materialize_for_compile(
     arena: &SessionArena,
     handle: FontHandle,
     request: &CompileRequest,
-) -> CoreResult<Vec<u8>> {
+) -> CoreResult<babelfont::Font> {
     let subset_set: Option<HashSet<SmolStr>> = request.subset_glyphs.as_ref().map(|names| {
         let mut set: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
         // Always include `.notdef` if present in the font
@@ -66,7 +68,16 @@ pub fn compile_font_handle(
         set
     });
 
-    let font = arena.materialize_font(handle, subset_set.as_ref())?;
+    arena.materialize_font(handle, subset_set.as_ref())
+}
+
+/// Compile a live font or speculative `FontDelta` clone directly to binary TTF bytes.
+pub fn compile_font_handle(
+    arena: &SessionArena,
+    handle: FontHandle,
+    request: &CompileRequest,
+) -> CoreResult<Vec<u8>> {
+    let font = materialize_for_compile(arena, handle, request)?;
     compile_materialized_font(font, request)
 }
 
@@ -231,16 +242,43 @@ pub fn compile_materialized_font(
     mut font: babelfont::Font,
     request: &CompileRequest,
 ) -> CoreResult<Vec<u8>> {
+    // CW-18: Honor `request.subset_glyphs` (plus component closure + `.notdef`)
+    // directly inside `compile_materialized_font` so `doc_compile` also subsets.
+    if let Some(names) = &request.subset_glyphs {
+        let mut keep: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
+        keep.insert(SmolStr::new(".notdef"));
+        let mut stack: Vec<SmolStr> = keep.iter().cloned().collect();
+        while let Some(gname) = stack.pop() {
+            if let Some(g) = font.glyphs.get(gname.as_str()) {
+                for d in &g.layers {
+                    if d.is_background {
+                        continue;
+                    }
+                    for s in &d.shapes {
+                        if let babelfont::Shape::Component(c) = s {
+                            if keep.insert(c.reference.clone()) {
+                                stack.push(c.reference.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        font.glyphs.0.retain(|g| keep.contains(&g.name));
+    }
+
     sanitize_dangling_axis_references(&mut font);
 
-    // Bake relative `=+/-=` metrics-key offsets on automatic composites and drop background layers
+    // Bake relative `=+/-=` metrics-key offsets on automatic composites and drop background layers.
+    // CW-19: Only clone `glyph` when at least one layer is an automatic aligned composite.
     for glyph in font.glyphs.0.iter_mut() {
         glyph.layers.retain(|l| !l.is_background);
-        let glyph_snapshot = glyph.clone();
-        for layer in glyph.layers.iter_mut() {
-            let is_auto = is_automatic_aligned_drawing(layer);
-            if is_auto {
-                *layer = to_compile_drawing(&glyph_snapshot, layer, true);
+        if glyph.layers.iter().any(is_automatic_aligned_drawing) {
+            let glyph_snapshot = glyph.clone();
+            for layer in glyph.layers.iter_mut() {
+                if is_automatic_aligned_drawing(layer) {
+                    *layer = to_compile_drawing(&glyph_snapshot, layer, true);
+                }
             }
         }
     }
