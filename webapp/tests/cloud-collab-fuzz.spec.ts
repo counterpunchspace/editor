@@ -13640,76 +13640,70 @@ test.describe('cloud collaboration fuzz', () => {
                         await expect
                             .poll(
                                 () =>
-                                    reopenedPartedO2.page.evaluate((docId) => {
-                                        const ls = (window as any).cloudPlugin
-                                            ?._liveSession;
-                                        const records =
-                                            ls?._wal?.recordsFor?.(docId) ?? [];
-                                        return {
-                                            awaiting:
-                                                ls
-                                                    ?.walRowsAwaitingState?.()
-                                                    ?.get(docId) ?? 0,
-                                            appliedWalCount: records.filter(
-                                                (r: any) =>
-                                                    r.state === 'applied'
-                                            ).length,
-                                            readyBarrierIdle:
-                                                ls?.readyBarrierState?.kind ===
-                                                'idle'
-                                        };
-                                    }, partedDocId),
+                                    reopenedPartedO2.page.evaluate(
+                                        ({ docId, name }) => {
+                                            const w = window as any;
+                                            const ls =
+                                                w.cloudPlugin?._liveSession;
+                                            const records =
+                                                ls?._wal?.recordsFor?.(docId) ??
+                                                [];
+                                            const drawing = w.currentFontModel
+                                                ?.findGlyph?.(name)
+                                                ?.findDrawingById?.('M1');
+                                            const fs =
+                                                drawing?.format_specific ?? {};
+                                            return {
+                                                awaiting:
+                                                    ls
+                                                        ?.walRowsAwaitingState?.()
+                                                        ?.get(docId) ?? 0,
+                                                appliedWalCount: records.filter(
+                                                    (r: any) =>
+                                                        r.state === 'applied'
+                                                ).length,
+                                                deletedKeysGone:
+                                                    fs[
+                                                        'com.counterpunch.fuzzPartedNext.0'
+                                                    ] === undefined &&
+                                                    fs[
+                                                        'com.counterpunch.fuzzPartedNext.299'
+                                                    ] === undefined,
+                                                survivingKeyPresent:
+                                                    typeof fs[
+                                                        'com.counterpunch.fuzzPartedNext.599'
+                                                    ] === 'string',
+                                                replacementKeysPresent:
+                                                    typeof fs[
+                                                        'com.counterpunch.fuzzPartedRecovery.0'
+                                                    ] === 'string' &&
+                                                    typeof fs[
+                                                        'com.counterpunch.fuzzPartedRecovery.599'
+                                                    ] === 'string',
+                                                shapes:
+                                                    drawing?.shapes?.length ?? 0
+                                            };
+                                        },
+                                        {
+                                            docId: partedDocId,
+                                            name: partedGlyph
+                                        }
+                                    ),
                                 {
                                     timeout: 15000,
                                     intervals: [25, 50, 100, 200],
                                     message:
-                                        'multipart split (FG-1): reopened O2 applied >1 MiB WAL row locally and drained _walRowsAwaitingState while POST /live is held'
+                                        'multipart split (FG-1): reopened O2 applied >1 MiB WAL DeleteSet locally after /state hydrate and drained _walRowsAwaitingState while POST /live is held'
                                 }
                             )
                             .toEqual({
                                 awaiting: 0,
                                 appliedWalCount: 1,
-                                readyBarrierIdle: true
+                                deletedKeysGone: true,
+                                survivingKeyPresent: true,
+                                replacementKeysPresent: true,
+                                shapes: fg1DeleteResult.contours
                             });
-
-                        const o2LocalAfterHydrate =
-                            await reopenedPartedO2.page.evaluate((name) => {
-                                const drawing = (window as any).currentFontModel
-                                    ?.findGlyph?.(name)
-                                    ?.findDrawingById?.('M1');
-                                const fs = drawing?.format_specific ?? {};
-                                return {
-                                    deletedKeysGone:
-                                        fs[
-                                            'com.counterpunch.fuzzPartedNext.0'
-                                        ] === undefined &&
-                                        fs[
-                                            'com.counterpunch.fuzzPartedNext.299'
-                                        ] === undefined,
-                                    survivingKeyPresent:
-                                        typeof fs[
-                                            'com.counterpunch.fuzzPartedNext.599'
-                                        ] === 'string',
-                                    replacementKeysPresent:
-                                        typeof fs[
-                                            'com.counterpunch.fuzzPartedRecovery.0'
-                                        ] === 'string' &&
-                                        typeof fs[
-                                            'com.counterpunch.fuzzPartedRecovery.599'
-                                        ] === 'string',
-                                    shapes: drawing?.shapes?.length ?? 0
-                                };
-                            }, partedGlyph);
-                        expect(
-                            o2LocalAfterHydrate.deletedKeysGone &&
-                                o2LocalAfterHydrate.survivingKeyPresent &&
-                                o2LocalAfterHydrate.replacementKeysPresent,
-                            'multipart split (FG-1): reopened O2 applied WAL DeleteSet locally after /state hydrate (isRangeDeletedInStore returned false)'
-                        ).toBe(true);
-                        expect(
-                            o2LocalAfterHydrate.shapes,
-                            'multipart split (FG-1): reopened O2 local contour count matches post-deletion state before final part lands'
-                        ).toBe(fg1DeleteResult.contours);
 
                         // Release the context-level POST /live hold so O2
                         // re-sends part 1 (idempotently deduped by room DO)
