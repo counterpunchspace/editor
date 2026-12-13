@@ -9078,10 +9078,12 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
 
-            // ── Phase 2e-undo: concurrent author-only undo vs remote edit ─
-            // M makes a vertical node move on p/M1 node 0, then undoes it
-            // concurrently with I moving p/M1 node 2 vertically. Author-only
-            // undo must revert M's node 0 while preserving I's node 2.
+            // ── Phase 2e-undo: concurrent author-only rapid burst undo vs remote edit ─
+            // FH-32 (PM-38): M makes 3 distinct sequential vertical node moves
+            // on p/M1 node 0 (dy: 3, 5, 7; total +15), then fires 3 unawaited
+            // rapid `runBridgeUndoRedo('undo', ...)` calls concurrently with I
+            // moving p/M1 node 2 vertically. Author-only rapid undo must revert
+            // all 3 of M's moves on node 0 while preserving I's node 2.
             {
                 const pContour = contoursOf(P)[0];
                 const pNodesBefore =
@@ -9093,30 +9095,54 @@ test.describe('cloud collaboration fuzz', () => {
                     const n0YBefore = pNodesBefore[0][1];
                     const n2YBefore = pNodesBefore[2][1];
                     record(
-                        `concurrent undo setup: M moves ${P}/M1 node 0 by (0, 11)`
+                        `concurrent undo setup (FH-32): M moves ${P}/M1 node 0 by (0, 3), (0, 5), (0, 7)`
                     );
-                    await applyFuzzEdit(mainPage, {
-                        kind: 'outline',
-                        glyph: P,
-                        master: 'M1',
-                        shape: pContour,
-                        node: 0,
-                        dx: 0,
-                        dy: 11
-                    });
+                    for (const dy of [3, 5, 7]) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'outline',
+                            glyph: P,
+                            master: 'M1',
+                            shape: pContour,
+                            node: 0,
+                            dx: 0,
+                            dy
+                        });
+                    }
                     await converge('before concurrent undo', 90000, {
                         expectChange: true
                     });
                     record(
-                        `concurrent undo: M undo ${P}/M1 while I moves ${P}/M1 node 2 by (0, -9)`
+                        `concurrent undo (FH-32): M rapid burst undo x3 ${P}/M1 while I moves ${P}/M1 node 2 by (0, -9)`
                     );
                     await paintTiles();
                     await Promise.all([
-                        applyFuzzEdit(mainPage, {
-                            kind: 'undo',
-                            glyph: P,
-                            master: 'M1'
-                        }),
+                        mainPage.evaluate(async (glyphName) => {
+                            const w = window as any;
+                            await Promise.all([
+                                w.runBridgeUndoRedo(
+                                    'undo',
+                                    glyphName,
+                                    glyphName,
+                                    'M1',
+                                    null
+                                ),
+                                w.runBridgeUndoRedo(
+                                    'undo',
+                                    glyphName,
+                                    glyphName,
+                                    'M1',
+                                    null
+                                ),
+                                w.runBridgeUndoRedo(
+                                    'undo',
+                                    glyphName,
+                                    glyphName,
+                                    'M1',
+                                    null
+                                )
+                            ]);
+                            await w.patchSyncEngine?.waitForPendingCloudCommits?.();
+                        }, P),
                         applyFuzzEdit(inviteePage, {
                             kind: 'outline',
                             glyph: P,
@@ -29098,6 +29124,12 @@ test.describe('cloud collaboration fuzz', () => {
 
                         // Now preview +30 and commit: all 5 windows must
                         // converge with matching GPOS kerning in the binary.
+                        // FH-33 (CT-34 + CT-36): also exercise direct
+                        // kerning-pair undo & redo and verify `a_o` ligature
+                        // advance width updates across commit, undo, and redo.
+                        const initialRawAO = snapshot.kerning.M1?.['a:o'];
+                        const a_oWidthBefore = (snapshot.glyphs.a_o as any)?.M1
+                            ?.width;
                         await mainPage.evaluate((baseVal) => {
                             const w = window as any;
                             const canvas = w.glyphCanvas;
@@ -29125,6 +29157,47 @@ test.describe('cloud collaboration fuzz', () => {
                             w.glyphCanvas.flushLiveKerningPreview();
                             await w.patchSyncEngine?.waitForPendingCloudCommits?.();
                         });
+                        const afterCommit = await converge(
+                            'after live kerning preview commit (before FH-33 undo)',
+                            90000,
+                            { expectChange: true }
+                        );
+                        expect(
+                            afterCommit.kerning.M1?.['a:o'],
+                            'FH-33: live kerning preview commit persisted a:o = initial + 30'
+                        ).toBe(initialAO + 30);
+                        const a_oWidthAfterCommit = (
+                            afterCommit.glyphs.a_o as any
+                        )?.M1?.width;
+                        record(
+                            `live kerning undo (FH-33): M undo a:o commit (${initialAO + 30} -> ${initialRawAO})`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'undo',
+                            glyph: 'a',
+                            master: 'M1'
+                        });
+                        const afterUndo = await converge(
+                            'after live kerning preview undo (FH-33)',
+                            90000,
+                            { expectChange: true }
+                        );
+                        expect(
+                            afterUndo.kerning.M1?.['a:o'],
+                            'FH-33: kerning undo restored a:o to initialRawAO'
+                        ).toBe(initialRawAO);
+                        expect(
+                            (afterUndo.glyphs.a_o as any)?.M1?.width,
+                            'FH-33: kerning undo restored a_o width'
+                        ).toBe(a_oWidthBefore);
+                        record(
+                            `live kerning redo (FH-33): M redo a:o commit (${initialRawAO} -> ${initialAO + 30})`
+                        );
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'redo',
+                            glyph: 'a',
+                            master: 'M1'
+                        });
                         snapshot = await checkAll(
                             'after live kerning preview commit',
                             { convergeTimeout: 90000, expectChange: true }
@@ -29133,6 +29206,10 @@ test.describe('cloud collaboration fuzz', () => {
                             snapshot.kerning.M1?.['a:o'],
                             'live kerning preview commit persisted a:o = initial + 30'
                         ).toBe(initialAO + 30);
+                        expect(
+                            (snapshot.glyphs.a_o as any)?.M1?.width,
+                            'FH-33: kerning redo restored a_o width after commit'
+                        ).toBe(a_oWidthAfterCommit);
                         step++;
                     }
                 } finally {
