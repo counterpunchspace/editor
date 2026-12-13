@@ -520,6 +520,10 @@ test.describe('cloud collaboration fuzz', () => {
         const consoleTails = new Map<Page, string[]>();
         /** When a room last closed a socket for an expired token. */
         let lastTokenExpiryAt = Number.NEGATIVE_INFINITY;
+        // FH-12b: set whenever out-of-band edits or a token-expiry skip happen
+        // outside `runStep()`'s `pyPeer.pullAndVerify` so the next step forces
+        // a full pull instead of a scoped-shard pull.
+        let pyPeerNeedsFullPull = false;
         /** Window names for the failure report. */
         const trafficNames = new Map<Page, string>();
         const captureConsole = (page: Page) => {
@@ -4286,6 +4290,7 @@ test.describe('cloud collaboration fuzz', () => {
                             () => {}
                         );
                     }
+                    pyPeerNeedsFullPull = true;
                     record(
                         `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
                     );
@@ -4354,6 +4359,7 @@ test.describe('cloud collaboration fuzz', () => {
                         preSleepRoomDocSet
                     );
                     const canUseScopedPyPull =
+                        !pyPeerNeedsFullPull &&
                         !options?.fullSweep &&
                         preSleepTouched.allUrlsMapped &&
                         options?.step !== undefined &&
@@ -4428,6 +4434,7 @@ test.describe('cloud collaboration fuzz', () => {
                     if (!pyVerifyAwaited && pyVerifyPromise) {
                         await pyVerifyPromise.catch(() => {});
                     }
+                    pyPeerNeedsFullPull = true;
                     record(
                         `${label}: traffic not checked, a room token expired during or just before the step and its window reconnected`
                     );
@@ -4588,10 +4595,13 @@ test.describe('cloud collaboration fuzz', () => {
                         // font-core converged): re-verify with a full pull now
                         // that the room is quiet.
                         await pyPeer.pullAndVerify(options.pySnapshot, label);
+                        pyPeerNeedsFullPull = false;
                     } else if (pyVerifyError !== null) {
                         // Zero room traffic arrived since pyVerify started:
                         // rethrow the divergence verbatim.
                         throw pyVerifyError;
+                    } else if (!pyVerifyScoped) {
+                        pyPeerNeedsFullPull = false;
                     }
                 }
                 const afterRooms =
@@ -4957,6 +4967,7 @@ test.describe('cloud collaboration fuzz', () => {
                             roomDocSet
                         );
                         const canUseScoped =
+                            !pyPeerNeedsFullPull &&
                             !stepFullSweep &&
                             touched.allUrlsMapped &&
                             step % 10 !== 0 &&
@@ -5482,6 +5493,7 @@ test.describe('cloud collaboration fuzz', () => {
                         `after mid-loop micro-offline at step ${step}`,
                         { convergeTimeout: 180000 }
                     );
+                    pyPeerNeedsFullPull = true;
                     const outlineChanged = changedKeys(before, afterOutline);
                     const anchorChanged = changedKeys(
                         afterOutline,
@@ -5647,6 +5659,7 @@ test.describe('cloud collaboration fuzz', () => {
                         `after mid-loop WS drop at step ${step}`,
                         180000
                     );
+                    pyPeerNeedsFullPull = true;
                 }
                 if (step === midLoopReorderStep) {
                     record(
@@ -5709,6 +5722,7 @@ test.describe('cloud collaboration fuzz', () => {
                         `after mid-loop HTTP /live reorder at step ${step}`,
                         { convergedSnapshot: midReorderSnapshot }
                     );
+                    pyPeerNeedsFullPull = true;
                     const after = flatten(snapshot);
                     const changed = changedKeys(before, after);
                     if (changed.length) {
