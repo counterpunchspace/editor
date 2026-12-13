@@ -9770,42 +9770,12 @@ export class PatchSyncEngine {
             this._pushApplyKind(ApplyKind.ManualEmit);
             this._isSyncing = true;
             try {
-                this._docGlyphIndexSource = null;
-                const nameById = new Map<string, string>();
-                for (const item of pending) {
-                    nameById.set(item.glyphId, item.glyphName);
-                }
-                for (const { glyphId, bytes } of batchResults) {
-                    const glyphName = nameById.get(glyphId) ?? '';
-                    const documentId = glyphDocumentId(glyphId);
-                    this._assertDocumentIdWritable(documentId);
-                    this._glyphShards.set(glyphId, {
-                        kind: 'dormant',
-                        bytes,
-                        checkpointSha256: null,
-                        syncRevision: null,
-                        storedName: glyphName || null
-                    });
-                    this._verifiedDormantStates.add(bytes);
-                    this._allocateResidencyToken(documentId);
-                    this._noteDocumentLoaded(documentId);
-                    this._glyphIdByName.set(glyphName, glyphId);
-                    this._glyphNameById.set(glyphId, glyphName);
-                    this._retiredGlyphIdByName.delete(glyphName);
-                    this._pendingDestroyedGlyphIds.delete(glyphId);
-                    this._sparseWorkingGlyphIds.add(glyphId);
-                    this._noteWholeStateDelivered(documentId);
-                    this._stateLoadedDocumentIds.add(documentId);
-                    this._lastEncodedShardBytes.set(
-                        documentId,
-                        bytes.byteLength
-                    );
-                    encodedShards.push({
-                        documentId,
-                        bytes: bytes.slice()
-                    });
-                    hydratedNames.push(glyphName);
-                }
+                this._commitRustHydratedGlyphShards(
+                    pending,
+                    batchResults,
+                    encodedShards,
+                    hydratedNames
+                );
             } finally {
                 this._isSyncing = false;
                 this._popApplyKind();
@@ -9820,6 +9790,47 @@ export class PatchSyncEngine {
             }
             return encodedShards;
         });
+    }
+
+    private _commitRustHydratedGlyphShards(
+        pending: ReadonlyArray<{ glyphId: string; glyphName: string }>,
+        batchResults: ReadonlyArray<{ glyphId: string; bytes: Uint8Array }>,
+        encodedShards: EncodedShard[],
+        hydratedNames: string[]
+    ): void {
+        this._docGlyphIndexSource = null;
+        const nameById = new Map<string, string>();
+        for (const item of pending) {
+            nameById.set(item.glyphId, item.glyphName);
+        }
+        for (const { glyphId, bytes } of batchResults) {
+            const glyphName = nameById.get(glyphId) ?? '';
+            const documentId = glyphDocumentId(glyphId);
+            this._assertDocumentIdWritable(documentId);
+            this._glyphShards.set(glyphId, {
+                kind: 'dormant',
+                bytes,
+                checkpointSha256: null,
+                syncRevision: null,
+                storedName: glyphName || null
+            });
+            this._verifiedDormantStates.add(bytes);
+            this._allocateResidencyToken(documentId);
+            this._noteDocumentLoaded(documentId);
+            this._glyphIdByName.set(glyphName, glyphId);
+            this._glyphNameById.set(glyphId, glyphName);
+            this._retiredGlyphIdByName.delete(glyphName);
+            this._pendingDestroyedGlyphIds.delete(glyphId);
+            this._sparseWorkingGlyphIds.add(glyphId);
+            this._noteWholeStateDelivered(documentId);
+            this._stateLoadedDocumentIds.add(documentId);
+            this._lastEncodedShardBytes.set(documentId, bytes.byteLength);
+            encodedShards.push({
+                documentId,
+                bytes: bytes.slice()
+            });
+            hydratedNames.push(glyphName);
+        }
     }
 
     hydrateLocalGlyphsFromWorker(
@@ -9864,42 +9875,12 @@ export class PatchSyncEngine {
                         pending,
                         clientIdBase
                     );
-                    this._docGlyphIndexSource = null;
-                    const nameById = new Map<string, string>();
-                    for (const item of pending) {
-                        nameById.set(item.glyphId, item.glyphName);
-                    }
-                    for (const { glyphId, bytes } of batchResults) {
-                        const glyphName = nameById.get(glyphId) ?? '';
-                        const documentId = glyphDocumentId(glyphId);
-                        this._assertDocumentIdWritable(documentId);
-                        this._glyphShards.set(glyphId, {
-                            kind: 'dormant',
-                            bytes,
-                            checkpointSha256: null,
-                            syncRevision: null,
-                            storedName: glyphName || null
-                        });
-                        this._verifiedDormantStates.add(bytes);
-                        this._allocateResidencyToken(documentId);
-                        this._noteDocumentLoaded(documentId);
-                        this._glyphIdByName.set(glyphName, glyphId);
-                        this._glyphNameById.set(glyphId, glyphName);
-                        this._retiredGlyphIdByName.delete(glyphName);
-                        this._pendingDestroyedGlyphIds.delete(glyphId);
-                        this._sparseWorkingGlyphIds.add(glyphId);
-                        this._noteWholeStateDelivered(documentId);
-                        this._stateLoadedDocumentIds.add(documentId);
-                        this._lastEncodedShardBytes.set(
-                            documentId,
-                            bytes.byteLength
-                        );
-                        encodedShards.push({
-                            documentId,
-                            bytes: bytes.slice()
-                        });
-                        hydratedNames.push(glyphName);
-                    }
+                    this._commitRustHydratedGlyphShards(
+                        pending,
+                        batchResults,
+                        encodedShards,
+                        hydratedNames
+                    );
                 } else {
                     for (const { glyphId, glyphName, glyphJson } of pending) {
                         const documentId = glyphDocumentId(glyphId);
@@ -19697,29 +19678,8 @@ export class PatchSyncEngine {
         ]);
         const written: WorkerReplayTarget[] = [];
         const seen = new Set<string>();
-        const persistTarget = (target: WorkerReplayTarget): void => {
-            const key = `${target.glyphName}\0${target.layerId}`;
-            if (seen.has(key)) {
-                return;
-            }
-            seen.add(key);
-            if (
-                !this._applySettledDrawingFromFontJson(
-                    target.glyphName,
-                    target.layerId
-                )
-            ) {
-                return;
-            }
-            written.push(target);
-            syncedTargets?.delete(key);
-            if (
-                !historyItemWritesDrawing(item, target) &&
-                this._historyReplaySession.kind === 'replaying'
-            ) {
-                this._historyReplaySession.dependentTargets.push(target);
-            }
-        };
+        const recordDependent = (target: WorkerReplayTarget): boolean =>
+            !historyItemWritesDrawing(item, target);
         for (const glyphName of touchedGlyphNames) {
             const glyph = fontModel.findGlyph?.(glyphName);
             for (const drawing of glyph?.drawings ?? []) {
@@ -19727,21 +19687,83 @@ export class PatchSyncEngine {
                 if (!drawingId) {
                     continue;
                 }
-                persistTarget({ glyphName, layerId: drawingId });
-                const fgDrawing = this._getFontJsonDrawing(
-                    glyphName,
-                    drawingId
+                this._persistSettledReplayDrawingWithBackground(
+                    { glyphName, layerId: drawingId },
+                    seen,
+                    written,
+                    syncedTargets,
+                    recordDependent
                 );
-                const bgId =
-                    typeof fgDrawing?.background_layer_id === 'string'
-                        ? fgDrawing.background_layer_id
-                        : null;
-                if (bgId && this._getFontJsonDrawing(glyphName, bgId)) {
-                    persistTarget({ glyphName, layerId: bgId });
-                }
             }
         }
         return written;
+    }
+
+    private _persistSettledReplayTarget(
+        target: WorkerReplayTarget,
+        seen: Set<string>,
+        written: WorkerReplayTarget[],
+        syncedTargets: Set<string> | undefined,
+        shouldRecordDependent: boolean
+    ): void {
+        const key = `${target.glyphName}\0${target.layerId}`;
+        if (seen.has(key)) {
+            return;
+        }
+        seen.add(key);
+        if (
+            !this._applySettledDrawingFromFontJson(
+                target.glyphName,
+                target.layerId
+            )
+        ) {
+            return;
+        }
+        written.push(target);
+        syncedTargets?.delete(key);
+        if (
+            shouldRecordDependent &&
+            this._historyReplaySession.kind === 'replaying'
+        ) {
+            this._historyReplaySession.dependentTargets.push(target);
+        }
+    }
+
+    private _persistSettledReplayDrawingWithBackground(
+        target: WorkerReplayTarget,
+        seen: Set<string>,
+        written: WorkerReplayTarget[],
+        syncedTargets: Set<string> | undefined,
+        recordDependent: (
+            target: WorkerReplayTarget,
+            isBackground: boolean
+        ) => boolean
+    ): void {
+        this._persistSettledReplayTarget(
+            target,
+            seen,
+            written,
+            syncedTargets,
+            recordDependent(target, false)
+        );
+        const fgDrawing = this._getFontJsonDrawing(
+            target.glyphName,
+            target.layerId
+        );
+        const bgId =
+            typeof fgDrawing?.background_layer_id === 'string'
+                ? fgDrawing.background_layer_id
+                : null;
+        if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
+            const bgTarget = { glyphName: target.glyphName, layerId: bgId };
+            this._persistSettledReplayTarget(
+                bgTarget,
+                seen,
+                written,
+                syncedTargets,
+                recordDependent(bgTarget, true)
+            );
+        }
     }
 
     private _getOriginHistoryEntries(
@@ -19955,53 +19977,22 @@ export class PatchSyncEngine {
 
         const written: WorkerReplayTarget[] = [];
         const seen = new Set<string>();
-        const persistTarget = (
+        const recordDependent = (
             target: WorkerReplayTarget,
-            recordAsDependent: boolean
-        ): void => {
-            const key = `${target.glyphName}\0${target.layerId}`;
-            if (seen.has(key)) {
-                return;
-            }
-            seen.add(key);
-            if (
-                !this._applySettledDrawingFromFontJson(
-                    target.glyphName,
-                    target.layerId
-                )
-            ) {
-                return;
-            }
-            written.push(target);
-            syncedTargets?.delete(key);
-            if (
-                recordAsDependent &&
-                !historyItemWritesDrawing(item, target) &&
-                this._historyReplaySession.kind === 'replaying'
-            ) {
-                this._historyReplaySession.dependentTargets.push(target);
-            }
-        };
+            isBackground: boolean
+        ): boolean => isBackground && !historyItemWritesDrawing(item, target);
 
         for (const target of eligibleTargets) {
             if (!recomputedGlyphNames.has(target.glyphName)) {
                 continue;
             }
-            persistTarget(target, false);
-            const fgDrawing = this._getFontJsonDrawing(
-                target.glyphName,
-                target.layerId
+            this._persistSettledReplayDrawingWithBackground(
+                target,
+                seen,
+                written,
+                syncedTargets,
+                recordDependent
             );
-            const bgId =
-                typeof fgDrawing?.background_layer_id === 'string'
-                    ? fgDrawing.background_layer_id
-                    : null;
-            if (bgId && this._getFontJsonDrawing(target.glyphName, bgId)) {
-                persistTarget(
-                    { glyphName: target.glyphName, layerId: bgId },
-                    true
-                );
-            }
         }
         return written;
     }
@@ -20054,46 +20045,21 @@ export class PatchSyncEngine {
         ]);
         const written: WorkerReplayTarget[] = [];
         const seen = new Set<string>();
-        const persistTarget = (target: WorkerReplayTarget): void => {
-            const key = `${target.glyphName}\0${target.layerId}`;
-            if (seen.has(key)) {
-                return;
-            }
-            seen.add(key);
-            if (
-                !this._applySettledDrawingFromFontJson(
-                    target.glyphName,
-                    target.layerId
-                )
-            ) {
-                return;
-            }
-            written.push(target);
-            syncedTargets?.delete(key);
-            if (this._historyReplaySession.kind === 'replaying') {
-                this._historyReplaySession.dependentTargets.push(target);
-            }
-        };
+        const recordDependent = (): boolean => true;
         for (const glyphName of touchedGlyphNames) {
             const glyph = fontModel.findGlyph?.(glyphName);
-            const drawings = glyph?.drawings ?? [];
-            for (const drawing of drawings) {
+            for (const drawing of glyph?.drawings ?? []) {
                 const drawingId = drawing?.id;
                 if (!drawingId) {
                     continue;
                 }
-                persistTarget({ glyphName, layerId: drawingId });
-                const fgDrawing = this._getFontJsonDrawing(
-                    glyphName,
-                    drawingId
+                this._persistSettledReplayDrawingWithBackground(
+                    { glyphName, layerId: drawingId },
+                    seen,
+                    written,
+                    syncedTargets,
+                    recordDependent
                 );
-                const bgId =
-                    typeof fgDrawing?.background_layer_id === 'string'
-                        ? fgDrawing.background_layer_id
-                        : null;
-                if (bgId && this._getFontJsonDrawing(glyphName, bgId)) {
-                    persistTarget({ glyphName, layerId: bgId });
-                }
             }
         }
         return written;

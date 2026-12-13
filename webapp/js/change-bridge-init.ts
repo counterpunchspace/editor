@@ -1550,6 +1550,7 @@ async function refreshCanvasFromCommittedModelSync(
         preferExactDrawingDataRefresh?: boolean;
         workerReplayTargets?: WorkerReplayTarget[];
         liveAdvanceDeltas?: Record<string, number>;
+        beforeWorkerFetch?: () => Promise<void>;
     }
 ): Promise<void> {
     const gc = window.glyphCanvas;
@@ -1583,6 +1584,7 @@ async function refreshCanvasFromCommittedModelSync(
                 gc.outlineEditor?.active && !selectedDrawingId;
 
             if (shouldInterpolateActiveGlyph) {
+                await options?.beforeWorkerFetch?.();
                 await gc.outlineEditor?.interpolateCurrentGlyph(true);
                 return;
             }
@@ -1599,6 +1601,7 @@ async function refreshCanvasFromCommittedModelSync(
                 (!options?.skipLayerDataFetch || selectionReconciled) &&
                 typeof gc.outlineEditor?.fetchDrawingData === 'function'
             ) {
+                await options?.beforeWorkerFetch?.();
                 await gc.outlineEditor.fetchDrawingData(
                     true,
                     refreshRootGlyphName
@@ -3666,6 +3669,7 @@ export async function handleCommittedChangeRefresh(
             workerSettledPromise.catch(() => undefined);
             await refreshCanvasFromCommittedModelSync(undefined, undefined, {
                 ...refreshOptions,
+                beforeWorkerFetch: () => workerSettledPromise,
                 ...(replayTargets.length > 0
                     ? { workerReplayTargets: replayTargets }
                     : {})
@@ -3906,8 +3910,8 @@ export function runBridgeUndoRedo(
             runState.context = null;
             if (undoRedoLifecycleState === runState) {
                 undoRedoLifecycleState = { kind: 'idle' };
+                clearPendingUndoRedoQueue();
             }
-            clearPendingUndoRedoQueue();
         }
     });
 }

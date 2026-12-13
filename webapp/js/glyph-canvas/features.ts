@@ -552,7 +552,6 @@ export class FeaturesManager {
         resetButton.addEventListener('click', () => {
             this.resetFeaturesToDefaults();
         });
-        this.featureResetButton = resetButton;
 
         this.featureAvailabilityInEditingSubset = {};
         features.forEach((feature: any) => {
@@ -620,10 +619,11 @@ export class FeaturesManager {
                 return;
             }
             this.featuresSection!.replaceChildren(...tempContainer.childNodes);
+            this.featureResetButton = resetButton;
             this.lastRenderedFeaturesSignature = featuresSignature;
+            this.updateFeatureResetButton();
         });
 
-        this.updateFeatureResetButton();
         this.call('updated');
         console.log('[Features]', `Created ${features.length} feature buttons`);
     }

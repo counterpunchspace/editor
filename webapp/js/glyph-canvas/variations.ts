@@ -124,6 +124,7 @@ export class AxesManager {
     private sliderSnapDisarmedValues: Map<string, number[]>;
     private globalMouseUpBound: boolean;
     private lastRenderedAxesSignature: string | null;
+    private renderGeneration = 0;
 
     constructor() {
         this.variationSettings = {}; // Current variation settings
@@ -232,6 +233,7 @@ export class AxesManager {
         axesSection.id = 'glyph-axes-section';
         this.axesSection = axesSection;
         this.lastRenderedAxesSignature = null;
+        this.renderGeneration += 1;
         return axesSection;
     }
 
@@ -513,7 +515,11 @@ export class AxesManager {
     async updateAxesUI() {
         if (!this.axesSection) return;
 
+        const generation = ++this.renderGeneration;
         const axes = await this.getVariationAxes();
+        if (generation !== this.renderGeneration) {
+            return;
+        }
 
         // Drop axes the font no longer has (removed in Font Info, restored
         // from a URL or left over from another font) and clamp the rest.
@@ -532,11 +538,17 @@ export class AxesManager {
 
         if (axes.length === 0) {
             await this.call('updated');
+            if (generation !== this.renderGeneration) {
+                return;
+            }
             if (
                 this.lastRenderedAxesSignature !== '' ||
                 this.axesSection.childNodes.length > 0
             ) {
                 requestAnimationFrame(() => {
+                    if (generation !== this.renderGeneration) {
+                        return;
+                    }
                     this.axesSection!.innerHTML = '';
                     this.lastRenderedAxesSignature = '';
                 });
@@ -865,6 +877,9 @@ export class AxesManager {
 
         // Swap content in one frame to prevent flicker
         requestAnimationFrame(() => {
+            if (generation !== this.renderGeneration) {
+                return;
+            }
             this.axesSection!.replaceChildren(...tempContainer.childNodes);
             this.lastRenderedAxesSignature = axesSignature;
         });

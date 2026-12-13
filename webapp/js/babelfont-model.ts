@@ -16893,7 +16893,7 @@ export class Font extends ModelBase {
         ) {
             return this._getGlyphWrapperAtIndex(cached);
         }
-        if (isRustBacked) {
+        const rebuildCodepointIndex = (rev?: number): Map<number, number> => {
             const nextIndex = new Map<number, number>();
             let duplicates: Set<number> | null = null;
             for (let i = 0; i < glyphsData.length; i++) {
@@ -16915,8 +16915,12 @@ export class Font extends ModelBase {
                 source: glyphsData,
                 index: nextIndex,
                 duplicates,
-                rev: currentRev
+                ...(rev !== undefined ? { rev } : {})
             });
+            return nextIndex;
+        };
+        if (isRustBacked) {
+            const nextIndex = rebuildCodepointIndex(currentRev);
             const found = nextIndex.get(codepoint);
             return found !== undefined
                 ? this._getGlyphWrapperAtIndex(found)
@@ -16934,28 +16938,7 @@ export class Font extends ModelBase {
             !indexIsCurrent ||
             (!isKnownDuplicate && (cached !== undefined || index >= 0));
         if (indexIsStale) {
-            const nextIndex = new Map<number, number>();
-            let duplicates: Set<number> | null = null;
-            for (let i = 0; i < glyphsData.length; i++) {
-                const cps = glyphsData[i]?.codepoints;
-                if (!Array.isArray(cps)) continue;
-                for (let j = 0; j < cps.length; j++) {
-                    const cp = cps[j];
-                    if (typeof cp !== 'number') continue;
-                    if (nextIndex.has(cp)) {
-                        if (nextIndex.get(cp) !== i) {
-                            (duplicates ??= new Set()).add(cp);
-                        }
-                        continue;
-                    }
-                    nextIndex.set(cp, i);
-                }
-            }
-            glyphCodepointIndexCache.set(this, {
-                source: glyphsData,
-                index: nextIndex,
-                duplicates
-            });
+            rebuildCodepointIndex();
         }
         return index >= 0 ? this._getGlyphWrapperAtIndex(index) : undefined;
     }

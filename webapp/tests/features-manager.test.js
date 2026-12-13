@@ -343,6 +343,45 @@ describe('FeaturesManager setEnabledFeatures', () => {
         }
 
         expect(manager.featuresSection.children.length).toBe(0);
+        expect(manager.featureResetButton).toBeNull();
+    });
+
+    test('aborted updateFeaturesUI rAF does not detach live featureResetButton (PM-44)', async () => {
+        const queuedFrames = [];
+        window.requestAnimationFrame = (callback) => {
+            queuedFrames.push(callback);
+            return queuedFrames.length;
+        };
+
+        const manager = new FeaturesManager();
+        document.body.appendChild(manager.createFeaturesSection());
+
+        // 1. Initial render mounts the live reset button.
+        await manager.updateFeaturesUI();
+        queuedFrames.shift()(0);
+        const liveResetButton = manager.featureResetButton;
+        expect(liveResetButton).not.toBeNull();
+        expect(manager.featuresSection.contains(liveResetButton)).toBe(true);
+
+        // 2. Trigger a full rebuild with a new feature, queueing an rAF,
+        //    then supersede it with a fast-path update for the original set.
+        window.currentFontModel.features.features.push([
+            'smcp',
+            'feature smcp { sub a by a.sc; } smcp;'
+        ]);
+        await manager.updateFeaturesUI();
+        expect(queuedFrames.length).toBe(1);
+        // Before rAF commits, featureResetButton must still point to the live DOM button.
+        expect(manager.featureResetButton).toBe(liveResetButton);
+
+        window.currentFontModel.features.features.pop();
+        await manager.updateFeaturesUI();
+        queuedFrames.shift()(0);
+
+        expect(manager.featureResetButton).toBe(liveResetButton);
+        expect(
+            manager.featuresSection.contains(manager.featureResetButton)
+        ).toBe(true);
     });
 
     test('resetForOpenedFontReplacement delegates to featuresManager.reset() even without featuresSection', () => {

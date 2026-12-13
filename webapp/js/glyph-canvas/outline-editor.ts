@@ -7129,6 +7129,20 @@ export class OutlineEditor {
 
         // Keep the delta baseline aligned with the restored shaped ax so the
         // next width→width tick continues to preserve kerning.
+        this._syncIntrinsicGlyphAdvancesFromShaped(textRunEditor, shapedGlyphs);
+        return true;
+    }
+
+    private _syncIntrinsicGlyphAdvancesFromShaped(
+        textRunEditor: NonNullable<
+            NonNullable<typeof this.glyphCanvas>['textRunEditor']
+        >,
+        shapedGlyphs: NonNullable<
+            NonNullable<
+                NonNullable<typeof this.glyphCanvas>['textRunEditor']
+            >['shapedGlyphs']
+        >
+    ): void {
         if (textRunEditor.intrinsicGlyphAdvances) {
             textRunEditor.intrinsicGlyphAdvances.clear();
             for (
@@ -7155,9 +7169,8 @@ export class OutlineEditor {
             }
         }
 
-        textRunEditor.buildClusterMap();
-        textRunEditor.updateCursorVisualPosition();
-        return true;
+        textRunEditor.buildClusterMap?.();
+        textRunEditor.updateCursorVisualPosition?.();
     }
 
     private revertLiveSidebearingSessionAdvances(): boolean {
@@ -7191,34 +7204,7 @@ export class OutlineEditor {
             return false;
         }
 
-        if (textRunEditor.intrinsicGlyphAdvances) {
-            textRunEditor.intrinsicGlyphAdvances.clear();
-            for (
-                let glyphIndex = 0;
-                glyphIndex < shapedGlyphs.length;
-                glyphIndex++
-            ) {
-                const glyph = shapedGlyphs[glyphIndex];
-                const glyphName =
-                    glyph.explicitGlyphName ||
-                    textRunEditor.glyphNameBuffer?.[glyphIndex];
-                if (
-                    !glyphName ||
-                    textRunEditor.intrinsicGlyphAdvances.has(glyphName)
-                ) {
-                    continue;
-                }
-                if (typeof glyph.ax === 'number' && Number.isFinite(glyph.ax)) {
-                    textRunEditor.intrinsicGlyphAdvances.set(
-                        glyphName,
-                        glyph.ax
-                    );
-                }
-            }
-        }
-
-        textRunEditor.buildClusterMap?.();
-        textRunEditor.updateCursorVisualPosition?.();
+        this._syncIntrinsicGlyphAdvancesFromShaped(textRunEditor, shapedGlyphs);
         return true;
     }
 
@@ -24229,6 +24215,28 @@ export class OutlineEditor {
         }
     }
 
+    private _reconcileDrawingBeforeDragSave(
+        currentDrawingData: any,
+        activeStoredDrawing: any
+    ): void {
+        if (!activeStoredDrawing) {
+            return;
+        }
+        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
+            currentDrawingData,
+            activeStoredDrawing
+        );
+        if (
+            this._dragType !== 'guide' &&
+            typeof activeStoredDrawing.toJSON === 'function'
+        ) {
+            const storedJson = activeStoredDrawing.toJSON() as Babelfont.Layer;
+            currentDrawingData.guides = Array.isArray(storedJson?.guides)
+                ? JSON.parse(JSON.stringify(storedJson.guides))
+                : [];
+        }
+    }
+
     async saveDrawingData(
         changeSource: string = 'unknown',
         fallbackDrawingId?: string | null
@@ -24286,24 +24294,10 @@ export class OutlineEditor {
                 // Root editing mode: persist the root glyph drawing.
                 const currentDrawingData =
                     this.getCurrentDrawingDataFromStack() || this.drawingData;
-                if (activeStoredDrawing) {
-                    this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-                        currentDrawingData,
-                        activeStoredDrawing
-                    );
-                    if (
-                        this._dragType !== 'guide' &&
-                        typeof activeStoredDrawing.toJSON === 'function'
-                    ) {
-                        const storedJson =
-                            activeStoredDrawing.toJSON() as Babelfont.Layer;
-                        currentDrawingData.guides = Array.isArray(
-                            storedJson?.guides
-                        )
-                            ? JSON.parse(JSON.stringify(storedJson.guides))
-                            : [];
-                    }
-                }
+                this._reconcileDrawingBeforeDragSave(
+                    currentDrawingData,
+                    activeStoredDrawing
+                );
                 console.log(
                     `[SaveDrawingData] Saving ROOT glyph "${rootGlyphName}" with stack: ${this.glyphStack}`
                 );
@@ -24319,24 +24313,10 @@ export class OutlineEditor {
                 const currentDrawingData =
                     this.getCurrentDrawingDataFromStack();
                 if (currentDrawingData) {
-                    if (activeStoredDrawing) {
-                        this._reconcilePendingRemoteDrawingFieldsBeforeDragSave(
-                            currentDrawingData,
-                            activeStoredDrawing
-                        );
-                        if (
-                            this._dragType !== 'guide' &&
-                            typeof activeStoredDrawing.toJSON === 'function'
-                        ) {
-                            const storedJson =
-                                activeStoredDrawing.toJSON() as Babelfont.Layer;
-                            currentDrawingData.guides = Array.isArray(
-                                storedJson?.guides
-                            )
-                                ? JSON.parse(JSON.stringify(storedJson.guides))
-                                : [];
-                        }
-                    }
+                    this._reconcileDrawingBeforeDragSave(
+                        currentDrawingData,
+                        activeStoredDrawing
+                    );
                     // Get the currently edited glyph name from the stack
                     const componentGlyphName =
                         parsed[parsed.length - 1].glyphName;
