@@ -16095,6 +16095,12 @@ export class Font extends ModelBase {
 
     /** Index of the first glyph named `name` in Rust `RustDocStore`, or -1. */
     private findGlyphIndex(name: string): number {
+        // PM-10: Guard non-string/empty names before crossing wasm-bindgen's
+        // passStringToWasm0, which throws `Cannot read properties of undefined
+        // (reading 'length')` if a caller passes undefined/null.
+        if (typeof name !== 'string' || !name) {
+            return -1;
+        }
         return getRustDocBackend().doc_glyph_index_by_name(
             this._docHandle,
             name
