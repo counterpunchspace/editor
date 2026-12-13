@@ -10268,11 +10268,22 @@ export class PatchSyncEngine {
                 ? previous.stagedId
                 : null;
         // One chain per document, across kinds: the rows land (and get
-        // their creation time) in arrival order.
+        // their creation time) in arrival order. Also wait on any earlier
+        // passthrough persist (`_cloudEmitPersistChain`) or delivery gate so
+        // a held packet can never overtake an earlier passthrough packet into
+        // `wal.append()` and invert WAL `seq` order on reload (CT-28).
+        const priorStage =
+            this._heldStageChains.get(packet.documentId) ?? previous?.written;
+        const priorGate = this._cloudDeliveryGates.get(packet.documentId);
+        const predecessors = [
+            this._cloudEmitPersistChain,
+            priorStage,
+            priorGate
+        ].filter((p): p is Promise<unknown> => Boolean(p));
         const chained =
-            this._heldStageChains.get(packet.documentId) ??
-            previous?.written ??
-            Promise.resolve();
+            predecessors.length === 1
+                ? predecessors[0]
+                : Promise.all(predecessors);
         const written = chained
             .then(() =>
                 plugin.stageHeldCloudUpdate?.(

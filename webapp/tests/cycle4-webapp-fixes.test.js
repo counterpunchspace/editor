@@ -215,4 +215,67 @@ describe('Cycle 4 Webapp Fixes', () => {
             }
         });
     });
+
+    describe('CT-28: _stageHeldCloudPacket waits on _cloudEmitPersistChain', () => {
+        test('held font-core packet does not overtake an earlier passthrough persist on _cloudEmitPersistChain', async () => {
+            const { PatchSyncEngine } = require('../js/patch-sync-engine');
+            const engine = Object.create(PatchSyncEngine.prototype);
+            const events = [];
+            let resolvePassthrough;
+            const passthroughPromise = new Promise((resolve) => {
+                resolvePassthrough = resolve;
+            });
+
+            engine._cloudEmitPersistChain = passthroughPromise.then(() => {
+                events.push('passthrough:font-core');
+            });
+            engine._heldCloudDocumentCounts = new Map();
+            engine._heldRunCursor = {};
+            engine._heldRunKey = () => 'group:font-core';
+            engine._heldStageChains = new Map();
+            engine._cloudDeliveryGates = new Map();
+            engine._stagedHeld = new Map();
+            engine._cloudPlugin = {
+                stageHeldCloudUpdate: async (_u, _e, docId) => {
+                    events.push(`stageHeld:${docId}`);
+                }
+            };
+            engine.markDocumentBroken = jest.fn();
+
+            const prevCloudPlugin = global.window.cloudPlugin;
+            global.window.cloudPlugin = engine._cloudPlugin;
+            try {
+                engine._stageHeldCloudPacket({
+                    documentId: 'font-core',
+                    update: new Uint8Array([1, 2]),
+                    envelope: {
+                        clientTransactionId: 'tx-held-1',
+                        clientId: 1,
+                        timestamp: 1,
+                        localSequence: 1,
+                        metadata: {
+                            historyAction: 'commit',
+                            historyItemId: 'h1'
+                        }
+                    }
+                });
+
+                // Flush microtasks while passthrough persist is still pending
+                await Promise.resolve();
+                await Promise.resolve();
+                expect(events).toEqual([]);
+
+                resolvePassthrough();
+                await engine._stagedHeld.get('group:font-core').written;
+
+                expect(events).toEqual([
+                    'passthrough:font-core',
+                    'stageHeld:font-core'
+                ]);
+                expect(engine.markDocumentBroken).not.toHaveBeenCalled();
+            } finally {
+                global.window.cloudPlugin = prevCloudPlugin;
+            }
+        });
+    });
 });
