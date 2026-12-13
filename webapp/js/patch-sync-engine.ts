@@ -20830,6 +20830,8 @@ export class PatchSyncEngine {
             );
             if (changed) {
                 syncedTargets?.delete(`${target.glyphName}\0${target.layerId}`);
+            } else {
+                syncedTargets?.add(`${target.glyphName}\0${target.layerId}`);
             }
             if (
                 changed &&

@@ -2868,11 +2868,7 @@ export class OutlineEditor {
         } catch (error) {
             this.selectedPoints = prevSelectedPoints;
             this.selectedComponents = prevSelectedComponents;
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, { hitDetect: true });
             return false;
         }
         if (!moved) {
@@ -2882,6 +2878,34 @@ export class OutlineEditor {
         this.glyphCanvas.updatePropertyPanel();
         this.glyphCanvas.render();
         return true;
+    }
+
+    private recoverFromRefusedEdit(
+        error: unknown,
+        options?: {
+            rethrowInTransaction?: boolean;
+            hitDetect?: boolean;
+            reportBeforeSync?: boolean;
+        }
+    ): void {
+        if (
+            options?.rethrowInTransaction &&
+            this.getSyncTransactionBridge()?.inTransaction
+        ) {
+            throw error;
+        }
+        if (options?.reportBeforeSync) {
+            reportRefusedEdit(error);
+        }
+        this.syncCurrentExactDrawingDataFromModel();
+        if (options?.hitDetect) {
+            this.performHitDetection(null);
+        }
+        if (!options?.reportBeforeSync) {
+            reportRefusedEdit(error);
+        }
+        this.glyphCanvas.updatePropertyPanel();
+        this.glyphCanvas.render();
     }
 
     private getSelectedPathShapeIndexes(currentDrawing: any): number[] {
@@ -2963,10 +2987,7 @@ export class OutlineEditor {
                 return true;
             });
         } catch (error) {
-            this.syncCurrentExactDrawingDataFromModel();
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error);
             return false;
         }
         if (!changed) {
@@ -3194,11 +3215,7 @@ export class OutlineEditor {
                 }
             } catch (error) {
                 this.selectedPoints = [];
-                this.syncCurrentExactDrawingDataFromModel();
-                this.performHitDetection(null);
-                reportRefusedEdit(error);
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
+                recoverRefusedEdit(this, error, { hitDetect: true });
                 return false;
             }
             this.performHitDetection(null);
@@ -16303,10 +16320,7 @@ export class OutlineEditor {
                     if (endingSidebearingDrag) {
                         this.revertLiveSidebearingSessionAdvances();
                     }
-                    reportRefusedEdit(error);
-                    this.syncCurrentExactDrawingDataFromModel();
-                    this.glyphCanvas.updatePropertyPanel();
-                    this.glyphCanvas.render();
+                    recoverRefusedEdit(this, error, { reportBeforeSync: true });
                 } finally {
                     if (this._activeDragCommitPromise === commitPromise) {
                         this._activeDragCommitPromise = null;
@@ -17871,14 +17885,10 @@ export class OutlineEditor {
                 { onlyIfNotInTransaction: true }
             );
         } catch (error) {
-            if (this.getSyncTransactionBridge()?.inTransaction) {
-                throw error;
-            }
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, {
+                rethrowInTransaction: true,
+                hitDetect: true
+            });
             return null;
         }
 
@@ -17954,14 +17964,10 @@ export class OutlineEditor {
                 { onlyIfNotInTransaction: true }
             );
         } catch (error) {
-            if (this.getSyncTransactionBridge()?.inTransaction) {
-                throw error;
-            }
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, {
+                rethrowInTransaction: true,
+                hitDetect: true
+            });
             return false;
         }
     }
@@ -18902,11 +18908,7 @@ export class OutlineEditor {
                 return true;
             });
         } catch (error) {
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, { hitDetect: true });
             return false;
         }
         if (!changed) {
@@ -19011,11 +19013,7 @@ export class OutlineEditor {
                 return didChange;
             });
         } catch (error) {
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, { hitDetect: true });
             return false;
         }
         if (!changed) return false;
@@ -19581,14 +19579,10 @@ export class OutlineEditor {
                 }
                 this.activePathDrawingSession = null;
                 this.pendingCommandPathEdit = null;
-                if (this.getSyncTransactionBridge()?.inTransaction) {
-                    throw error;
-                }
-                this.syncCurrentExactDrawingDataFromModel();
-                this.performHitDetection(null);
-                reportRefusedEdit(error);
-                this.glyphCanvas.updatePropertyPanel();
-                this.glyphCanvas.render();
+                recoverRefusedEdit(this, error, {
+                    rethrowInTransaction: true,
+                    hitDetect: true
+                });
                 return false;
             }
         } else {
@@ -19974,14 +19968,10 @@ export class OutlineEditor {
                 options.transactionOptions
             );
         } catch (error) {
-            if (this.getSyncTransactionBridge()?.inTransaction) {
-                throw error;
-            }
-            this.syncCurrentExactDrawingDataFromModel();
-            this.performHitDetection(null);
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error, {
+                rethrowInTransaction: true,
+                hitDetect: true
+            });
             return false;
         }
 
@@ -20369,10 +20359,7 @@ export class OutlineEditor {
                 return recomputedGlyphNames;
             });
         } catch (error) {
-            this.syncCurrentExactDrawingDataFromModel();
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error);
             this.syncEditToolAvailability();
             return;
         }
@@ -21623,10 +21610,7 @@ export class OutlineEditor {
                     bridge?.endTransaction?.();
                 }
             }
-            this.syncCurrentExactDrawingDataFromModel();
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error);
             return;
         }
         this.glyphCanvas.updatePropertyPanel();
@@ -21995,10 +21979,7 @@ export class OutlineEditor {
                     bridge?.endTransaction?.();
                 }
             }
-            this.syncCurrentExactDrawingDataFromModel();
-            reportRefusedEdit(error);
-            this.glyphCanvas.updatePropertyPanel();
-            this.glyphCanvas.render();
+            recoverRefusedEdit(this, error);
             return;
         } finally {
             if (hasTransaction && !failed) {
@@ -24906,4 +24887,20 @@ export class OutlineEditor {
         this.clearInterpolationBboxCenterAnchor();
         this.suppressAutoDrawingMatching = false;
     }
+}
+
+function recoverRefusedEdit(
+    editor: OutlineEditor,
+    error: unknown,
+    options?: {
+        rethrowInTransaction?: boolean;
+        hitDetect?: boolean;
+        reportBeforeSync?: boolean;
+    }
+): void {
+    OutlineEditor.prototype['recoverFromRefusedEdit'].call(
+        editor,
+        error,
+        options
+    );
 }

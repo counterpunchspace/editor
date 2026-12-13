@@ -13082,10 +13082,15 @@ function setupFontLoadingListener() {
                         return;
                     }
 
-                    // Full compilation path — existing behavior
+                    // Full compilation path — defer features UI parsing until
+                    // after canvas paint except on initial load or feature edits.
+                    const deferFeaturesUiUpdate =
+                        !isDragActive &&
+                        gc.initialFontLoaded &&
+                        detail?.editType !== 'feature';
                     if (gc.featuresManager) {
                         gc.featuresManager.editingFontBytes = detail.fontBytes;
-                        if (!isDragActive) {
+                        if (!isDragActive && !deferFeaturesUiUpdate) {
                             const featuresUiSpanId = timelineSpanStart(
                                 'canvas.editingFontCompiled.updateFeaturesUI'
                             );
@@ -13157,6 +13162,11 @@ function setupFontLoadingListener() {
                         gc.consumeIdleViewLockAfterReshape();
                     }
                     gc.renderSuppressed = false;
+                    if (deferFeaturesUiUpdate && gc.featuresManager) {
+                        requestAnimationFrame(() => {
+                            void gc.featuresManager?.updateFeaturesUI?.();
+                        });
+                    }
                 } else {
                     console.warn(
                         '[GlyphCanvas]',

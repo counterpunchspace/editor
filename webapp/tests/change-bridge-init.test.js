@@ -7033,4 +7033,49 @@ describe('PM-37: syncedEntriesTouchGlyphTopology and Font.carryPureTopologyCache
             })
         ).toBe(true);
     });
+
+    test('PM-47: handleCommittedChangeRefresh awaits requestCompile before dispatching glyphChanged overview refresh', async () => {
+        const order = [];
+        let resolveCompile;
+        const requestCompile = jest.fn(
+            () =>
+                new Promise((resolve) => {
+                    order.push('compile-start');
+                    resolveCompile = () => {
+                        order.push('compile-end');
+                        resolve();
+                    };
+                })
+        );
+        const glyphChangedHandler = jest.fn(() => {
+            order.push('glyphChanged');
+        });
+
+        window.addEventListener('glyphChanged', glyphChangedHandler);
+        try {
+            const refreshPromise = handleCommittedChangeRefresh(
+                [{ path: 'glyphs.a.layers.master-regular.width', op: 'set' }],
+                'local',
+                {
+                    awaitWorkerSync: jest.fn(async () => {}),
+                    requestCompile
+                }
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            expect(requestCompile).toHaveBeenCalledTimes(1);
+            expect(glyphChangedHandler).not.toHaveBeenCalled();
+
+            resolveCompile();
+            await refreshPromise;
+
+            expect(glyphChangedHandler).toHaveBeenCalledTimes(1);
+            expect(order).toEqual([
+                'compile-start',
+                'compile-end',
+                'glyphChanged'
+            ]);
+        } finally {
+            window.removeEventListener('glyphChanged', glyphChangedHandler);
+        }
+    });
 });

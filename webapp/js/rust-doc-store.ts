@@ -1892,21 +1892,10 @@ export function createRustDocArrayProxyAtPath<T = unknown[]>(
  * encodes each glyph into Counterpunch Yjs v1 shard bytes via `yrs`,
  * stamps stable IDs, and upserts directly into `RustDocStore` in O(1) per glyph.
  */
-export function hydrateLocalGlyphsBatchInRust(
+function decodeHydratedGlyphShardBatch(
     handle: number,
-    items: Array<{
-        glyphId: string;
-        glyphName: string;
-        glyphJson: Record<string, unknown>;
-    }>,
-    clientIdBase: number
+    packed: Uint8Array
 ): Array<{ glyphId: string; bytes: Uint8Array }> {
-    const backend = getRustDocBackend();
-    const packed = backend.ydoc_hydrate_local_glyphs_batch(
-        handle,
-        JSON.stringify(items),
-        clientIdBase
-    );
     // Invalidate read window & proxy caches for updated glyphs
     glyphReadWindows.delete(handle);
     const view = new DataView(
@@ -1931,6 +1920,24 @@ export function hydrateLocalGlyphsBatchInRust(
         out[i] = { glyphId, bytes };
     }
     return out;
+}
+
+export function hydrateLocalGlyphsBatchInRust(
+    handle: number,
+    items: Array<{
+        glyphId: string;
+        glyphName: string;
+        glyphJson: Record<string, unknown>;
+    }>,
+    clientIdBase: number
+): Array<{ glyphId: string; bytes: Uint8Array }> {
+    const backend = getRustDocBackend();
+    const packed = backend.ydoc_hydrate_local_glyphs_batch(
+        handle,
+        JSON.stringify(items),
+        clientIdBase
+    );
+    return decodeHydratedGlyphShardBatch(handle, packed);
 }
 
 /**
@@ -1958,29 +1965,7 @@ export function hydrateLocalGlyphsFromSharedWorkerInRust(
     if (!packed || packed.byteLength < 4) {
         return null;
     }
-    glyphReadWindows.delete(handle);
-    const view = new DataView(
-        packed.buffer,
-        packed.byteOffset,
-        packed.byteLength
-    );
-    let offset = 0;
-    const count = view.getUint32(offset, true);
-    offset += 4;
-    const decoder = new TextDecoder();
-    const out: Array<{ glyphId: string; bytes: Uint8Array }> = new Array(count);
-    for (let i = 0; i < count; i++) {
-        const idLen = view.getUint32(offset, true);
-        offset += 4;
-        const glyphId = decoder.decode(packed.subarray(offset, offset + idLen));
-        offset += idLen;
-        const bytesLen = view.getUint32(offset, true);
-        offset += 4;
-        const bytes = packed.slice(offset, offset + bytesLen);
-        offset += bytesLen;
-        out[i] = { glyphId, bytes };
-    }
-    return out;
+    return decodeHydratedGlyphShardBatch(handle, packed);
 }
 
 /**

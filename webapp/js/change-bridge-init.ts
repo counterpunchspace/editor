@@ -3535,7 +3535,6 @@ export async function handleCommittedChangeRefresh(
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     let compileCompleted = false;
-    let postCommitUiPromise: Promise<void> | null = null;
     try {
         const localUndoRedoVisualSync =
             origin === 'local'
@@ -3709,15 +3708,13 @@ export async function handleCommittedChangeRefresh(
             window.glyphCanvas?.clearIdleViewLock?.();
             return;
         }
-        postCommitUiPromise = refreshPostCommitUi();
-        postCommitUiPromise.catch(() => undefined);
         await requestCompile(changeSource, editType);
         compileCompleted = true;
     } finally {
         if (appliedIdleViewLock && !compileCompleted) {
             window.glyphCanvas?.clearIdleViewLock?.();
         }
-        await (postCommitUiPromise ?? refreshPostCommitUi());
+        await refreshPostCommitUi();
     }
 }
 

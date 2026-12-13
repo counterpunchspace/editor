@@ -5844,6 +5844,92 @@ describe('GlyphCanvas property panel metrics edits', () => {
         expect(canvas.requestRepaintAfterCompile).not.toHaveBeenCalled();
     });
 
+    test('PM-48: editingFontCompiled defers updateFeaturesUI to post-paint rAF after initial load except on feature edits', async () => {
+        const { setupFontLoadingListener } = require('../js/glyph-canvas');
+        setupFontLoadingListener();
+
+        const originalRequestAnimationFrame = global.requestAnimationFrame;
+        const pendingFrames = [];
+        global.requestAnimationFrame = jest.fn((callback) => {
+            pendingFrames.push(callback);
+            return pendingFrames.length;
+        });
+
+        const order = [];
+        const setFontSpy = jest
+            .spyOn(canvas, 'setFont')
+            .mockImplementation(async () => {
+                order.push('setFont');
+            });
+        canvas.initialFontLoaded = true;
+        canvas.textRunEditor.shapeText = jest.fn(() => {
+            order.push('shapeText');
+        });
+        canvas.requestRepaintAfterCompile = jest.fn(() => {
+            order.push('repaint');
+        });
+        canvas.featuresManager.updateFeaturesUI = jest.fn(async () => {
+            order.push('updateFeaturesUI');
+        });
+
+        try {
+            // Non-feature edit after initial load: updateFeaturesUI is deferred to rAF
+            const bytes1 = new Uint8Array([1, 2, 3]);
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: bytes1,
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: 'outline'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(canvas.featuresManager.editingFontBytes).toBe(bytes1);
+            expect(order).toEqual(['setFont', 'shapeText', 'repaint']);
+            expect(
+                canvas.featuresManager.updateFeaturesUI
+            ).not.toHaveBeenCalled();
+            expect(pendingFrames.length).toBeGreaterThan(0);
+
+            while (pendingFrames.length) {
+                pendingFrames.shift()();
+            }
+            expect(
+                canvas.featuresManager.updateFeaturesUI
+            ).toHaveBeenCalledTimes(1);
+
+            // Feature edit: updateFeaturesUI runs before setFont
+            order.length = 0;
+            const bytes2 = new Uint8Array([4, 5, 6]);
+            window.dispatchEvent(
+                new CustomEvent('editingFontCompiled', {
+                    detail: {
+                        fontBytes: bytes2,
+                        compilationMode: 'full',
+                        dragActive: false,
+                        editType: 'feature'
+                    }
+                })
+            );
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(order).toEqual([
+                'updateFeaturesUI',
+                'setFont',
+                'shapeText',
+                'repaint'
+            ]);
+        } finally {
+            global.requestAnimationFrame = originalRequestAnimationFrame;
+            setFontSpy.mockRestore();
+        }
+    });
+
     test('committed sidebearing undo defers properties UI until its final anchored render', async () => {
         const { setupFontLoadingListener } = require('../js/glyph-canvas');
         setupFontLoadingListener();

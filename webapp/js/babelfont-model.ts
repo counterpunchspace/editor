@@ -10406,34 +10406,6 @@ export class Drawing extends ArrayElementBase {
         this._setSelectionFromPython(value);
     }
 
-    /**
-     * Return a packed `Float64Array` contour/node geometry buffer directly from
-     * the shared Rust `counterpunch-core` kernel when a live `FontHandle` is
-     * attached, or `null` if the kernel is not active.
-     */
-    getRenderBuffer(): Float64Array | null {
-        const font = this.getFont();
-        const glyphName = this.getGlyphName();
-        if (!font || !glyphName) {
-            return null;
-        }
-        try {
-            const backend = getRustDocBackend();
-            const gIdx = backend.doc_glyph_index_by_name(
-                font.docHandle,
-                glyphName
-            );
-            if (gIdx < 0) return null;
-            return backend.doc_get_drawing_render_buffer(
-                font.docHandle,
-                gIdx,
-                this._index
-            );
-        } catch {
-            return null;
-        }
-    }
-
     get shapes(): Shape[] | undefined {
         const shapes = this.data?.shapes;
         if (!shapes) return undefined;

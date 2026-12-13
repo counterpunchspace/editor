@@ -20,10 +20,8 @@ import {
     type FontDepEdgeKind
 } from './cloud-font-deps';
 import {
-    evaluateShardSizes,
     applySparseResidencyBudget,
-    HYDRATE_BATCH_MAX_REQUESTS,
-    type ShardSizeGate
+    HYDRATE_BATCH_MAX_REQUESTS
 } from './cloud-shard-limits';
 import {
     fillGlyphYMap,
@@ -530,8 +528,6 @@ export class CloudDocumentSet {
     readonly glyphDocs = new Map<string, Y.Doc>();
     /** Features, catalog and kerning rooms (room layout 2). */
     readonly layoutDocs = new Map<string, Y.Doc>();
-    private lastEncoded = new Map<string, number>();
-    private pendingUpdateBytes = new Map<string, number>();
 
     constructor() {
         this.coreDoc = new Y.Doc({ gc: true });
@@ -574,8 +570,6 @@ export class CloudDocumentSet {
             this.glyphDocs.set(glyphId, glyphDoc);
         }
 
-        this.lastEncoded.clear();
-        this.pendingUpdateBytes.clear();
         return owned;
     }
 
@@ -584,21 +578,7 @@ export class CloudDocumentSet {
         if (!doc) {
             return new Uint8Array();
         }
-        const bytes = Y.encodeStateAsUpdate(doc);
-        this.lastEncoded.set(documentId, bytes.byteLength);
-        this.pendingUpdateBytes.set(documentId, 0);
-        return bytes;
-    }
-
-    encodeDirtyShards(dirtyIds: Iterable<string>): EncodedShard[] {
-        const encoded: EncodedShard[] = [];
-        for (const documentId of dirtyIds) {
-            encoded.push({
-                documentId,
-                bytes: this.encodeDocument(documentId)
-            });
-        }
-        return encoded;
+        return Y.encodeStateAsUpdate(doc);
     }
 
     encodeAll(): EncodedShard[] {
@@ -631,34 +611,6 @@ export class CloudDocumentSet {
     layoutDocumentIds(): string[] {
         const layout = this.roomLayout();
         return layout ? layoutDocumentIds(layout) : [];
-    }
-
-    notePendingUpdate(documentId: string, byteLength: number): void {
-        const current = this.pendingUpdateBytes.get(documentId) || 0;
-        this.pendingUpdateBytes.set(documentId, current + byteLength);
-    }
-
-    evaluateSizes(encoded?: EncodedShard[]): ShardSizeGate {
-        const shards =
-            encoded ||
-            [...this.lastEncoded.entries()].map(([documentId, byteLength]) => ({
-                documentId,
-                byteLength:
-                    byteLength + (this.pendingUpdateBytes.get(documentId) || 0)
-            }));
-        return evaluateShardSizes(
-            shards.map((shard) => ({
-                documentId: shard.documentId,
-                byteLength:
-                    shard instanceof Object &&
-                    'bytes' in shard &&
-                    shard.bytes instanceof Uint8Array
-                        ? shard.bytes.byteLength
-                        : Number(
-                              (shard as { byteLength?: number }).byteLength || 0
-                          )
-            }))
-        );
     }
 
     assembleGlyphRecords(): Record<string, unknown>[] {

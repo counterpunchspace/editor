@@ -3412,13 +3412,15 @@ export class FontCompilation {
             'fontCompilation.compileEditingFromJsonCached'
         );
         try {
-            try {
-                await this.ensureInitialized();
-            } catch (error) {
-                timelineMark(
-                    'fontCompilation.compileEditingFromJsonCached.notInitialized'
-                );
-                throw error;
+            if (!this.isInitialized) {
+                try {
+                    await this.ensureInitialized();
+                } catch (error) {
+                    timelineMark(
+                        'fontCompilation.compileEditingFromJsonCached.notInitialized'
+                    );
+                    throw error;
+                }
             }
 
             const options: CompilationOptions = {
@@ -3443,9 +3445,17 @@ export class FontCompilation {
             // without poisoning the closure key on feature toggles.
             const layoutClosureKey = `${subsetKey}\u001e`;
 
-            await this.requireWorkerDocumentReadyForCompile(
-                'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
-            );
+            const workerDocReadySynchronously =
+                this._workerDocCacheState.kind === 'ready' &&
+                this._docSyncTail === null &&
+                this._docSyncPendingCount === 0 &&
+                this._queuedWorkerDocumentReplaces.size === 0 &&
+                this.getCurrentEpochReplaceFlush() === null;
+            if (!workerDocReadySynchronously) {
+                await this.requireWorkerDocumentReadyForCompile(
+                    'Editing compile requires a ready worker Yjs document; full babelfont JSON fallback is disabled'
+                );
+            }
 
             const compilePayload = {
                 babelfontJson: '__incremental_drawing__',
