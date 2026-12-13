@@ -21058,33 +21058,41 @@ test.describe('cloud collaboration fuzz', () => {
                     await expect
                         .poll(
                             async () => {
-                                const [iState, l2Hydration] = await Promise.all(
-                                    [
-                                        iPage.evaluate((docId) => {
-                                            const w = window as any;
-                                            const cp = w.cloudPlugin;
-                                            return {
-                                                resident:
-                                                    w.patchSyncEngine?.hasResidentGlyphDocument?.(
-                                                        docId
-                                                    ) === true,
-                                                residentClosure:
-                                                    cp?._residentClosureState
-                                                        ?.kind ?? 'idle',
-                                                overviewHydration:
-                                                    cp?._overviewHydrationState
-                                                        ?.kind ?? 'idle'
-                                            };
-                                        }, heldDeltaDocId as string),
-                                        l2Page.evaluate(
-                                            () =>
-                                                (window as any).windowSync
-                                                    ?.missingGlyphHydrationState
+                                const [iState, l2State] = await Promise.all([
+                                    iPage.evaluate((docId) => {
+                                        const w = window as any;
+                                        const cp = w.cloudPlugin;
+                                        return {
+                                            resident:
+                                                w.patchSyncEngine?.hasResidentGlyphDocument?.(
+                                                    docId
+                                                ) === true,
+                                            residentClosure:
+                                                cp?._residentClosureState
+                                                    ?.kind ?? 'idle',
+                                            overviewHydration:
+                                                cp?._overviewHydrationState
                                                     ?.kind ?? 'idle'
-                                        )
-                                    ]
-                                );
-                                return { iState, l2Hydration };
+                                        };
+                                    }, heldDeltaDocId as string),
+                                    l2Page.evaluate(() => {
+                                        const w = window as any;
+                                        const cp = w.cloudPlugin;
+                                        return {
+                                            missingHydration:
+                                                w.windowSync
+                                                    ?.missingGlyphHydrationState
+                                                    ?.kind ?? 'idle',
+                                            residentClosure:
+                                                cp?._residentClosureState
+                                                    ?.kind ?? 'idle',
+                                            overviewHydration:
+                                                cp?._overviewHydrationState
+                                                    ?.kind ?? 'idle'
+                                        };
+                                    })
+                                ]);
+                                return { iState, l2State };
                             },
                             {
                                 timeout: 30000,
@@ -21098,8 +21106,17 @@ test.describe('cloud collaboration fuzz', () => {
                                 residentClosure: 'idle',
                                 overviewHydration: 'idle'
                             },
-                            l2Hydration: 'idle'
+                            l2State: {
+                                missingHydration: 'idle',
+                                residentClosure: 'idle',
+                                overviewHydration: 'idle'
+                            }
                         });
+                    // Wait for any in-flight cloud catch-up on L2 from M's
+                    // glyph creation to settle before unloading fuzz.held_delta
+                    // (FH-35), so a late catch-up cannot re-hydrate it before
+                    // I's +4/+3 delta arrives.
+                    await waitForCloudLiveIdle(l2Page, 30000);
                     try {
                         const heldDeltaSetup = await Promise.all([
                             iPage.evaluate(
