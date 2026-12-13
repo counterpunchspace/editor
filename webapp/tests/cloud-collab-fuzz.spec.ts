@@ -437,21 +437,23 @@ test.describe('cloud collaboration fuzz', () => {
             `[fuzz] seed ${SEED}, ${STEPS} steps${STOP_AT ? `, stop at ${STOP_AT}` : ''}`
         );
 
-        await assertServiceReachable(
-            request,
-            `${LOCAL_EDITOR_ORIGIN}/?test=true`,
-            'Editor'
-        );
-        await assertServiceReachable(
-            request,
-            `${LOCAL_WEBSITE_ORIGIN}/`,
-            'Website'
-        );
-        await assertServiceReachable(
-            request,
-            `${LOCAL_ROOM_ORIGIN}/`,
-            'Collab room'
-        );
+        await Promise.all([
+            assertServiceReachable(
+                request,
+                `${LOCAL_EDITOR_ORIGIN}/?test=true`,
+                'Editor'
+            ),
+            assertServiceReachable(
+                request,
+                `${LOCAL_WEBSITE_ORIGIN}/`,
+                'Website'
+            ),
+            assertServiceReachable(
+                request,
+                `${LOCAL_ROOM_ORIGIN}/`,
+                'Collab room'
+            )
+        ]);
 
         const random = makeSeededRandom(SEED);
         const pick = <T>(items: readonly T[]): T =>
@@ -461,20 +463,14 @@ test.describe('cloud collaboration fuzz', () => {
 
         const runId = `${Date.now().toString(36)}-${process.pid}-fuzz-${test.info().workerIndex}`;
         const emails = makeCloudCollabEmails(runId);
-        const ownerSession = await bootstrapCloudCollabSession(
-            request,
-            emails.owner,
-            'owner'
-        );
-        const inviteeSession = await bootstrapCloudCollabSession(
-            request,
-            emails.invitee,
-            'invitee'
-        );
+        const [ownerSession, inviteeSession] = await Promise.all([
+            bootstrapCloudCollabSession(request, emails.owner, 'owner'),
+            bootstrapCloudCollabSession(request, emails.invitee, 'invitee')
+        ]);
         const contexts: BrowserContext[] = [];
         // Room traffic of every browser, recorded before any page opens.
         const roomTraffic: CloudRoomTraffic[] = [];
-        const newContext = async (session: typeof ownerSession) => {
+        const prepareContext = async (session: typeof ownerSession) => {
             const context = await browser.newContext();
             // The fixture is far smaller than FUZZ_ROOM_LAYOUT's rooms; keep
             // them when the owner opens the font instead of shrinking.
@@ -511,9 +507,14 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 });
             });
-            roomTraffic.push(recordCloudRoomTraffic(context));
+            const traffic = recordCloudRoomTraffic(context);
             await installCrossWindowTrackersOnContext(context);
             await attachCloudCollabCookies(context, session);
+            return { context, traffic };
+        };
+        const newContext = async (session: typeof ownerSession) => {
+            const { context, traffic } = await prepareContext(session);
+            roomTraffic.push(traffic);
             contexts.push(context);
             return context;
         };
@@ -561,9 +562,33 @@ test.describe('cloud collaboration fuzz', () => {
 
         try {
             // ── Setup: owner saves the fixture font, invitee joins ───────
-            const ownerContext = await newContext(ownerSession);
-            const ownerSecondContext = await newContext(ownerSession);
-            const inviteeContext = await newContext(inviteeSession);
+            const preparedContexts = await Promise.allSettled([
+                prepareContext(ownerSession),
+                prepareContext(ownerSession),
+                prepareContext(inviteeSession)
+            ]);
+            for (const result of preparedContexts) {
+                if (result.status === 'fulfilled') {
+                    roomTraffic.push(result.value.traffic);
+                    contexts.push(result.value.context);
+                }
+            }
+            const rejectedContext = preparedContexts.find(
+                (r): r is PromiseRejectedResult => r.status === 'rejected'
+            );
+            if (rejectedContext) {
+                throw rejectedContext.reason;
+            }
+            const [ownerContext, ownerSecondContext, inviteeContext] =
+                preparedContexts.map(
+                    (r) =>
+                        (
+                            r as PromiseFulfilledResult<{
+                                context: BrowserContext;
+                                traffic: CloudRoomTraffic;
+                            }>
+                        ).value.context
+                );
 
             const mainPage = await ownerContext.newPage();
             captureConsole(mainPage);
@@ -575,7 +600,7 @@ test.describe('cloud collaboration fuzz', () => {
             const familyName = `Fuzz-${runId}`;
             record('setup: load fixture font');
             await loadFuzzFont(mainPage, familyName);
-            await waitForEditingCompile(mainPage);
+            await waitForEditingCompile(mainPage, { settleMs: 0 });
             record('setup: save to cloud');
             // Save with several catalog and kerning rooms, so edits cross
             // rooms as they do in large fonts.
@@ -594,7 +619,7 @@ test.describe('cloud collaboration fuzz', () => {
             await waitForOpenSessionReady(mainPage, assetId);
             await waitForBridgeReady(mainPage);
             await installEditingFontCompileTracker(mainPage);
-            await waitForEditingCompile(mainPage);
+            await waitForEditingCompile(mainPage, { settleMs: 0 });
             await waitForCloudLiveIdle(mainPage);
             record('setup: start counterpunch-py peer');
             pyPeerPromise = CloudCollabPyPeer.start({
@@ -959,8 +984,17 @@ test.describe('cloud collaboration fuzz', () => {
                         laggingIndices !== null &&
                         laggingIndices.length > 0 &&
                         laggingIndices.length < windows.length;
+                    const initialExpectedHash =
+                        attempt === 0 && convergeOptions?.expectedHash
+                            ? convergeOptions.expectedHash
+                            : null;
+                    const hasExpectedHash = Boolean(
+                        isPartialPoll
+                            ? targetHashForLagging
+                            : (targetHashForLagging ?? initialExpectedHash)
+                    );
                     const awaitTimeoutMs = Math.min(
-                        1000,
+                        hasExpectedHash ? 2500 : 1000,
                         Math.max(25, deadline - Date.now())
                     );
                     const readWindowState = (
@@ -1095,10 +1129,6 @@ test.describe('cloud collaboration fuzz', () => {
                             nonLaggingClean
                         );
                     } else {
-                        const initialExpectedHash =
-                            attempt === 0 && convergeOptions?.expectedHash
-                                ? convergeOptions.expectedHash
-                                : null;
                         const awaitOpt =
                             !needFinalFullVerify &&
                             (attempt > 0 ||
@@ -2408,9 +2438,22 @@ test.describe('cloud collaboration fuzz', () => {
 
             pyPeer = await pyPeerPromise;
             record('setup: baseline');
-            let snapshot = await checkAll('baseline');
-            if (pyPeer) {
-                await pyPeer.pullAndVerify(snapshot, 'baseline');
+            let baselinePyVerifyPromise: ReturnType<
+                NonNullable<typeof pyPeer>['pullAndVerify']
+            > | null = null;
+            let snapshot = await checkAll('baseline', {
+                onConverged: (convergedSnap) => {
+                    if (pyPeer) {
+                        baselinePyVerifyPromise = pyPeer.pullAndVerify(
+                            convergedSnap,
+                            'baseline'
+                        );
+                        baselinePyVerifyPromise.catch(() => {});
+                    }
+                }
+            });
+            if (baselinePyVerifyPromise) {
+                await baselinePyVerifyPromise;
             }
 
             // ── Edit generators ──────────────────────────────────────────
@@ -5525,7 +5568,7 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     snapshot = await checkAll(
                         `after mid-loop micro-offline at step ${step}`,
-                        { convergeTimeout: 180000 }
+                        { convergeTimeout: 180000, expectChange: true }
                     );
                     pyPeerNeedsFullPull = true;
                     const outlineChanged = changedKeys(before, afterOutline);
@@ -5745,7 +5788,8 @@ test.describe('cloud collaboration fuzz', () => {
                         ]);
                         midReorderSnapshot = await converge(
                             `after mid-loop HTTP /live reorder at step ${step}`,
-                            180000
+                            180000,
+                            { expectChange: true }
                         );
                     } finally {
                         await inviteePage
@@ -6179,7 +6223,9 @@ test.describe('cloud collaboration fuzz', () => {
                     },
                     { name: renamed }
                 );
-                await converge('after M edits renamed glyph', 90000);
+                await converge('after M edits renamed glyph', 90000, {
+                    expectChange: true
+                });
                 await ownerSecondPage.evaluate(async () => {
                     const w = window as any;
                     try {
@@ -6287,7 +6333,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     await converge(
                         'glyph lifecycle (FG-1): setup bg and codepoint',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
 
                     const verifyDuplicateInvariants = async (
@@ -6572,7 +6619,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     await converge(
                         'glyph lifecycle (FG-1): duplicate cleaned up',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
                 }
                 record(
@@ -6811,7 +6859,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     await converge(
                         'glyph lifecycle (FG-1): cyclic swap setup',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
 
                     const assertSwapState = (
@@ -7215,7 +7264,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     snapshot = await converge(
                         'glyph lifecycle (FG-1): cyclic swap cleaned up',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
                     expect(snapshot.deps[swapRef]).toBeUndefined();
                     expect(snapshot.kerning.M1?.[`${swapA}:o`]).toBeUndefined();
@@ -9037,7 +9087,9 @@ test.describe('cloud collaboration fuzz', () => {
                         dx: 0,
                         dy: 11
                     });
-                    await converge('before concurrent undo', 90000);
+                    await converge('before concurrent undo', 90000, {
+                        expectChange: true
+                    });
                     record(
                         `concurrent undo: M undo ${P}/M1 while I moves ${P}/M1 node 2 by (0, -9)`
                     );
@@ -9120,7 +9172,8 @@ test.describe('cloud collaboration fuzz', () => {
                         });
                         await converge(
                             'before FG-1 collaborator metrics-key set',
-                            90000
+                            90000,
+                            { expectChange: true }
                         );
                         record(
                             `concurrent undo (FG-1 / PM-325): O2 sets drawing right metrics key ==o on ${behGlyph}/M1`
@@ -9136,7 +9189,8 @@ test.describe('cloud collaboration fuzz', () => {
                         metricsKeySet = true;
                         snapshot = await converge(
                             'after FG-1 collaborator metrics-key set',
-                            90000
+                            90000,
+                            { expectChange: true }
                         );
                         expect(
                             metricsKeyMismatches(snapshot),
@@ -9204,10 +9258,85 @@ test.describe('cloud collaboration fuzz', () => {
                             });
                             snapshot = await converge(
                                 'after FG-1 metrics-key cleanup',
-                                90000
+                                90000,
+                                { expectChange: true }
                             );
                         }
                     }
+                    step++;
+                }
+
+                // FH-25 (CT-33): author-only undo of an origin width edit
+                // (`a/M1` +13, cascading `adieresis/M1`) after a collaborator
+                // (`O2`) adds a drawing guide on derived `adieresis/M1` must
+                // revert `a/M1`, resettle `adieresis/M1` cleanly, and preserve
+                // `O2`'s guide on `adieresis/M1` across all 5 windows.
+                {
+                    const aWidthBefore = (snapshot.glyphs.a as any)?.M1?.width;
+                    const adieresisWidthBefore = (
+                        snapshot.glyphs.adieresis as any
+                    )?.M1?.width;
+                    const ct33GuideName = 'ct33-derived-guide';
+                    record(
+                        'concurrent undo (FH-25 / CT-33): M edits a/M1 width (+13), O2 adds guide on adieresis/M1, M undoes a/M1'
+                    );
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'width',
+                        glyph: 'a',
+                        master: 'M1',
+                        dw: 13
+                    });
+                    snapshot = await converge(
+                        'FH-25 (CT-33): after M a/M1 width +13',
+                        90000,
+                        { expectChange: true }
+                    );
+                    await applyFuzzEdit(ownerSecondPage, {
+                        kind: 'guide',
+                        scope: 'drawing',
+                        glyph: 'adieresis',
+                        master: 'M1',
+                        op: 'add',
+                        index: 0,
+                        name: ct33GuideName,
+                        x: 123,
+                        y: 456,
+                        angle: 0
+                    });
+                    await converge(
+                        'FH-25 (CT-33): after O2 guide on adieresis/M1',
+                        90000,
+                        { expectChange: true }
+                    );
+                    await paintTiles();
+                    await applyFuzzEdit(mainPage, {
+                        kind: 'undo',
+                        glyph: 'a',
+                        master: 'M1'
+                    });
+                    snapshot = await checkAll(
+                        'Phase 2e-undo (FH-25 / CT-33): undo origin a/M1 after O2 guide on derived adieresis/M1',
+                        { expectChange: true }
+                    );
+                    expect(
+                        (snapshot.glyphs.a as any)?.M1?.width,
+                        'FH-25 (CT-33): a/M1 width reverted on M undo'
+                    ).toBe(aWidthBefore);
+                    expect(
+                        (snapshot.glyphs.adieresis as any)?.M1?.width,
+                        'FH-25 (CT-33): derived adieresis/M1 width resettled cleanly on M undo'
+                    ).toBe(adieresisWidthBefore);
+                    const adieresisGuides: any[] =
+                        (snapshot.glyphs.adieresis as any)?.M1?.guides ?? [];
+                    expect(
+                        adieresisGuides.some(
+                            (g: any) =>
+                                g[0] === ct33GuideName &&
+                                g[1] === 123 &&
+                                g[2] === 456
+                        ),
+                        'FH-25 (CT-33): O2 drawing guide on derived adieresis/M1 survived M undo of a/M1'
+                    ).toBe(true);
                     step++;
                 }
             }
@@ -9246,7 +9375,8 @@ test.describe('cloud collaboration fuzz', () => {
                     addedTb2 = true;
                     snapshot = await converge(
                         'after adding fuzz.tb1/tb2',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
                     const baseline1 = (snapshot.glyphs[tbGlyph1] as any)?.M1
                         ?.width;
@@ -9319,7 +9449,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     snapshot = await converge(
                         'after multi-doc tb1/tb2 edit',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
                     expect(
                         (snapshot.glyphs[tbGlyph1] as any)?.M1?.width,
@@ -9607,6 +9738,9 @@ test.describe('cloud collaboration fuzz', () => {
             // When wLow reconnects, u_low integrates behind the ContentDeleted
             // gap; wMid and wHigh must still capture wLow's losing
             // __sync.revision token instead of pinning _glyphRevisionsAwaitingFetch.
+            let phase2fPyPreCheckPromise: ReturnType<
+                NonNullable<typeof pyPeer>['pullAndVerify']
+            > | null = null;
             {
                 const pDocId = await mainPage.evaluate(
                     (name) =>
@@ -9778,7 +9912,20 @@ test.describe('cloud collaboration fuzz', () => {
                     await waitForCloudLiveIdle(wLow.win.page, 120000);
                     snapshot = await checkAll(
                         'after 3-writer GC-gap revision burst (FG-1 / CT-277)',
-                        { convergeTimeout: 180000, expectChange: true }
+                        {
+                            convergeTimeout: 180000,
+                            expectChange: true,
+                            onConverged: (convergedSnap) => {
+                                if (pyPeer) {
+                                    phase2fPyPreCheckPromise =
+                                        pyPeer.pullAndVerify(
+                                            convergedSnap,
+                                            'Phase 2f-py: pre-check'
+                                        );
+                                    phase2fPyPreCheckPromise.catch(() => {});
+                                }
+                            }
+                        }
                     );
                     for (const peer of [wMid, wHigh]) {
                         const peerState = await peer.win.page.evaluate(
@@ -9836,7 +9983,14 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                 };
                 // Ensure Python matches all 5 browsers entering Phase 2f-py.
-                await pyPeer.pullAndVerify(snapshot, 'Phase 2f-py: pre-check');
+                if (phase2fPyPreCheckPromise) {
+                    await phase2fPyPreCheckPromise;
+                } else {
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 2f-py: pre-check'
+                    );
+                }
 
                 // 1. Outline/node mutation (nodes[0].x += 12 + insert/remove node)
                 {
@@ -10709,9 +10863,22 @@ test.describe('cloud collaboration fuzz', () => {
                         await ownerSecondContext.setOffline(false);
                         record('O2 online');
                     }
+                    let phase3ReconnectPyVerifyPromise: ReturnType<
+                        NonNullable<typeof pyPeer>['pullAndVerify']
+                    > | null = null;
                     snapshot = await checkAll('after O2 reconnects', {
                         convergeTimeout: 180000,
-                        expectChange: true
+                        expectChange: true,
+                        onConverged: (convergedSnap) => {
+                            if (pyPeer) {
+                                phase3ReconnectPyVerifyPromise =
+                                    pyPeer.pullAndVerify(
+                                        convergedSnap,
+                                        'Phase 3: after O2 reconnects parity'
+                                    );
+                                phase3ReconnectPyVerifyPromise.catch(() => {});
+                            }
+                        }
                     });
                     if (pyPeer) {
                         const alefPathAfter = (
@@ -10737,10 +10904,14 @@ test.describe('cloud collaboration fuzz', () => {
                             ),
                             'FH-11 (c): Python o/M1 anchor fuzz_py_offline_race at [245, 535] survived O2 reconnect'
                         ).toBe(true);
-                        await pyPeer.pullAndVerify(
-                            snapshot,
-                            'Phase 3: after O2 reconnects parity'
-                        );
+                        if (phase3ReconnectPyVerifyPromise) {
+                            await phase3ReconnectPyVerifyPromise;
+                        } else {
+                            await pyPeer.pullAndVerify(
+                                snapshot,
+                                'Phase 3: after O2 reconnects parity'
+                            );
+                        }
                     }
                     expect(
                         (snapshot.props[behArGlyph] as any)?.layers?.M1?.[5],
@@ -10811,7 +10982,8 @@ test.describe('cloud collaboration fuzz', () => {
                         });
                         snapshot = await converge(
                             'after FH-205 metrics-key cleanup',
-                            90000
+                            90000,
+                            { expectChange: true }
                         );
                     }
                 }
@@ -10844,7 +11016,9 @@ test.describe('cloud collaboration fuzz', () => {
                         dx: 0,
                         dy: 11
                     });
-                    await converge('before offline undo', 90000);
+                    await converge('before offline undo', 90000, {
+                        expectChange: true
+                    });
                     record('offline undo: O2 offline');
                     await ownerSecondContext.setOffline(true);
                     try {
@@ -11693,7 +11867,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await waitForCloudLiveIdle(ownerSecondPage, 120000);
                     wsRebaselineSnapshot = await converge(
                         'after WS rebaseline-required & 4008',
-                        180000
+                        180000,
+                        { expectChange: true }
                     );
                     // Wait for the 4008-closed adapter's reconnect timer to
                     // fire `/room-token` (hitting our 1-shot 503) and return to
@@ -11918,7 +12093,9 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     name: partedGlyph
                 });
-                await converge('after adding fuzz.parted', 90000);
+                await converge('after adding fuzz.parted', 90000, {
+                    expectChange: true
+                });
                 // Activate fuzz.parted (unencoded, not in FUZZ_TEXT) as O2's,
                 // M's, and I's active editor glyph so all three open live glyph
                 // WebSockets: O2 enters `sending-parted` (with mid-part
@@ -12625,7 +12802,8 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     await converge(
                         'after multipart split geometry update',
-                        180000
+                        180000,
+                        { expectChange: true }
                     );
                     const o2PartedOutboundProgressSize =
                         await windows[2].page.evaluate((name) => {
@@ -13117,7 +13295,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await waitForCloudLiveIdle(windows[2].page, 120000);
                     await converge(
                         'after multipart split deletion update',
-                        180000
+                        180000,
+                        { expectChange: true }
                     );
                     const iStaleRevisionsAfterForceBody =
                         await inviteePage.evaluate(
@@ -13543,7 +13722,8 @@ test.describe('cloud collaboration fuzz', () => {
                         await loadCatalogGlyphs(reopenedPartedO2.page);
                         await converge(
                             'after partial-ACKed multipart deletion WAL recovery',
-                            120000
+                            120000,
+                            { expectChange: true }
                         );
 
                         const readPartedRecoveryState = (page: Page) =>
@@ -14890,7 +15070,9 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     name: delRaceGlyph
                 });
-                await converge('after adding fuzz.delrace', 90000);
+                await converge('after adding fuzz.delrace', 90000, {
+                    expectChange: true
+                });
                 record(`delete-race: O2 offline and edits ${delRaceGlyph}`);
                 await ownerSecondContext.setOffline(true);
                 try {
@@ -14966,7 +15148,9 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     name: renRaceFrom
                 });
-                await converge('after adding fuzz.renrace_a (FH-208c)', 90000);
+                await converge('after adding fuzz.renrace_a (FH-208c)', 90000, {
+                    expectChange: true
+                });
 
                 const renRaceWidth0 = await o2Page.evaluate((name) => {
                     const drawing = (window as any).currentFontModel
@@ -15152,7 +15336,9 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     name: liveDelGlyph
                 });
-                await converge('after adding fuzz.livedel', 90000);
+                await converge('after adding fuzz.livedel', 90000, {
+                    expectChange: true
+                });
                 const liveDelDocId = await o2Page.evaluate((name) => {
                     return (
                         (
@@ -15349,7 +15535,9 @@ test.describe('cloud collaboration fuzz', () => {
                         dx: 0,
                         dy: 11
                     });
-                    await converge('before I+L2 offline shared undo', 90000);
+                    await converge('before I+L2 offline shared undo', 90000, {
+                        expectChange: true
+                    });
                     record('I+L2 offline');
                     await inviteeContext.setOffline(true);
                     try {
@@ -15693,7 +15881,8 @@ test.describe('cloud collaboration fuzz', () => {
                     }
                     transientHttpSnapshot = await converge(
                         'after transient HTTP 503/429',
-                        180000
+                        180000,
+                        { expectChange: true }
                     );
                 } finally {
                     await o2Page
@@ -15703,9 +15892,51 @@ test.describe('cloud collaboration fuzz', () => {
                         .unroute('**/live*', iRouteHandler)
                         .catch(() => {});
                 }
-                snapshot = await checkAll('after transient HTTP 503/429', {
-                    convergedSnapshot: transientHttpSnapshot
-                });
+                if (pyPeer) {
+                    record(
+                        'FH-27: Py POST /pack 1-shot 503 retry during Phase 3e parity pull'
+                    );
+                    await pyPeer.setFaults([
+                        {
+                            method: 'POST',
+                            url_contains: '/pack',
+                            status: 503,
+                            body: {
+                                code: 'temporarily_unavailable',
+                                retryable: true
+                            },
+                            headers: { 'Retry-After': '0.05' },
+                            remaining: 1
+                        }
+                    ]);
+                }
+                try {
+                    const [checkedSnapshot] = await Promise.all([
+                        checkAll('after transient HTTP 503/429', {
+                            convergedSnapshot: transientHttpSnapshot
+                        }),
+                        pyPeer
+                            ? pyPeer.pullAndVerify(
+                                  transientHttpSnapshot,
+                                  'Phase 3e: transient HTTP 503/429 parity'
+                              )
+                            : Promise.resolve()
+                    ]);
+                    snapshot = checkedSnapshot;
+                    if (pyPeer) {
+                        const packReport = await pyPeer.getFaultReport({
+                            clear: true
+                        });
+                        expect(
+                            packReport.remainingRules,
+                            'FH-27: Python POST /pack 1-shot 503 fault was consumed and retried cleanly'
+                        ).toBe(0);
+                    }
+                } finally {
+                    if (pyPeer) {
+                        await pyPeer.clearFaults().catch(() => {});
+                    }
+                }
                 if (pyPeer) {
                     expect(
                         (
@@ -15719,10 +15950,6 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'FH-11 (a): Python o/M1 anchor fuzz_py_ct3_retry at [275, 515] synced after CT-3 retry'
                     ).toBe(true);
-                    await pyPeer.pullAndVerify(
-                        snapshot,
-                        'Phase 3e: transient HTTP 503/429 parity'
-                    );
                 }
                 const o2Pending = await o2Page.evaluate(
                     () =>
@@ -15926,7 +16153,8 @@ test.describe('cloud collaboration fuzz', () => {
                     await waitForCloudLiveIdle(o2Page, 120000);
                     httpRebaseSnapshot = await converge(
                         'after HTTP 409 rebaseline_required + /state 503/401 + /live 401/403 + abort',
-                        180000
+                        180000,
+                        { expectChange: true }
                     );
                 } finally {
                     await o2Page
@@ -17535,7 +17763,9 @@ test.describe('cloud collaboration fuzz', () => {
                     sparseTempIds.renGlyphId,
                     'sparse tombstone/rename (FG-1): resolved initial fuzz.sparse_ren1 glyph id'
                 ).toBeTruthy();
-                await converge('before O2 sparse eviction', 90000);
+                await converge('before O2 sparse eviction', 90000, {
+                    expectChange: true
+                });
                 record(
                     'sparse eviction: O2 evicts idieresis, dieresiscomb, fuzz.sparse_tomb, and fuzz.sparse_ren1 in sparse mode'
                 );
@@ -28598,6 +28828,18 @@ test.describe('cloud collaboration fuzz', () => {
                             y: baselineY + 77,
                             editingChanged: true
                         });
+                    // FH-26 (PM-30): paint overview tiles on receiver I while
+                    // live preview overlay (`a/M1` +77) is active so the
+                    // overview tile cache exercises preview-overlay rendering
+                    // and invalidation when L2 abruptly closes without
+                    // endLivePreview().
+                    await paintOverviewTiles(inviteePage, [
+                        'a',
+                        'adieresis',
+                        'aacute',
+                        'adieresis.ss01',
+                        'a_o'
+                    ]);
                     // Abruptly close L2 WITHOUT calling endLivePreview().
                     await windows[4].page.close();
                     l2Closed = true;
@@ -35245,9 +35487,11 @@ test.describe('cloud collaboration fuzz', () => {
 
                     // 6. Release retired rooms on M, O2, I and verify forwarding
                     //    and retired document lists are cleared.
-                    for (const page of [mainPage, o2Page, inviteePage]) {
-                        await releaseRetiredRoomsOn(page, { forward: true });
-                    }
+                    await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            releaseRetiredRoomsOn(page, { forward: true })
+                        )
+                    );
                     const retiredAfterRelease = await Promise.all(
                         [mainPage, o2Page, inviteePage].map((page) =>
                             page.evaluate(() => {
@@ -35294,11 +35538,16 @@ test.describe('cloud collaboration fuzz', () => {
 
                     // 7. Verify layout 2 kerning shards on all 5 windows and
                     //    full 5-window convergence via checkAll.
-                    for (const win of windows) {
-                        const shardCheck = await inspectLayout2KerningShards(
-                            win.page,
-                            ['M1']
-                        );
+                    const layout2ShardChecks = await Promise.all(
+                        windows.map(async (win) => ({
+                            win,
+                            shardCheck: await inspectLayout2KerningShards(
+                                win.page,
+                                ['M1']
+                            )
+                        }))
+                    );
+                    for (const { win, shardCheck } of layout2ShardChecks) {
                         expect(
                             shardCheck.hasLayout2,
                             `room layout rebase (FG-1): ${win.name} has room layout 2`
@@ -35337,9 +35586,11 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         })
                         .catch(() => {});
-                    for (const page of [mainPage, o2Page, inviteePage]) {
-                        await releaseRetiredRoomsOn(page);
-                    }
+                    await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            releaseRetiredRoomsOn(page)
+                        )
+                    );
                 }
                 step++;
             }
@@ -35446,7 +35697,8 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     await converge(
                         'after adding fuzz.cat_upd and fuzz.cat_del for catalog rebase',
-                        90000
+                        90000,
+                        { expectChange: true }
                     );
                     await Promise.all([
                         waitForCloudLiveIdle(mainPage, 60000),
@@ -35770,11 +36022,13 @@ test.describe('cloud collaboration fuzz', () => {
 
                     // 6. Release retired rooms on M, O2, I and prune layout
                     //    moves so Phase 5 freshPage starts with idle forwarding.
-                    for (const page of [mainPage, o2Page, inviteePage]) {
-                        await releaseRetiredCatalogRoomsOn(page, {
-                            forward: true
-                        });
-                    }
+                    await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            releaseRetiredCatalogRoomsOn(page, {
+                                forward: true
+                            })
+                        )
+                    );
                     const retiredAfterRelease = await Promise.all(
                         [mainPage, o2Page, inviteePage].map((page) =>
                             page.evaluate(() => {
@@ -35843,9 +36097,11 @@ test.describe('cloud collaboration fuzz', () => {
                             }
                         })
                         .catch(() => {});
-                    for (const page of [mainPage, o2Page, inviteePage]) {
-                        await releaseRetiredCatalogRoomsOn(page);
-                    }
+                    await Promise.all(
+                        [mainPage, o2Page, inviteePage].map((page) =>
+                            releaseRetiredCatalogRoomsOn(page)
+                        )
+                    );
                     await mainPage
                         .evaluate(
                             async (names) => {
@@ -35900,7 +36156,9 @@ test.describe('cloud collaboration fuzz', () => {
                     master: 'M1',
                     name: compactSparseGlyph
                 });
-                await converge('after adding fuzz.compact_sparse', 90000);
+                await converge('after adding fuzz.compact_sparse', 90000, {
+                    expectChange: true
+                });
                 const beforeRehWidth = await mainPage.evaluate((name) => {
                     const d = (window as any).currentFontModel
                         ?.findGlyph?.(name)
@@ -36839,9 +37097,9 @@ test.describe('cloud collaboration fuzz', () => {
                 }
             }
             pyPeerPromise = null;
-            for (const context of contexts) {
-                await context.close().catch(() => {});
-            }
+            await Promise.all(
+                contexts.map((context) => context.close().catch(() => {}))
+            );
             // Deletes both accounts, the font, every glyph and every room.
             // A failed cleanup fails a passing run; after a failure it must
             // not hide the original error.
