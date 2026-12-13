@@ -2943,11 +2943,25 @@ function resolveLocalCommittedCompileContext(
 
 async function awaitCommittedEditingCompileReady(
     _isUndoRedoPacket: boolean,
-    awaitWorkerSync: () => Promise<void>
+    awaitWorkerSync: () => Promise<void>,
+    settledWorkerCachePromise?: Promise<void> | null
 ): Promise<boolean> {
     if (
         !fontCompilation?.isInitialized ||
         typeof fontCompilation.hasWorkerCacheDocument !== 'function'
+    ) {
+        return true;
+    }
+
+    const currentWorkerCachePromise =
+        (
+            window.fontManager as
+                { workerCacheUpdatePromise?: Promise<void> | null } | undefined
+        )?.workerCacheUpdatePromise ?? null;
+    if (
+        settledWorkerCachePromise !== undefined &&
+        currentWorkerCachePromise === settledWorkerCachePromise &&
+        fontCompilation.hasWorkerCacheDocument()
     ) {
         return true;
     }
@@ -3205,8 +3219,9 @@ async function refreshGlyphOverviewFromCommittedEntries(
     const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
 
     await refreshGlyphOverviewFromGlyphNames(changedGlyphNames, {
-        // Kerning and kern groups change no glyph tile.
-        fallbackToFullRender: !entries.every(isKerningOnlyEntry),
+        // Kerning, kern groups, features, font info metadata, instances, and
+        // station name/guides/format_specific change no glyph outline tile.
+        fallbackToFullRender: !entries.every(isOverviewOutlineUnaffectedEntry),
         // Mixed axis + glyph commits (e.g. axis reorder with variation rule
         // remaps) still require a full overview re-render with shared cache
         // invalidation.
@@ -3214,13 +3229,119 @@ async function refreshGlyphOverviewFromCommittedEntries(
     });
 }
 
-/** A committed entry that changes kerning or kern groups and nothing else. */
-function isKerningOnlyEntry(entry: ChangeLogEntry): boolean {
+const OVERVIEW_OUTLINE_UNAFFECTED_ROOTS = new Set([
+    'names',
+    'features',
+    'instances',
+    'version',
+    'date',
+    'note',
+    'format_specific',
+    'glyphCatalog'
+]);
+
+const OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS = new Set([
+    'name',
+    'guides',
+    'format_specific'
+]);
+
+/**
+ * A committed entry whose change cannot alter any glyph's rendered overview
+ * outline or tile membership (kerning, kern groups, font metadata, features,
+ * instances, glyph catalog metadata, or station name/guides/format_specific).
+ */
+export function isOverviewOutlineUnaffectedEntry(
+    entry: ChangeLogEntry
+): boolean {
     const semantic = entry.semanticChangeLogEntries;
     if (semantic?.length) {
-        return semantic.every(isKerningOnlyEntry);
+        return semantic.every(isOverviewOutlineUnaffectedEntry);
     }
-    return isStationKerningPath(entry.path) || isKerningGroupPath(entry.path);
+    const path = entry.path ?? '';
+    if (!path) {
+        return false;
+    }
+    if (isStationKerningPath(path) || isKerningGroupPath(path)) {
+        return true;
+    }
+    const segments = getPathSegments(path);
+    if (!segments.length) {
+        return false;
+    }
+    if (OVERVIEW_OUTLINE_UNAFFECTED_ROOTS.has(segments[0])) {
+        return true;
+    }
+    if (
+        segments[0] === 'masters' &&
+        segments.length >= 3 &&
+        OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS.has(segments[2])
+    ) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * True when synced entries may have altered glyph membership, glyph names, or
+ * glyph shapes/component references (so pure topology caches cannot be carried
+ * across the rebuilt `Font` wrapper).
+ */
+export function syncedEntriesTouchGlyphTopology(
+    entries: ChangeLogEntry[]
+): boolean {
+    if (!entries.length) {
+        return true;
+    }
+    return entries.some((entry) => {
+        if (entry.glyphRenames?.length) {
+            return true;
+        }
+        if (entry.semanticChangeLogEntries?.length) {
+            return syncedEntriesTouchGlyphTopology(
+                entry.semanticChangeLogEntries
+            );
+        }
+        const path = entry.path ?? '';
+        if (!path) {
+            return true;
+        }
+        const segments = getPathSegments(path);
+        if (!segments.length) {
+            return true;
+        }
+        const root = segments[0];
+        if (
+            root === 'font' ||
+            root === 'glyphOrder' ||
+            root === 'glyphCatalog'
+        ) {
+            return true;
+        }
+        if (root !== 'glyphs') {
+            return false;
+        }
+        if (segments.length <= 2) {
+            return true;
+        }
+        if (segments[2] === 'name') {
+            return true;
+        }
+        if (segments[2] === 'layers') {
+            if (segments.length <= 4) {
+                return true;
+            }
+            const drawingField = segments[4];
+            if (
+                drawingField === 'shapes' ||
+                drawingField === DRAWING_SHAPE_DATA_KEY ||
+                drawingField === 'shapeOrder'
+            ) {
+                return true;
+            }
+        }
+        return false;
+    });
 }
 
 /** Detect whether a committed entry changed the component graph of its glyph. */
@@ -3350,6 +3471,7 @@ export async function handleCommittedChangeRefresh(
     // The overview and filters follow the change even when the canvas
     // refresh or the compile fails; a tile otherwise keeps the old outline.
     let compileCompleted = false;
+    let postCommitUiPromise: Promise<void> | null = null;
     try {
         const localUndoRedoVisualSync =
             origin === 'local'
@@ -3360,6 +3482,12 @@ export async function handleCommittedChangeRefresh(
                   )
                 : null;
         await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+        const settledWorkerCachePromise =
+            (
+                window.fontManager as
+                    | { workerCacheUpdatePromise?: Promise<void> | null }
+                    | undefined
+            )?.workerCacheUpdatePromise ?? null;
 
         const replayTargets = collectReplayTargetsFromEntries(entries);
         const selectedDrawingId =
@@ -3381,12 +3509,18 @@ export async function handleCommittedChangeRefresh(
                       selectedGlyphName
                   )
                 : {};
+        const isOutlineUnaffectedCommit =
+            entries.length > 0 &&
+            entries.every(isOverviewOutlineUnaffectedEntry);
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];
         if (isRemote) {
             refreshOptions = {
                 skipDeferredCanvasRepaint: appliedIdleViewLock,
+                ...(isOutlineUnaffectedCommit
+                    ? { skipLayerDataFetch: true }
+                    : {}),
                 ...(Object.keys(liveAdvanceDeltas).length > 0
                     ? { liveAdvanceDeltas }
                     : {})
@@ -3405,7 +3539,8 @@ export async function handleCommittedChangeRefresh(
                 !isUndoRedoPacket &&
                 !requiresBackgroundDrawingRefresh &&
                 (localCompileContext?.editType === 'outline' ||
-                    localCompileContext?.editType === 'anchor') &&
+                    localCompileContext?.editType === 'anchor' ||
+                    localCompileContext?.editType === 'sidebearing') &&
                 selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
             const hasLiveAdvancePreview =
                 !isUndoRedoPacket && hasLocalLiveAdvancePreview(entries);
@@ -3428,7 +3563,9 @@ export async function handleCommittedChangeRefresh(
                     !requiresBackgroundDrawingRefresh &&
                     !localUndoRedoVisualSync!
                         .deferAdvanceRefreshUntilCommittedCanvas,
-                skipLayerDataFetch: localUndoRedoVisualSync!.skipLayerDataFetch,
+                skipLayerDataFetch:
+                    localUndoRedoVisualSync!.skipLayerDataFetch ||
+                    isOutlineUnaffectedCommit,
                 preferExactDrawingDataRefresh: canPreferExactLocalVisualRefresh,
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };
@@ -3445,19 +3582,22 @@ export async function handleCommittedChangeRefresh(
         if (
             !(await awaitCommittedEditingCompileReady(
                 isUndoRedoPacket,
-                awaitWorkerSync
+                awaitWorkerSync,
+                settledWorkerCachePromise
             ))
         ) {
             window.glyphCanvas?.clearIdleViewLock?.();
             return;
         }
+        postCommitUiPromise = refreshPostCommitUi();
+        postCommitUiPromise.catch(() => undefined);
         await requestCompile(changeSource, editType);
         compileCompleted = true;
     } finally {
         if (appliedIdleViewLock && !compileCompleted) {
             window.glyphCanvas?.clearIdleViewLock?.();
         }
-        await refreshPostCommitUi();
+        await (postCommitUiPromise ?? refreshPostCommitUi());
     }
 }
 
@@ -3741,9 +3881,18 @@ function initializeBridge(detail: FontModelReadyDetail): void {
             return;
         }
 
+        const prevModel = fm.currentFont.fontModel;
         // Rebuild Font model from the patched babelfontData
-        fm.currentFont.fontModel = Font.fromData(fm.currentFont.babelfontData);
-        window.currentFontModel = fm.currentFont.fontModel;
+        const nextModel = Font.fromData(fm.currentFont.babelfontData);
+        if (
+            prevModel &&
+            options?.syncedEntries?.length &&
+            !syncedEntriesTouchGlyphTopology(options.syncedEntries)
+        ) {
+            nextModel.carryPureTopologyCachesFrom(prevModel);
+        }
+        fm.currentFont.fontModel = nextModel;
+        window.currentFontModel = nextModel;
 
         window.dispatchEvent(new CustomEvent('fontModelSync'));
     });
@@ -3965,6 +4114,122 @@ function initializeBridge(detail: FontModelReadyDetail): void {
         ).unloadWorkerDocuments?.(documentIds);
     });
 
+    type PendingUnifiedWorkerBatch = {
+        seen: number;
+        count: number;
+        lastUpdate: Uint8Array;
+        lastDocumentId?: string;
+        lastGlyphDocumentId?: string;
+        changedGlyphs: Set<string>;
+        nonGlyphChangeHints: Set<string>;
+        drawingTargets: Map<string, WorkerReplayTarget>;
+        glyphRenames: Array<{ oldName: string; newName: string }>;
+        invalidateLayoutClosure: boolean;
+        metaChanged: boolean;
+        allLocal: boolean;
+        microtaskScheduled: boolean;
+        completionPromise: Promise<void>;
+        resolveCompletion: (p: Promise<void>) => void;
+    };
+    const pendingUnifiedWorkerBatches = new Map<
+        string,
+        PendingUnifiedWorkerBatch
+    >();
+
+    const emitWorkerYjsUpdate = (params: {
+        update: Uint8Array;
+        changedGlyphs: string[];
+        nonGlyphChangeHints: string[];
+        drawingTargets: WorkerReplayTarget[];
+        glyphRenames: Array<{ oldName: string; newName: string }>;
+        invalidateLayoutClosure: boolean;
+        documentId?: string;
+        skipRestingCheck: boolean;
+    }): Promise<void> => {
+        const workerUpdateOptions = {
+            invalidateLayoutClosure: params.invalidateLayoutClosure,
+            nonGlyphChangeHints: params.nonGlyphChangeHints,
+            ...(params.glyphRenames.length
+                ? { glyphRenames: params.glyphRenames }
+                : undefined),
+            ...(params.drawingTargets.length
+                ? { layerTargets: params.drawingTargets }
+                : undefined),
+            documentId: params.documentId,
+            ...(params.skipRestingCheck
+                ? { skipRestingCheck: true }
+                : undefined)
+        };
+
+        const forwarded =
+            window.fontManager?.forwardWorkerYjsUpdate?.(
+                params.update,
+                params.changedGlyphs,
+                workerUpdateOptions
+            ) ?? Promise.resolve(false);
+        const trackedForward = trackWorkerForward(
+            forwarded,
+            'Failed to forward a Yjs update to the compile worker'
+        );
+
+        // CT-32: In shared-memory unified mode, fontCompilation already
+        // publishes SHARED_ACTIVE_FONT for this update; wait for it and
+        // pass skipPublish: true so fullFontCompilation only invalidates
+        // its worker's derived caches without double-publishing.
+        const alreadyPublishingSharedFont =
+            Boolean(window.fontManager?.forwardWorkerYjsUpdate) &&
+            fontCompilation.isSharedMemoryUnifiedMode?.() === true;
+        const mirrorUpdate = () =>
+            fullFontCompilation.mirrorYjsUpdate({
+                update: params.update,
+                changedGlyphs: params.changedGlyphs,
+                ...workerUpdateOptions,
+                ...(alreadyPublishingSharedFont
+                    ? { skipPublish: true }
+                    : undefined)
+            });
+        // Queued behind the worker's seed and earlier updates: one it
+        // missed would leave every later update of that document pending.
+        void (
+            alreadyPublishingSharedFont
+                ? forwarded.then(() => mirrorUpdate())
+                : mirrorUpdate()
+        ).catch((error: unknown) => {
+            // The worker’s copy is a compile cache; the next compile
+            // reads the bridge’s documents whole. The failure itself
+            // is shown, never swallowed.
+            fullFontCompilation.setWorkerCacheDocumentReady(false);
+            reportWorkerDocumentFailure(
+                'Failed to mirror Yjs update to full compile worker',
+                error
+            );
+        });
+        return trackedForward;
+    };
+
+    const flushUnifiedWorkerBatch = (batchId: string): Promise<void> | null => {
+        const batch = pendingUnifiedWorkerBatches.get(batchId);
+        if (!batch) {
+            return null;
+        }
+        pendingUnifiedWorkerBatches.delete(batchId);
+        const effectiveDocumentId = batch.metaChanged
+            ? undefined
+            : (batch.lastGlyphDocumentId ?? batch.lastDocumentId);
+        const tracked = emitWorkerYjsUpdate({
+            update: batch.lastUpdate,
+            changedGlyphs: Array.from(batch.changedGlyphs),
+            nonGlyphChangeHints: Array.from(batch.nonGlyphChangeHints),
+            drawingTargets: Array.from(batch.drawingTargets.values()),
+            glyphRenames: batch.glyphRenames,
+            invalidateLayoutClosure: batch.invalidateLayoutClosure,
+            documentId: effectiveDocumentId,
+            skipRestingCheck: batch.allLocal
+        });
+        batch.resolveCompletion(tracked);
+        return tracked;
+    };
+
     bridge.setYjsWorkerCallback(
         (update, changeLogEntries, documentId, options) => {
             // The worker validates a rename against every renamed shard at once,
@@ -4012,61 +4277,108 @@ function initializeBridge(detail: FontModelReadyDetail): void {
                 shouldInvalidateLayoutClosureForCommittedEntries(
                     changeLogEntries
                 );
-            const workerUpdateOptions = {
-                invalidateLayoutClosure,
+
+            // PM-34: In shared-memory unified mode, the compile workers hold no
+            // Y.Docs and read SHARED_ACTIVE_FONT directly. Coalesce multi-shard
+            // uiBatch commits into a single worker sync + mirror invalidation.
+            const uiBatch = options?.uiBatch;
+            if (
+                fontCompilation.isSharedMemoryUnifiedMode?.() === true &&
+                uiBatch &&
+                uiBatch.count > 1
+            ) {
+                let batch = pendingUnifiedWorkerBatches.get(uiBatch.id);
+                if (!batch) {
+                    let resolveCompletion!: (p: Promise<void>) => void;
+                    const completionPromise = new Promise<void>((resolve) => {
+                        resolveCompletion = (p) => {
+                            void p.then(resolve, resolve);
+                        };
+                    });
+                    batch = {
+                        seen: 0,
+                        count: uiBatch.count,
+                        lastUpdate: update,
+                        lastDocumentId: documentId,
+                        changedGlyphs: new Set(),
+                        nonGlyphChangeHints: new Set(),
+                        drawingTargets: new Map(),
+                        glyphRenames: [],
+                        invalidateLayoutClosure: false,
+                        metaChanged: false,
+                        allLocal: true,
+                        microtaskScheduled: false,
+                        completionPromise,
+                        resolveCompletion
+                    };
+                    pendingUnifiedWorkerBatches.set(uiBatch.id, batch);
+                }
+                batch.seen += 1;
+                batch.lastUpdate = update;
+                batch.lastDocumentId = documentId;
+                if (
+                    typeof documentId === 'string' &&
+                    documentId.startsWith('glyph:')
+                ) {
+                    batch.lastGlyphDocumentId = documentId;
+                }
+                for (const glyphName of changedGlyphs) {
+                    batch.changedGlyphs.add(glyphName);
+                }
+                for (const hint of nonGlyphChangeHints) {
+                    batch.nonGlyphChangeHints.add(hint);
+                }
+                for (const target of drawingTargets) {
+                    batch.drawingTargets.set(
+                        `${target.glyphName}\0${target.layerId}`,
+                        target
+                    );
+                }
+                if (glyphRenames.length) {
+                    batch.glyphRenames.push(...glyphRenames);
+                }
+                if (invalidateLayoutClosure) {
+                    batch.invalidateLayoutClosure = true;
+                }
+                const shardMetaChanged =
+                    invalidateLayoutClosure ||
+                    nonGlyphChangeHints.length > 0 ||
+                    glyphRenames.length > 0 ||
+                    !documentId ||
+                    (!documentId.startsWith('glyph:') &&
+                        !documentId.startsWith('catalog:'));
+                if (shardMetaChanged) {
+                    batch.metaChanged = true;
+                }
+                if (options?.origin !== 'local') {
+                    batch.allLocal = false;
+                }
+                if (batch.seen >= batch.count) {
+                    latestWorkerForward =
+                        flushUnifiedWorkerBatch(uiBatch.id) ??
+                        Promise.resolve();
+                } else {
+                    latestWorkerForward = batch.completionPromise;
+                    if (!batch.microtaskScheduled) {
+                        batch.microtaskScheduled = true;
+                        const batchId = uiBatch.id;
+                        queueMicrotask(() => {
+                            flushUnifiedWorkerBatch(batchId);
+                        });
+                    }
+                }
+                return;
+            }
+
+            latestWorkerForward = emitWorkerYjsUpdate({
+                update,
+                changedGlyphs,
                 nonGlyphChangeHints,
-                ...(glyphRenames.length ? { glyphRenames } : undefined),
-                ...(drawingTargets.length
-                    ? { layerTargets: drawingTargets }
-                    : undefined),
+                drawingTargets,
+                glyphRenames,
+                invalidateLayoutClosure,
                 documentId,
-                ...(options?.origin === 'local'
-                    ? { skipRestingCheck: true }
-                    : undefined)
-            };
-
-            const forwarded =
-                window.fontManager?.forwardWorkerYjsUpdate?.(
-                    update,
-                    changedGlyphs,
-                    workerUpdateOptions
-                ) ?? Promise.resolve(false);
-            latestWorkerForward = trackWorkerForward(
-                forwarded,
-                'Failed to forward a Yjs update to the compile worker'
-            );
-
-            // CT-32: In shared-memory unified mode, fontCompilation already
-            // publishes SHARED_ACTIVE_FONT for this update; wait for it and
-            // pass skipPublish: true so fullFontCompilation only invalidates
-            // its worker's derived caches without double-publishing.
-            const alreadyPublishingSharedFont =
-                Boolean(window.fontManager?.forwardWorkerYjsUpdate) &&
-                fontCompilation.isSharedMemoryUnifiedMode?.() === true;
-            const mirrorUpdate = () =>
-                fullFontCompilation.mirrorYjsUpdate({
-                    update,
-                    changedGlyphs,
-                    ...workerUpdateOptions,
-                    ...(alreadyPublishingSharedFont
-                        ? { skipPublish: true }
-                        : undefined)
-                });
-            // Queued behind the worker's seed and earlier updates: one it
-            // missed would leave every later update of that document pending.
-            void (
-                alreadyPublishingSharedFont
-                    ? forwarded.then(() => mirrorUpdate())
-                    : mirrorUpdate()
-            ).catch((error: unknown) => {
-                // The worker’s copy is a compile cache; the next compile
-                // reads the bridge’s documents whole. The failure itself
-                // is shown, never swallowed.
-                fullFontCompilation.setWorkerCacheDocumentReady(false);
-                reportWorkerDocumentFailure(
-                    'Failed to mirror Yjs update to full compile worker',
-                    error
-                );
+                skipRestingCheck: options?.origin === 'local'
             });
         }
     );

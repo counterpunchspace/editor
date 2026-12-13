@@ -854,7 +854,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
             'change-bridge-local',
@@ -918,7 +918,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
             'change-bridge-local',
@@ -1065,7 +1065,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1171,7 +1171,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1284,7 +1284,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1389,7 +1389,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1551,7 +1551,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1646,7 +1646,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -1713,7 +1713,7 @@ describe('handleRemoteChangeRefresh', () => {
             sidebarErrorDisplay.showError = originalShowError;
         }
 
-        expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+        expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
         expect(sendMessageMock).not.toHaveBeenCalled();
         expect(showErrorMock).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
@@ -5910,7 +5910,7 @@ describe('committed undo/redo compile requests', () => {
             );
 
             expect(refreshWorkerCacheForReplayTargets).not.toHaveBeenCalled();
-            expect(awaitWorkerSync).toHaveBeenCalledTimes(2);
+            expect(awaitWorkerSync).toHaveBeenCalledTimes(1);
             expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
         } finally {
             hasWorkerCacheDocument.mockRestore();
@@ -6693,5 +6693,180 @@ describe('takeCommittedUiRefresh', () => {
         );
         expect(done.entries).toBe(entries);
         expect(done.workerForwards).toHaveLength(1);
+    });
+});
+
+const {
+    isOverviewOutlineUnaffectedEntry,
+    syncedEntriesTouchGlyphTopology
+} = require('../js/change-bridge-init');
+const { Font } = require('../js/babelfont-model');
+
+describe('PM-35: isOverviewOutlineUnaffectedEntry', () => {
+    test.each([
+        'masters.0.kerning.A:V',
+        'masters.0.kerning_rtl.alef:beh',
+        'first_kern_groups.A',
+        'second_kern_groups.V',
+        'names.family_name.dflt',
+        'features.features.0.code',
+        'instances.0.name',
+        'version.0',
+        'date',
+        'note',
+        'format_specific.foo',
+        'glyphCatalog.id-1.codepoints',
+        'masters.0.name.dflt',
+        'masters.0.guides.0.pos.x',
+        'masters.0.format_specific.custom'
+    ])('returns true for outline-unaffected path %s', (path) => {
+        expect(isOverviewOutlineUnaffectedEntry({ path })).toBe(true);
+    });
+
+    test.each([
+        'axes.0.default',
+        'upm',
+        'custom_opentype_values.hhea_ascender',
+        'masters',
+        'masters.0',
+        'masters.0.location.wght',
+        'masters.0.metrics.Ascender',
+        'glyphOrder',
+        'glyphs.A:',
+        'glyphs.A.layers.l1.shapes.0.nodes.0.x',
+        ''
+    ])('returns false for outline-affecting path %s', (path) => {
+        expect(isOverviewOutlineUnaffectedEntry({ path })).toBe(false);
+    });
+
+    test('recurses into semanticChangeLogEntries', () => {
+        expect(
+            isOverviewOutlineUnaffectedEntry({
+                path: 'font',
+                semanticChangeLogEntries: [
+                    { path: 'features.features.0.code' },
+                    { path: 'masters.0.kerning.A:V' }
+                ]
+            })
+        ).toBe(true);
+        expect(
+            isOverviewOutlineUnaffectedEntry({
+                path: 'font',
+                semanticChangeLogEntries: [
+                    { path: 'features.features.0.code' },
+                    { path: 'upm' }
+                ]
+            })
+        ).toBe(false);
+    });
+});
+
+describe('PM-37: syncedEntriesTouchGlyphTopology and Font.carryPureTopologyCachesFrom', () => {
+    test('classifies non-topology vs topology-touching entries', () => {
+        expect(
+            syncedEntriesTouchGlyphTopology([
+                { path: 'masters.0.kerning.A:V' },
+                { path: 'features.features.0.code' },
+                { path: 'glyphs.A.layers.l1.width' },
+                { path: 'glyphs.A.layers.l1.anchors.0.x' }
+            ])
+        ).toBe(false);
+        expect(
+            syncedEntriesTouchGlyphTopology([
+                { path: 'glyphs.A.layers.l1.shapes.0.reference' }
+            ])
+        ).toBe(true);
+        expect(syncedEntriesTouchGlyphTopology([{ path: 'glyphOrder' }])).toBe(
+            true
+        );
+        expect(syncedEntriesTouchGlyphTopology([{ path: 'glyphs.A:' }])).toBe(
+            true
+        );
+        expect(
+            syncedEntriesTouchGlyphTopology([
+                {
+                    path: 'masters.0.kerning.A:V',
+                    glyphRenames: [{ oldName: 'A', newName: 'B' }]
+                }
+            ])
+        ).toBe(true);
+        expect(syncedEntriesTouchGlyphTopology([])).toBe(true);
+    });
+
+    test('carryPureTopologyCachesFrom copies pure topology caches for matching docHandle and leaves metrics-key cache null', () => {
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { dflt: 'Regular' },
+                    location: {},
+                    metrics: {},
+                    kerning: {}
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'A',
+                    codepoints: [65],
+                    layers: [
+                        {
+                            id: 'l1',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    name: 'Adieresis',
+                    codepoints: [196],
+                    layers: [
+                        {
+                            id: 'l2',
+                            width: 600,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    reference: 'A',
+                                    transform: [1, 0, 0, 1, 0, 0]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        };
+        const prev = Font.fromData(fontData);
+        // Populate pure topology caches on prev.
+        expect(
+            prev.collectComponentDependentGlyphs(['A']).has('Adieresis')
+        ).toBe(true);
+        expect(prev.getGlyphNamesByLengthDesc()).toEqual(['Adieresis', 'A']);
+        expect(prev._getGlyphNameSet().has('Adieresis')).toBe(true);
+        prev._metricsKeyDependencyEntries = [{ dummy: true }];
+
+        const nextSameHandle = new Font(prev.docHandle);
+        nextSameHandle.carryPureTopologyCachesFrom(prev);
+        expect(nextSameHandle._reverseComponentIndex).toBe(
+            prev._reverseComponentIndex
+        );
+        expect(nextSameHandle._forwardComponentIndex).toBe(
+            prev._forwardComponentIndex
+        );
+        expect(nextSameHandle._glyphNamesByLengthDesc).toBe(
+            prev._glyphNamesByLengthDesc
+        );
+        expect(nextSameHandle._glyphNameSet).toBe(prev._glyphNameSet);
+        expect(nextSameHandle._metricsKeyDependencyEntries).toBeNull();
+
+        // Different docHandle must NOT copy caches.
+        const nextDiffHandle = Font.fromData(
+            JSON.parse(JSON.stringify(fontData))
+        );
+        nextDiffHandle.carryPureTopologyCachesFrom(prev);
+        expect(nextDiffHandle._reverseComponentIndex).toBeNull();
+        expect(nextDiffHandle._glyphNamesByLengthDesc).toBeNull();
     });
 });

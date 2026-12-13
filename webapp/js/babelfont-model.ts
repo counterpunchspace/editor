@@ -16927,6 +16927,30 @@ export class Font extends ModelBase {
     }
 
     /**
+     * Carry pure glyph-topology caches (`_reverseComponentIndex`,
+     * `_forwardComponentIndex`, `_glyphNamesByLengthDesc`, `_glyphNameSet`)
+     * from a previous `Font` wrapper backed by the same `RustDocStore` handle
+     * when the sync did not touch glyph membership, names, or component shapes.
+     * `_metricsKeyDependencyEntries` is left null so metrics-key edits rebuild
+     * it lazily on demand.
+     */
+    carryPureTopologyCachesFrom(prev: Font): void {
+        if (!prev || prev === this || prev._docHandle !== this._docHandle) {
+            return;
+        }
+        if (prev._reverseComponentIndex && prev._forwardComponentIndex) {
+            this._reverseComponentIndex = prev._reverseComponentIndex;
+            this._forwardComponentIndex = prev._forwardComponentIndex;
+        }
+        if (prev._glyphNamesByLengthDesc) {
+            this._glyphNamesByLengthDesc = prev._glyphNamesByLengthDesc;
+        }
+        if (prev._glyphNameSet) {
+            this._glyphNameSet = prev._glyphNameSet;
+        }
+    }
+
+    /**
      * Incrementally update cached component & metrics-key dependency graphs
      * for a small set of modified glyphs without re-scanning the entire font.
      */

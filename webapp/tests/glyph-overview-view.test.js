@@ -288,4 +288,92 @@ describe('GlyphOverviewView second instance', () => {
         second.destroy();
         third.destroy();
     });
+
+    test('PM-31: refreshChangedGlyphTiles ignores stale response after font switch or cache release', async () => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const view = new GlyphOverviewView(host);
+        await view.setGlyphs([{ id: 'a', name: 'a' }]);
+        await view.ensureTilesRendered(1);
+
+        let answerFontSwitch;
+        window.fontCompilation.sendMessage.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    answerFontSwitch = resolve;
+                })
+        );
+        const fontSwitchRefresh = view.refreshChangedGlyphTiles(['a']);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        // Simulate switching to another font while the outline request is in flight.
+        const origKey = view.overviewFontIdentityKey.bind(view);
+        let activeFontKey = 'font-B';
+        view.overviewFontIdentityKey = () => activeFontKey;
+
+        answerFontSwitch({
+            outlinesJson: JSON.stringify([
+                { name: 'a', outline: 'stale-font-A' }
+            ])
+        });
+        await fontSwitchRefresh;
+        expect(view.tiles.get('a').cachedData?.outline).not.toBe(
+            'stale-font-A'
+        );
+
+        // Restore key and verify releaseTileCaches() drops in-flight refreshes.
+        view.overviewFontIdentityKey = origKey;
+        let answerRelease;
+        window.fontCompilation.sendMessage.mockImplementationOnce(
+            () =>
+                new Promise((resolve) => {
+                    answerRelease = resolve;
+                })
+        );
+        const releaseRefresh = view.refreshChangedGlyphTiles(['a']);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        view.releaseTileCaches();
+        answerRelease({
+            outlinesJson: JSON.stringify([
+                { name: 'a', outline: 'stale-released' }
+            ])
+        });
+        await releaseRefresh;
+        expect(view.tiles.get('a').cachedData).toBeUndefined();
+
+        // Out-of-order refreshChangedGlyphTiles: older response must not overwrite newer one.
+        let answerFirst;
+        let answerSecond;
+        window.fontCompilation.sendMessage
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        answerFirst = resolve;
+                    })
+            )
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        answerSecond = resolve;
+                    })
+            );
+        const firstRefresh = view.refreshChangedGlyphTiles(['a']);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const secondRefresh = view.refreshChangedGlyphTiles(['a']);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        answerSecond({
+            outlinesJson: JSON.stringify([{ name: 'a', outline: 'newer-edit' }])
+        });
+        await secondRefresh;
+        expect(view.tiles.get('a').cachedData.outline).toBe('newer-edit');
+
+        answerFirst({
+            outlinesJson: JSON.stringify([{ name: 'a', outline: 'older-edit' }])
+        });
+        await firstRefresh;
+        expect(view.tiles.get('a').cachedData.outline).toBe('newer-edit');
+
+        view.destroy();
+    });
 });

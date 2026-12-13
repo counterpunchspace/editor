@@ -440,6 +440,7 @@ export type YjsWorkerCallback = (
     options?: {
         renameBatch?: WorkerRenameBatchPart;
         origin?: 'local' | 'remote';
+        uiBatch?: CommittedUiBatch;
     }
 ) => void;
 
@@ -2167,7 +2168,11 @@ export class PatchSyncEngine {
     private _onDirty: (() => void) | null = null;
     /** Callback after _syncJsonFromYDoc (undo/redo/remote) for external resync */
     private _onAfterSync:
-        ((options?: { drawingScoped?: boolean }) => void) | null = null;
+        | ((options?: {
+              drawingScoped?: boolean;
+              syncedEntries?: ChangeLogEntry[];
+          }) => void)
+        | null = null;
     /** Nested HTTP hydrate applies one Font.fromData at the end, not per shard. */
     private _afterSyncDeferDepth = 0;
     private _afterSyncSkipped = false;
@@ -9240,7 +9245,12 @@ export class PatchSyncEngine {
                     update,
                     describedEntries,
                     documentId,
-                    { origin: 'local' }
+                    {
+                        origin: 'local',
+                        ...(options?.uiBatch
+                            ? { uiBatch: options.uiBatch }
+                            : {})
+                    }
                 );
             }
             // This window's UI listeners coalesce a uiBatch and still see
@@ -11014,7 +11024,12 @@ export class PatchSyncEngine {
     }
 
     /** Register a callback for after _syncJsonFromYDoc (undo/redo/remote). */
-    onAfterSync(cb: (options?: { drawingScoped?: boolean }) => void): void {
+    onAfterSync(
+        cb: (options?: {
+            drawingScoped?: boolean;
+            syncedEntries?: ChangeLogEntry[];
+        }) => void
+    ): void {
         this._onAfterSync = cb;
     }
 
@@ -11058,12 +11073,15 @@ export class PatchSyncEngine {
      * may hold an edit made while it ran: the before-listeners let it write
      * that edit first, and the rebuild is reported and traced.
      */
-    private _runAfterSyncRebuild(cause: GlyphModelRebuildCause): void {
+    private _runAfterSyncRebuild(
+        cause: GlyphModelRebuildCause,
+        syncedEntries?: ChangeLogEntry[]
+    ): void {
         if (!this._onAfterSync) {
             return;
         }
         this._withGlyphModelRebuild(cause, null, () => {
-            this._onAfterSync?.();
+            this._onAfterSync?.(syncedEntries ? { syncedEntries } : undefined);
             this._noteGlyphModelRebuilt(null);
         });
     }
@@ -11077,7 +11095,10 @@ export class PatchSyncEngine {
         }
     }
 
-    private _remoteAfterSyncBatch: { pending: boolean } | null = null;
+    private _remoteAfterSyncBatch: {
+        pending: boolean;
+        entries: ChangeLogEntry[];
+    } | null = null;
 
     /**
      * Apply several remote updates in one synchronous batch (a linked-window
@@ -11090,7 +11111,10 @@ export class PatchSyncEngine {
             fn();
             return;
         }
-        const batch = { pending: false };
+        const batch: { pending: boolean; entries: ChangeLogEntry[] } = {
+            pending: false,
+            entries: []
+        };
         this._remoteAfterSyncBatch = batch;
         // A linked window's commit arrives here as one packet per document;
         // main projects the catalog and font-deps for it once, not per packet.
@@ -11101,7 +11125,7 @@ export class PatchSyncEngine {
             this._releaseCatalogDefer();
             this._remoteAfterSyncBatch = null;
             if (batch.pending) {
-                this._runAfterSyncRebuild('remote-update');
+                this._runAfterSyncRebuild('remote-update', batch.entries);
             }
         }
     }
@@ -11719,7 +11743,7 @@ export class PatchSyncEngine {
                 () => this._syncRemoteJsonFromYDoc(commit.changeLogEntries),
                 { runBeforeListeners: false }
             );
-            this._onAfterSync?.();
+            this._onAfterSync?.({ syncedEntries: commit.changeLogEntries });
         }
 
         return {
@@ -14048,8 +14072,13 @@ export class PatchSyncEngine {
                     }
                 }
 
+                const syncedEntries = metadataEntries?.length
+                    ? metadataEntries
+                    : [entry];
                 this._onAfterSync?.(
-                    drawingSyncTargets ? { drawingScoped: true } : undefined
+                    drawingSyncTargets
+                        ? { drawingScoped: true, syncedEntries }
+                        : { syncedEntries }
                 );
                 this._onDirty?.();
                 if (!this._isApplyingRemote) {
@@ -14544,8 +14573,11 @@ export class PatchSyncEngine {
             );
             if (this._remoteAfterSyncBatch) {
                 this._remoteAfterSyncBatch.pending = true;
+                this._remoteAfterSyncBatch.entries.push(
+                    ...effectiveRemoteEntries
+                );
             } else {
-                this._onAfterSync?.();
+                this._onAfterSync?.({ syncedEntries: effectiveRemoteEntries });
             }
             this._onDirty?.();
             if (undoableRemoteEntries.length > 0) {
@@ -14973,6 +15005,12 @@ export class PatchSyncEngine {
         >();
         const glyphNames = new Set<string>();
         const topLevelKeys = new Set<string>();
+        let allMastersEntriesAreKerningPairs = true;
+        const kerningPairTargets: Array<{
+            stationIndex: number;
+            kerningField: 'kerning' | 'kerning_rtl';
+            pair: string;
+        }> = [];
         let syncEntireFont = entries.length === 0;
 
         const parsedEntries: Array<{
@@ -15013,6 +15051,27 @@ export class PatchSyncEngine {
             }
             if (topLevelKey !== 'glyphs') {
                 topLevelKeys.add(topLevelKey);
+                if (topLevelKey === 'masters') {
+                    const stationIndex = Number(pathSegments[1]);
+                    const field = pathSegments[2];
+                    if (
+                        pathSegments.length === 4 &&
+                        Number.isInteger(stationIndex) &&
+                        stationIndex >= 0 &&
+                        String(stationIndex) === String(pathSegments[1]) &&
+                        (field === 'kerning' || field === 'kerning_rtl') &&
+                        typeof pathSegments[3] === 'string' &&
+                        pathSegments[3].length > 0
+                    ) {
+                        kerningPairTargets.push({
+                            stationIndex,
+                            kerningField: field,
+                            pair: pathSegments[3]
+                        });
+                    } else {
+                        allMastersEntriesAreKerningPairs = false;
+                    }
+                }
                 continue;
             }
 
@@ -15110,6 +15169,14 @@ export class PatchSyncEngine {
             this._patchGlyphFromYDoc(glyphName);
         }
         for (const key of topLevelKeys) {
+            if (
+                key === 'masters' &&
+                allMastersEntriesAreKerningPairs &&
+                kerningPairTargets.length > 0 &&
+                this._patchKerningPairsFromYDoc(kerningPairTargets)
+            ) {
+                continue;
+            }
             this._syncTopLevelFontKeyFromYDoc(key);
         }
 
@@ -15718,6 +15785,86 @@ export class PatchSyncEngine {
         if (nextGlyphs.length > 0 || Array.isArray(fontRecord.glyphs)) {
             fontRecord.glyphs = nextGlyphs;
         }
+    }
+
+    /**
+     * Patch individual kerning pair entries on `fontRecord.masters[idx]`
+     * directly from the kerning shard (layout 2) or station Y.Map (legacy),
+     * avoiding `_readAllKerningPairsByStation()` and a full `masters` rewrite.
+     */
+    private _patchKerningPairsFromYDoc(
+        targets: Array<{
+            stationIndex: number;
+            kerningField: 'kerning' | 'kerning_rtl';
+            pair: string;
+        }>
+    ): boolean {
+        const fontRecord = this._docView() as Record<string, unknown> | null;
+        if (!fontRecord || !Array.isArray(fontRecord.masters)) {
+            return false;
+        }
+        const masters = fontRecord.masters as unknown[];
+        const layout = this.roomLayout;
+
+        for (const { stationIndex, kerningField, pair } of targets) {
+            if (stationIndex < 0 || stationIndex >= masters.length) {
+                return false;
+            }
+            const station = masters[stationIndex];
+            if (
+                !station ||
+                typeof station !== 'object' ||
+                Array.isArray(station)
+            ) {
+                return false;
+            }
+            const stationRecord = station as Record<string, unknown>;
+
+            let nextValue: unknown;
+            if (layout) {
+                const direction = kerningFieldDirection(kerningField);
+                if (!direction) {
+                    return false;
+                }
+                const stationId = this._stationIdAt(stationIndex);
+                if (!stationId) {
+                    return false;
+                }
+                nextValue = this._kerningBucketMap(pair).get(
+                    kerningKey(stationId, direction, pair)
+                );
+            } else {
+                const yVal = getYPath(this.fontMap, [
+                    'masters',
+                    stationIndex,
+                    kerningField,
+                    pair
+                ]);
+                nextValue = yVal === undefined ? undefined : fromYType(yVal);
+            }
+
+            const existingMap = stationRecord[kerningField];
+            if (nextValue === undefined || nextValue === null) {
+                if (
+                    existingMap &&
+                    typeof existingMap === 'object' &&
+                    !Array.isArray(existingMap)
+                ) {
+                    delete (existingMap as Record<string, unknown>)[pair];
+                }
+            } else {
+                if (
+                    !existingMap ||
+                    typeof existingMap !== 'object' ||
+                    Array.isArray(existingMap)
+                ) {
+                    stationRecord[kerningField] = { [pair]: nextValue };
+                } else {
+                    (existingMap as Record<string, unknown>)[pair] = nextValue;
+                }
+            }
+        }
+        return true;
     }
 
     private _syncTopLevelFontKeyFromYDoc(key: string): void {
@@ -16573,7 +16720,7 @@ export class PatchSyncEngine {
                 () => this._syncRemoteJsonFromYDoc(changeLogEntries),
                 { silent: true }
             );
-            this._onAfterSync?.();
+            this._onAfterSync?.({ syncedEntries: changeLogEntries });
             this._onDirty?.();
 
             if (

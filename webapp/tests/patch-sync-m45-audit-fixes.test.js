@@ -886,4 +886,86 @@ describe('Cycle 45 sync audit fixes', () => {
             receiver.destroy();
         });
     });
+
+    describe('CT-34: single kerning-pair remote/undo sync patches masters[idx] in place', () => {
+        test('kerning and kerning_rtl undo/redo patch in place without calling _readAllKerningPairsByStation', () => {
+            const engine = new PatchSyncEngine('win-ct34');
+            const font = makeFontWithGlyphs(2);
+            font.masters[0].kerning = { 'g0:g1': -20 };
+            font.masters[0].kerning_rtl = { 'g1:g0': -15 };
+            engine.initFromJson(font);
+            engine.adoptRoomLayout({
+                version: 2,
+                catalogBuckets: 4,
+                kerningBuckets: 4
+            });
+
+            engine.beginTransaction('Kern pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            font.masters[0].kerning['g0:g1'] = -50;
+            engine.recordChange(['masters', 0, 'kerning'], 'g0:g1', -20, -50);
+            font.masters[0].kerning_rtl['g1:g0'] = -35;
+            engine.recordChange(
+                ['masters', 0, 'kerning_rtl'],
+                'g1:g0',
+                -15,
+                -35
+            );
+            engine.endTransaction();
+
+            const readAllSpy = jest.spyOn(
+                engine,
+                '_readAllKerningPairsByStation'
+            );
+            const syncTopLevelSpy = jest.spyOn(
+                engine,
+                '_syncTopLevelFontKeyFromYDoc'
+            );
+
+            expect(engine.undo()).not.toBeNull();
+            expect(
+                engine.getFontJsonSnapshot().masters[0].kerning['g0:g1']
+            ).toBe(-20);
+            expect(
+                engine.getFontJsonSnapshot().masters[0].kerning_rtl['g1:g0']
+            ).toBe(-15);
+            expect(readAllSpy).not.toHaveBeenCalled();
+            expect(syncTopLevelSpy).not.toHaveBeenCalledWith('masters');
+
+            expect(engine.redo()).not.toBeNull();
+            expect(
+                engine.getFontJsonSnapshot().masters[0].kerning['g0:g1']
+            ).toBe(-50);
+            expect(
+                engine.getFontJsonSnapshot().masters[0].kerning_rtl['g1:g0']
+            ).toBe(-35);
+            expect(readAllSpy).not.toHaveBeenCalled();
+            expect(syncTopLevelSpy).not.toHaveBeenCalledWith('masters');
+
+            // Deleting a pair (undoing an added pair) also patches in place.
+            engine.beginTransaction('Add kern pair', null, {
+                compileChangeSource: 'keyboard-kerning-value',
+                compileEditType: 'kerning-value'
+            });
+            font.masters[0].kerning['g0:g0'] = -10;
+            engine.recordChange(
+                ['masters', 0, 'kerning'],
+                'g0:g0',
+                undefined,
+                -10
+            );
+            engine.endTransaction();
+
+            expect(engine.undo()).not.toBeNull();
+            expect(
+                'g0:g0' in engine.getFontJsonSnapshot().masters[0].kerning
+            ).toBe(false);
+            expect(readAllSpy).not.toHaveBeenCalled();
+            expect(syncTopLevelSpy).not.toHaveBeenCalledWith('masters');
+
+            engine.destroy();
+        });
+    });
 });

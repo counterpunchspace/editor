@@ -561,6 +561,11 @@ export class GlyphOverviewView {
      */
     protected outlinePaintAllowed = false;
     protected outlineRenderGeneration = 0;
+    /** Bumped on `releaseTileCaches()` and `destroy()` to discard in-flight tile refreshes. */
+    protected tileCacheReleaseGeneration = 0;
+    /** Monotonic counter for `refreshChangedGlyphTiles` so older responses cannot overwrite newer ones. */
+    protected tileRefreshGeneration = 0;
+    protected latestGlyphRefreshGeneration: Map<string, number> = new Map();
     protected intersectionObserver: IntersectionObserver | null = null;
     protected lazyLoadEnabled: boolean = false;
     // Batched lazy loading
@@ -808,6 +813,8 @@ export class GlyphOverviewView {
      */
     public releaseTileCaches(): void {
         this.outlineRenderGeneration += 1;
+        this.tileCacheReleaseGeneration += 1;
+        this.latestGlyphRefreshGeneration.clear();
         this.pendingGlyphIds.clear();
         this.evictAllTileCaches();
     }
@@ -3157,6 +3164,10 @@ export class GlyphOverviewView {
             return;
         }
 
+        const startReleaseGeneration = this.tileCacheReleaseGeneration;
+        const startFontKey = this.overviewFontIdentityKey();
+        const refreshGeneration = ++this.tileRefreshGeneration;
+
         const glyphNameToTile: Map<string, GlyphTile> = new Map();
         for (const name of glyphNames) {
             if (glyphNameToTile.has(name)) continue;
@@ -3167,6 +3178,10 @@ export class GlyphOverviewView {
         const refreshGlyphNames = Array.from(glyphNameToTile.keys());
         if (!refreshGlyphNames.length) return;
 
+        for (const name of refreshGlyphNames) {
+            this.latestGlyphRefreshGeneration.set(name, refreshGeneration);
+        }
+
         try {
             const fontComp = window.fontCompilation;
             if (!fontComp) return;
@@ -3175,6 +3190,12 @@ export class GlyphOverviewView {
             // would draw the old outline, and nothing asks again.
             await window.fontManager?.awaitWorkerCacheUpdate?.();
             await fontComp.awaitWorkerDocumentReadyForCompile?.();
+            if (
+                this.overviewFontIdentityKey() !== startFontKey ||
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
+            ) {
+                return;
+            }
 
             // The location can change while the worker answers (opening a
             // glyph at a station moves the sliders): outlines for the old
@@ -3185,6 +3206,12 @@ export class GlyphOverviewView {
                 refreshGlyphNames,
                 location
             );
+            if (
+                this.overviewFontIdentityKey() !== startFontKey ||
+                this.tileCacheReleaseGeneration !== startReleaseGeneration
+            ) {
+                return;
+            }
             if (
                 sharedOutlineLocationKey(location) !==
                 sharedOutlineLocationKey(this.currentLocation)
@@ -3207,14 +3234,21 @@ export class GlyphOverviewView {
                 false
             );
             if (!Array.isArray(outlines) || !outlines.length) return;
+            const freshOutlines = outlines.filter(
+                (outline) =>
+                    outline?.name &&
+                    this.latestGlyphRefreshGeneration.get(outline.name) ===
+                        refreshGeneration
+            );
+            if (!freshOutlines.length) return;
             storeSharedOutlines(
-                this.overviewFontIdentityKey(),
+                startFontKey,
                 sharedOutlineLocationKey(location),
-                outlines
+                freshOutlines
             );
 
             const dims = this.getTileDimensions();
-            for (const outline of outlines) {
+            for (const outline of freshOutlines) {
                 const tile = outline?.name
                     ? glyphNameToTile.get(outline.name)
                     : undefined;
@@ -4290,6 +4324,8 @@ export class GlyphOverviewView {
         }
         this.lineBreakFocusLock = null;
         this.outlineRenderGeneration += 1;
+        this.tileCacheReleaseGeneration += 1;
+        this.latestGlyphRefreshGeneration.clear();
         this.tileBuildRunId += 1;
         if (this.deferredTileBuildTimer !== null) {
             clearTimeout(this.deferredTileBuildTimer);
