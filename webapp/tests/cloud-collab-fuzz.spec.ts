@@ -10432,9 +10432,10 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     const prevWidth = (snapshot.glyphs.o as any)?.M1?.width;
                     const nextWidth = Math.round(Number(prevWidth ?? 500) + 17);
-                    const prevMWidth = (snapshot.glyphs.m as any)?.M1?.width;
-                    const nextMWidth = Math.round(
-                        Number(prevMWidth ?? 500) + 19
+                    const prevAlefWidth = (snapshot.glyphs['alef-ar'] as any)
+                        ?.M1?.width;
+                    const nextAlefWidth = Math.round(
+                        Number(prevAlefWidth ?? 500) + 19
                     );
                     const browserDesignerDe = `Browser DE ${runId}`;
                     const pyDesignerDflt = `Python DFLT ${runId}`;
@@ -10442,7 +10443,7 @@ test.describe('cloud collaboration fuzz', () => {
                     await mainPage.evaluate(
                         ({
                             targetWidth,
-                            targetMWidth,
+                            targetAlefWidth,
                             designerDe,
                             fuzzMeta
                         }) => {
@@ -10456,14 +10457,15 @@ test.describe('cloud collaboration fuzz', () => {
                                 );
                             }
                             drawing.width = targetWidth;
-                            const glyphM = font?.findGlyph?.('m');
-                            const drawingM = glyphM?.findDrawingById?.('M1');
-                            if (!drawingM) {
+                            const glyphAlef = font?.findGlyph?.('alef-ar');
+                            const drawingAlef =
+                                glyphAlef?.findDrawingById?.('M1');
+                            if (!drawingAlef) {
                                 throw new Error(
-                                    'Phase 2f-py (7/7): m/M1 missing'
+                                    'Phase 2f-py (7/7): alef-ar/M1 missing'
                                 );
                             }
-                            drawingM.width = targetMWidth;
+                            drawingAlef.width = targetAlefWidth;
                             if (!font.names.designer) {
                                 font.names.designer = {};
                             }
@@ -10476,7 +10478,7 @@ test.describe('cloud collaboration fuzz', () => {
                         },
                         {
                             targetWidth: nextWidth,
-                            targetMWidth: nextMWidth,
+                            targetAlefWidth: nextAlefWidth,
                             designerDe: browserDesignerDe,
                             fuzzMeta: fuzzMetaValue
                         }
@@ -10503,13 +10505,13 @@ test.describe('cloud collaboration fuzz', () => {
                         'Phase 2f-py (7/7): Python pushed concurrent anchor + designer edit'
                     ).toBeGreaterThan(0);
                     // FH-30 / CW-33: `concurrent_anchor_only` only pulled `o` +
-                    // `font-core`, leaving `m` unpulled. Mutate `m/M1` locally
-                    // without pushing, call `font.pull()` while dirty, then
-                    // push so both M's width edit and Python's anchor survive.
+                    // `font-core`, leaving `alef-ar` unpulled. Mutate `alef-ar/M1`
+                    // locally without pushing, call `font.pull()` while dirty,
+                    // then push so both M's width edit and Python's anchor survive.
                     const pyDirtyPullRes = await pyPeer.applyBidirectionalEdit(
                         'dirty_pull_then_push',
                         {
-                            glyph: 'm',
+                            glyph: 'alef-ar',
                             drawing: 'M1',
                             anchor: 'fuzz_py_dirty_pull',
                             x: 240,
@@ -10519,15 +10521,15 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                     expect(
                         pyDirtyPullRes.detail.afterPullWidth,
-                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() merged remote m/M1 width'
-                    ).toBe(nextMWidth);
+                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() merged remote alef-ar/M1 width'
+                    ).toBe(nextAlefWidth);
                     expect(
                         pyDirtyPullRes.detail.afterPullHasAnchor,
-                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() preserved local m/M1 anchor'
+                        'Phase 2f-py (7/7): FH-30 dirty Font.pull() preserved local alef-ar/M1 anchor'
                     ).toBe(true);
                     expect(
                         pyDirtyPullRes.push.pushed_shards.length,
-                        'Phase 2f-py (7/7): FH-30 Python pushed dirty-pulled m/M1 anchor'
+                        'Phase 2f-py (7/7): FH-30 Python pushed dirty-pulled alef-ar/M1 anchor'
                     ).toBeGreaterThan(0);
                     let pyVerifyPromise: ReturnType<
                         typeof pyPeer.pullAndVerify
@@ -10559,19 +10561,19 @@ test.describe('cloud collaboration fuzz', () => {
                         ),
                         'Phase 2f-py (7/7): Python anchor edit survived CRDT merge'
                     ).toBe(true);
-                    const mergedM = (snapshot.glyphs.m as any)?.M1;
+                    const mergedAlef = (snapshot.glyphs['alef-ar'] as any)?.M1;
                     expect(
-                        mergedM?.width,
-                        'Phase 2f-py (7/7): FH-30 Browser M m/M1 width survived dirty pull + push'
-                    ).toBe(nextMWidth);
+                        mergedAlef?.width,
+                        'Phase 2f-py (7/7): FH-30 Browser M alef-ar/M1 width survived dirty pull + push'
+                    ).toBe(nextAlefWidth);
                     expect(
-                        (mergedM?.anchors ?? []).some(
+                        (mergedAlef?.anchors ?? []).some(
                             (a: any) =>
                                 a[0] === 'fuzz_py_dirty_pull' &&
                                 a[1] === 240 &&
                                 a[2] === 520
                         ),
-                        'Phase 2f-py (7/7): FH-30 Python m/M1 anchor survived dirty pull + push'
+                        'Phase 2f-py (7/7): FH-30 Python alef-ar/M1 anchor survived dirty pull + push'
                     ).toBe(true);
                     const mergedInfo = snapshot.font?.info as
                         | {
