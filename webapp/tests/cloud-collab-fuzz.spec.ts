@@ -9866,8 +9866,24 @@ test.describe('cloud collaboration fuzz', () => {
                                 `Phase 2f-py (3/7): ${glyphName}/M1 missing`
                             );
                         }
-                        drawing.leftMetricsKey = '=+15';
-                        drawing.rightMetricsKey = '=-10';
+                        const leftRes = drawing.applySidebearingInput(
+                            'left',
+                            '==+15'
+                        );
+                        if (leftRes?.error) {
+                            throw new Error(
+                                `Phase 2f-py (3/7): leftMetricsKey failed: ${leftRes.error}`
+                            );
+                        }
+                        const rightRes = drawing.applySidebearingInput(
+                            'right',
+                            '==-10'
+                        );
+                        if (rightRes?.error) {
+                            throw new Error(
+                                `Phase 2f-py (3/7): rightMetricsKey failed: ${rightRes.error}`
+                            );
+                        }
                     }, pyDependentGlyph);
                     await waitForCloudLiveIdle(mainPage);
                     snapshot = await checkAll(
