@@ -186,8 +186,14 @@ pub fn rename_glyphs_in_layer(
         return Ok(Vec::new());
     }
 
-    // Check target collisions against glyphs not being renamed away
+    // Check target collisions against glyphs not being renamed away, and reject duplicate targets
+    let mut seen_targets: HashSet<&SmolStr> = HashSet::with_capacity(map.len());
     for new_name in map.values() {
+        if !seen_targets.insert(new_name) {
+            return Err(CoreError::InvalidArgument(format!(
+                "Duplicate rename target glyph '{new_name}'"
+            )));
+        }
         if layer.get_glyph(new_name).is_some() && !map.contains_key(new_name) {
             return Err(CoreError::InvalidArgument(format!(
                 "Cannot rename to existing glyph '{new_name}'"
@@ -284,4 +290,32 @@ pub fn rename_glyphs_in_layer(
     }
 
     Ok(moved.into_iter().map(|(o, n, _)| (o, n)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use babelfont::Font;
+    use std::sync::Arc;
+
+    #[test]
+    fn cw23_rename_glyphs_rejects_duplicate_targets() {
+        let mut font = Font::new();
+        font.glyphs.push(Glyph::new("A"));
+        font.glyphs.push(Glyph::new("B"));
+        let mut layer = FontLayer::from_base(Arc::new(font));
+
+        let err = rename_glyphs_in_layer(
+            &mut layer,
+            &[
+                ("A".to_string(), "C".to_string()),
+                ("B".to_string(), "C".to_string()),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::InvalidArgument(_)),
+            "expected InvalidArgument for duplicate rename targets, got: {err:?}"
+        );
+    }
 }

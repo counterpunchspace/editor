@@ -630,6 +630,11 @@ pub fn recompose_for_kerning_pair(
                         Shape::Component(c) => Some(c),
                         _ => None,
                     })
+                    .filter(|c| {
+                        layer
+                            .get_glyph(&c.reference)
+                            .is_some_and(|g| g.category != babelfont::GlyphCategory::Mark)
+                    })
                     .collect();
                 comps.windows(2).any(|pair| {
                     first_glyphs.contains(&pair[0].reference)
@@ -751,4 +756,82 @@ pub fn convert_matching_manual_components_to_automatic(
         }
     }
     preflight
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use babelfont::{Anchor, Component, Font, Glyph, GlyphCategory, Layer, LayerType, Master, Shape};
+    use std::sync::Arc;
+
+    #[test]
+    fn cw22_recompose_for_kerning_pair_ignores_intervening_marks() {
+        let mut font = Font::new();
+        let mut m = Master::new("Regular", "m1", Default::default());
+        m.kerning.insert((SmolStr::new("A"), SmolStr::new("V")), -80);
+        font.masters.push(m);
+
+        let mut g_a = Glyph::new("A");
+        g_a.category = GlyphCategory::Base;
+        let mut la = Layer::new(600.0);
+        la.id = Some("la".to_string());
+        la.master = LayerType::DefaultForMaster("m1".to_string());
+        let a_top = Anchor {
+            x: 300.0,
+            y: 700.0,
+            name: "top".to_string(),
+            ..Default::default()
+        };
+        la.anchors.push(a_top);
+        g_a.layers.push(la);
+
+        let mut g_mark = Glyph::new("acutecomb");
+        g_mark.category = GlyphCategory::Mark;
+        let mut lm = Layer::new(0.0);
+        lm.id = Some("lm".to_string());
+        lm.master = LayerType::DefaultForMaster("m1".to_string());
+        let m_top = Anchor {
+            x: 0.0,
+            y: 700.0,
+            name: "_top".to_string(),
+            ..Default::default()
+        };
+        lm.anchors.push(m_top);
+        g_mark.layers.push(lm);
+
+        let mut g_v = Glyph::new("V");
+        g_v.category = GlyphCategory::Base;
+        let mut lv = Layer::new(600.0);
+        lv.id = Some("lv".to_string());
+        lv.master = LayerType::DefaultForMaster("m1".to_string());
+        g_v.layers.push(lv);
+
+        // Ligature with components [A, acutecomb, V] — intervening mark between A and V
+        let mut g_lig = Glyph::new("A_acute_V");
+        g_lig.category = GlyphCategory::Ligature;
+        let mut llig = Layer::new(1200.0);
+        llig.id = Some("llig".to_string());
+        llig.master = LayerType::DefaultForMaster("m1".to_string());
+        for r in ["A", "acutecomb", "V"] {
+            let mut c = Component {
+                reference: r.into(),
+                ..Default::default()
+            };
+            set_component_automatic(&mut c, true);
+            llig.shapes.push(Shape::Component(c));
+        }
+        g_lig.layers.push(llig);
+
+        font.glyphs.push(g_a);
+        font.glyphs.push(g_mark);
+        font.glyphs.push(g_v);
+        font.glyphs.push(g_lig);
+
+        let mut layer = FontLayer::from_base(Arc::new(font));
+        let recomposed = recompose_for_kerning_pair(&mut layer, "A", "V", Some("m1"));
+        assert!(
+            recomposed.contains("A_acute_V"),
+            "ligature with intervening mark between A and V must be recomposed when (A, V) kerning changes"
+        );
+    }
 }

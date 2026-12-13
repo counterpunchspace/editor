@@ -1127,9 +1127,43 @@ fn sync_glyph_json_into_ymap(
     };
 
     // Scalar fields
-    for key in ["name", "category", "production_name", "exported"] {
+    for key in ["name", "category", "exported"] {
         if let Some(v) = obj.get(key) {
             set_if_changed_any(txn, glyph_map, key, json_to_any(v));
+        }
+    }
+    // CT-24: `exported` uses `skip_serializing_if = "is_true"`, so omission means `true`.
+    if obj.get("exported").is_none()
+        && matches!(glyph_map.get(txn, "exported"), Some(Value::Any(Any::Bool(false))))
+    {
+        glyph_map.insert(txn, "exported", Any::Bool(true));
+    }
+
+    // CT-24: Optional / skippable glyph fields — sync when present, remove when cleared.
+    for key in ["production_name", "direction", "component_axes"] {
+        if let Some(v) = obj.get(key) {
+            set_if_changed_ytype(txn, glyph_map, key, v);
+        } else if glyph_map.get(txn, key).is_some() {
+            glyph_map.remove(txn, key);
+        }
+    }
+
+    // CT-24: Reconcile `glyph.format_specific` in place as a child Y.Map.
+    if let Some(JsonValue::Object(fs_obj)) = obj.get("format_specific") {
+        let fs_map = get_or_insert_child_map(txn, glyph_map, "format_specific");
+        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+        for ek in existing_keys {
+            if !fs_obj.contains_key(&ek) {
+                fs_map.remove(txn, ek.as_str());
+            }
+        }
+        for (fk, fv) in fs_obj {
+            set_if_changed_ytype(txn, &fs_map, fk, fv);
+        }
+    } else if let Some(Value::YMap(fs_map)) = glyph_map.get(txn, "format_specific") {
+        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+        for ek in existing_keys {
+            fs_map.remove(txn, ek.as_str());
         }
     }
 
@@ -1241,6 +1275,38 @@ fn sync_drawing_json_into_ymap(
         set_if_changed_ytype(txn, drawing_map, k, v);
     }
 
+    // CT-24: Remove absent optional `Layer` keys that serde skipped on serialization.
+    for key in [
+        "background_layer_id",
+        "vertical_advance",
+        "vertical_origin",
+        "name",
+        "color",
+        "layer_index",
+        "location",
+        "smart_component_location",
+    ] {
+        if !lobj.contains_key(key) && drawing_map.get(txn, key).is_some() {
+            drawing_map.remove(txn, key);
+        }
+    }
+
+    // CT-24: `active` and `is_background` both use `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`,
+    // so omission means `false`. Reset only if currently stored as `true`.
+    for key in ["active", "is_background"] {
+        if !lobj.contains_key(key)
+            && matches!(drawing_map.get(txn, key), Some(Value::Any(Any::Bool(true))))
+        {
+            drawing_map.insert(txn, key, Any::Bool(false));
+        }
+    }
+
+    // CT-24: `master` uses `skip_serializing_if = "LayerType::is_default"` (`FreeFloating`).
+    if !lobj.contains_key("master") && drawing_map.get(txn, "master").is_some() {
+        let free_floating = serde_json::json!({ "type": "FreeFloating" });
+        set_if_changed_ytype(txn, drawing_map, "master", &free_floating);
+    }
+
     // `format_specific` child Y.Map
     if let Some(JsonValue::Object(fs_obj)) = lobj.get("format_specific") {
         let fs_map = get_or_insert_child_map(txn, drawing_map, "format_specific");
@@ -1252,6 +1318,12 @@ fn sync_drawing_json_into_ymap(
         }
         for (fk, fv) in fs_obj {
             set_if_changed_ytype(txn, &fs_map, fk, fv);
+        }
+    } else if let Some(Value::YMap(fs_map)) = drawing_map.get(txn, "format_specific") {
+        // CT-24: Empty `format_specific` in place, preserving the Y.Map container.
+        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+        for ek in existing_keys {
+            fs_map.remove(txn, ek.as_str());
         }
     }
 
@@ -1542,6 +1614,13 @@ fn sync_indexed_items_into_ymap(
 
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
         set_if_changed_any(txn, &item_map, "id", Any::String(item_id.clone().into()));
+        // CT-24: Remove keys omitted by serde (e.g. cleared anchor/guide name, color, format_specific).
+        let existing_keys: Vec<String> = item_map.iter(txn).map(|(k, _)| k.to_string()).collect();
+        for ek in existing_keys {
+            if ek != "id" && !iobj.contains_key(&ek) {
+                item_map.remove(txn, ek.as_str());
+            }
+        }
         for (k, v) in iobj {
             if k == "id" {
                 continue;
@@ -3013,5 +3092,146 @@ mod stage4b_tests {
             discovered.glyph_shard_ids,
             vec!["glyph:g1".to_string(), "glyph:g3".to_string()]
         );
+    }
+
+    #[test]
+    fn ct24_clears_omitted_serde_fields_and_syncs_glyph_metadata() {
+        let mut font = babelfont::Font::new();
+        let mut glyph = babelfont::Glyph::new("A");
+        glyph.exported = false;
+        glyph.production_name = Some("uni0041".into());
+        glyph.direction = Some(babelfont::Direction::RightToLeft);
+        glyph.component_axes.push(babelfont::Axis::new(
+            "Width".to_string(),
+            fontdrasil::types::Tag::new(b"wdth"),
+        ));
+        glyph
+            .format_specific
+            .insert("com.test.glyph".to_string(), serde_json::json!(42));
+
+        let mut layer = babelfont::Layer::new(600.0);
+        layer.id = Some("l1".to_string());
+        layer.active = true;
+        layer.is_background = true;
+        layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+        layer.background_layer_id = Some("bg1".to_string());
+        layer.vertical_advance = Some(1000.0);
+        layer.vertical_origin = Some(880.0);
+        layer.name = Some("Regular".to_string());
+        layer.layer_index = Some(1);
+        layer
+            .format_specific
+            .insert("com.test.layer".to_string(), serde_json::json!("v1"));
+        let mut anchor = babelfont::Anchor {
+            id: Some("a1".to_string()),
+            x: 100.0,
+            y: 700.0,
+            name: "top".to_string(),
+            format_specific: babelfont::FormatSpecific::default(),
+        };
+        anchor
+            .format_specific
+            .insert("com.test.anchor".to_string(), serde_json::json!(true));
+        layer.anchors.push(anchor);
+        glyph.layers.push(layer);
+        font.glyphs.push(glyph);
+
+        let core_doc = Doc::with_client_id(1);
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "glyphCatalog", MapPrelim::<Any>::new());
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+        let (mut state, _) =
+            CloudRoomState::from_document_set(&[("font-core", &core_bytes)]).unwrap();
+        state
+            .encode_push_updates(&font, &["A".to_string()], &[], true)
+            .unwrap();
+        state.commit_push();
+
+        // Hydrate and confirm populated values round-trip first
+        let hydrated1 = state.hydrate_font().unwrap();
+        let g1 = hydrated1.glyphs.get("A").unwrap();
+        assert!(!g1.exported);
+        assert_eq!(g1.production_name.as_deref(), Some("uni0041"));
+        assert_eq!(g1.direction, Some(babelfont::Direction::RightToLeft));
+        assert_eq!(g1.component_axes.len(), 1);
+        assert_eq!(
+            g1.format_specific.get("com.test.glyph"),
+            Some(&serde_json::json!(42))
+        );
+
+        // Now clear every serde-skippable field back to its omitted default
+        let g = font.glyphs.get_mut("A").unwrap();
+        g.exported = true;
+        g.production_name = None;
+        g.direction = None;
+        g.component_axes.clear();
+        g.format_specific = babelfont::FormatSpecific::default();
+        let l = &mut g.layers[0];
+        l.active = false;
+        l.is_background = false;
+        l.master = babelfont::LayerType::FreeFloating;
+        l.background_layer_id = None;
+        l.vertical_advance = None;
+        l.vertical_origin = None;
+        l.name = None;
+        l.layer_index = None;
+        l.format_specific = babelfont::FormatSpecific::default();
+        l.anchors[0].name = String::new();
+        l.anchors[0].format_specific = babelfont::FormatSpecific::default();
+
+        state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        state.commit_push();
+
+        // Confirm drawing_map.format_specific remains an empty Y.Map container
+        let shard_id = state.glyph_name_to_shard.get("A").unwrap();
+        let doc = state.docs.get(shard_id).unwrap();
+        {
+            let txn = doc.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(lmap) = gmap.get(&txn, "layers").unwrap() else {
+                panic!("missing layers map")
+            };
+            let Value::YMap(dmap) = lmap.get(&txn, "l1").unwrap() else {
+                panic!("missing l1 drawing map")
+            };
+            let Value::YMap(fs_map) = dmap.get(&txn, "format_specific").unwrap() else {
+                panic!("drawing format_specific must stay a Y.Map container")
+            };
+            assert_eq!(fs_map.len(&txn), 0);
+        }
+
+        // Hydrate again and verify every cleared field is restored to default
+        let hydrated2 = state.hydrate_font().unwrap();
+        let g2 = hydrated2.glyphs.get("A").unwrap();
+        assert!(g2.exported);
+        assert_eq!(g2.production_name, None);
+        assert_eq!(g2.direction, None);
+        assert!(g2.component_axes.is_empty());
+        assert!(babelfont::FormatSpecific::is_empty(&g2.format_specific));
+        let l2 = &g2.layers[0];
+        assert!(!l2.active);
+        assert!(!l2.is_background);
+        assert_eq!(l2.master, babelfont::LayerType::FreeFloating);
+        assert_eq!(l2.background_layer_id, None);
+        assert_eq!(l2.vertical_advance, None);
+        assert_eq!(l2.vertical_origin, None);
+        assert_eq!(l2.name, None);
+        assert_eq!(l2.layer_index, None);
+        assert!(babelfont::FormatSpecific::is_empty(&l2.format_specific));
+        assert_eq!(l2.anchors[0].name, "");
+        assert!(babelfont::FormatSpecific::is_empty(
+            &l2.anchors[0].format_specific
+        ));
     }
 }

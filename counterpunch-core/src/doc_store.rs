@@ -889,6 +889,9 @@ impl RustDoc {
         }
         if let Some(cat) = self.meta.get("glyphCatalog").and_then(Value::as_object) {
             for entry in cat.values() {
+                if entry.get("deleted").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 if let Some(name) = entry.get("name").and_then(Value::as_str) {
                     let s = SmolStr::new(name);
                     if universe_set.insert(s.clone()) {
@@ -3524,5 +3527,30 @@ mod tests {
         assert_eq!(shared.header.features.features.len(), 2);
         assert_eq!(shared.header.features.features[0].1.code, "");
         assert_eq!(shared.header.features.features[1].1.code, "# ok");
+    }
+
+    #[test]
+    fn cw21_to_shared_unified_skips_tombstoned_glyph_catalog_entries() {
+        let mut store = RustDocStore::new();
+        let h = store
+            .open_json(
+                r##"{
+                    "upm": 1000,
+                    "glyphCatalog": {
+                        "g1": { "name": "A" },
+                        "g2": { "name": "DeletedGlyph", "deleted": true },
+                        "g3": { "name": "B", "deleted": false }
+                    },
+                    "glyphs": []
+                }"##,
+            )
+            .unwrap();
+        let shared = store.get_mut(h).unwrap().to_shared_unified().unwrap();
+        assert!(shared.glyph_universe.contains(&SmolStr::new("A")));
+        assert!(shared.glyph_universe.contains(&SmolStr::new("B")));
+        assert!(
+            !shared.glyph_universe.contains(&SmolStr::new("DeletedGlyph")),
+            "tombstoned glyphCatalog entries must not appear in glyph_universe"
+        );
     }
 }
