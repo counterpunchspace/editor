@@ -17,6 +17,7 @@ import { OutlineEditor } from './glyph-canvas/outline-editor';
 import type { Babelfont } from './babelfont';
 import { buildGlyphPathFromNodes } from './glyph-path-geometry';
 import { Logger } from './logger';
+import { getRustDocHandle } from './rust-doc-store';
 
 const console = new Logger('DrawingDataNormalizer');
 
@@ -43,6 +44,28 @@ export class DrawingDataNormalizer {
             return null;
         }
 
+        if (getRustDocHandle(drawingData) !== null) {
+            drawingData = JSON.parse(JSON.stringify(drawingData));
+        } else if (getRustDocHandle(drawingData.shapes) !== null) {
+            drawingData = {
+                ...drawingData,
+                shapes: JSON.parse(JSON.stringify(drawingData.shapes))
+            };
+        }
+
+        const rawAnchors =
+            getRustDocHandle(drawingData.anchors) !== null
+                ? JSON.parse(JSON.stringify(drawingData.anchors))
+                : drawingData.anchors || [];
+        const rawGuides =
+            getRustDocHandle(drawingData.guides) !== null
+                ? JSON.parse(JSON.stringify(drawingData.guides))
+                : drawingData.guides || [];
+        const rawFormatSpecific =
+            getRustDocHandle(drawingData.format_specific) !== null
+                ? JSON.parse(JSON.stringify(drawingData.format_specific))
+                : drawingData.format_specific || {};
+
         // Both Python and Rust now return identical structure with nested component layerData
         const normalized = {
             ...drawingData,
@@ -50,9 +73,9 @@ export class DrawingDataNormalizer {
                 drawingData.shapes || [],
                 isInterpolated
             ),
-            anchors: this.normalizeAnchors(drawingData.anchors || []),
-            guides: drawingData.guides || [],
-            format_specific: drawingData.format_specific || {},
+            anchors: this.normalizeAnchors(rawAnchors),
+            guides: rawGuides,
+            format_specific: rawFormatSpecific,
             _verticalMetrics: drawingData._verticalMetrics || null,
             // Add metadata flag for rendering
             isInterpolated
@@ -69,7 +92,13 @@ export class DrawingDataNormalizer {
      * @returns {Array} Normalized shapes array
      */
     static normalizeShapes(shapes: any[], isInterpolated: boolean): any[] {
+        if (getRustDocHandle(shapes) !== null) {
+            shapes = JSON.parse(JSON.stringify(shapes));
+        }
         return shapes.map((shape, shapeIndex) => {
+            if (getRustDocHandle(shape) !== null) {
+                shape = JSON.parse(JSON.stringify(shape));
+            }
             if ('nodes' in shape) {
                 if (!Array.isArray(shape.nodes)) {
                     throw new TypeError(
@@ -77,15 +106,25 @@ export class DrawingDataNormalizer {
                     );
                 }
 
+                const nodes =
+                    getRustDocHandle(shape.nodes) !== null
+                        ? JSON.parse(JSON.stringify(shape.nodes))
+                        : shape.nodes;
+
                 return {
                     ...shape,
+                    nodes,
                     isInterpolated: isInterpolated
                 };
             } else if ('reference' in shape) {
+                const transform =
+                    getRustDocHandle(shape.transform) !== null
+                        ? JSON.parse(JSON.stringify(shape.transform))
+                        : shape.transform || [1, 0, 0, 1, 0, 0];
                 return {
                     ...shape,
                     reference: shape.reference,
-                    transform: shape.transform || [1, 0, 0, 1, 0, 0],
+                    transform,
                     // Recursively normalize nested component drawing data
                     // Component layerData comes with the same isInterpolated flag as parent
                     layerData: shape.layerData

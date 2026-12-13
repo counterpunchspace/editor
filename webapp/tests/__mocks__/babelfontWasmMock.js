@@ -104,9 +104,6 @@ initBabelfontWasm.get_glyph_order = jest.fn((fontBytes) => [
     'B',
     'C'
 ]);
-initBabelfontWasm.get_font_features = jest.fn((fontBytes) =>
-    JSON.stringify(['liga', 'kern', 'calt'])
-);
 initBabelfontWasm.get_font_features_with_tables = jest.fn((fontBytes) =>
     JSON.stringify({
         liga: ['GSUB'],

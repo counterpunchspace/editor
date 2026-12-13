@@ -18,8 +18,6 @@ const VENDOR_LIBRARIES = {
         'js/unix_formatting.js',
         'css/jquery.terminal.min.css'
     ],
-    // hb.js loads hb.wasm from its own folder.
-    'harfbuzzjs': ['hb.js', 'hbjs.js', 'hb.wasm'],
     // Ace loads modes, themes and extensions on demand from its folder.
     'ace-builds': ['src-min-noconflict/'],
     'diff': ['dist/diff.min.js'],

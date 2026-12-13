@@ -2040,6 +2040,13 @@ const handleSyncSharedFontMessage = typedWorkerHandler(
         const parsed = JSON.parse(raw);
         if (metaChanged || glyphsArr.length === 0) {
             resetWorkerClosureSentinels('bump');
+        } else {
+            workerCacheState.cachedBabelfontJsonFingerprint = null;
+            resetPreviewOverlaySentinels();
+            if (parsed.layoutClosureCleared === true) {
+                workerCacheState.mainClosure = null;
+                workerCacheState.fontCacheEpoch += 1;
+            }
         }
         return {
             success: true,

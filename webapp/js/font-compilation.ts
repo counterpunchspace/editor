@@ -22,7 +22,6 @@ import { editorHealth } from './editor-health-monitor';
 import { Logger } from './logger';
 import {
     getRustDocHandle,
-    getRustDocMemoryDiagnostics,
     isSharedMemoryUnifiedMode as isWasmSharedMemoryUnifiedMode,
     publishRustDocToSharedActiveFont,
     unwrapRustDocProxiesForStructuredClone
@@ -1715,13 +1714,6 @@ export class FontCompilation {
         })();
         this.trackWorkerDocumentSync(seedWork);
         await seedWork;
-    }
-
-    /** Return runtime 1-copy memory diagnostics from Rust WASM. */
-    getMemoryDiagnostics(): Record<string, unknown> | null {
-        const handle = this.getActiveRustDocHandle();
-        if (handle === null) return null;
-        return getRustDocMemoryDiagnostics(handle);
     }
 
     /** Return whether main thread and compile worker share 1 unified Rust font in SharedArrayBuffer memory. */

@@ -17701,7 +17701,9 @@ export class OutlineEditor {
                     });
 
                     if (insertedNodeIndex !== null) {
-                        const activePathData = activePath.toJSON();
+                        const activePathData = JSON.parse(
+                            JSON.stringify(activePath.toJSON())
+                        ) as Babelfont.Path;
                         const activeShape =
                             currentDrawingData.shapes?.[preview.shapeIndex];
                         const activeContour = getPathShapeData(activeShape);
@@ -20273,7 +20275,9 @@ export class OutlineEditor {
             return;
         }
 
-        const pathData = path.toJSON();
+        const pathData = JSON.parse(
+            JSON.stringify(path.toJSON())
+        ) as Babelfont.Path;
         const normalizedNodes = pathData.nodes;
         const normalizedPathData: Babelfont.Path = {
             ...pathData,

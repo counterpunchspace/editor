@@ -16112,6 +16112,30 @@ export class Font extends ModelBase {
         glyphCodepointIndexCache.delete(this);
     }
 
+    private _readResidentGlyphNames(): string[] {
+        if (this._docHandle > 0) {
+            try {
+                const raw = getRustDocBackend().doc_glyph_names_json(
+                    this._docHandle
+                );
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    return parsed as string[];
+                }
+            } catch {
+                // Fall back to proxy traversal if handle is invalid
+            }
+        }
+        const data = this._doc() as Unsafe;
+        const out: string[] = [];
+        for (const glyph of data.glyphs || []) {
+            if (typeof glyph?.name === 'string' && glyph.name.length > 0) {
+                out.push(glyph.name);
+            }
+        }
+        return out;
+    }
+
     /**
      * All known glyph names across resident glyphs, sparse `glyphOrder`,
      * `glyphCatalog`, and the active `PatchSyncEngine` catalog (when this font
@@ -16119,10 +16143,9 @@ export class Font extends ModelBase {
      */
     _allKnownGlyphNames(): Set<string> {
         const names = new Set<string>();
-        const data = this._doc() as Unsafe;
-        for (const glyph of data.glyphs || []) {
-            if (typeof glyph?.name === 'string' && glyph.name.length > 0) {
-                names.add(glyph.name);
+        for (const name of this._readResidentGlyphNames()) {
+            if (typeof name === 'string' && name.length > 0) {
+                names.add(name);
             }
         }
         const activeFontModel =
@@ -16152,16 +16175,30 @@ export class Font extends ModelBase {
             }
         }
         if (!usedLiveBridgeCatalog) {
-            if (Array.isArray(data.glyphOrder)) {
-                for (const name of data.glyphOrder) {
+            const data = this._doc() as Unsafe;
+            const rawGlyphOrder = data.glyphOrder;
+            const glyphOrder =
+                rawGlyphOrder && typeof rawGlyphOrder === 'object'
+                    ? ((
+                          rawGlyphOrder as { toJSON?: () => unknown }
+                      ).toJSON?.() ?? rawGlyphOrder)
+                    : rawGlyphOrder;
+            if (Array.isArray(glyphOrder)) {
+                for (const name of glyphOrder) {
                     if (typeof name === 'string' && name.length > 0) {
                         names.add(name);
                     }
                 }
             }
-            if (data.glyphCatalog && typeof data.glyphCatalog === 'object') {
+            const rawCatalog = data.glyphCatalog;
+            const catalog =
+                rawCatalog && typeof rawCatalog === 'object'
+                    ? ((rawCatalog as { toJSON?: () => unknown }).toJSON?.() ??
+                      rawCatalog)
+                    : rawCatalog;
+            if (catalog && typeof catalog === 'object') {
                 for (const entry of Object.values(
-                    data.glyphCatalog as Record<string, Unsafe>
+                    catalog as Record<string, Unsafe>
                 )) {
                     if (
                         entry &&
@@ -16196,14 +16233,19 @@ export class Font extends ModelBase {
      */
     _listSparseCatalogGlyphs(): Array<{ name: string; codepoints: number[] }> {
         const data = this._doc() as Unsafe;
-        const catalog = data?.glyphCatalog;
+        const rawCatalog = data?.glyphCatalog;
+        const catalog =
+            rawCatalog && typeof rawCatalog === 'object'
+                ? ((rawCatalog as { toJSON?: () => unknown }).toJSON?.() ??
+                  rawCatalog)
+                : rawCatalog;
         if (!catalog || typeof catalog !== 'object') {
             return [];
         }
         const residentNames = new Set<string>();
-        for (const glyph of data.glyphs || []) {
-            if (typeof glyph?.name === 'string' && glyph.name.length > 0) {
-                residentNames.add(glyph.name);
+        for (const name of this._readResidentGlyphNames()) {
+            if (typeof name === 'string' && name.length > 0) {
+                residentNames.add(name);
             }
         }
         const knownNames = this._allKnownGlyphNames();
@@ -19379,6 +19421,9 @@ export class Font extends ModelBase {
         location?: Record<string, number>,
         features?: string[]
     ): unknown[] {
+        if (typeof text !== 'string' || !text) {
+            return [];
+        }
         const raw = getRustDocBackend().doc_shape(
             this._docHandle,
             text,

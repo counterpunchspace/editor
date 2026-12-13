@@ -108,10 +108,6 @@ export interface RustDocBackend {
     ): Float64Array;
     set_shared_memory_unified_mode?(enabled: boolean): void;
     is_shared_memory_unified_mode?(): boolean;
-    doc_open_from_shared_active_font?(
-        metaJson: string,
-        glyphIdsJson: string
-    ): number;
     doc_publish_shared_active_font?(
         handle: number,
         mergeIntoExisting: boolean
@@ -121,7 +117,6 @@ export interface RustDocBackend {
         changedGlyphsJson: string,
         mergeIntoExisting: boolean
     ): number;
-    doc_memory_diagnostics?(handle: number): string;
     ydoc_hydrate_local_glyphs_batch(
         handle: number,
         itemsJson: string,
@@ -207,6 +202,7 @@ const docCleanupRegistry: FinalizationRegistry<number> | null =
               docLifetimeTokens.delete(handle);
               docProxyCaches.delete(handle);
               glyphReadWindows.delete(handle);
+              dirtyCodepointGlyphs.delete(handle);
               try {
                   getRustDocBackend().doc_close(handle);
               } catch {
@@ -360,6 +356,7 @@ export function copyRustDoc(handle: number): number {
 
 export function closeRustDoc(handle: number): boolean {
     glyphReadWindows.delete(handle);
+    dirtyCodepointGlyphs.delete(handle);
     docProxyCaches.delete(handle);
     const token = docLifetimeTokens.get(handle)?.deref();
     if (token) {
@@ -417,20 +414,6 @@ export function publishRustDocToSharedActiveFont(
     return backend.doc_publish_shared_active_font(handle, mergeIntoExisting);
 }
 
-export function getRustDocMemoryDiagnostics(
-    handle: number
-): Record<string, unknown> | null {
-    try {
-        const backend = getRustDocBackend();
-        if (typeof backend.doc_memory_diagnostics !== 'function') {
-            return null;
-        }
-        return JSON.parse(backend.doc_memory_diagnostics(handle));
-    } catch {
-        return null;
-    }
-}
-
 function encodePath(path: (string | number)[]): string {
     return path.length === 0 ? '[]' : JSON.stringify(path);
 }
@@ -468,6 +451,17 @@ const glyphReadWindows = new Map<
         catalogCodepointsByName: Map<string, number[]> | null | undefined;
     }
 >();
+
+const dirtyCodepointGlyphs = new Map<number, Set<number>>();
+
+function markGlyphCodepointsDirty(handle: number, glyphIdx: number): void {
+    let set = dirtyCodepointGlyphs.get(handle);
+    if (!set) {
+        set = new Set();
+        dirtyCodepointGlyphs.set(handle, set);
+    }
+    set.add(glyphIdx);
+}
 
 function getDocReadWindow(backend: RustDocBackend, handle: number) {
     const rev = backend.doc_revision(handle);
@@ -591,36 +585,48 @@ function readCachedGlyphCodepoints(
     if (win.glyphCodepoints.has(glyphIdx)) {
         return win.glyphCodepoints.get(glyphIdx);
     }
-    if (win.catalogCodepointsByName === undefined) {
-        const catMeta = readCachedMetaField(backend, handle, 'glyphCatalog');
-        if (catMeta.hit && catMeta.value && typeof catMeta.value === 'object') {
-            const byName = new Map<string, number[]>();
-            for (const entry of Object.values(
-                catMeta.value as Record<string, unknown>
-            )) {
-                if (!entry || typeof entry !== 'object') continue;
-                const rec = entry as Record<string, unknown>;
-                if (
-                    rec.deleted === true ||
-                    typeof rec.name !== 'string' ||
-                    !rec.name ||
-                    !Array.isArray(rec.codepoints)
-                ) {
-                    continue;
+    const isDirtyCodepoints =
+        dirtyCodepointGlyphs.get(handle)?.has(glyphIdx) === true;
+    if (!isDirtyCodepoints) {
+        if (win.catalogCodepointsByName === undefined) {
+            const catMeta = readCachedMetaField(
+                backend,
+                handle,
+                'glyphCatalog'
+            );
+            if (
+                catMeta.hit &&
+                catMeta.value &&
+                typeof catMeta.value === 'object'
+            ) {
+                const byName = new Map<string, number[]>();
+                for (const entry of Object.values(
+                    catMeta.value as Record<string, unknown>
+                )) {
+                    if (!entry || typeof entry !== 'object') continue;
+                    const rec = entry as Record<string, unknown>;
+                    if (
+                        rec.deleted === true ||
+                        typeof rec.name !== 'string' ||
+                        !rec.name ||
+                        !Array.isArray(rec.codepoints)
+                    ) {
+                        continue;
+                    }
+                    byName.set(rec.name, rec.codepoints as number[]);
                 }
-                byName.set(rec.name, rec.codepoints as number[]);
+                win.catalogCodepointsByName = byName.size > 0 ? byName : null;
+            } else {
+                win.catalogCodepointsByName = null;
             }
-            win.catalogCodepointsByName = byName.size > 0 ? byName : null;
-        } else {
-            win.catalogCodepointsByName = null;
         }
-    }
-    if (win.catalogCodepointsByName !== null) {
-        const name = readCachedGlyphName(backend, handle, glyphIdx);
-        if (name && win.catalogCodepointsByName.has(name)) {
-            const cps = win.catalogCodepointsByName.get(name)!;
-            win.glyphCodepoints.set(glyphIdx, cps);
-            return cps;
+        if (win.catalogCodepointsByName !== null) {
+            const name = readCachedGlyphName(backend, handle, glyphIdx);
+            if (name && win.catalogCodepointsByName.has(name)) {
+                const cps = win.catalogCodepointsByName.get(name)!;
+                win.glyphCodepoints.set(glyphIdx, cps);
+                return cps;
+            }
         }
     }
     const raw = backend.doc_get_path_json(
@@ -760,8 +766,25 @@ function patchReadWindowAfterGlyphWrite(
     prevRev: number,
     path: (string | number)[],
     value: unknown,
-    isDelete: boolean
+    isDelete: boolean,
+    preSerializedJson?: string
 ): void {
+    if (path.length === 1 && path[0] === 'glyphs') {
+        dirtyCodepointGlyphs.delete(handle);
+    } else if (
+        path.length >= 3 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number' &&
+        path[2] === 'codepoints'
+    ) {
+        markGlyphCodepointsDirty(handle, path[1]);
+    } else if (
+        path.length === 2 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
+    ) {
+        markGlyphCodepointsDirty(handle, path[1]);
+    }
     const win = glyphReadWindows.get(handle);
     if (!win || win.rev !== prevRev) {
         return;
@@ -805,7 +828,11 @@ function patchReadWindowAfterGlyphWrite(
                     // (e.g. component.transform during automatic recomposition)
                     try {
                         (parent as Record<string | number, unknown>)[lastKey] =
-                            JSON.parse(JSON.stringify(value));
+                            JSON.parse(
+                                preSerializedJson !== undefined
+                                    ? preSerializedJson
+                                    : JSON.stringify(value)
+                            );
                     } catch {
                         win.glyphs.delete(gIdx);
                     }
@@ -903,7 +930,11 @@ function patchReadWindowAfterGlyphWrite(
                     getRustDocHandle(value) === null
                 ) {
                     try {
-                        master[path[2]] = JSON.parse(JSON.stringify(value));
+                        master[path[2]] = JSON.parse(
+                            preSerializedJson !== undefined
+                                ? preSerializedJson
+                                : JSON.stringify(value)
+                        );
                     } catch {
                         win.metaFields.delete('masters');
                     }
@@ -935,6 +966,16 @@ function patchReadWindowAfterSubArrayMutation(
     prevRev: number,
     basePath: (string | number)[]
 ): void {
+    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+        dirtyCodepointGlyphs.delete(handle);
+    } else if (
+        basePath.length >= 3 &&
+        basePath[0] === 'glyphs' &&
+        typeof basePath[1] === 'number' &&
+        basePath[2] === 'codepoints'
+    ) {
+        markGlyphCodepointsDirty(handle, basePath[1]);
+    }
     const win = glyphReadWindows.get(handle);
     if (!win || win.rev !== prevRev) {
         return;
@@ -1095,7 +1136,8 @@ function writeValueAtPath(
             prevRev,
             path,
             value,
-            false
+            false,
+            jsonVal
         );
     }
     return ok;
@@ -1172,7 +1214,7 @@ function createRustDocArrayProxy(
                         newLen = backend.doc_array_push_json(
                             handle,
                             pJson,
-                            JSON.stringify(item ?? null)
+                            safeJsonStringify(item) ?? 'null'
                         );
                     }
                     const win = glyphReadWindows.get(handle);
@@ -1304,6 +1346,7 @@ function createRustDocArrayProxy(
                         basePath.length === 1 &&
                         basePath[0] === 'glyphs'
                     ) {
+                        dirtyCodepointGlyphs.delete(handle);
                         win.glyphs.clear();
                         win.glyphCodepoints.clear();
                         if (win.glyphNames) {
