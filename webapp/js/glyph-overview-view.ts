@@ -101,6 +101,7 @@ export interface GlyphTile {
     glyphName: string;
     selected: boolean;
     cachedData?: any; // Cached glyph outline data for resize / LRU
+    outlineGeneration?: number; // Matches outlineRenderGeneration when fresh
     lastViewedAt?: number;
     canvas?: HTMLCanvasElement; // Reusable canvas element
     filterColor?: string; // Primary background overlay color from active filter
@@ -508,6 +509,7 @@ export class GlyphOverviewView {
     protected resizeObserver: ResizeObserver | null = null;
     protected themeObserver: MutationObserver | null = null;
     protected lastContainerWidth = 0;
+    protected lastContainerHeight = 0;
     protected lastLinesColumnCount = 0;
     protected lineBreakFocusLock: ResizeFocusAnchor | null = null;
     protected lineBreakFocusLockTimer: number | null = null;
@@ -1286,6 +1288,7 @@ export class GlyphOverviewView {
         }
 
         this.lastContainerWidth = this.container.clientWidth;
+        this.lastContainerHeight = this.container.clientHeight;
         this.resizeObserver = new ResizeObserver((entries) => {
             const entry = entries[0];
             if (!entry || !this.container) {
@@ -1295,40 +1298,65 @@ export class GlyphOverviewView {
             const nextWidth = Math.round(entry.contentRect.width);
             const nextHeight = Math.round(entry.contentRect.height);
             if (nextWidth <= 0 || nextHeight <= 0) {
-                if (this.lastContainerWidth > 0) {
+                if (
+                    this.lastContainerWidth > 0 ||
+                    this.lastContainerHeight > 0
+                ) {
                     this.lastContainerWidth = 0;
+                    this.lastContainerHeight = 0;
                     this.releaseTileCaches();
                 }
                 return;
             }
-            if (nextWidth === this.lastContainerWidth) {
+            const widthChanged = nextWidth !== this.lastContainerWidth;
+            const heightChanged = nextHeight !== this.lastContainerHeight;
+            if (!widthChanged && !heightChanged) {
                 return;
             }
 
             const previousWidth = this.lastContainerWidth;
+            const wasHidden =
+                this.lastContainerWidth <= 0 || this.lastContainerHeight <= 0;
             this.lastContainerWidth = nextWidth;
-            if (previousWidth <= 0 && this.outlinePaintAllowed) {
-                this.scheduleScrollVisibilitySync();
-            }
-            if (!this.container || this.viewMode !== 'lines') {
-                return;
+            this.lastContainerHeight = nextHeight;
+
+            if (this.viewMode === 'lines' && widthChanged) {
+                const anchor = this.lockLineBreakFocusAnchor(previousWidth);
+                const nextColumns = computeLinesModeTileLayout(
+                    this.container.clientWidth,
+                    this.getTileDimensions().width
+                ).columns;
+                if (nextColumns !== this.lastLinesColumnCount) {
+                    this.lastLinesColumnCount = nextColumns;
+                    this.container.style.setProperty(
+                        '--tile-columns',
+                        String(nextColumns)
+                    );
+                    this.applyLineBreakFocusLock(anchor);
+                    if (this.linesVirtualizationActive) {
+                        this.renderVirtualizedLinesWindow(true);
+                    }
+                }
             }
 
-            const anchor = this.lockLineBreakFocusAnchor(previousWidth);
-            const nextColumns = computeLinesModeTileLayout(
-                this.container.clientWidth,
-                this.getTileDimensions().width
-            ).columns;
-            if (nextColumns === this.lastLinesColumnCount) {
-                return;
-            }
+            // Repaint synchronously inside ResizeObserver (runs after layout
+            // and before browser paint) so glyphs stay locked to CSS Grid 1fr
+            // tile widths on every resize frame AND on the final mouseup width.
+            this.markViewportFullRepaint();
+            this.paintViewportCanvas();
 
-            this.lastLinesColumnCount = nextColumns;
-            this.container.style.setProperty(
-                '--tile-columns',
-                String(nextColumns)
-            );
-            this.applyLineBreakFocusLock(anchor);
+            if (this.outlinePaintAllowed) {
+                if (wasHidden) {
+                    this.scheduleScrollVisibilitySync();
+                } else if (this.lazyLoadEnabled) {
+                    if (this.linesVirtualizationActive && heightChanged) {
+                        this.renderVirtualizedLinesWindow(false, true);
+                    }
+                    if (this.queueVisibleUncachedTiles() > 0) {
+                        this.scheduleBatchRender();
+                    }
+                }
+            }
         });
         this.resizeObserver.observe(this.container);
     }
@@ -1408,15 +1436,41 @@ export class GlyphOverviewView {
         syncButton(this.gridModeButton, !isLines);
     }
 
-    protected applySearchFilter(): void {
-        if (
-            this.searchTerms.length === 0 &&
-            this.activeFilterResults === null
-        ) {
-            this.visibleGlyphIds = [...this.glyphOrderIds];
-        } else {
-            this.visibleGlyphIds = this.computeVisibleGlyphIds();
+    protected hasAnyRenderedTile(): boolean {
+        for (const tile of this.tiles.values()) {
+            if (tile.cachedData) {
+                return true;
+            }
         }
+        return false;
+    }
+
+    protected isSameOutlineLocation(location: Record<string, number>): boolean {
+        return (
+            sharedOutlineLocationKey(location) ===
+            sharedOutlineLocationKey(this.currentLocation)
+        );
+    }
+
+    protected applySearchFilter(forceRelayout: boolean = false): void {
+        const nextVisibleGlyphIds =
+            this.searchTerms.length === 0 && this.activeFilterResults === null
+                ? [...this.glyphOrderIds]
+                : this.computeVisibleGlyphIds();
+
+        const unchanged =
+            !forceRelayout &&
+            this.container &&
+            this.container.childElementCount > 0 &&
+            nextVisibleGlyphIds.length === this.visibleGlyphIds.length &&
+            nextVisibleGlyphIds.every(
+                (id, index) => id === this.visibleGlyphIds[index]
+            );
+        if (unchanged) {
+            return;
+        }
+
+        this.visibleGlyphIds = nextVisibleGlyphIds;
         // Always rebuild DOM from visibleGlyphIds. The old no-relayout path
         // left Map-insertion order in place after incremental syncGlyphs.
         this.markViewportFullRepaint();
@@ -1641,8 +1695,11 @@ export class GlyphOverviewView {
             }
         }
         this.onTilesScrolled();
+        // Paint synchronously on scroll (uses <0.5ms GPU scroll-blit + paints
+        // only newly exposed rows) so the viewport canvas stays in lockstep
+        // with the scrolled tiles instead of lagging behind by 1 rAF.
+        this.paintViewportCanvas();
         if (!this.linesVirtualizationActive || !this.container) {
-            this.scheduleViewportPaint();
             return;
         }
 
@@ -1666,6 +1723,9 @@ export class GlyphOverviewView {
         }
 
         this.onTilesScrolled();
+        if (target === this.container) {
+            this.paintViewportCanvas();
+        }
 
         this.scheduleScrollVisibilitySync();
     }
@@ -1706,7 +1766,11 @@ export class GlyphOverviewView {
             return 'skip';
         }
 
-        if (tile.cachedData || this.pendingGlyphIds.has(tile.glyphId)) {
+        if (
+            (tile.cachedData &&
+                tile.outlineGeneration === this.outlineRenderGeneration) ||
+            this.pendingGlyphIds.has(tile.glyphId)
+        ) {
             return 'skip';
         }
 
@@ -1719,6 +1783,7 @@ export class GlyphOverviewView {
             );
             if (shared !== undefined) {
                 tile.cachedData = shared;
+                tile.outlineGeneration = this.outlineRenderGeneration;
                 this.markViewportTileDirty(tile.glyphId);
                 return 'restored';
             }
@@ -2900,12 +2965,12 @@ export class GlyphOverviewView {
 
         this.currentLocation = { ...location };
 
-        // Invalidate cached outline data so tiles re-fetch at the new location
-        this.tiles.forEach((tile) => {
-            tile.cachedData = undefined;
-        });
+        // Stale-while-revalidate: keep existing `tile.cachedData` painted until
+        // the fresh batch arrives from the worker so variation slider drags and
+        // full refreshes never flash the overview blank. `renderGeneration`
+        // (incremented above) ensures `queueTileIfUncached` re-fetches every
+        // visible tile whose `outlineGeneration` is behind.
         this.pendingGlyphIds.clear();
-        this.markViewportFullRepaint();
 
         // Cache metrics from font model for consistent tile sizing
         this.updateRenderMetrics();
@@ -3049,6 +3114,7 @@ export class GlyphOverviewView {
         try {
             const compiled = compileTileOutlineData(glyphData);
             tile.cachedData = compiled;
+            tile.outlineGeneration = this.outlineRenderGeneration;
             this.touchTileViewed(tile);
             this.markViewportTileDirty(tile.glyphId);
             this.scheduleViewportPaint();

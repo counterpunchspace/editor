@@ -393,13 +393,23 @@ class GlyphOverview extends GlyphOverviewView {
 
         // Listen for variation location changes to re-render tiles.
         // Blocked until overview-view allows paints after the fontReady open render.
+        // Ignore no-op events where the location did not actually change (e.g.
+        // updateAxesUI() firing after every edit commit), which otherwise wipes
+        // and re-fetches all tiles and causes a visible flicker on every commit.
         window.addEventListener(
             'variationLocationChanged',
             ((e: CustomEvent) => {
                 if (!this.outlinePaintAllowed) {
                     return;
                 }
-                void this.renderGlyphOutlines(e.detail.location, {
+                const nextLocation = e.detail?.location || {};
+                if (
+                    this.isSameOutlineLocation(nextLocation) &&
+                    this.hasAnyRenderedTile()
+                ) {
+                    return;
+                }
+                void this.renderGlyphOutlines(nextLocation, {
                     invalidateSharedOutlines: true
                 });
             }) as EventListener,
