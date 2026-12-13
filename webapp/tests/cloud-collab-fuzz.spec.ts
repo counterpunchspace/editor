@@ -4317,9 +4317,42 @@ test.describe('cloud collaboration fuzz', () => {
                     0,
                     quietWindowMs - (Date.now() - lastConvergedAt)
                 );
+                const preSleepStepSinceCounts = measured.mark.map(
+                    ([frames, requests, sockets]) => ({
+                        frames,
+                        requests,
+                        sockets
+                    })
+                );
+                const preSleepRoomDocSet = new Set(Object.keys(measured.rooms));
+                const preSleepTouched = extractTouchedRoomDocs(
+                    preSleepStepSinceCounts,
+                    preSleepRoomDocSet
+                );
+                const canUseScopedPyPull =
+                    !options?.fullSweep &&
+                    preSleepTouched.allUrlsMapped &&
+                    options?.step !== undefined &&
+                    options.step % 10 !== 0 &&
+                    !preSleepTouched.touchedDocIds.has('font-core') &&
+                    ![...preSleepTouched.touchedDocIds].some(
+                        (id) =>
+                            id.startsWith('catalog:') || !(id in measured.rooms)
+                    );
+                const scopedPyShardIds = canUseScopedPyPull
+                    ? [...preSleepTouched.touchedDocIds].filter(
+                          (id) => id !== 'font-deps'
+                      )
+                    : undefined;
                 const pyVerifyPromise =
                     pyPeer && options?.pySnapshot
-                        ? pyPeer.pullAndVerify(options.pySnapshot, label)
+                        ? pyPeer.pullAndVerify(
+                              options.pySnapshot,
+                              label,
+                              scopedPyShardIds !== undefined
+                                  ? { shardIds: scopedPyShardIds }
+                                  : undefined
+                          )
                         : null;
                 let overlappedPending: number | null = null;
                 if (remainingWaitMs > 0) {
@@ -4335,21 +4368,42 @@ test.describe('cloud collaboration fuzz', () => {
                         preSleepTrafficSig
                     ) {
                         overlappedPending = pendingResult;
-                    } else if (useShortQuietWindow) {
-                        // Traffic arrived during the shortened quiet floor:
-                        // finish the full 1000ms quiet window.
-                        const extraWaitMs = Math.max(
-                            0,
-                            1000 - (Date.now() - lastConvergedAt)
-                        );
-                        if (extraWaitMs > 0) {
-                            await new Promise<void>((resolve) =>
-                                setTimeout(resolve, extraWaitMs)
+                    } else {
+                        if (useShortQuietWindow) {
+                            // Traffic arrived during the shortened quiet floor:
+                            // finish the full 1000ms quiet window.
+                            const extraWaitMs = Math.max(
+                                0,
+                                1000 - (Date.now() - lastConvergedAt)
+                            );
+                            if (extraWaitMs > 0) {
+                                await new Promise<void>((resolve) =>
+                                    setTimeout(resolve, extraWaitMs)
+                                );
+                            }
+                        }
+                        if (
+                            scopedPyShardIds !== undefined &&
+                            pyPeer &&
+                            options?.pySnapshot
+                        ) {
+                            await pyPeer.pullAndVerify(
+                                options.pySnapshot,
+                                label
                             );
                         }
                     }
                 } else if (pyVerifyPromise) {
                     await pyVerifyPromise;
+                    if (
+                        scopedPyShardIds !== undefined &&
+                        roomTrafficQuietSignature(roomTraffic) !==
+                            preSleepTrafficSig &&
+                        pyPeer &&
+                        options?.pySnapshot
+                    ) {
+                        await pyPeer.pullAndVerify(options.pySnapshot, label);
+                    }
                 }
                 if (activeProfile) {
                     activeProfile.expectTrafficSleepMs = Math.round(
@@ -9585,7 +9639,8 @@ test.describe('cloud collaboration fuzz', () => {
                             dx: 12,
                             dy: 0,
                             insert_and_remove_node: true
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
@@ -9630,6 +9685,7 @@ test.describe('cloud collaboration fuzz', () => {
                         ['adieresis', 'aacute', 'adieresis.ss01'].find((g) =>
                             hasAutoCompositeOfA(g)
                         ) ?? null;
+                    let reenabledAlignViaMain = false;
                     if (!dependentGlyph) {
                         await applyFuzzEdit(mainPage, {
                             kind: 'align',
@@ -9641,6 +9697,7 @@ test.describe('cloud collaboration fuzz', () => {
                             'Phase 2f-py (2/7): re-enable adieresis/M1 automatic alignment'
                         );
                         dependentGlyph = 'adieresis';
+                        reenabledAlignViaMain = true;
                     }
                     const beforeFlat = flatten(snapshot);
                     record(
@@ -9655,7 +9712,8 @@ test.describe('cloud collaboration fuzz', () => {
                             dx: 14,
                             dy: 8,
                             dependent_glyph: dependentGlyph
-                        }
+                        },
+                        { skipPull: !reenabledAlignViaMain }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
@@ -9691,7 +9749,8 @@ test.describe('cloud collaboration fuzz', () => {
                             drawing: 'M1',
                             delta_width: 15,
                             delta_lsb: 6
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
@@ -9725,7 +9784,8 @@ test.describe('cloud collaboration fuzz', () => {
                             station: 'M1',
                             ltr: ['a', 'o', nextLtr],
                             rtl: ['beh-ar', 'alef-ar', nextRtl]
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
@@ -9763,7 +9823,8 @@ test.describe('cloud collaboration fuzz', () => {
                             name: pyGlyphName,
                             width: 520,
                             codepoints: []
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         addRes.push.pushed_shards.length,
@@ -9791,7 +9852,8 @@ test.describe('cloud collaboration fuzz', () => {
                         {
                             action: 'delete',
                             name: pyGlyphName
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         delRes.push.pushed_shards.length,
@@ -9833,7 +9895,8 @@ test.describe('cloud collaboration fuzz', () => {
                             metric_key: 'CapHeight',
                             metric_value: nextCapHeight,
                             designer: nextDesigner
-                        }
+                        },
+                        { skipPull: true }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
@@ -10123,6 +10186,7 @@ test.describe('cloud collaboration fuzz', () => {
                 };
                 try {
                     record('O2 offline (deep divergent queue)');
+                    let pyAlefArNode0XBefore: number | null = null;
                     await ownerSecondContext.setOffline(true);
                     try {
                         const offlineEdits: FuzzEdit[] = [
@@ -10203,6 +10267,52 @@ test.describe('cloud collaboration fuzz', () => {
                             );
                             await applyFuzzEdit(page, edit);
                         }
+                        // FH-11 (c): Concurrent Python edits during O2's
+                        // offline WAL window (disjoint alef-ar outline +
+                        // overlapping o anchor).
+                        if (pyPeer) {
+                            const alefPathBefore = (
+                                (snapshot.glyphs['alef-ar'] as any)?.M1
+                                    ?.shapes ?? []
+                            ).find((s: any) => Array.isArray(s?.nodes));
+                            pyAlefArNode0XBefore =
+                                alefPathBefore?.nodes?.[0]?.[0] ?? null;
+                            record(
+                                'while O2 is offline: Py outline_node alef-ar/M1 (+9, 0)'
+                            );
+                            const pyAlefRes =
+                                await pyPeer.applyBidirectionalEdit(
+                                    'outline_node',
+                                    {
+                                        glyph: 'alef-ar',
+                                        drawing: 'M1',
+                                        dx: 9,
+                                        dy: 0
+                                    }
+                                );
+                            expect(
+                                pyAlefRes.push.pushed_shards.length,
+                                'FH-11 (c): Python pushed alef-ar outline shard while O2 offline'
+                            ).toBeGreaterThan(0);
+                            record(
+                                'while O2 is offline: Py concurrent_anchor_only o/M1 fuzz_py_offline_race'
+                            );
+                            const pyORes = await pyPeer.applyBidirectionalEdit(
+                                'concurrent_anchor_only',
+                                {
+                                    glyph: 'o',
+                                    drawing: 'M1',
+                                    anchor: 'fuzz_py_offline_race',
+                                    x: 245,
+                                    y: 535
+                                },
+                                { skipPull: true }
+                            );
+                            expect(
+                                pyORes.push.pushed_shards.length,
+                                'FH-11 (c): Python pushed o anchor shard while O2 offline'
+                            ).toBeGreaterThan(0);
+                        }
                     } finally {
                         await ownerSecondContext.setOffline(false);
                         record('O2 online');
@@ -10210,6 +10320,35 @@ test.describe('cloud collaboration fuzz', () => {
                     snapshot = await checkAll('after O2 reconnects', {
                         convergeTimeout: 180000
                     });
+                    if (pyPeer) {
+                        const alefPathAfter = (
+                            (snapshot.glyphs['alef-ar'] as any)?.M1?.shapes ??
+                            []
+                        ).find((s: any) => Array.isArray(s?.nodes));
+                        expect(
+                            alefPathAfter?.nodes?.[0]?.[0],
+                            'FH-11 (c): Python alef-ar/M1 node 0 X moved by +9 after O2 reconnects'
+                        ).toBe(
+                            Math.round((pyAlefArNode0XBefore! + 9) * 1000) /
+                                1000
+                        );
+                        expect(
+                            (
+                                ((snapshot.glyphs.o as any)?.M1?.anchors ??
+                                    []) as any[]
+                            ).some(
+                                (a) =>
+                                    a[0] === 'fuzz_py_offline_race' &&
+                                    a[1] === 245 &&
+                                    a[2] === 535
+                            ),
+                            'FH-11 (c): Python o/M1 anchor fuzz_py_offline_race at [245, 535] survived O2 reconnect'
+                        ).toBe(true);
+                        await pyPeer.pullAndVerify(
+                            snapshot,
+                            'Phase 3: after O2 reconnects parity'
+                        );
+                    }
                     expect(
                         (snapshot.props[behArGlyph] as any)?.layers?.M1?.[5],
                         'FH-205 (CT-324): beh-ar/M1 drawing rightMetricsKey ==l survived O2 reconnect'
@@ -15049,6 +15188,104 @@ test.describe('cloud collaboration fuzz', () => {
                         )
                     );
                     await waitForCloudLiveIdle(o2Page, 120000);
+                    // FH-11 (a): Live counterpunch-py transient 503/429 push
+                    // retry + exhausted-retry CT-3 pending_base_sv recovery.
+                    if (pyPeer) {
+                        try {
+                            record(
+                                'FH-11 (a1): Py exhausted 5x POST /live 503 (CT-3)'
+                            );
+                            await pyPeer.setFaults([
+                                {
+                                    method: 'POST',
+                                    url_contains: '/live',
+                                    status: 503,
+                                    body: {
+                                        code: 'temporarily_unavailable',
+                                        retryable: true
+                                    },
+                                    headers: { 'Retry-After': '0.05' },
+                                    remaining: 5
+                                }
+                            ]);
+                            const exhaustedRes =
+                                await pyPeer.applyBidirectionalEdit(
+                                    'concurrent_anchor_only',
+                                    {
+                                        glyph: 'o',
+                                        drawing: 'M1',
+                                        anchor: 'fuzz_py_ct3_retry',
+                                        x: 275,
+                                        y: 515
+                                    },
+                                    { expectPushError: true }
+                                );
+                            expect(
+                                exhaustedRes.pushError ?? '',
+                                'FH-11 (a1): exhausted push returned 503 error'
+                            ).toMatch(/503/);
+                            const a1Report = await pyPeer.getFaultReport({
+                                clear: true
+                            });
+                            expect(
+                                a1Report.injected.length,
+                                'FH-11 (a1): all 5 POST /live 503 faults injected'
+                            ).toBe(5);
+
+                            record(
+                                'FH-11 (a2): Py retryPush() through 503/429/GET-503'
+                            );
+                            await pyPeer.setFaults([
+                                {
+                                    method: 'POST',
+                                    url_contains: '/live',
+                                    status: 503,
+                                    body: {
+                                        code: 'temporarily_unavailable',
+                                        retryable: true
+                                    },
+                                    headers: { 'Retry-After': '0.05' },
+                                    remaining: 1
+                                },
+                                {
+                                    method: 'POST',
+                                    url_contains: '/live',
+                                    status: 429,
+                                    body: {
+                                        code: 'rate_limited',
+                                        retryable: true
+                                    },
+                                    headers: { 'Retry-After': '0.05' },
+                                    remaining: 1
+                                },
+                                {
+                                    method: 'GET',
+                                    url_contains: '/live',
+                                    status: 503,
+                                    body: {
+                                        code: 'temporarily_unavailable',
+                                        retryable: true
+                                    },
+                                    headers: { 'Retry-After': '0.05' },
+                                    remaining: 1
+                                }
+                            ]);
+                            const retryRes = await pyPeer.retryPush();
+                            expect(
+                                retryRes.push.pushed_shards.length,
+                                'FH-11 (a2): retryPush() recovered pending_base_sv and pushed shard'
+                            ).toBeGreaterThan(0);
+                            const a2Report = await pyPeer.getFaultReport({
+                                clear: true
+                            });
+                            expect(
+                                a2Report.remainingRules,
+                                'FH-11 (a2): all transient 503/429 faults consumed'
+                            ).toBe(0);
+                        } finally {
+                            await pyPeer.clearFaults().catch(() => {});
+                        }
+                    }
                     transientHttpSnapshot = await converge(
                         'after transient HTTP 503/429',
                         180000
@@ -15064,6 +15301,24 @@ test.describe('cloud collaboration fuzz', () => {
                 snapshot = await checkAll('after transient HTTP 503/429', {
                     convergedSnapshot: transientHttpSnapshot
                 });
+                if (pyPeer) {
+                    expect(
+                        (
+                            ((snapshot.glyphs.o as any)?.M1?.anchors ??
+                                []) as any[]
+                        ).some(
+                            (a) =>
+                                a[0] === 'fuzz_py_ct3_retry' &&
+                                a[1] === 275 &&
+                                a[2] === 515
+                        ),
+                        'FH-11 (a): Python o/M1 anchor fuzz_py_ct3_retry at [275, 515] synced after CT-3 retry'
+                    ).toBe(true);
+                    await pyPeer.pullAndVerify(
+                        snapshot,
+                        'Phase 3e: transient HTTP 503/429 parity'
+                    );
+                }
                 const o2Pending = await o2Page.evaluate(
                     () =>
                         (window as any).cloudPlugin?._liveSession
@@ -24173,10 +24428,108 @@ test.describe('cloud collaboration fuzz', () => {
                     'mid-session Room token expired (FG-4): forced fresh /room-token fetch (CT-212)'
                 ).toBeGreaterThanOrEqual(1);
                 await waitForCloudLiveIdle(o2Page, 60000);
+                // FH-11 (b1): 401 room-token expiry & refresh on live Python push() (CT-5).
+                if (pyPeer) {
+                    try {
+                        record(
+                            'FH-11 (b1): Py 401 POST /live room-token refresh'
+                        );
+                        await pyPeer.setFaults([
+                            {
+                                method: 'POST',
+                                url_contains: '/live',
+                                status: 401,
+                                body: { error: 'Room token expired' },
+                                remaining: 1
+                            }
+                        ]);
+                        const pyTokenRes = await pyPeer.applyBidirectionalEdit(
+                            'concurrent_anchor_only',
+                            {
+                                glyph: 'o',
+                                drawing: 'M1',
+                                anchor: 'fuzz_py_token_401',
+                                x: 285,
+                                y: 525
+                            }
+                        );
+                        expect(
+                            pyTokenRes.push.pushed_shards.length,
+                            'FH-11 (b1): Python pushed after 401 token refresh'
+                        ).toBeGreaterThan(0);
+                        const b1Report = await pyPeer.getFaultReport({
+                            clear: true
+                        });
+                        expect(
+                            b1Report.injected.length,
+                            'FH-11 (b1): 1 POST /live 401 fault injected'
+                        ).toBe(1);
+                        expect(
+                            b1Report.remainingRules,
+                            'FH-11 (b1): 401 fault rule consumed'
+                        ).toBe(0);
+                        expect(
+                            b1Report.roomTokenRequests,
+                            'FH-11 (b1): refreshed room token via POST /room-token'
+                        ).toBeGreaterThanOrEqual(1);
+                    } finally {
+                        await pyPeer.clearFaults().catch(() => {});
+                    }
+                }
                 snapshot = await checkAll(
                     'after mid-session Room token expired',
                     { convergeTimeout: 120000 }
                 );
+                // FH-11 (b2): 403 room-token expiry & refresh on live Python pull() (CT-5).
+                if (pyPeer) {
+                    try {
+                        record(
+                            'FH-11 (b2): Py 403 POST /pack room-token refresh'
+                        );
+                        await pyPeer.setFaults([
+                            {
+                                method: 'POST',
+                                url_contains: '/pack',
+                                status: 403,
+                                body: { error: 'Room token expired' },
+                                remaining: 1
+                            }
+                        ]);
+                        await pyPeer.pullAndVerify(
+                            snapshot,
+                            'Phase 3g-token-expiry: 403 pull refresh parity'
+                        );
+                        const b2Report = await pyPeer.getFaultReport({
+                            clear: true
+                        });
+                        expect(
+                            b2Report.injected.length,
+                            'FH-11 (b2): 1 POST /pack 403 fault injected'
+                        ).toBe(1);
+                        expect(
+                            b2Report.remainingRules,
+                            'FH-11 (b2): 403 fault rule consumed'
+                        ).toBe(0);
+                        expect(
+                            b2Report.roomTokenRequests,
+                            'FH-11 (b2): refreshed room token via POST /room-token on 403 pull'
+                        ).toBeGreaterThanOrEqual(1);
+                        expect(
+                            (
+                                ((snapshot.glyphs.o as any)?.M1?.anchors ??
+                                    []) as any[]
+                            ).some(
+                                (a) =>
+                                    a[0] === 'fuzz_py_token_401' &&
+                                    a[1] === 285 &&
+                                    a[2] === 525
+                            ),
+                            'FH-11 (b): Python o/M1 anchor fuzz_py_token_401 at [285, 525] synced'
+                        ).toBe(true);
+                    } finally {
+                        await pyPeer.clearFaults().catch(() => {});
+                    }
+                }
                 step++;
             }
 

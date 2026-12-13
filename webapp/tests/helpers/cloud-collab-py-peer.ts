@@ -55,7 +55,31 @@ export type PyPeerEditKind =
 export type PyPeerEditResult = {
     ok: true;
     push: { pushed_shards: string[] };
+    pushError?: string;
     detail: Record<string, unknown>;
+};
+
+export type PyPeerFaultRule = {
+    method?: string;
+    url_contains?: string;
+    status?: number;
+    network_error?: boolean | string;
+    body?: string | Record<string, unknown>;
+    headers?: Record<string, string>;
+    remaining?: number;
+    skip_first?: number;
+};
+
+export type PyPeerFaultReport = {
+    ok: true;
+    injected: Array<{
+        method: string;
+        url: string;
+        status?: number | null;
+        network_error?: boolean | string | null;
+    }>;
+    roomTokenRequests: number;
+    remainingRules: number;
 };
 
 export type PyPeerFreshVerifyResult = {
@@ -541,6 +565,7 @@ export class CloudCollabPyPeer {
         options?: {
             shapeText?: string;
             shapeLocation?: Record<string, number>;
+            shardIds?: string[];
         }
     ): Promise<{ snapshot: PyPeerSnapshot; shaped?: PyShapedGlyph[] }> {
         const resp = await this.sendCommand<{
@@ -552,6 +577,9 @@ export class CloudCollabPyPeer {
             cmd: 'pull_and_snapshot',
             glyph_names: this.glyphNames,
             new_prefix: this.newPrefix,
+            ...(options?.shardIds !== undefined
+                ? { shard_ids: options.shardIds }
+                : {}),
             ...(options?.shapeText ? { shape_text: options.shapeText } : {}),
             ...(options?.shapeLocation
                 ? { shape_location: options.shapeLocation }
@@ -576,13 +604,62 @@ export class CloudCollabPyPeer {
     async applyBidirectionalEdit(
         kind: PyPeerEditKind,
         params: Record<string, unknown> = {},
-        options?: { skipPull?: boolean }
+        options?: { skipPull?: boolean; expectPushError?: boolean }
     ): Promise<PyPeerEditResult> {
         return this.sendCommand<PyPeerEditResult>({
             cmd: 'edit',
             kind,
             params,
-            skip_pull: options?.skipPull === true
+            skip_pull: options?.skipPull === true,
+            expect_push_error: options?.expectPushError === true
+        });
+    }
+
+    /**
+     * Arm deterministic HTTP/network fault rules in the Python peer (`FH-11`).
+     */
+    async setFaults(rules: PyPeerFaultRule[]): Promise<void> {
+        await this.sendCommand<{ ok: true }>({
+            cmd: 'set_faults',
+            rules
+        });
+    }
+
+    /**
+     * Clear all active fault rules in the Python peer.
+     */
+    async clearFaults(): Promise<void> {
+        await this.setFaults([]);
+    }
+
+    /**
+     * Fetch the fault-injection audit report from the Python peer.
+     */
+    async getFaultReport(options?: {
+        clear?: boolean;
+    }): Promise<PyPeerFaultReport> {
+        return this.sendCommand<PyPeerFaultReport>({
+            cmd: 'get_fault_report',
+            clear: options?.clear === true
+        });
+    }
+
+    /**
+     * Retry `font.push()` on the live Python handle without mutating the font
+     * (verifies `CT-3` `pending_base_sv` preservation after a failed push).
+     */
+    async retryPush(options?: { expectPushError?: boolean }): Promise<{
+        ok: true;
+        push: { pushed_shards: string[] };
+        pushError?: string;
+    }> {
+        return this.sendCommand<{
+            ok: true;
+            push: { pushed_shards: string[] };
+            pushError?: string;
+        }>({
+            cmd: 'retry_push',
+            expect_push_error: options?.expectPushError === true
         });
     }
 

@@ -13,14 +13,135 @@ on stdout. Never writes non-JSON output to stdout.
 
 from __future__ import annotations
 
+import email.message
+import io
 import json
 import math
 import struct
 import sys
+import threading
 import traceback
 from typing import Any
+import urllib.error
+import urllib.request
 
 from counterpunch import Font, shape_ttf_bytes
+
+
+class _FaultInjector:
+    """Thread-safe `urllib.request.urlopen` wrapper for deterministic live
+    network fault injection (`FH-11`). Safe under `ThreadPoolExecutor`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._orig_urlopen: Any = None
+        self._rules: list[dict[str, Any]] = []
+        self._injected: list[dict[str, Any]] = []
+        self._room_token_requests: int = 0
+
+    def install(self) -> None:
+        with self._lock:
+            if self._orig_urlopen is not None:
+                return
+            self._orig_urlopen = urllib.request.urlopen
+            urllib.request.urlopen = self._wrapped_urlopen
+
+    def set_rules(self, rules: list[dict[str, Any]]) -> None:
+        normalized: list[dict[str, Any]] = []
+        for raw in rules:
+            rule = dict(raw)
+            rule["remaining"] = int(rule.get("remaining", 1))
+            rule["skip_first"] = int(rule.get("skip_first", 0))
+            if rule.get("method") is not None:
+                rule["method"] = str(rule["method"]).upper()
+            normalized.append(rule)
+        with self._lock:
+            self._rules = normalized
+            self._injected = []
+            self._room_token_requests = 0
+
+    def get_report(self, *, clear: bool = False) -> dict[str, Any]:
+        with self._lock:
+            report = {
+                "injected": list(self._injected),
+                "roomTokenRequests": self._room_token_requests,
+                "remainingRules": sum(
+                    max(0, int(r.get("remaining", 0))) for r in self._rules
+                ),
+            }
+            if clear:
+                self._injected = []
+                self._room_token_requests = 0
+            return report
+
+    def _wrapped_urlopen(self, url: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(url, urllib.request.Request):
+            req_url = url.full_url
+            req_method = (url.get_method() or "GET").upper()
+        else:
+            req_url = str(url)
+            data_arg = args[0] if args else kwargs.get("data")
+            req_method = "POST" if data_arg is not None else "GET"
+
+        matched_rule: dict[str, Any] | None = None
+        with self._lock:
+            if req_method == "POST" and "/room-token" in req_url:
+                self._room_token_requests += 1
+            for rule in self._rules:
+                if int(rule.get("remaining", 0)) <= 0:
+                    continue
+                rule_method = rule.get("method")
+                if rule_method is not None and rule_method != req_method:
+                    continue
+                url_contains = rule.get("url_contains")
+                if url_contains is not None and str(url_contains) not in req_url:
+                    continue
+                skip_first = int(rule.get("skip_first", 0))
+                if skip_first > 0:
+                    rule["skip_first"] = skip_first - 1
+                    break
+                rule["remaining"] = int(rule.get("remaining", 1)) - 1
+                matched_rule = dict(rule)
+                self._injected.append(
+                    {
+                        "method": req_method,
+                        "url": req_url,
+                        "status": matched_rule.get("status"),
+                        "network_error": matched_rule.get("network_error"),
+                    }
+                )
+                break
+
+        if matched_rule is not None:
+            net_err = matched_rule.get("network_error")
+            if net_err:
+                msg = (
+                    str(net_err)
+                    if isinstance(net_err, str)
+                    else "Simulated connection reset"
+                )
+                raise urllib.error.URLError(ConnectionResetError(msg))
+            status = int(matched_rule.get("status", 503))
+            body_val = matched_rule.get("body", "")
+            if isinstance(body_val, (dict, list)):
+                body_bytes = json.dumps(body_val).encode("utf-8")
+            elif isinstance(body_val, bytes):
+                body_bytes = body_val
+            else:
+                body_bytes = str(body_val).encode("utf-8")
+            hdrs = email.message.Message()
+            for k, v in (matched_rule.get("headers") or {}).items():
+                hdrs[str(k)] = str(v)
+            raise urllib.error.HTTPError(
+                req_url,
+                status,
+                f"Simulated HTTP {status}",
+                hdrs,
+                io.BytesIO(body_bytes),
+            )
+
+        return self._orig_urlopen(url, *args, **kwargs)
 
 
 def _round3(value: Any) -> Any:
@@ -252,7 +373,13 @@ def _format_shaped(shaped: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _apply_edit(font: Font, kind: str, params: dict[str, Any], skip_pull: bool) -> dict[str, Any]:
+def _apply_edit(
+    font: Font,
+    kind: str,
+    params: dict[str, Any],
+    skip_pull: bool,
+    expect_push_error: bool = False,
+) -> dict[str, Any]:
     if not skip_pull:
         _pull_all_including_new_shards(font)
 
@@ -471,11 +598,25 @@ def _apply_edit(font: Font, kind: str, params: dict[str, Any], skip_pull: bool) 
     else:
         raise ValueError(f"Unknown edit kind: {kind!r}")
 
+    if expect_push_error:
+        try:
+            push_result = font.push()
+        except (RuntimeError, PermissionError) as exc:
+            return {
+                "ok": True,
+                "push": {"pushed_shards": []},
+                "pushError": str(exc),
+                "detail": detail,
+            }
+        return {"ok": True, "push": push_result, "detail": detail}
+
     push_result = font.push()
     return {"ok": True, "push": push_result, "detail": detail}
 
 
 def main() -> int:
+    fault_injector = _FaultInjector()
+    fault_injector.install()
     font: Font | None = None
     try:
         for raw_line in sys.stdin:
@@ -503,7 +644,12 @@ def main() -> int:
                 elif cmd == "pull_and_snapshot":
                     if font is None:
                         raise RuntimeError("pull_and_snapshot called before open")
-                    pulled = _pull_all_including_new_shards(font)
+                    raw_shard_ids = req.get("shard_ids")
+                    if raw_shard_ids is not None:
+                        shard_ids = [str(s) for s in raw_shard_ids]
+                        pulled = font.pull(shard_ids) if shard_ids else []
+                    else:
+                        pulled = _pull_all_including_new_shards(font)
                     glyph_names = [str(n) for n in (req.get("glyph_names") or [])]
                     new_prefix = str(req.get("new_prefix", "fuzz."))
                     snapshot = _build_snapshot(font, glyph_names, new_prefix=new_prefix)
@@ -525,7 +671,33 @@ def main() -> int:
                         str(req["kind"]),
                         dict(req.get("params") or {}),
                         bool(req.get("skip_pull", False)),
+                        bool(req.get("expect_push_error", False)),
                     )
+                elif cmd == "set_faults":
+                    fault_injector.set_rules(list(req.get("rules") or []))
+                    resp = {"ok": True}
+                elif cmd == "get_fault_report":
+                    report = fault_injector.get_report(
+                        clear=bool(req.get("clear", False))
+                    )
+                    resp = {"ok": True, **report}
+                elif cmd == "retry_push":
+                    if font is None:
+                        raise RuntimeError("retry_push called before open")
+                    expect_err = bool(req.get("expect_push_error", False))
+                    if expect_err:
+                        try:
+                            push_result = font.push()
+                            resp = {"ok": True, "push": push_result}
+                        except (RuntimeError, PermissionError) as exc:
+                            resp = {
+                                "ok": True,
+                                "push": {"pushed_shards": []},
+                                "pushError": str(exc),
+                            }
+                    else:
+                        push_result = font.push()
+                        resp = {"ok": True, "push": push_result}
                 elif cmd == "fresh_verify":
                     fresh = Font.open_cloud(
                         str(req["room_id"]),
