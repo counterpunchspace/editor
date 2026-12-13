@@ -4030,39 +4030,61 @@ function initializeBridge(detail: FontModelReadyDetail): void {
 
     // Seed the Rust Y.Doc immediately after bridge initialisation so that the
     // YJS_ONLY: Binary Yjs state sent to worker for seedYdoc (N3).
+    // In unified shared-memory mode, skip encoding all Y.Docs to binary (which
+    // seedWorkerDocumentSet would discard) and publish SHARED_ACTIVE_FONT directly.
     if (!window.windowRole?.isLinkedWindow?.()) {
-        // The worker must inherit this exact CRDT graph. A fresh Y.Doc rebuilt
-        // from the same JSON has different item identities, so later bridge
-        // deltas can remain pending or fail to update nested arrays.
-        const documentSet = bridge.encodeDocumentSet?.();
-        const state = documentSet?.length ? null : bridge.encodeBridgeState();
-        if (!documentSet?.length && !state?.length) {
-            fontCompilation.setWorkerCacheDocumentReady(false);
-            reportWorkerDocumentFailure(
-                'Failed to build worker seed Yjs state for initial worker seed',
-                new Error(
-                    'The bridge has no documents to seed the worker with.'
-                )
-            );
-        } else {
+        if (fontCompilation.isSharedMemoryUnifiedMode?.()) {
             void fontCompilation
                 .trackWorkerDocumentSync(
-                    documentSet?.length
-                        ? fontCompilation.seedWorkerDocumentSet(
-                              documentSet,
-                              localSparseBootstrap
-                                  ? { preserveLocalFont: true }
-                                  : undefined
-                          )
-                        : fontCompilation.seedWorkerYDocFromState(state)
+                    fontCompilation.seedWorkerFromSharedMemory(
+                        localSparseBootstrap
+                            ? { preserveLocalFont: true }
+                            : undefined
+                    )
                 )
                 .catch((error) => {
                     fontCompilation.setWorkerCacheDocumentReady(false);
                     reportWorkerDocumentFailure(
-                        'Failed to seed worker Y.Doc after bridge init',
+                        'Failed to publish shared font after bridge init',
                         error
                     );
                 });
+        } else {
+            // The worker must inherit this exact CRDT graph. A fresh Y.Doc rebuilt
+            // from the same JSON has different item identities, so later bridge
+            // deltas can remain pending or fail to update nested arrays.
+            const documentSet = bridge.encodeDocumentSet?.();
+            const state = documentSet?.length
+                ? null
+                : bridge.encodeBridgeState();
+            if (!documentSet?.length && !state?.length) {
+                fontCompilation.setWorkerCacheDocumentReady(false);
+                reportWorkerDocumentFailure(
+                    'Failed to build worker seed Yjs state for initial worker seed',
+                    new Error(
+                        'The bridge has no documents to seed the worker with.'
+                    )
+                );
+            } else {
+                void fontCompilation
+                    .trackWorkerDocumentSync(
+                        documentSet?.length
+                            ? fontCompilation.seedWorkerDocumentSet(
+                                  documentSet,
+                                  localSparseBootstrap
+                                      ? { preserveLocalFont: true }
+                                      : undefined
+                              )
+                            : fontCompilation.seedWorkerYDocFromState(state)
+                    )
+                    .catch((error) => {
+                        fontCompilation.setWorkerCacheDocumentReady(false);
+                        reportWorkerDocumentFailure(
+                            'Failed to seed worker Y.Doc after bridge init',
+                            error
+                        );
+                    });
+            }
         }
     }
 

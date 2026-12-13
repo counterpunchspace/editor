@@ -43,6 +43,7 @@ webapp/.cloud-collab-e2e-wrangler/
 webapp/playwright-report/
 webapp/test-results/
 babelfont-fontc-build/target/
+target-node-wasm/
 babelfont-fontc-build/.cargo/
 .cargo/
 
@@ -64,6 +65,7 @@ release-notes.md
 
 build/
 target/
+target-node-wasm/
 .gitnexus
 .gitnexus-extension-outage
 

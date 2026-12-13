@@ -37,6 +37,13 @@ pub static SHARED_MEMORY_UNIFIED_MODE: AtomicBool = AtomicBool::new(false);
 pub static SHARED_ACTIVE_FONT: LazyLock<ArcSwapOption<SharedUnifiedFont>> =
     LazyLock::new(ArcSwapOption::empty);
 
+/// Shared transient preview glyphs published by the main thread during live
+/// drags so the worker can stage `PREVIEW_OVERLAY` directly from shared memory
+/// without serializing layer geometry through `postMessage`.
+pub static SHARED_PREVIEW_GLYPHS: LazyLock<
+    ArcSwapOption<std::collections::HashMap<String, Arc<babelfont::Glyph>>>,
+> = LazyLock::new(ArcSwapOption::empty);
+
 #[wasm_bindgen]
 pub fn set_shared_memory_unified_mode(enabled: bool) {
     SHARED_MEMORY_UNIFIED_MODE.store(enabled, Ordering::Relaxed);
@@ -236,6 +243,59 @@ pub fn doc_publish_shared_active_font_delta(
     let rev = next.revision as f64;
     SHARED_ACTIVE_FONT.store(Some(Arc::new(next)));
     Ok(rev)
+}
+
+/// Publish live-drag preview `Arc<babelfont::Glyph>` pointers into
+/// `SHARED_PREVIEW_GLYPHS` in shared WASM memory (zero geometry cloning, zero
+/// JSON across `postMessage`). Merges into any existing preview map so
+/// subsequent ticks that only touch a subset of targets never wipe out earlier
+/// drag targets (e.g. recomposed composites) before the worker consumes them.
+#[wasm_bindgen]
+pub fn doc_publish_shared_preview_glyphs(
+    handle: u32,
+    glyph_names_json: &str,
+) -> Result<usize, JsValue> {
+    let names: Vec<String> = if glyph_names_json.is_empty() || glyph_names_json == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(glyph_names_json).map_err(err_to_js)?
+    };
+    if names.is_empty() {
+        SHARED_PREVIEW_GLYPHS.store(None);
+        return Ok(0);
+    }
+    let prev_guard = SHARED_PREVIEW_GLYPHS.load();
+    let mut map: std::collections::HashMap<String, Arc<babelfont::Glyph>> = prev_guard
+        .as_deref()
+        .map(|prev| {
+            let mut cloned = std::collections::HashMap::with_capacity(prev.len() + names.len());
+            for (k, v) in prev.iter() {
+                cloned.insert(k.clone(), Arc::clone(v));
+            }
+            cloned
+        })
+        .unwrap_or_else(|| std::collections::HashMap::with_capacity(names.len()));
+    let mut published = 0usize;
+    DOC_STORE.with(|cell| {
+        let store = cell.borrow();
+        let Some(doc) = store.get(handle) else {
+            return;
+        };
+        for name in &names {
+            if let Some(&idx) = doc.glyph_index.get(name.as_str()) {
+                if let Some(g_arc) = doc.glyphs[idx].to_babelfont_glyph_arc() {
+                    map.insert(name.clone(), g_arc);
+                    published += 1;
+                }
+            }
+        }
+    });
+    if map.is_empty() {
+        SHARED_PREVIEW_GLYPHS.store(None);
+    } else {
+        SHARED_PREVIEW_GLYPHS.store(Some(Arc::new(map)));
+    }
+    Ok(published)
 }
 
 /// Runtime memory diagnostic proving 1-copy unification: reports glyph counts,
@@ -637,6 +697,70 @@ pub fn doc_node_set_xy(
         cell.borrow_mut()
             .get_mut(handle)
             .map(|d| d.node_set_xy(glyph_idx, layer_idx, shape_idx, node_idx, x, y))
+            .unwrap_or(false)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_anchor_get_x(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    anchor_idx: usize,
+) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "x"))
+            .unwrap_or(f64::NAN)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_anchor_get_y(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    anchor_idx: usize,
+) -> f64 {
+    DOC_STORE.with(|cell| {
+        cell.borrow()
+            .get(handle)
+            .map(|d| d.anchor_get_coord(glyph_idx, layer_idx, anchor_idx, "y"))
+            .unwrap_or(f64::NAN)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_anchor_set_xy(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    anchor_idx: usize,
+    x: f64,
+    y: f64,
+) -> bool {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(handle)
+            .map(|d| d.anchor_set_xy(glyph_idx, layer_idx, anchor_idx, x, y))
+            .unwrap_or(false)
+    })
+}
+
+#[wasm_bindgen]
+pub fn doc_component_set_translation(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    tx: f64,
+    ty: f64,
+) -> bool {
+    DOC_STORE.with(|cell| {
+        cell.borrow_mut()
+            .get_mut(handle)
+            .map(|d| d.component_set_translation(glyph_idx, layer_idx, shape_idx, tx, ty))
             .unwrap_or(false)
     })
 }

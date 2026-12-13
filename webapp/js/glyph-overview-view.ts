@@ -2766,9 +2766,12 @@ export class GlyphOverviewView {
         const buildVirtualizedOnly =
             totalGlyphs >= this.linesVirtualizationThreshold;
 
-        // Large fonts: create tile objects in chunks. When virtualization is
-        // active, do not attach all tiles to DOM (windowed mount handles that).
-        const initialVisibleTarget = Math.min(totalGlyphs, 720);
+        // Large fonts: build the initial interaction-ready chunk synchronously
+        // in one batch (avoiding 6+ setTimeout+rAF layout-thrashing round-trips
+        // on ~1,000-glyph fonts), then stream any remaining tiles in background
+        // chunks for very large (CJK) fonts.
+        const initialVisibleTarget =
+            totalGlyphs <= 1500 ? totalGlyphs : Math.min(totalGlyphs, 720);
         let initialChunkReady = false;
 
         const buildChunk = (startIndex: number) => {
@@ -2777,7 +2780,11 @@ export class GlyphOverviewView {
             }
 
             const chunkSize =
-                totalGlyphs > 5000 ? 80 : totalGlyphs > 2500 ? 100 : 120;
+                startIndex === 0
+                    ? initialVisibleTarget
+                    : totalGlyphs > 5000
+                      ? 240
+                      : 400;
             const endIndex = Math.min(startIndex + chunkSize, totalGlyphs);
             const shouldAttachChunk =
                 !buildVirtualizedOnly || !initialChunkReady;
@@ -2833,7 +2840,7 @@ export class GlyphOverviewView {
             if (!initialChunkReady) {
                 initialChunkReady = true;
                 finishBuild();
-            } else {
+            } else if (startIndex > 0) {
                 // Glyphs added after the interaction-ready chunk were not in
                 // the first pending-selection pass. Render the completed list,
                 // then resolve and reveal them once their tiles exist.
@@ -2842,7 +2849,7 @@ export class GlyphOverviewView {
             }
         };
 
-        requestAnimationFrame(() => buildChunk(0));
+        buildChunk(0);
 
         return this.tileBuildPromise;
     }

@@ -549,17 +549,24 @@ export function computeDrawingRecompositionClosure(options: {
     // cache/redraw refresh, but only automatic/metrics edges may mutate
     // stored drawing data (handled below). Visible scope expands intermediates
     // that reach a retained visible glyph.
-    const fontChangeVersion =
-        typeof window !== 'undefined'
-            ? (window.fontManager?.currentFont?.changeVersion ?? -1)
+    const modelTopologyVersion =
+        typeof (fontModel as { topologyVersion?: unknown }).topologyVersion ===
+        'number'
+            ? (fontModel as { topologyVersion: number }).topologyVersion
             : -1;
+    const fontChangeVersion =
+        modelTopologyVersion >= 0
+            ? modelTopologyVersion
+            : typeof window !== 'undefined'
+              ? (window.fontManager?.currentFont?.changeVersion ?? -1)
+              : -1;
     const canUseVisibleTopologyCache =
         scope === 'visible' &&
         !!visibleSet &&
         fontChangeVersion >= 0 &&
         touchesGeometry;
     const visibleCacheKey = canUseVisibleTopologyCache
-        ? `${fontChangeVersion}\0${[...sourceGlyphNames].sort().join(',')}\0${[...visibleSet!].sort().join(',')}`
+        ? `${fontChangeVersion}\0${needsMetricsPropagation ? '1' : '0'}\0${[...sourceGlyphNames].sort().join(',')}\0${[...visibleSet!].sort().join(',')}`
         : '';
     const cachedTopology =
         canUseVisibleTopologyCache &&
@@ -598,9 +605,12 @@ export function computeDrawingRecompositionClosure(options: {
         // - component retain expansion (hidden intermediates → visible)
         // - all currently visible glyphs (so metrics-key dependents like `n`
         //   that reference the source without being component users still update)
+        // Anchor-only edits do not propagate metrics keys, so skip scanning
+        // every visible glyph's drawings/components for metrics prerequisites.
         visibleMetricsPrerequisites =
             scope === 'visible' &&
             visibleSet &&
+            needsMetricsPropagation &&
             typeof fontModel.collectMetricsKeyPrerequisiteGlyphs === 'function'
                 ? wrap(() =>
                       fontModel.collectMetricsKeyPrerequisiteGlyphs!(visibleSet)

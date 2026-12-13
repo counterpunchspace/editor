@@ -9506,21 +9506,35 @@ export class Drawing extends ArrayElementBase {
                 continue;
             }
 
-            if (
+            const dxChanged =
                 Math.abs(entry.originalAffine[4] - placement.translationX) >
-                    METRIC_UPDATE_EPSILON ||
+                METRIC_UPDATE_EPSILON;
+            const dyChanged =
                 Math.abs(entry.originalAffine[5] - placement.translationY) >
-                    METRIC_UPDATE_EPSILON
-            ) {
-                changed = true;
+                METRIC_UPDATE_EPSILON;
+            if (!dxChanged && !dyChanged) {
+                continue;
             }
+            changed = true;
 
-            const appliedTransform = [...entry.originalAffine];
-            appliedTransform[4] = placement.translationX;
-            appliedTransform[5] = placement.translationY;
-            entry.componentData.transform = entry.usesArrayTransform
-                ? appliedTransform
-                : DecomposedAffineTransform.fromAffine(appliedTransform);
+            if (
+                !entry.usesArrayTransform &&
+                entry.componentData.transform &&
+                typeof entry.componentData.transform === 'object' &&
+                !Array.isArray(entry.componentData.transform)
+            ) {
+                entry.componentData.transform.translation = [
+                    placement.translationX,
+                    placement.translationY
+                ];
+            } else {
+                const appliedTransform = [...entry.originalAffine];
+                appliedTransform[4] = placement.translationX;
+                appliedTransform[5] = placement.translationY;
+                entry.componentData.transform = entry.usesArrayTransform
+                    ? appliedTransform
+                    : DecomposedAffineTransform.fromAffine(appliedTransform);
+            }
         }
 
         const nextWidth = this.getAutomaticCompositionDerivedWidth(layout);
@@ -14746,6 +14760,11 @@ export class Font extends ModelBase {
         null;
     private _metricsKeyDependencyLookup: MetricsKeyDependencyLookup | null =
         null;
+    private _topologyVersion: number = 0;
+
+    get topologyVersion(): number {
+        return this._topologyVersion;
+    }
     /**
      * Cache of glyph names sorted by length descending. Used as a longest-prefix
      * lookup table by metrics-key parsing (`getGlyphNamePrefixMatch`). Invalidated
@@ -16898,6 +16917,7 @@ export class Font extends ModelBase {
     }
 
     invalidateReverseComponentIndex(): void {
+        this._topologyVersion += 1;
         this._reverseComponentIndex = null;
         this._forwardComponentIndex = null;
         this._glyphNamesByLengthDesc = null;
@@ -16916,6 +16936,7 @@ export class Font extends ModelBase {
         if (glyphNames.length === 0) {
             return;
         }
+        this._topologyVersion += 1;
         if (glyphNames.length > 32) {
             this.invalidateReverseComponentIndex();
             return;
@@ -16995,6 +17016,7 @@ export class Font extends ModelBase {
      * added, changed, or removed without the glyph set changing.
      */
     invalidateMetricsKeyDependencyEntries(): void {
+        this._topologyVersion += 1;
         this._metricsKeyDependencyEntries = null;
         this._metricsKeyDependencyLookup = null;
     }

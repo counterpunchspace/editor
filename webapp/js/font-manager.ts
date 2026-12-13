@@ -18,6 +18,7 @@ import {
 import {
     getRustDocBackend,
     getRustDocHandle,
+    publishSharedPreviewGlyphs,
     unwrapRustDocProxiesForStructuredClone
 } from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
@@ -1347,6 +1348,7 @@ type FusedPreviewKerningUpdate = {
 
 type FusedPreviewOverlay = {
     layerUpdates: FusedPreviewLayerUpdate[];
+    sharedPreviewTargets?: WorkerReplayTarget[];
     changedGlyphs: string[];
     nonGlyphChangeHints: string[];
     layerTargets: WorkerReplayTarget[];
@@ -1377,6 +1379,7 @@ function mergeFusedPreviewOverlay(
     base: FusedPreviewOverlay | null,
     incoming: {
         layerUpdates?: FusedPreviewLayerUpdate[];
+        sharedPreviewTargets?: WorkerReplayTarget[];
         kerningUpdates?: FusedPreviewKerningUpdate[];
         nonGlyphChangeHints?: string[];
         invalidateLayoutClosure?: boolean;
@@ -1390,6 +1393,13 @@ function mergeFusedPreviewOverlay(
         layersByKey.set(`${u.glyphName}\0${u.layerId}`, u);
     }
     const layerUpdates = Array.from(layersByKey.values());
+    const sharedPreviewTargets =
+        layerUpdates.length === 0
+            ? normalizeWorkerReplayTargets([
+                  ...(base?.sharedPreviewTargets ?? []),
+                  ...(incoming.sharedPreviewTargets ?? [])
+              ])
+            : [];
 
     const kerningByKey = new Map<string, FusedPreviewKerningUpdate>();
     for (const k of base?.kerningUpdates ?? []) {
@@ -1411,19 +1421,24 @@ function mergeFusedPreviewOverlay(
             ...(incoming.nonGlyphChangeHints ?? [])
         ])
     );
+    const effectiveTargets =
+        layerUpdates.length > 0
+            ? normalizeWorkerReplayTargets(
+                  layerUpdates.map((u) => ({
+                      glyphName: u.glyphName,
+                      layerId: u.layerId
+                  }))
+              )
+            : sharedPreviewTargets;
 
     return {
         layerUpdates,
+        ...(sharedPreviewTargets.length > 0 ? { sharedPreviewTargets } : {}),
         changedGlyphs: Array.from(
-            new Set(layerUpdates.map((u) => u.glyphName))
+            new Set(effectiveTargets.map((u) => u.glyphName))
         ),
         nonGlyphChangeHints,
-        layerTargets: normalizeWorkerReplayTargets(
-            layerUpdates.map((u) => ({
-                glyphName: u.glyphName,
-                layerId: u.layerId
-            }))
-        ),
+        layerTargets: effectiveTargets,
         invalidateLayoutClosure:
             incoming.invalidateLayoutClosure ??
             base?.invalidateLayoutClosure ??
@@ -1541,7 +1556,8 @@ class FontManager {
      * request that follows it; linked windows get the same.
      */
     private _stagedLinkedPreview: {
-        updates: DrawingCacheUpdate[];
+        updates?: DrawingCacheUpdate[];
+        targets?: WorkerReplayTarget[];
         stagedAt: number;
     } | null = null;
     forceFullEditingCacheRefresh: boolean;
@@ -4193,13 +4209,52 @@ class FontManager {
         };
     }
 
+    private _derivedSubsetCache: {
+        fontRef: WeakRef<object>;
+        topologyVersion: number;
+        isHydrationSparse: boolean;
+        hydratedCount: number;
+        text: string;
+        result: string[];
+    } | null = null;
+    private _constrainedSubsetCache: {
+        fontRef: WeakRef<object>;
+        topologyVersion: number;
+        isHydrationSparse: boolean;
+        hydratedCount: number;
+        inputKey: string;
+        result: string[];
+    } | null = null;
+
     constrainSubsetToHydratedGlyphs(glyphNames: string[]): string[] {
-        const hydrated = new Set(this.getHydratedGlyphNames());
+        const fontModel = this.currentFont?.fontModel;
+        const isSparse = this.isHydrationSparse();
+        const topologyVersion =
+            typeof (fontModel as { topologyVersion?: unknown })
+                ?.topologyVersion === 'number'
+                ? (fontModel as { topologyVersion: number }).topologyVersion
+                : -1;
+        const hydratedList = this.getHydratedGlyphNames();
+        const inputKey = glyphNames.join('\0');
+        if (
+            fontModel &&
+            topologyVersion >= 0 &&
+            this._constrainedSubsetCache &&
+            this._constrainedSubsetCache.fontRef.deref() === fontModel &&
+            this._constrainedSubsetCache.topologyVersion === topologyVersion &&
+            this._constrainedSubsetCache.isHydrationSparse === isSparse &&
+            this._constrainedSubsetCache.hydratedCount ===
+                hydratedList.length &&
+            this._constrainedSubsetCache.inputKey === inputKey
+        ) {
+            return [...this._constrainedSubsetCache.result];
+        }
+
+        const hydrated = new Set(hydratedList);
         if (!hydrated.size) {
             return this.normalizeSubsetGlyphs(glyphNames);
         }
 
-        const fontModel = this.currentFont?.fontModel;
         const included = new Set(
             this.normalizeSubsetGlyphs(glyphNames).filter((name) =>
                 hydrated.has(name)
@@ -4209,14 +4264,26 @@ class FontManager {
             hydrated.has(reference)
         );
 
+        let result: string[];
         if (included.size > 0) {
-            return [...included];
+            result = [...included];
+        } else if (hydrated.has('.notdef')) {
+            result = ['.notdef'];
+        } else {
+            const firstHydrated = [...hydrated][0];
+            result = firstHydrated ? [firstHydrated] : [];
         }
-        if (hydrated.has('.notdef')) {
-            return ['.notdef'];
+        if (fontModel && topologyVersion >= 0) {
+            this._constrainedSubsetCache = {
+                fontRef: new WeakRef(fontModel),
+                topologyVersion,
+                isHydrationSparse: isSparse,
+                hydratedCount: hydratedList.length,
+                inputKey,
+                result
+            };
         }
-        const firstHydrated = [...hydrated][0];
-        return firstHydrated ? [firstHydrated] : [];
+        return [...result];
     }
 
     /**
@@ -5278,7 +5345,9 @@ class FontManager {
                 window.glyphCanvas?.textRunEditor
                     ?.lastTextChangeWasKeystroke === true;
 
-            if (!isLocalSparseTextInput) {
+            const isLiveDragPreviewRequest =
+                dataFreshnessModeAtRequest === 'live-drag-worker-preview';
+            if (!isLocalSparseTextInput && !isLiveDragPreviewRequest) {
                 await this.ensureSparseHydrationForCompile(
                     resolvedText,
                     subsetGlyphs
@@ -5506,6 +5575,21 @@ class FontManager {
                     // PREVIEW_OVERLAY slot holds both (live preview wins per
                     // glyphName/layerId) without compileFilterOverlay wiping
                     // the staged live preview (CW-263).
+                    const materializedLiveUpdates: FusedPreviewLayerUpdate[] =
+                        livePreviewForFilterMerge.layerUpdates.length > 0
+                            ? livePreviewForFilterMerge.layerUpdates
+                            : (
+                                  this.collectChangedDrawingUpdatesFromTargets(
+                                      livePreviewForFilterMerge.sharedPreviewTargets ??
+                                          []
+                                  ) ?? []
+                              ).map((u) => ({
+                                  glyphName: u.glyphName,
+                                  layerId: u.layerId,
+                                  layerData: this.normalizeDrawingForRust(
+                                      u.layerData
+                                  )
+                              }));
                     const filterBase = mergeFusedPreviewOverlay(null, {
                         layerUpdates: compileFilters.drawingUpdates.map(
                             (update) => ({
@@ -5516,10 +5600,10 @@ class FontManager {
                         ),
                         nonGlyphChangeHints: ['compile-filter']
                     });
-                    fusedPreviewOverlay = mergeFusedPreviewOverlay(
-                        filterBase,
-                        livePreviewForFilterMerge
-                    );
+                    fusedPreviewOverlay = mergeFusedPreviewOverlay(filterBase, {
+                        ...livePreviewForFilterMerge,
+                        layerUpdates: materializedLiveUpdates
+                    });
                 } else if (hasFilterDrawingUpdates) {
                     // Fuse compile-filter drawing updates directly into the
                     // single compileEditingCached worker turn so staging +
@@ -5539,6 +5623,44 @@ class FontManager {
                     };
                 }
 
+                const canSkipAnchorGposForLiveDrag = (() => {
+                    if (
+                        dataFreshnessModeAtRequest !==
+                            'live-drag-worker-preview' ||
+                        editTypeAtRequest !== 'anchor' ||
+                        fusedPreviewOverlay?.kerningUpdates?.length
+                    ) {
+                        return false;
+                    }
+                    const sourceName = activeEditedGlyphName;
+                    if (!sourceName) {
+                        return false;
+                    }
+                    const shapedNames =
+                        window.glyphCanvas?.textRunEditor?.glyphNameBuffer;
+                    if (
+                        !Array.isArray(shapedNames) ||
+                        shapedNames.length === 0
+                    ) {
+                        return false;
+                    }
+                    if (shapedNames.includes(sourceName)) {
+                        return false;
+                    }
+                    const sourceGlyph =
+                        this.currentFont?.fontModel?.findGlyph?.(sourceName);
+                    if (sourceGlyph?.category === 'Mark') {
+                        return false;
+                    }
+                    return true;
+                })();
+                const effectiveOptionOverrides = canSkipAnchorGposForLiveDrag
+                    ? {
+                          ...(optionOverrides || {}),
+                          skip_anchor_gpos_splice: true
+                      }
+                    : optionOverrides;
+
                 result = await fontCompilation.compileEditingFromJsonCached(
                     requestedRevisionKey,
                     subsetForCompile ?? [],
@@ -5546,7 +5668,7 @@ class FontManager {
                         dragActive: dragActiveAtRequest,
                         compileSource: incrementalChangeSource || undefined,
                         selectedFeatures: resolvedFeatures,
-                        optionOverrides,
+                        optionOverrides: effectiveOptionOverrides,
                         usePatchedWorkerCache:
                             dataFreshnessModeAtRequest ===
                                 'authoritative-worker-yjs' ||
@@ -5756,6 +5878,27 @@ class FontManager {
             return [];
         }
 
+        const isSparse = this.isHydrationSparse();
+        const topologyVersion =
+            typeof (fontModel as { topologyVersion?: unknown })
+                ?.topologyVersion === 'number'
+                ? (fontModel as { topologyVersion: number }).topologyVersion
+                : -1;
+        const hydratedCount = isSparse
+            ? this.getHydratedGlyphNames().length
+            : (fontModel.glyphs?.length ?? 0);
+        if (
+            topologyVersion >= 0 &&
+            this._derivedSubsetCache &&
+            this._derivedSubsetCache.fontRef.deref() === fontModel &&
+            this._derivedSubsetCache.topologyVersion === topologyVersion &&
+            this._derivedSubsetCache.isHydrationSparse === isSparse &&
+            this._derivedSubsetCache.hydratedCount === hydratedCount &&
+            this._derivedSubsetCache.text === text
+        ) {
+            return [...this._derivedSubsetCache.result];
+        }
+
         const subset: string[] = [];
         const seen = new Set<string>();
         const notdefName = fontModel.findGlyph('.notdef')?.name || null;
@@ -5894,7 +6037,17 @@ class FontManager {
             subset.filter((name) => name !== notdefName)
         );
 
-        return subset;
+        if (topologyVersion >= 0) {
+            this._derivedSubsetCache = {
+                fontRef: new WeakRef(fontModel),
+                topologyVersion,
+                isHydrationSparse: isSparse,
+                hydratedCount,
+                text,
+                result: subset
+            };
+        }
+        return [...subset];
     }
 
     /**
@@ -7968,6 +8121,40 @@ class FontManager {
         }
 
         const previewPromise = (async () => {
+            const canUseSharedPreview =
+                (options?.fuseWithNextCompile ||
+                    options?.dispatchGlyphChanged === false) &&
+                fontCompilation.supportsFusedPreviewCompile?.() &&
+                fontCompilation.isSharedMemoryUnifiedMode?.() &&
+                !options?.explicitDrawingData &&
+                explicitTargets.length > 0;
+            const docHandle = canUseSharedPreview
+                ? getRustDocHandle(this.currentFont?.fontModel?.toJSON?.())
+                : null;
+            if (
+                canUseSharedPreview &&
+                typeof docHandle === 'number' &&
+                docHandle > 0 &&
+                publishSharedPreviewGlyphs(docHandle, uniqueGlyphNames) ===
+                    uniqueGlyphNames.length
+            ) {
+                this.clearStagedNonFusedPreviewOverlay();
+                this._fusedPreviewOverlay = mergeFusedPreviewOverlay(
+                    this._fusedPreviewOverlay,
+                    {
+                        sharedPreviewTargets: explicitTargets,
+                        invalidateLayoutClosure: false
+                    }
+                );
+                // Only materialize JS drawing updates for linked windows if
+                // any linked windows are actually listening.
+                this._stagedLinkedPreview = {
+                    targets: explicitTargets,
+                    stagedAt: performance.now()
+                };
+                return;
+            }
+
             const collectOptions = options?.explicitDrawingData
                 ? { explicitDrawingData: options.explicitDrawingData }
                 : undefined;
@@ -8045,12 +8232,23 @@ class FontManager {
     private consumeStagedLinkedPreview(
         maxAgeMs: number
     ): DrawingCacheUpdate[] | null {
+        const current = this._consumeStagedLinkedPreviewEntry(maxAgeMs);
+        if (!current) {
+            return null;
+        }
+        return current.updates ?? null;
+    }
+
+    private _consumeStagedLinkedPreviewEntry(maxAgeMs: number): {
+        updates?: DrawingCacheUpdate[];
+        targets?: WorkerReplayTarget[];
+    } | null {
         const current = this._stagedLinkedPreview;
         this._stagedLinkedPreview = null;
         if (!current || performance.now() - current.stagedAt >= maxAgeMs) {
             return null;
         }
-        return current.updates;
+        return current;
     }
 
     /**
@@ -8061,16 +8259,28 @@ class FontManager {
         const sync = window.windowSync;
         // Each stage is posted once, by the compile request right after it;
         // a stage left over from an earlier gesture is never posted.
-        const staged = this.consumeStagedLinkedPreview(
+        const stagedEntry = this._consumeStagedLinkedPreviewEntry(
             LINKED_PREVIEW_STAGE_MAX_AGE_MS
         );
-        if (!staged?.length) {
+        if (!stagedEntry) {
             return;
         }
-        window.patchSyncEngine?.noteLivePreviewTick?.(
-            staged.map((update) => update.layerId)
-        );
+        const layerIds = stagedEntry.updates
+            ? stagedEntry.updates.map((update) => update.layerId)
+            : (stagedEntry.targets ?? []).map((target) => target.layerId);
+        if (layerIds.length === 0) {
+            return;
+        }
+        window.patchSyncEngine?.noteLivePreviewTick?.(layerIds);
         if (!sync?.hasLinkedPeers?.()) {
+            return;
+        }
+        const staged =
+            stagedEntry.updates ??
+            this.collectChangedDrawingUpdatesFromTargets(
+                stagedEntry.targets ?? []
+            );
+        if (!staged?.length) {
             return;
         }
         const model: LivePreviewDrawingRecord[] = [];

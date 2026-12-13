@@ -3864,13 +3864,18 @@ export class GlyphOverviewFilterManager {
         options: RefreshPluginsOptions = {}
     ): Promise<void> {
         const generation = this.openGeneration;
-        const fontSnapshotJson = this.getCurrentFontSnapshotJson();
-        if (!fontSnapshotJson) {
+        const hasActiveFilters = this.activeFilters.length > 0;
+        const fontSnapshotJson =
+            hasActiveFilters || !options.deferCounts
+                ? this.getCurrentFontSnapshotJson()
+                : null;
+        if ((hasActiveFilters || !options.deferCounts) && !fontSnapshotJson) {
             this.scheduleRefreshRetry();
             return;
         }
 
         this.pluginRefreshInFlight = true;
+        let deferredToBackground = false;
         try {
             for (const plugin of this.getAllLoadedPlugins()) {
                 if (!this.canUseCachedFilterResults(plugin)) {
@@ -3894,14 +3899,31 @@ export class GlyphOverviewFilterManager {
             }
 
             if (options.deferCounts) {
+                // Truly defer non-active filter badge counts until after the
+                // overview settles, scrolls the active glyph into view, and
+                // paints visible outlines (otherwise a short timer fires
+                // inside overview.postMutationSettle and stalls initial scroll
+                // for 2–3 seconds while non-active Python filters run).
                 this.deferredCountRefreshScheduled = true;
-                await new Promise<void>((resolve) => {
-                    window.setTimeout(resolve, 0);
-                });
-                this.deferredCountRefreshScheduled = false;
-                if (generation !== this.openGeneration) {
-                    return;
-                }
+                deferredToBackground = true;
+                window.setTimeout(() => {
+                    this.deferredCountRefreshScheduled = false;
+                    if (generation !== this.openGeneration) {
+                        this.finishOpenRecount(generation);
+                        return;
+                    }
+                    void this.enqueueFilterWork(async () => {
+                        try {
+                            await this.refreshNonActivePluginCounts(
+                                fontSnapshotJson,
+                                generation
+                            );
+                        } finally {
+                            this.finishOpenRecount(generation);
+                        }
+                    });
+                }, 600);
+                return;
             }
 
             await this.refreshNonActivePluginCounts(
@@ -3909,7 +3931,9 @@ export class GlyphOverviewFilterManager {
                 generation
             );
         } finally {
-            this.finishOpenRecount(generation);
+            if (!deferredToBackground) {
+                this.finishOpenRecount(generation);
+            }
         }
     }
 

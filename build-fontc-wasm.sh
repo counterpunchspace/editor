@@ -42,9 +42,17 @@ else
     echo "✓ wasm-pack is installed: $(wasm-pack --version)"
 fi
 
-# Check for nightly toolchain
-echo "📦 Ensuring Rust nightly is available..."
-rustup toolchain install nightly --profile minimal --component rust-std --component rust-src --target wasm32-unknown-unknown
+# Check for nightly toolchain + required components (avoid running
+# `rustup toolchain install nightly` unconditionally, which upgrades nightly
+# in-place and invalidates sccache + target/ whenever a new nightly drops).
+if rustup toolchain list | grep -q '^nightly' \
+    && rustup component list --toolchain nightly --installed | grep -q '^rust-src' \
+    && rustup target list --toolchain nightly --installed | grep -q '^wasm32-unknown-unknown$'; then
+    echo "✓ Rust nightly + rust-src + wasm32-unknown-unknown already installed"
+else
+    echo "📦 Installing Rust nightly + rust-src + wasm32-unknown-unknown..."
+    rustup toolchain install nightly --profile minimal --component rust-std --component rust-src --target wasm32-unknown-unknown
+fi
 
 # Create build directory
 mkdir -p "$WASM_DIR"
@@ -151,12 +159,16 @@ if [ $? -eq 0 ]; then
 
     # Also build a standard (non-shared-memory) Node-target WASM bundle for Jest
     # unit/integration tests when --with-node is passed (or BUILD_NODE_WASM=1).
+    # Use a separate CARGO_TARGET_DIR so non-atomics Node builds never clobber
+    # Cargo fingerprints for the +atomics browser build in editor/target/.
     if [ "$BUILD_NODE_WASM" = "1" ]; then
+        NODE_TARGET_DIR="$SCRIPT_DIR/target-node-wasm"
         echo ""
         echo "🔨 Building Node-target WASM module for Jest (webapp/wasm-dist-node, profile: $CARGO_PROFILE)..."
-        rustup run nightly cargo rustc --profile "$CARGO_PROFILE" --lib --target wasm32-unknown-unknown
+        CARGO_TARGET_DIR="$NODE_TARGET_DIR" \
+            rustup run nightly cargo rustc --profile "$CARGO_PROFILE" --lib --target wasm32-unknown-unknown
         mkdir -p "$WASM_DIR/pkg-node"
-        wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/$CARGO_PROFILE/babelfont_fontc_web.wasm" \
+        wasm-bindgen "$NODE_TARGET_DIR/wasm32-unknown-unknown/$CARGO_PROFILE/babelfont_fontc_web.wasm" \
             --out-dir "$WASM_DIR/pkg-node" \
             --typescript \
             --target nodejs

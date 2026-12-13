@@ -405,45 +405,50 @@ const queueOverviewRefresh = (
     pendingInitialOpenStartedAt = openedAt;
     pendingFallbackAttempts = 0;
 
-    setTimeout(async () => {
-        try {
-            if (glyphOverviewInstance && window.currentFontModel?.glyphs) {
-                glyphOverviewInstance.setOutlinePaintAllowed?.(false);
+    // Run immediately on the next microtask instead of sleeping 100ms in a
+    // timer so the overview tiles render and scroll the active glyph into view
+    // as soon as fontReady fires.
+    queueMicrotask(() => {
+        void (async () => {
+            try {
+                if (glyphOverviewInstance && window.currentFontModel?.glyphs) {
+                    glyphOverviewInstance.setOutlinePaintAllowed?.(false);
 
-                const glyphData = await updateOverviewTiles();
-                const renderReason =
-                    openSessionId !== null
-                        ? `${reason}-open-session`
-                        : `${reason}-no-session`;
-                const renderSuccess = await renderOverviewAndEmit(
-                    renderReason,
-                    openSessionId
-                );
+                    const glyphData = await updateOverviewTiles();
+                    const renderReason =
+                        openSessionId !== null
+                            ? `${reason}-open-session`
+                            : `${reason}-no-session`;
+                    const renderSuccess = await renderOverviewAndEmit(
+                        renderReason,
+                        openSessionId
+                    );
 
-                if (
-                    renderSuccess &&
-                    openSessionId &&
-                    pendingInitialOpenSession === openSessionId
-                ) {
-                    pendingInitialOpenSession = null;
-                    pendingInitialOpenStartedAt = null;
-                } else if (
-                    !renderSuccess &&
-                    pendingInitialOpenSession &&
-                    !initialRenderInProgress
-                ) {
-                    scheduleFallbackRender(pendingInitialOpenSession, 1200);
+                    if (
+                        renderSuccess &&
+                        openSessionId &&
+                        pendingInitialOpenSession === openSessionId
+                    ) {
+                        pendingInitialOpenSession = null;
+                        pendingInitialOpenStartedAt = null;
+                    } else if (
+                        !renderSuccess &&
+                        pendingInitialOpenSession &&
+                        !initialRenderInProgress
+                    ) {
+                        scheduleFallbackRender(pendingInitialOpenSession, 1200);
+                    }
+
+                    console.log(
+                        '[OverviewView]',
+                        `Updated glyph overview tiles (${glyphData.length})`
+                    );
                 }
-
-                console.log(
-                    '[OverviewView]',
-                    `Updated glyph overview tiles (${glyphData.length})`
-                );
+            } finally {
+                timelineSpanEndSafe(spanId);
             }
-        } finally {
-            timelineSpanEndSafe(spanId);
-        }
-    }, 100);
+        })();
+    });
 };
 
 window.addEventListener('fontReady', (event: Event) => {

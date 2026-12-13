@@ -89,6 +89,34 @@ export interface RustDocBackend {
         x: number,
         y: number
     ): boolean;
+    doc_anchor_get_x?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        anchorIdx: number
+    ): number;
+    doc_anchor_get_y?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        anchorIdx: number
+    ): number;
+    doc_anchor_set_xy?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        anchorIdx: number,
+        x: number,
+        y: number
+    ): boolean;
+    doc_component_set_translation?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        tx: number,
+        ty: number
+    ): boolean;
     doc_get_drawing_render_buffer(
         handle: number,
         glyphIdx: number,
@@ -116,6 +144,10 @@ export interface RustDocBackend {
         handle: number,
         changedGlyphsJson: string,
         mergeIntoExisting: boolean
+    ): number;
+    doc_publish_shared_preview_glyphs?(
+        handle: number,
+        glyphNamesJson: string
     ): number;
     ydoc_hydrate_local_glyphs_batch(
         handle: number,
@@ -289,13 +321,13 @@ function invalidateProxySubtree(
 ): void {
     const cache = docProxyCaches.get(handle);
     if (!cache || cache.size === 0) return;
-    const exact = encodePath(basePath);
+    const exact = proxyCacheKey(basePath);
     if (includeSelf) {
         cache.delete(exact);
     }
-    const prefix = basePath.length === 0 ? '[' : exact.slice(0, -1) + ',';
+    const prefix = basePath.length === 0 ? '' : exact + '\0';
     for (const key of cache.keys()) {
-        if (key.startsWith(prefix) && key !== exact) {
+        if ((prefix === '' || key.startsWith(prefix)) && key !== exact) {
             cache.delete(key);
         }
     }
@@ -414,6 +446,30 @@ export function publishRustDocToSharedActiveFont(
     return backend.doc_publish_shared_active_font(handle, mergeIntoExisting);
 }
 
+export function publishSharedPreviewGlyphs(
+    handle: number,
+    glyphNames: string[]
+): number {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_publish_shared_preview_glyphs !== 'function') {
+        return 0;
+    }
+    return backend.doc_publish_shared_preview_glyphs(
+        handle,
+        JSON.stringify(glyphNames)
+    );
+}
+
+function proxyCacheKey(path: (string | number)[]): string {
+    const len = path.length;
+    if (len === 0) return '';
+    if (len === 1) return String(path[0]);
+    if (len === 2) return `${path[0]}\0${path[1]}`;
+    if (len === 3) return `${path[0]}\0${path[1]}\0${path[2]}`;
+    if (len === 4) return `${path[0]}\0${path[1]}\0${path[2]}\0${path[3]}`;
+    return path.join('\0');
+}
+
 function encodePath(path: (string | number)[]): string {
     return path.length === 0 ? '[]' : JSON.stringify(path);
 }
@@ -439,7 +495,7 @@ function isArrayIndexKey(prop: string | symbol): number | null {
  * Rust mutation, so it can never serve stale data while avoiding thousands of
  * redundant WASM crossings when walking a single glyph's drawings/nodes.
  */
-const MAX_GLYPH_READ_WINDOW = 64;
+const MAX_GLYPH_READ_WINDOW = 256;
 const glyphReadWindows = new Map<
     number,
     {
@@ -552,6 +608,7 @@ const CACHED_SMALL_META_KEYS = new Set([
     'version',
     'note',
     'date',
+    'features',
     'format_specific',
     'glyphCatalog',
     'glyphOrder',
@@ -1167,6 +1224,45 @@ function writeValueAtPath(
                 Number.isNaN(curX) ? 0 : curX,
                 Number.isNaN(curY) ? 0 : curY
             );
+        } else if (
+            path.length === 7 &&
+            path[0] === 'glyphs' &&
+            path[2] === 'layers' &&
+            path[4] === 'anchors' &&
+            (path[6] === 'x' || path[6] === 'y') &&
+            typeof path[1] === 'number' &&
+            typeof path[3] === 'number' &&
+            typeof path[5] === 'number' &&
+            typeof backend.doc_anchor_set_xy === 'function' &&
+            typeof backend.doc_anchor_get_x === 'function' &&
+            typeof backend.doc_anchor_get_y === 'function'
+        ) {
+            const curX =
+                path[6] === 'x'
+                    ? value
+                    : backend.doc_anchor_get_x(
+                          handle,
+                          path[1],
+                          path[3],
+                          path[5]
+                      );
+            const curY =
+                path[6] === 'y'
+                    ? value
+                    : backend.doc_anchor_get_y(
+                          handle,
+                          path[1],
+                          path[3],
+                          path[5]
+                      );
+            ok = backend.doc_anchor_set_xy(
+                handle,
+                path[1],
+                path[3],
+                path[5],
+                Number.isNaN(curX) ? 0 : curX,
+                Number.isNaN(curY) ? 0 : curY
+            );
         } else {
             ok = backend.doc_set_f64(handle, encodePath(path), value);
         }
@@ -1177,6 +1273,44 @@ function writeValueAtPath(
                 prevRev,
                 path,
                 value,
+                false
+            );
+        }
+        return ok;
+    }
+    if (
+        Array.isArray(value) &&
+        value.length === 2 &&
+        typeof value[0] === 'number' &&
+        typeof value[1] === 'number' &&
+        Number.isFinite(value[0]) &&
+        Number.isFinite(value[1]) &&
+        path.length === 8 &&
+        path[0] === 'glyphs' &&
+        path[2] === 'layers' &&
+        path[4] === 'shapes' &&
+        path[6] === 'transform' &&
+        path[7] === 'translation' &&
+        typeof path[1] === 'number' &&
+        typeof path[3] === 'number' &&
+        typeof path[5] === 'number' &&
+        typeof backend.doc_component_set_translation === 'function'
+    ) {
+        const ok = backend.doc_component_set_translation(
+            handle,
+            path[1],
+            path[3],
+            path[5],
+            value[0],
+            value[1]
+        );
+        if (ok) {
+            patchReadWindowAfterGlyphWrite(
+                backend,
+                handle,
+                prevRev,
+                path,
+                [value[0], value[1]],
                 false
             );
         }
@@ -1236,11 +1370,13 @@ function createRustDocArrayProxy(
     handle: number,
     basePath: (string | number)[]
 ): unknown[] {
-    const pJson = encodePath(basePath);
-    const cached = getInternedProxy(handle, pJson, true);
+    const cacheKey = proxyCacheKey(basePath);
+    const cached = getInternedProxy(handle, cacheKey, true);
     if (cached) {
         return cached as unknown[];
     }
+    let pJsonCache: string | null = null;
+    const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: unknown[] = [];
 
@@ -1263,7 +1399,7 @@ function createRustDocArrayProxy(
                     }
                     return (
                         parseJsonOrUndefined(
-                            backend.doc_get_path_json(handle, pJson)
+                            backend.doc_get_path_json(handle, getPJson())
                         ) ?? []
                     );
                 };
@@ -1286,7 +1422,7 @@ function createRustDocArrayProxy(
                     for (const item of items) {
                         newLen = backend.doc_array_push_json(
                             handle,
-                            pJson,
+                            getPJson(),
                             safeJsonStringify(item) ?? 'null'
                         );
                     }
@@ -1338,7 +1474,7 @@ function createRustDocArrayProxy(
                     const removed = JSON.parse(
                         backend.doc_array_splice_json(
                             handle,
-                            pJson,
+                            getPJson(),
                             len - 1,
                             1,
                             '[]'
@@ -1360,7 +1496,13 @@ function createRustDocArrayProxy(
                     const prevRev = backend.doc_revision(handle);
                     invalidateProxySubtree(handle, basePath, false);
                     const removed = JSON.parse(
-                        backend.doc_array_splice_json(handle, pJson, 0, 1, '[]')
+                        backend.doc_array_splice_json(
+                            handle,
+                            getPJson(),
+                            0,
+                            1,
+                            '[]'
+                        )
                     ) as unknown[];
                     patchReadWindowAfterSubArrayMutation(
                         backend,
@@ -1377,7 +1519,7 @@ function createRustDocArrayProxy(
                     invalidateProxySubtree(handle, basePath, false);
                     backend.doc_array_splice_json(
                         handle,
-                        pJson,
+                        getPJson(),
                         0,
                         0,
                         JSON.stringify(items)
@@ -1413,7 +1555,7 @@ function createRustDocArrayProxy(
                     invalidateProxySubtree(handle, basePath, false);
                     const rawRemoved = backend.doc_array_splice_json(
                         handle,
-                        pJson,
+                        getPJson(),
                         s,
                         dc,
                         JSON.stringify(items)
@@ -1458,7 +1600,7 @@ function createRustDocArrayProxy(
                 return (compareFn?: (a: unknown, b: unknown) => number) => {
                     const prevRev = backend.doc_revision(handle);
                     const materialized = (parseJsonOrUndefined(
-                        backend.doc_get_path_json(handle, pJson)
+                        backend.doc_get_path_json(handle, getPJson())
                     ) ?? []) as unknown[];
                     if (prop === 'reverse') {
                         materialized.reverse();
@@ -1468,7 +1610,7 @@ function createRustDocArrayProxy(
                     invalidateProxySubtree(handle, basePath, false);
                     backend.doc_set_path_json(
                         handle,
-                        pJson,
+                        getPJson(),
                         JSON.stringify(materialized)
                     );
                     patchReadWindowAfterSubArrayMutation(
@@ -1503,7 +1645,7 @@ function createRustDocArrayProxy(
                     invalidateProxySubtree(handle, basePath, false);
                     backend.doc_array_splice_json(
                         handle,
-                        pJson,
+                        getPJson(),
                         targetLen,
                         curLen - targetLen,
                         '[]'
@@ -1576,7 +1718,7 @@ function createRustDocArrayProxy(
     });
 
     proxyLifetimeRetainer.set(proxy, lifetimeToken);
-    internProxy(handle, pJson, true, proxy);
+    internProxy(handle, cacheKey, true, proxy);
     return proxy;
 }
 
@@ -1585,11 +1727,13 @@ function createRustDocObjectProxy(
     handle: number,
     basePath: (string | number)[]
 ): Record<string, unknown> {
-    const pJson = encodePath(basePath);
-    const cached = getInternedProxy(handle, pJson, false);
+    const cacheKey = proxyCacheKey(basePath);
+    const cached = getInternedProxy(handle, cacheKey, false);
     if (cached) {
         return cached as Record<string, unknown>;
     }
+    let pJsonCache: string | null = null;
+    const getPJson = (): string => (pJsonCache ??= encodePath(basePath));
     const lifetimeToken = getOrCreateLifetimeToken(handle);
     const target: Record<string, unknown> = {};
 
@@ -1611,7 +1755,7 @@ function createRustDocObjectProxy(
                         parseJsonOrUndefined(
                             basePath.length === 0
                                 ? backend.doc_to_json(handle)
-                                : backend.doc_get_path_json(handle, pJson)
+                                : backend.doc_get_path_json(handle, getPJson())
                         ) ?? {}
                     );
                 };
@@ -1677,7 +1821,7 @@ function createRustDocObjectProxy(
                     : [];
             }
             return JSON.parse(
-                backend.doc_object_keys_json(handle, pJson)
+                backend.doc_object_keys_json(handle, getPJson())
             ) as string[];
         },
         getOwnPropertyDescriptor(_t, prop) {
@@ -1716,7 +1860,7 @@ function createRustDocObjectProxy(
     });
 
     proxyLifetimeRetainer.set(proxy, lifetimeToken);
-    internProxy(handle, pJson, false, proxy);
+    internProxy(handle, cacheKey, false, proxy);
     return proxy;
 }
 

@@ -1,5 +1,6 @@
 /** Glyphs replaced by the managed ccmp decomposition block. */
 
+import { getRustDocBackend, getRustDocHandle } from '../rust-doc-store';
 import { arabicIsolShells } from './arabic-forms';
 import {
     generatorStamp,
@@ -58,7 +59,12 @@ export function ccmpDecomposition(
     return rules;
 }
 
-type ShellNamesMemo = { signature: unknown[]; names: Set<string> };
+type ShellNamesMemo = {
+    signature: unknown[];
+    names: Set<string>;
+    docHandle?: number | null;
+    docRevision?: number | null;
+};
 let currentShellNamesMemo: ShellNamesMemo | null = null;
 
 /** Every input `ccmpShellNames` reads, per feature entry. */
@@ -95,20 +101,40 @@ function sameSignature(a: unknown[], b: unknown[]): boolean {
 export function currentCcmpShellNames(): Set<string> {
     const font = window.currentFontModel as
         { toJSON?: () => unknown; features?: unknown } | null | undefined;
+    const rawFont = typeof font?.toJSON === 'function' ? font.toJSON() : font;
+    const docHandle = getRustDocHandle(rawFont);
+    let docRevision: number | null = null;
+    if (docHandle !== null) {
+        try {
+            docRevision = getRustDocBackend().doc_revision(docHandle);
+        } catch {
+            docRevision = null;
+        }
+        if (
+            currentShellNamesMemo &&
+            currentShellNamesMemo.docHandle === docHandle &&
+            docRevision !== null &&
+            currentShellNamesMemo.docRevision === docRevision
+        ) {
+            return currentShellNamesMemo.names;
+        }
+    }
     const features = (
-        typeof font?.toJSON === 'function'
-            ? (font.toJSON() as { features?: unknown } | undefined)?.features
-            : font?.features
+        rawFont && typeof rawFont === 'object'
+            ? (rawFont as { features?: unknown }).features
+            : undefined
     ) as FeaturesDocument | undefined;
     const signature = shellNamesSignature(features);
     if (
         currentShellNamesMemo &&
         sameSignature(currentShellNamesMemo.signature, signature)
     ) {
+        currentShellNamesMemo.docHandle = docHandle;
+        currentShellNamesMemo.docRevision = docRevision;
         return currentShellNamesMemo.names;
     }
     const names = ccmpShellNames(features);
-    currentShellNamesMemo = { signature, names };
+    currentShellNamesMemo = { signature, names, docHandle, docRevision };
     return names;
 }
 

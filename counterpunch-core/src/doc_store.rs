@@ -1639,6 +1639,174 @@ impl RustDoc {
         }
     }
 
+    pub fn anchor_get_coord(
+        &self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        anchor_idx: usize,
+        axis: &str,
+    ) -> f64 {
+        match self.glyphs.get(glyph_idx) {
+            Some(GlyphSlot::Typed(t)) => {
+                let Some(anchor) = t
+                    .glyph
+                    .layers
+                    .get(layer_idx)
+                    .and_then(|l| l.anchors.get(anchor_idx))
+                else {
+                    return f64::NAN;
+                };
+                if axis == "x" {
+                    anchor.x
+                } else {
+                    anchor.y
+                }
+            }
+            Some(GlyphSlot::Raw(g)) => g
+                .get("layers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(layer_idx))
+                .and_then(|l| l.get("anchors"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.get(anchor_idx))
+                .and_then(|a| a.get(axis))
+                .and_then(Value::as_f64)
+                .unwrap_or(f64::NAN),
+            None => f64::NAN,
+        }
+    }
+
+    pub fn anchor_set_xy(
+        &mut self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        anchor_idx: usize,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
+            return false;
+        };
+        match slot {
+            GlyphSlot::Typed(t) => {
+                let valid = t
+                    .glyph
+                    .layers
+                    .get(layer_idx)
+                    .is_some_and(|l| anchor_idx < l.anchors.len());
+                if !valid {
+                    return false;
+                }
+                let anchor = &mut Arc::make_mut(&mut t.glyph).layers[layer_idx].anchors[anchor_idx];
+                anchor.x = x;
+                anchor.y = y;
+                self.revision += 1;
+                true
+            }
+            GlyphSlot::Raw(g) => {
+                let (Some(nx), Some(ny)) = (
+                    serde_json::Number::from_f64(x),
+                    serde_json::Number::from_f64(y),
+                ) else {
+                    return false;
+                };
+                let Some(anchor) = Arc::make_mut(g)
+                    .get_mut("layers")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.get_mut(layer_idx))
+                    .and_then(|l| l.get_mut("anchors"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.get_mut(anchor_idx))
+                    .and_then(Value::as_object_mut)
+                else {
+                    return false;
+                };
+                anchor.insert("x".to_string(), Value::Number(nx));
+                anchor.insert("y".to_string(), Value::Number(ny));
+                self.revision += 1;
+                true
+            }
+        }
+    }
+
+    pub fn component_set_translation(
+        &mut self,
+        glyph_idx: usize,
+        layer_idx: usize,
+        shape_idx: usize,
+        tx: f64,
+        ty: f64,
+    ) -> bool {
+        if !tx.is_finite() || !ty.is_finite() {
+            return false;
+        }
+        let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
+            return false;
+        };
+        match slot {
+            GlyphSlot::Typed(t) => {
+                let valid = matches!(
+                    t.glyph
+                        .layers
+                        .get(layer_idx)
+                        .and_then(|l| l.shapes.get(shape_idx)),
+                    Some(babelfont::Shape::Component(_))
+                );
+                if !valid {
+                    return false;
+                }
+                if let babelfont::Shape::Component(comp) =
+                    &mut Arc::make_mut(&mut t.glyph).layers[layer_idx].shapes[shape_idx]
+                {
+                    comp.transform.translation = (tx, ty);
+                    self.revision += 1;
+                    return true;
+                }
+                false
+            }
+            GlyphSlot::Raw(g) => {
+                let (Some(ntx), Some(nty)) = (
+                    serde_json::Number::from_f64(tx),
+                    serde_json::Number::from_f64(ty),
+                ) else {
+                    return false;
+                };
+                let Some(shape) = Arc::make_mut(g)
+                    .get_mut("layers")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.get_mut(layer_idx))
+                    .and_then(|l| l.get_mut("shapes"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|a| a.get_mut(shape_idx))
+                    .and_then(Value::as_object_mut)
+                else {
+                    return false;
+                };
+                let target = if shape.get("transform").is_some() {
+                    shape.get_mut("transform").and_then(Value::as_object_mut)
+                } else {
+                    shape
+                        .get_mut("Component")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|c| c.get_mut("transform"))
+                        .and_then(Value::as_object_mut)
+                };
+                let Some(transform) = target else {
+                    return false;
+                };
+                transform.insert(
+                    "translation".to_string(),
+                    Value::Array(vec![Value::Number(ntx), Value::Number(nty)]),
+                );
+                self.revision += 1;
+                true
+            }
+        }
+    }
+
     /// Pack a drawing's path contours into `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`.
     pub fn drawing_render_buffer(&self, glyph_idx: usize, layer_idx: usize) -> Vec<f64> {
         match self.glyphs.get(glyph_idx) {

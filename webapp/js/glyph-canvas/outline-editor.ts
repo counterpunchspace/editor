@@ -4304,16 +4304,22 @@ export class OutlineEditor {
         const rightEdgeAnchorScreen =
             this.getEditModeAdvanceRightLockScreenPosition();
 
+        const isPointOnlyDrag =
+            this._dragType === 'point' &&
+            this.isDraggingPoint &&
+            !this.isDraggingComponent;
         const restingDrawing = toRestingDrawingJson(
-            {
-                width: currentDrawingData.width,
-                height: currentDrawingData.height,
-                vertWidth: currentDrawingData.vertWidth,
-                shapes: currentDrawingData.shapes,
-                anchors: currentDrawingData.anchors,
-                guides: currentDrawingData.guides,
-                format_specific: currentDrawingData.format_specific
-            },
+            isPointOnlyDrag
+                ? { shapes: currentDrawingData.shapes }
+                : {
+                      width: currentDrawingData.width,
+                      height: currentDrawingData.height,
+                      vertWidth: currentDrawingData.vertWidth,
+                      shapes: currentDrawingData.shapes,
+                      anchors: currentDrawingData.anchors,
+                      guides: currentDrawingData.guides,
+                      format_specific: currentDrawingData.format_specific
+                  },
             {
                 existing: rawDrawing,
                 mode: 'delta',
@@ -4321,28 +4327,31 @@ export class OutlineEditor {
                 context: 'metrics key writeback'
             }
         );
-        rawDrawing.width =
-            typeof restingDrawing.width === 'number'
-                ? restingDrawing.width
-                : currentDrawingData.width;
-        if (restingDrawing.height !== undefined) {
-            rawDrawing.height = restingDrawing.height;
-        }
-        if (restingDrawing.vertWidth !== undefined) {
-            rawDrawing.vertWidth = restingDrawing.vertWidth;
+        if (!isPointOnlyDrag) {
+            rawDrawing.width =
+                typeof restingDrawing.width === 'number'
+                    ? restingDrawing.width
+                    : currentDrawingData.width;
+            if (restingDrawing.height !== undefined) {
+                rawDrawing.height = restingDrawing.height;
+            }
+            if (restingDrawing.vertWidth !== undefined) {
+                rawDrawing.vertWidth = restingDrawing.vertWidth;
+            }
         }
         if (Array.isArray(restingDrawing.shapes)) {
             rawDrawing.shapes = restingDrawing.shapes;
         }
-
-        if (restingDrawing.anchors !== undefined) {
-            rawDrawing.anchors = restingDrawing.anchors;
-        }
-        if (restingDrawing.guides !== undefined) {
-            rawDrawing.guides = restingDrawing.guides;
-        }
-        if (restingDrawing.format_specific !== undefined) {
-            rawDrawing.format_specific = restingDrawing.format_specific;
+        if (!isPointOnlyDrag) {
+            if (restingDrawing.anchors !== undefined) {
+                rawDrawing.anchors = restingDrawing.anchors;
+            }
+            if (restingDrawing.guides !== undefined) {
+                rawDrawing.guides = restingDrawing.guides;
+            }
+            if (restingDrawing.format_specific !== undefined) {
+                rawDrawing.format_specific = restingDrawing.format_specific;
+            }
         }
 
         // Force shape wrapper rebuild so setDirectSidebearing operates
@@ -4353,7 +4362,7 @@ export class OutlineEditor {
             ? new Set([
                   ...this.getVisibleGlyphNamesForDragMetricsRefresh(glyphName),
                   ...(typeof fontModel.findGlyphsUsingComponent === 'function'
-                      ? fontManager.getAutomaticCompositionDragScopeGlyphNames(
+                      ? this.getCachedAnchorDragScopeGlyphNames(
                             glyphName,
                             fontModel
                         )
@@ -5022,11 +5031,28 @@ export class OutlineEditor {
                     return false;
                 }
 
-                await this.stageLivePreviewTargets(
-                    glyphNames,
-                    currentDrawingId,
-                    this.getCurrentExplicitDrawingCacheInput()
-                );
+                // `applyMetricsKeysToCurrentEditedDrawing` already wrote the
+                // edited drawing + recomposed dependents into `fontModel`
+                // (`RustDocStore`). Pass explicit `{ glyphName, layerId }`
+                // targets without `explicitDrawingData` so `stageLivePreviewTargets`
+                // uses zero-copy `publishSharedPreviewGlyphs` instead of
+                // serializing all drawings across `postMessage`.
+                if (currentDrawingId) {
+                    const explicitTargets = glyphNames.map((glyphName) => ({
+                        glyphName,
+                        layerId: currentDrawingId
+                    }));
+                    await this.stageLivePreviewTargets(
+                        explicitTargets,
+                        currentDrawingId
+                    );
+                } else {
+                    await this.stageLivePreviewTargets(
+                        glyphNames,
+                        currentDrawingId,
+                        this.getCurrentExplicitDrawingCacheInput()
+                    );
+                }
 
                 return true;
             },
@@ -6139,6 +6165,53 @@ export class OutlineEditor {
             currentDrawingData,
             drawingModel
         );
+        // Fast path for anchor-only drags: update only the moved anchor
+        // coordinates directly via typed Rust fast-paths instead of running
+        // toRestingDrawingJson and re-writing all 7 drawing subtrees (shapes,
+        // guides, format_specific, etc.) across the JS↔Rust boundary.
+        if (
+            this._dragType === 'anchor' &&
+            Array.isArray(currentDrawingData.anchors)
+        ) {
+            const modelAnchors = drawingModel.anchors;
+            if (
+                Array.isArray(modelAnchors) &&
+                modelAnchors.length === currentDrawingData.anchors.length
+            ) {
+                let sameStructure = true;
+                for (let i = 0; i < modelAnchors.length; i++) {
+                    if (
+                        (modelAnchors[i]?.name ?? '') !==
+                        (currentDrawingData.anchors[i]?.name ?? '')
+                    ) {
+                        sameStructure = false;
+                        break;
+                    }
+                }
+                if (sameStructure) {
+                    withSuppressedModelRecording(() => {
+                        let anyChanged = false;
+                        for (let i = 0; i < modelAnchors.length; i++) {
+                            const src = currentDrawingData.anchors![i];
+                            const dst = modelAnchors[i];
+                            if (!src || !dst) continue;
+                            if (dst.x !== src.x) {
+                                dst.x = src.x;
+                                anyChanged = true;
+                            }
+                            if (dst.y !== src.y) {
+                                dst.y = src.y;
+                                anyChanged = true;
+                            }
+                        }
+                        if (anyChanged) {
+                            drawingModel.invalidateLayoutCache?.();
+                        }
+                    });
+                    return;
+                }
+            }
+        }
         if (
             this._dragType !== 'guide' &&
             typeof drawingModel.toJSON === 'function'
@@ -6617,15 +6690,28 @@ export class OutlineEditor {
             scope: 'visible'
         });
         this._anchorAffectedGlyphNames = closure.affectedGlyphNames;
-        this._anchorDragHasCascadeDependents =
-            closure.dependentTargets.length > 0;
-        this._lastLiveAnchorPreviewTargets = closure.allTargets;
-        // Union across ticks: the final live prepare can be a no-op once the
-        // model has already converged, but earlier ticks still mutated
-        // dependents that commit must snapshot.
+        // Union across ticks BEFORE building preview targets: a zero-delta
+        // mousemove tick (sub-pixel movement or snapping) produces an empty
+        // closure.recomposeTargets because the model already matches the
+        // dragged anchor, yet earlier ticks mutated those composites relative
+        // to the committed base font. Keeping the union ensures PREVIEW_OVERLAY
+        // never drops already-recomposed composites for a frame.
         this._lastLiveAnchorRecomposeTargets = normalizeWorkerReplayTargets([
             ...this._lastLiveAnchorRecomposeTargets,
             ...closure.recomposeTargets
+        ]);
+        this._anchorDragHasCascadeDependents =
+            this._lastLiveAnchorRecomposeTargets.length > 0 ||
+            closure.dependentTargets.length > 0;
+        // Anchor edits only mutate the source glyph's anchors and automatic
+        // composites whose component placement recomposed; non-automatic
+        // dependents (invalidateTargets) have unchanged stored drawings.
+        this._lastLiveAnchorPreviewTargets = normalizeWorkerReplayTargets([
+            {
+                glyphName: sourceGlyphName,
+                layerId: currentDrawingId
+            },
+            ...this._lastLiveAnchorRecomposeTargets
         ]);
         return closure.allTargets.length > 0;
     }
@@ -7216,7 +7302,11 @@ export class OutlineEditor {
                 }
                 this.armSidebearingPreviewFallbackTimer();
             },
-            includeExplicitCacheInput: true,
+            // `syncEditorDrawingIntoModelForRecomposition` already synced the
+            // edited drawing + recomposed dependents into `fontModel`, so
+            // omit `explicitDrawingData` to unlock zero-copy shared-memory
+            // preview publishing.
+            includeExplicitCacheInput: false,
             errorLabel: 'sidebearing-dependent glyphs'
         });
     }
@@ -14995,7 +15085,10 @@ export class OutlineEditor {
         const now = performance.now();
         const shouldPersistDragFrame = now - this._lastDragSaveTime >= 50;
 
-        if (this.selectedAnchors.length > 0) {
+        if (
+            this.selectedAnchors.length > 0 &&
+            (effectiveDeltaX !== 0 || effectiveDeltaY !== 0)
+        ) {
             this.refreshLiveVisibleAnchorDependents(now);
         }
 
@@ -20947,9 +21040,19 @@ export class OutlineEditor {
                 previousGlyphAdvances || glyphAdvances
             );
             this._lastLiveSidebearingAdvances = { ...glyphAdvances };
-            this._lastLiveSidebearingPreviewTargets = closure.allTargets;
             this._lastLiveSidebearingRecomposeTargets =
-                closure.recomposeTargets;
+                normalizeWorkerReplayTargets([
+                    ...this._lastLiveSidebearingRecomposeTargets,
+                    ...closure.recomposeTargets
+                ]);
+            this._lastLiveSidebearingPreviewTargets =
+                normalizeWorkerReplayTargets([
+                    {
+                        glyphName,
+                        layerId: currentDrawingId
+                    },
+                    ...this._lastLiveSidebearingRecomposeTargets
+                ]);
             this._lastLiveSidebearingWidthGlyphNames = widthGlyphNames;
         }
 

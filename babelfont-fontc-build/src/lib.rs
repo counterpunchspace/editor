@@ -115,6 +115,10 @@ enum CompiledTtfOverlayKind {
     PreviewKerning,
     /// Transient live-preview outline overlay (dropped by `clear_preview_overlay_internal`).
     PreviewOutlines { dirty_glyphs: Vec<SmolStr> },
+    /// Transient live-preview anchor+outline overlay (transient `dirty_glyphs`
+    /// and transient `GPOS`; dropped by `clear_preview_overlay_internal` and
+    /// only reusable by anchor/kerning fast-patches that overwrite `GPOS`).
+    PreviewAnchorOutlines { dirty_glyphs: Vec<SmolStr> },
     /// Committed compile with a compile-filter overlay (preserved by `clear_preview_overlay_internal`).
     CompileFilter {
         overlay_hash: u64,
@@ -128,12 +132,18 @@ impl CompiledTtfOverlayKind {
         &self,
         dirty_glyph_names: Option<&[SmolStr]>,
         overlay_is_compile_filter: bool,
+        will_overwrite_gpos: bool,
     ) -> bool {
         match (self, dirty_glyph_names) {
             (Self::Clean, _) | (Self::PreviewKerning, None) => true,
-            (Self::PreviewKerning, Some(_)) | (Self::PreviewOutlines { .. }, None) => false,
+            (Self::PreviewKerning, Some(_))
+            | (Self::PreviewOutlines { .. }, None)
+            | (Self::PreviewAnchorOutlines { .. }, None) => false,
             (Self::PreviewOutlines { dirty_glyphs }, Some(dirty)) => {
                 dirty_glyphs.iter().all(|g| dirty.contains(g))
+            }
+            (Self::PreviewAnchorOutlines { dirty_glyphs }, Some(dirty)) => {
+                will_overwrite_gpos && dirty_glyphs.iter().all(|g| dirty.contains(g))
             }
             (
                 Self::CompileFilter {
@@ -164,7 +174,7 @@ impl CompiledTtfOverlayKind {
     ) -> bool {
         match self {
             Self::Clean => false,
-            Self::PreviewKerning => true,
+            Self::PreviewKerning | Self::PreviewAnchorOutlines { .. } => true,
             Self::PreviewOutlines { dirty_glyphs } => !dirty_glyphs
                 .iter()
                 .all(|g| changed_glyphs.contains(g.as_str())),
@@ -432,6 +442,7 @@ fn clear_preview_overlay_internal() {
     *lock_unpoisoned(&PREVIEW_OVERLAY) = None;
     *lock_unpoisoned(&PREVIEW_KERNING_OVERLAY) = None;
     *lock_unpoisoned(&LAST_PREVIEW_LAYOUT_CLOSURE_CACHE_KEY) = None;
+    crate::model_bridge::SHARED_PREVIEW_GLYPHS.store(None);
     // CW-05: acquire LAST_COMPILED_TTF_CACHE sequentially after dropping the
     // preview locks, and drop only preview-only TTF entries (leaving
     // authoritative committed entries intact).
@@ -439,7 +450,9 @@ fn clear_preview_overlay_internal() {
     if ttf_guard.as_ref().is_some_and(|entry| {
         matches!(
             entry.overlay,
-            CompiledTtfOverlayKind::PreviewKerning | CompiledTtfOverlayKind::PreviewOutlines { .. }
+            CompiledTtfOverlayKind::PreviewKerning
+                | CompiledTtfOverlayKind::PreviewOutlines { .. }
+                | CompiledTtfOverlayKind::PreviewAnchorOutlines { .. }
         )
     }) {
         *ttf_guard = None;
@@ -4652,21 +4665,24 @@ fn hash_overlay_layers_iter<'a>(
     hasher.finish().max(1)
 }
 
-fn lookup_patchable_ttf_base(
+fn lookup_patchable_ttf_base_with_gpos_flag(
     prepared_subset_key: &str,
     current_base_epoch: u64,
     current_compile_fp: u64,
     dirty_glyph_names: Option<&[SmolStr]>,
     overlay_is_compile_filter: bool,
+    will_overwrite_gpos: bool,
 ) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
     let ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
     ttf_guard.as_ref().and_then(|entry| {
         if entry.subset_key == prepared_subset_key
             && entry.base_font_cache_epoch == current_base_epoch
             && compiled_ttf_options_compatible(entry.options_compile_fp, current_compile_fp)
-            && entry
-                .overlay
-                .is_patchable_for(dirty_glyph_names, overlay_is_compile_filter)
+            && entry.overlay.is_patchable_for(
+                dirty_glyph_names,
+                overlay_is_compile_filter,
+                will_overwrite_gpos,
+            )
         {
             Some((
                 Arc::clone(&entry.ttf_bytes),
@@ -4677,6 +4693,23 @@ fn lookup_patchable_ttf_base(
             None
         }
     })
+}
+
+fn lookup_patchable_ttf_base(
+    prepared_subset_key: &str,
+    current_base_epoch: u64,
+    current_compile_fp: u64,
+    dirty_glyph_names: Option<&[SmolStr]>,
+    overlay_is_compile_filter: bool,
+) -> Option<(Arc<Vec<u8>>, Arc<Vec<SmolStr>>, Arc<HashMap<SmolStr, u16>>)> {
+    lookup_patchable_ttf_base_with_gpos_flag(
+        prepared_subset_key,
+        current_base_epoch,
+        current_compile_fp,
+        dirty_glyph_names,
+        overlay_is_compile_filter,
+        false,
+    )
 }
 
 fn store_last_compiled_ttf_with_overlay(
@@ -9595,6 +9628,84 @@ pub fn apply_preview_layer_overlay(
         .map_err(|e| JsValue::from_str(&e))
 }
 
+#[derive(serde::Deserialize)]
+struct SharedPreviewTarget {
+    #[serde(rename = "glyphName")]
+    glyph_name: String,
+    #[serde(rename = "layerId")]
+    layer_id: String,
+}
+
+/// Stage `PREVIEW_OVERLAY` directly from `SHARED_PREVIEW_GLYPHS` in shared WASM
+/// memory, avoiding JS proxy reads, `normalizeDrawingForRust`, `postMessage`
+/// structured-cloning of layer geometry, and worker `JSON.stringify`.
+#[wasm_bindgen]
+pub fn apply_shared_preview_layer_overlay(
+    targets_json: &str,
+    update_metadata_json: &str,
+) -> Result<String, JsValue> {
+    let _span = PerfSpan::start("apply_shared_preview_layer_overlay.total");
+    let targets: Vec<SharedPreviewTarget> = serde_json::from_str(targets_json).map_err(|e| {
+        JsValue::from_str(&format!(
+            "apply_shared_preview_layer_overlay: targets parse failed: {e}"
+        ))
+    })?;
+    let shared_guard = crate::model_bridge::SHARED_PREVIEW_GLYPHS.load();
+    let active_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    let shared_map = shared_guard.as_deref();
+    let active_font = active_guard.as_deref();
+    if shared_map.is_none() && active_font.is_none() {
+        return Err(JsValue::from_str(
+            "apply_shared_preview_layer_overlay: SHARED_PREVIEW_GLYPHS is empty",
+        ));
+    }
+    let mut layer_updates: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let glyph = shared_map
+            .and_then(|m| m.get(&target.glyph_name))
+            .or_else(|| {
+                active_font.and_then(|af| {
+                    af.glyph_index
+                        .get(target.glyph_name.as_str())
+                        .and_then(|&idx| af.glyphs.get(idx))
+                })
+            });
+        let Some(glyph) = glyph else {
+            return Err(JsValue::from_str(&format!(
+                "apply_shared_preview_layer_overlay: missing shared glyph {}",
+                target.glyph_name
+            )));
+        };
+        let Some(layer) = glyph
+            .layers
+            .iter()
+            .find(|l| l.id.as_deref() == Some(target.layer_id.as_str()))
+        else {
+            return Err(JsValue::from_str(&format!(
+                "apply_shared_preview_layer_overlay: missing layer {}::{}",
+                target.glyph_name, target.layer_id
+            )));
+        };
+        let layer_data = serde_json::to_value(layer).map_err(|e| {
+            JsValue::from_str(&format!(
+                "apply_shared_preview_layer_overlay: layer serialize failed: {e}"
+            ))
+        })?;
+        layer_updates.push(serde_json::json!({
+            "glyphName": target.glyph_name,
+            "layerId": target.layer_id,
+            "layerData": layer_data,
+        }));
+    }
+    let layer_updates_json = serde_json::to_string(&layer_updates).map_err(|e| {
+        JsValue::from_str(&format!(
+            "apply_shared_preview_layer_overlay: encode failed: {e}"
+        ))
+    })?;
+    apply_preview_layer_overlay_internal(&layer_updates_json, update_metadata_json)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
 /// Apply an incremental Yjs binary update (v1 encoding) to the Rust Y.Doc and
 /// update the CANONICAL_JSON_CACHE.
 ///
@@ -12159,6 +12270,7 @@ fn try_fast_patch_or_build_filtered_overlay(
     compilation_options: &CompilationOptions,
     closure_subset: &[String],
     overlay_layers: &[(LayerTarget, serde_json::Value)],
+    kerning_overlay_entries: &[PreviewKerningOverlayEntry],
     skip_layers: &HashSet<LayerTarget>,
     anchors_changed_by_overlay: bool,
     touches_feature_variation: bool,
@@ -12166,18 +12278,42 @@ fn try_fast_patch_or_build_filtered_overlay(
 ) -> Result<OverlayCompileOutcome, JsValue> {
     let dirty_glyph_names = collect_overlay_dirty_glyphs(overlay_layers);
     let current_compile_fp = options_compile_fingerprint(compilation_options);
-    let cached_base_ttf = if anchors_changed_by_overlay || touches_feature_variation {
+    let needs_gpos_splice = anchors_changed_by_overlay || !kerning_overlay_entries.is_empty();
+    let cached_base_ttf = if touches_feature_variation {
         None
     } else {
-        lookup_patchable_ttf_base(
+        lookup_patchable_ttf_base_with_gpos_flag(
             prepared_subset_key,
             current_base_epoch,
             current_compile_fp,
             Some(&dirty_glyph_names),
             overlay_is_compile_filter,
+            needs_gpos_splice,
         )
     };
     let mut materialized_compile_font: Option<babelfont::Font> = None;
+    let finalize_patched_ttf = |patched_outlines: Vec<u8>,
+                                base_glyph_order: &[SmolStr]|
+     -> Result<Option<Vec<u8>>, JsValue> {
+        if !needs_gpos_splice {
+            return Ok(Some(patched_outlines));
+        }
+        let (base_filtered_arc, _) = get_or_populate_filtered_base_font(
+            prepared_subset_key,
+            current_filter_epoch,
+            current_base_epoch,
+            compilation_options,
+            closure_subset,
+        )?;
+        Ok(try_fast_patch_anchor_gpos(
+            &base_filtered_arc,
+            overlay_layers,
+            kerning_overlay_entries,
+            compilation_options,
+            &patched_outlines,
+            base_glyph_order,
+        ))
+    };
     if let Some((base_ttf, base_glyph_order, base_name_to_gid)) = cached_base_ttf {
         // Fast path: clone only the 1–4 `needed` glyphs directly from
         // `SUBSET_FONT_CACHE` without cloning the entire 50–120+ glyph subset
@@ -12193,7 +12329,9 @@ fn try_fast_patch_or_build_filtered_overlay(
             skip_layers,
         ) {
             FastPatchFromSubsetCacheOutcome::Patched(patched) => {
-                return Ok(OverlayCompileOutcome::Patched(patched));
+                if let Some(final_ttf) = finalize_patched_ttf(patched, &base_glyph_order)? {
+                    return Ok(OverlayCompileOutcome::Patched(final_ttf));
+                }
             }
             FastPatchFromSubsetCacheOutcome::SubsetCacheCold => {
                 // Fallback only when `SUBSET_FONT_CACHE` was cold for this
@@ -12209,7 +12347,9 @@ fn try_fast_patch_or_build_filtered_overlay(
                     &base_glyph_order,
                     Some(&base_name_to_gid),
                 ) {
-                    return Ok(OverlayCompileOutcome::Patched(patched));
+                    if let Some(final_ttf) = finalize_patched_ttf(patched, &base_glyph_order)? {
+                        return Ok(OverlayCompileOutcome::Patched(final_ttf));
+                    }
                 }
                 materialized_compile_font = Some(compile_font);
             }
@@ -12271,13 +12411,26 @@ fn inspect_overlay_layers(
 pub fn compile_preview_cached_font_from_last_layout_closure(
     options: &JsValue,
 ) -> Result<Vec<u8>, JsValue> {
-    compile_preview_cached_font_from_last_layout_closure_with_options(parse_compilation_options(
-        options,
-    ))
+    let skip_anchor_gpos_splice = get_option(options, "skip_anchor_gpos_splice", false);
+    compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
+        parse_compilation_options(options),
+        skip_anchor_gpos_splice,
+    )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn compile_preview_cached_font_from_last_layout_closure_with_options(
     compilation_options: CompilationOptions,
+) -> Result<Vec<u8>, JsValue> {
+    compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
+        compilation_options,
+        false,
+    )
+}
+
+fn compile_preview_cached_font_from_last_layout_closure_with_options_and_flags(
+    compilation_options: CompilationOptions,
+    skip_anchor_gpos_splice: bool,
 ) -> Result<Vec<u8>, JsValue> {
     let _compile_span =
         PerfSpan::start("compile_preview_cached_font_from_last_layout_closure.total");
@@ -12305,6 +12458,7 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
 
     let mut preview_dirty_glyphs_for_cache: Option<Vec<SmolStr>> = None;
     let mut gpos_or_variation_mutated_by_preview = !kerning_overlay_entries.is_empty();
+    let mut preview_touches_feature_variation = false;
     let (overlay_layers, overlay_is_compile_filter) =
         snapshot_active_preview_layer_overrides_with_flags(current_base_epoch);
 
@@ -12318,8 +12472,11 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
                     &overlay_layers,
                     !kerning_overlay_entries.is_empty(),
                 );
+            let effective_anchors_changed =
+                anchors_changed_by_overlay && !skip_anchor_gpos_splice;
+            preview_touches_feature_variation = touches_feature_variation;
             gpos_or_variation_mutated_by_preview |=
-                anchors_changed_by_overlay || touches_feature_variation;
+                effective_anchors_changed || touches_feature_variation;
             match try_fast_patch_or_build_filtered_overlay(
                 &prepared_subset_key,
                 current_filter_epoch,
@@ -12327,8 +12484,9 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
                 &compilation_options,
                 &closure_subset,
                 &overlay_layers,
+                &kerning_overlay_entries,
                 &skip_layers,
-                anchors_changed_by_overlay,
+                effective_anchors_changed,
                 touches_feature_variation,
                 overlay_is_compile_filter,
             )? {
@@ -12420,14 +12578,24 @@ fn compile_preview_cached_font_from_last_layout_closure_with_options(
                 CompiledTtfOverlayKind::PreviewOutlines { dirty_glyphs },
             );
         }
-    } else if preview_dirty_glyphs_for_cache.is_none() && !kerning_overlay_entries.is_empty() {
-        store_preview_compiled_ttf_if_needed(
-            &prepared_subset_key,
-            current_base_epoch,
-            &fallback_compile_options,
-            &compiled,
-            CompiledTtfOverlayKind::PreviewKerning,
-        );
+    } else if !preview_touches_feature_variation {
+        if let Some(dirty_glyphs) = preview_dirty_glyphs_for_cache {
+            store_preview_compiled_ttf_if_needed(
+                &prepared_subset_key,
+                current_base_epoch,
+                &fallback_compile_options,
+                &compiled,
+                CompiledTtfOverlayKind::PreviewAnchorOutlines { dirty_glyphs },
+            );
+        } else if !kerning_overlay_entries.is_empty() {
+            store_preview_compiled_ttf_if_needed(
+                &prepared_subset_key,
+                current_base_epoch,
+                &fallback_compile_options,
+                &compiled,
+                CompiledTtfOverlayKind::PreviewKerning,
+            );
+        }
     }
     Ok(compiled)
 }
@@ -12616,6 +12784,94 @@ fn clone_font_without_paths(src: &babelfont::Font) -> babelfont::Font {
     clone_font_for_kerning_gpos(src, true)
 }
 
+fn feature_may_affect_gpos(tag: &str, code: &str) -> bool {
+    matches!(
+        tag,
+        "kern"
+            | "mark"
+            | "mkmk"
+            | "curs"
+            | "dist"
+            | "abvm"
+            | "blwm"
+            | "cpsp"
+            | "palt"
+            | "vpal"
+            | "halt"
+            | "vhal"
+            | "vkrn"
+    ) || code.contains("pos ")
+        || code.contains("pos\t")
+        || code.contains("position ")
+        || code.contains("lookup ")
+}
+
+/// Remove pure-GSUB feature blocks (e.g. `init`, `medi`, `fina`, `isol`,
+/// `rlig`, `calt`, `ss01`..`ss20`) before a GPOS-only `splice_gpos_into_ttf`
+/// compile. Preserves `classes`, `prefixes`, and any feature that contains
+/// `pos`/`position`/`lookup` or a GPOS tag, keeping `GPOS`/`GDEF` output
+/// identical while skipping all GSUB compilation work.
+fn strip_gsub_only_features_for_gpos(font: &mut babelfont::Font) {
+    font.features
+        .features
+        .retain(|(tag, code)| feature_may_affect_gpos(tag, &code.code));
+}
+
+fn try_fast_patch_anchor_gpos(
+    base_filtered: &babelfont::Font,
+    overlay_layers: &[(LayerTarget, serde_json::Value)],
+    kerning_overlay_entries: &[PreviewKerningOverlayEntry],
+    compilation_options: &CompilationOptions,
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+) -> Option<Vec<u8>> {
+    if compilation_options.skip_features {
+        return Some(base_ttf.to_vec());
+    }
+    if !can_compile_already_filtered(base_filtered, compilation_options) {
+        return None;
+    }
+    let mut gpos_opts = compilation_options.clone();
+    gpos_opts.skip_outlines = false;
+    gpos_opts.produce_varc_table = false;
+    let mut gpos_font = clone_font_without_paths(base_filtered);
+    strip_gsub_only_features_for_gpos(&mut gpos_font);
+    for (target, layer_json) in overlay_layers {
+        // Update ONLY anchors (and width) on the already-filtered `gpos_font`
+        // layer — never replace `layer.shapes`, which would undo mixed-glyph
+        // decomposition from `base_filtered` and panic in `fontir`.
+        let parsed_anchors: Option<Vec<babelfont::Anchor>> = layer_json
+            .get("anchors")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let parsed_width: Option<f32> = layer_json
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .map(|w| w as f32);
+        if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
+            for layer in &mut glyph.layers {
+                if layer.id.as_deref() == Some(target.layer_id.as_str()) {
+                    if let Some(ref anchors) = parsed_anchors {
+                        layer.anchors = anchors.clone();
+                    }
+                    if let Some(w) = parsed_width {
+                        layer.width = w;
+                    }
+                }
+            }
+        }
+    }
+    if !kerning_overlay_entries.is_empty() {
+        apply_kerning_overlay_entries_to_filtered_subset_font(
+            &mut gpos_font,
+            kerning_overlay_entries,
+        );
+    }
+    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
+    let source = BabelfontIrSource::new(gpos_font, gpos_opts);
+    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
+    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
+}
+
 fn try_fast_patch_kerning_gpos(
     base_filtered: &babelfont::Font,
     kerning_overlay_entries: &[PreviewKerningOverlayEntry],
@@ -12644,6 +12900,7 @@ fn try_fast_patch_kerning_gpos(
     } else {
         clone_font_without_shapes(base_filtered)
     };
+    strip_gsub_only_features_for_gpos(&mut kerning_font);
     apply_kerning_overlay_entries_to_filtered_subset_font(
         &mut kerning_font,
         kerning_overlay_entries,
@@ -28190,6 +28447,7 @@ mod tests {
             &opts,
             &closure_subset,
             &overlay_layers,
+            &[],
             &skip_layers,
             false,
             false,
@@ -28441,6 +28699,7 @@ mod tests {
             &outline_live_opts,
             &["A".to_string()],
             &overlay_layers,
+            &[],
             &skip_layers,
             false,
             false,
@@ -28726,6 +28985,7 @@ mod tests {
             &opts,
             &subset_glyphs,
             &overlay_layers,
+            &[],
             &skip_layers,
             false,
             false,
@@ -28835,6 +29095,7 @@ mod tests {
             &opts,
             &subset_glyphs,
             &overlay_layers_1,
+            &[],
             &skip_layers_1,
             false,
             false,
@@ -28908,6 +29169,7 @@ mod tests {
             &opts,
             &subset_glyphs,
             &overlay_layers_2,
+            &[],
             &skip_layers_2,
             false,
             false,
@@ -29217,6 +29479,7 @@ mod tests {
             &opts,
             &subset_glyphs,
             &overlay_layers,
+            &[],
             &skip_layers,
             false,
             false,

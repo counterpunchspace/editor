@@ -19,6 +19,7 @@ import init, {
     merge_ydoc_set_into_font_cache,
     patch_seeded_glyph_shards_into_font_cache,
     apply_preview_layer_overlay,
+    apply_shared_preview_layer_overlay,
     clear_preview_layer_overlay,
     set_preview_kerning_overlay,
     clear_preview_kerning_overlay,
@@ -456,6 +457,7 @@ function stagePreviewKerningOverlayInWorker(kerningOverlay: unknown): string {
 
 function stagePreviewDrawingOverlayInWorker(overlay: {
     layerUpdates?: unknown;
+    sharedPreviewTargets?: unknown;
     changedGlyphs?: unknown;
     nonGlyphChangeHints?: unknown;
     layerTargets?: unknown;
@@ -475,18 +477,33 @@ function stagePreviewDrawingOverlayInWorker(overlay: {
     const layerUpdates = Array.isArray(overlay.layerUpdates)
         ? overlay.layerUpdates
         : [];
-    const resultJson = apply_preview_layer_overlay(
-        JSON.stringify(layerUpdates),
-        updateMetadataJson
-    );
+    const sharedPreviewTargets = Array.isArray(overlay.sharedPreviewTargets)
+        ? overlay.sharedPreviewTargets
+        : [];
+    const useSharedTargets =
+        sharedPreviewTargets.length > 0 && layerUpdates.length === 0;
+    const resultJson = useSharedTargets
+        ? apply_shared_preview_layer_overlay(
+              JSON.stringify(sharedPreviewTargets),
+              updateMetadataJson
+          )
+        : apply_preview_layer_overlay(
+              JSON.stringify(layerUpdates),
+              updateMetadataJson
+          );
     const parsedResult = parseRustResultJson<{
         skipped?: string;
-    } | null>(resultJson, 'apply_preview_layer_overlay');
+    } | null>(
+        resultJson,
+        useSharedTargets
+            ? 'apply_shared_preview_layer_overlay'
+            : 'apply_preview_layer_overlay'
+    );
     const wasSkipped = parsedResult?.skipped != null;
     if (!wasSkipped) {
         workerCacheState.previewOverlay = transitionWorkerPreviewOverlayState(
             workerCacheState.previewOverlay,
-            layerUpdates.length > 0
+            layerUpdates.length > 0 || sharedPreviewTargets.length > 0
                 ? { type: 'stage', lane: 'drawing' }
                 : { type: 'clear-lane', lane: 'drawing' }
         );
@@ -1278,8 +1295,10 @@ function handleCompileEditingCachedMessage(ctx: WorkerMessageContext): void {
 
             if (
                 data.overlayLayers &&
-                Array.isArray(data.overlayLayers.layerUpdates) &&
-                data.overlayLayers.layerUpdates.length > 0
+                ((Array.isArray(data.overlayLayers.layerUpdates) &&
+                    data.overlayLayers.layerUpdates.length > 0) ||
+                    (Array.isArray(data.overlayLayers.sharedPreviewTargets) &&
+                        data.overlayLayers.sharedPreviewTargets.length > 0))
             ) {
                 stagePreviewDrawingOverlayInWorker(data.overlayLayers);
             } else if (hasStagedPreviewLane('drawing')) {

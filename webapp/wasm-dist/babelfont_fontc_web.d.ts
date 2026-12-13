@@ -25,6 +25,13 @@ export function adopt_preview_layout_closure_from_last(): boolean;
  */
 export function apply_preview_layer_overlay(layer_updates_json: string, update_metadata_json: string): string;
 
+/**
+ * Stage `PREVIEW_OVERLAY` directly from `SHARED_PREVIEW_GLYPHS` in shared WASM
+ * memory, avoiding JS proxy reads, `normalizeDrawingForRust`, `postMessage`
+ * structured-cloning of layer geometry, and worker `JSON.stringify`.
+ */
+export function apply_shared_preview_layer_overlay(targets_json: string, update_metadata_json: string): string;
+
 export function apply_yjs_update(update: Uint8Array, update_metadata_json: string): string;
 
 /**
@@ -104,6 +111,12 @@ export function designspace_glyph_files_for_paths(document: string, layout_entri
  */
 export function designspace_source_files(document: string): string;
 
+export function doc_anchor_get_x(handle: number, glyph_idx: number, layer_idx: number, anchor_idx: number): number;
+
+export function doc_anchor_get_y(handle: number, glyph_idx: number, layer_idx: number, anchor_idx: number): number;
+
+export function doc_anchor_set_xy(handle: number, glyph_idx: number, layer_idx: number, anchor_idx: number, x: number, y: number): boolean;
+
 export function doc_array_len(handle: number, path_json: string): number;
 
 export function doc_array_push_json(handle: number, path_json: string, value_json: string): number;
@@ -113,6 +126,8 @@ export function doc_array_splice_json(handle: number, path_json: string, start: 
 export function doc_close(handle: number): boolean;
 
 export function doc_compile(handle: number, options_json: string): Uint8Array;
+
+export function doc_component_set_translation(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, tx: number, ty: number): boolean;
 
 export function doc_copy(handle: number): number;
 
@@ -180,6 +195,15 @@ export function doc_publish_shared_active_font(handle: number, merge_into_existi
  * is empty or any changed glyph is missing/untyped.
  */
 export function doc_publish_shared_active_font_delta(handle: number, changed_glyphs_json: string, merge_into_existing: boolean): number;
+
+/**
+ * Publish live-drag preview `Arc<babelfont::Glyph>` pointers into
+ * `SHARED_PREVIEW_GLYPHS` in shared WASM memory (zero geometry cloning, zero
+ * JSON across `postMessage`). Merges into any existing preview map so
+ * subsequent ticks that only touch a subset of targets never wipe out earlier
+ * drag targets (e.g. recomposed composites) before the worker consumes them.
+ */
+export function doc_publish_shared_preview_glyphs(handle: number, glyph_names_json: string): number;
 
 export function doc_revision(handle: number): number;
 
@@ -609,14 +633,9 @@ export function ydoc_hydrate_local_glyphs_from_shared_worker(handle: number, pai
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
-    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
-    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
-    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
     readonly adopt_preview_layout_closure_from_last: () => number;
     readonly apply_preview_layer_overlay: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly apply_shared_preview_layer_overlay: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly apply_yjs_update: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly boolean_op_paths: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly clear_font_cache: () => void;
@@ -675,11 +694,26 @@ export interface InitOutput {
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
+    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
+    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
+    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
+    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
+    readonly doc_anchor_get_x: (a: number, b: number, c: number, d: number) => number;
+    readonly doc_anchor_get_y: (a: number, b: number, c: number, d: number) => number;
+    readonly doc_anchor_set_xy: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly doc_array_len: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_array_push_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly doc_array_splice_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly doc_close: (a: number) => number;
     readonly doc_compile: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly doc_component_set_translation: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
     readonly doc_copy: (a: number) => [number, number, number];
     readonly doc_delete_path: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_drawing_bounds: (a: number, b: number, c: number, d: number) => [number, number];
@@ -704,17 +738,13 @@ export interface InitOutput {
     readonly doc_open_json: (a: number, b: number) => [number, number, number];
     readonly doc_publish_shared_active_font: (a: number, b: number) => [number, number, number];
     readonly doc_publish_shared_active_font_delta: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly doc_publish_shared_preview_glyphs: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_revision: (a: number) => number;
     readonly doc_set_f64: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_set_path_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly doc_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly doc_to_json: (a: number) => [number, number, number, number];
     readonly doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
-    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
-    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly harfrust_create_font: (a: number, b: number) => [number, number, number];
     readonly harfrust_destroy_font: (a: number) => void;
     readonly harfrust_glyph_h_advance: (a: number, b: number) => number;

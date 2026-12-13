@@ -97,6 +97,7 @@ import {
     closeRustDoc,
     copyRustDoc,
     createRustDocRootView,
+    getRustDocBackend,
     getRustDocHandle,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
@@ -9623,9 +9624,19 @@ export class PatchSyncEngine {
         this._resetGlyphRevisionTracking();
         this._attachDoc(fontJson);
         this._isSyncing = true;
-        stampImmutableGlyphIds(fontJson);
-        if (catalogFromCoreJson(fontJson)) {
-            applyCloudOwnedData(fontJson);
+        // Materialize a plain JS snapshot once when `fontJson` is a RustProxy
+        // so Y.Doc population reads all glyphs/layers/nodes directly without
+        // paying tens of thousands of JS Proxy traps during font open.
+        const initDocHandle = getRustDocHandle(fontJson);
+        const readSource: Record<string, Unsafe> =
+            typeof initDocHandle === 'number' && initDocHandle > 0
+                ? (JSON.parse(
+                      getRustDocBackend().doc_to_json(initDocHandle)
+                  ) as Record<string, Unsafe>)
+                : fontJson;
+        stampImmutableGlyphIds(readSource);
+        if (catalogFromCoreJson(readSource)) {
+            applyCloudOwnedData(readSource);
         }
         this._destroyGlyphDocs();
         this._destroyLayoutDocs();
@@ -9639,10 +9650,10 @@ export class PatchSyncEngine {
                 for (const key of [...layoutMap.keys()]) {
                     layoutMap.delete(key);
                 }
-                jsonToCoreFontMap(fontJson, this.fontMap);
+                jsonToCoreFontMap(readSource, this.fontMap);
             }, USER_EDIT_ORIGIN);
             this._roomLayoutCache = undefined;
-            for (const glyph of listGlyphRecords(fontJson)) {
+            for (const glyph of listGlyphRecords(readSource)) {
                 sanitizeGlyphEmptyReferenceComponents(glyph);
                 const glyphId = ensureImmutableGlyphId(glyph);
                 const name = String(glyph.name || glyphId);
@@ -15460,23 +15471,43 @@ export class PatchSyncEngine {
             preserveDormantExisting || preserveLiveExisting
                 ? liveCatalog
                 : undefined;
-        const existingGlyphs = Array.isArray(fontRecord.glyphs)
-            ? (fontRecord.glyphs as Unsafe[])
-            : [];
-        const existingGlyphsByName = new Map<string, Unsafe>(
-            existingGlyphs
-                .filter(
-                    (glyph): glyph is Unsafe =>
-                        !!glyph && typeof glyph?.name === 'string'
-                )
-                .map((glyph) => [String(glyph.name), glyph])
-        );
-
-        const existingGlyphsById = new Map<string, Unsafe>();
-        for (const glyph of existingGlyphs) {
-            if (typeof glyph?.id === 'string' && glyph.id) {
-                existingGlyphsById.set(String(glyph.id), glyph);
+        const needsExistingScan =
+            mergeExistingGlyphs ||
+            preserveDormantExisting ||
+            preserveLiveExisting;
+        let existingGlyphsByName: Map<string, Unsafe> | null = null;
+        let existingGlyphsById: Map<string, Unsafe> | null = null;
+        const ensureExistingGlyphMaps = (): {
+            byName: Map<string, Unsafe>;
+            byId: Map<string, Unsafe>;
+        } => {
+            if (existingGlyphsByName && existingGlyphsById) {
+                return {
+                    byName: existingGlyphsByName,
+                    byId: existingGlyphsById
+                };
             }
+            const existingGlyphs = Array.isArray(fontRecord.glyphs)
+                ? (fontRecord.glyphs as Unsafe[])
+                : [];
+            existingGlyphsByName = new Map<string, Unsafe>();
+            existingGlyphsById = new Map<string, Unsafe>();
+            for (const glyph of existingGlyphs) {
+                if (!glyph) continue;
+                if (typeof glyph.name === 'string') {
+                    existingGlyphsByName.set(String(glyph.name), glyph);
+                }
+                if (typeof glyph.id === 'string' && glyph.id) {
+                    existingGlyphsById.set(String(glyph.id), glyph);
+                }
+            }
+            return {
+                byName: existingGlyphsByName,
+                byId: existingGlyphsById
+            };
+        };
+        if (needsExistingScan) {
+            ensureExistingGlyphMaps();
         }
         const nextGlyphs: Unsafe[] = [];
         const orderedGlyphNames = this._orderedGlyphNamesFromYDoc(
@@ -15493,18 +15524,24 @@ export class PatchSyncEngine {
         const reconstructedIds = new Set<string>();
         for (const glyphName of orderedGlyphNames) {
             const glyphId = this._glyphIdByName.get(glyphName);
-            const existingById = glyphId
-                ? existingGlyphsById.get(String(glyphId))
+            const existingGlyph = needsExistingScan
+                ? (() => {
+                      const maps = ensureExistingGlyphMaps();
+                      const existingById = glyphId
+                          ? maps.byId.get(String(glyphId))
+                          : undefined;
+                      const existingByName = maps.byName.get(glyphName);
+                      return (
+                          existingById ??
+                          (existingByName &&
+                          (!glyphId ||
+                              !existingByName.id ||
+                              String(existingByName.id) === String(glyphId))
+                              ? existingByName
+                              : undefined)
+                      );
+                  })()
                 : undefined;
-            const existingByName = existingGlyphsByName.get(glyphName);
-            const existingGlyph =
-                existingById ??
-                (existingByName &&
-                (!glyphId ||
-                    !existingByName.id ||
-                    String(existingByName.id) === String(glyphId))
-                    ? existingByName
-                    : undefined);
             const shard = glyphId ? this._glyphShards.get(glyphId) : undefined;
             const liveDoc = shard?.kind === 'live' ? shard.doc : undefined;
             const liveLayers = liveDoc?.getMap('glyph')?.get('layers');
@@ -15583,7 +15620,8 @@ export class PatchSyncEngine {
             if (reconstructedNames.has(glyphName)) {
                 continue;
             }
-            const existingGlyph = existingGlyphsByName.get(glyphName);
+            const existingGlyph =
+                ensureExistingGlyphMaps().byName.get(glyphName);
             const existingId =
                 typeof existingGlyph?.id === 'string' ? existingGlyph.id : '';
             if (
@@ -15608,18 +15646,25 @@ export class PatchSyncEngine {
             glyphSnapshot,
             preserveExisting
         } of reconstructed) {
-            const existingById = glyphId
-                ? existingGlyphsById.get(glyphId)
-                : undefined;
-            const existingByName = existingGlyphsByName.get(glyphName);
             const existingGlyph =
-                existingById ??
-                (existingByName &&
-                (!glyphId ||
-                    !existingByName.id ||
-                    String(existingByName.id) === String(glyphId))
-                    ? existingByName
-                    : undefined);
+                needsExistingScan || preserveExisting
+                    ? (() => {
+                          const maps = ensureExistingGlyphMaps();
+                          const existingById = glyphId
+                              ? maps.byId.get(glyphId)
+                              : undefined;
+                          const existingByName = maps.byName.get(glyphName);
+                          return (
+                              existingById ??
+                              (existingByName &&
+                              (!glyphId ||
+                                  !existingByName.id ||
+                                  String(existingByName.id) === String(glyphId))
+                                  ? existingByName
+                                  : undefined)
+                          );
+                      })()
+                    : undefined;
             if (preserveExisting && existingGlyph) {
                 this._stampOrderedGlyphName(existingGlyph, glyphName);
                 nextGlyphs.push(existingGlyph);

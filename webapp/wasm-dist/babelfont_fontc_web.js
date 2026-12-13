@@ -75,6 +75,37 @@ export function apply_preview_layer_overlay(layer_updates_json, update_metadata_
 }
 
 /**
+ * Stage `PREVIEW_OVERLAY` directly from `SHARED_PREVIEW_GLYPHS` in shared WASM
+ * memory, avoiding JS proxy reads, `normalizeDrawingForRust`, `postMessage`
+ * structured-cloning of layer geometry, and worker `JSON.stringify`.
+ * @param {string} targets_json
+ * @param {string} update_metadata_json
+ * @returns {string}
+ */
+export function apply_shared_preview_layer_overlay(targets_json, update_metadata_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(targets_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(update_metadata_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.apply_shared_preview_layer_overlay(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * @param {Uint8Array} update
  * @param {string} update_metadata_json
  * @returns {string}
@@ -369,6 +400,44 @@ export function designspace_source_files(document) {
 
 /**
  * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} anchor_idx
+ * @returns {number}
+ */
+export function doc_anchor_get_x(handle, glyph_idx, layer_idx, anchor_idx) {
+    const ret = wasm.doc_anchor_get_x(handle, glyph_idx, layer_idx, anchor_idx);
+    return ret;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} anchor_idx
+ * @returns {number}
+ */
+export function doc_anchor_get_y(handle, glyph_idx, layer_idx, anchor_idx) {
+    const ret = wasm.doc_anchor_get_y(handle, glyph_idx, layer_idx, anchor_idx);
+    return ret;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} anchor_idx
+ * @param {number} x
+ * @param {number} y
+ * @returns {boolean}
+ */
+export function doc_anchor_set_xy(handle, glyph_idx, layer_idx, anchor_idx, x, y) {
+    const ret = wasm.doc_anchor_set_xy(handle, glyph_idx, layer_idx, anchor_idx, x, y);
+    return ret !== 0;
+}
+
+/**
+ * @param {number} handle
  * @param {string} path_json
  * @returns {number}
  */
@@ -455,6 +524,20 @@ export function doc_compile(handle, options_json) {
     var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v2;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @param {number} tx
+ * @param {number} ty
+ * @returns {boolean}
+ */
+export function doc_component_set_translation(handle, glyph_idx, layer_idx, shape_idx, tx, ty) {
+    const ret = wasm.doc_component_set_translation(handle, glyph_idx, layer_idx, shape_idx, tx, ty);
+    return ret !== 0;
 }
 
 /**
@@ -830,6 +913,26 @@ export function doc_publish_shared_active_font_delta(handle, changed_glyphs_json
         throw takeFromExternrefTable0(ret[1]);
     }
     return ret[0];
+}
+
+/**
+ * Publish live-drag preview `Arc<babelfont::Glyph>` pointers into
+ * `SHARED_PREVIEW_GLYPHS` in shared WASM memory (zero geometry cloning, zero
+ * JSON across `postMessage`). Merges into any existing preview map so
+ * subsequent ticks that only touch a subset of targets never wipe out earlier
+ * drag targets (e.g. recomposed composites) before the worker consumes them.
+ * @param {number} handle
+ * @param {string} glyph_names_json
+ * @returns {number}
+ */
+export function doc_publish_shared_preview_glyphs(handle, glyph_names_json) {
+    const ptr0 = passStringToWasm0(glyph_names_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.doc_publish_shared_preview_glyphs(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
 }
 
 /**

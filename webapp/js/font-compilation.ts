@@ -1831,6 +1831,29 @@ export class FontCompilation {
         };
     }
 
+    async seedWorkerFromSharedMemory(options?: {
+        preserveLocalFont?: boolean;
+    }): Promise<void> {
+        await this.runSeedWorkerMutation(() => {
+            const handle = this.getActiveRustDocHandle();
+            if (handle === null || !this.isSharedMemoryUnifiedMode()) {
+                throw new Error(
+                    'seedWorkerFromSharedMemory requires active shared-memory unified mode'
+                );
+            }
+            const preserveLocalFont =
+                options?.preserveLocalFont ??
+                (this._ownsLocalSparseFontCache &&
+                    window.fontManager?.isLocalSparseFont?.() === true);
+            publishRustDocToSharedActiveFont(handle, preserveLocalFont);
+            return {
+                type: 'syncSharedFont',
+                changedGlyphs: [],
+                metaChanged: true
+            };
+        });
+    }
+
     async seedWorkerDocumentSet(
         documents: Array<{ documentId: string; bytes: Uint8Array }>,
         options?: { preserveLocalFont?: boolean; skipInitAwait?: boolean }
@@ -2225,8 +2248,13 @@ export class FontCompilation {
             '🚀 Using direct .babelfont JSON → TTF pipeline (no file system)'
         );
 
-        // Wait for service worker to be active (needed for SharedArrayBuffer on GitHub Pages)
-        if ('serviceWorker' in navigator) {
+        // Wait for service worker to be active only when SharedArrayBuffer is
+        // not yet available (needed for GitHub Pages coi-serviceworker; skip
+        // on hosts that already serve COOP/COEP headers).
+        if (
+            typeof SharedArrayBuffer === 'undefined' &&
+            'serviceWorker' in navigator
+        ) {
             const registrations =
                 await navigator.serviceWorker.getRegistrations();
             if (
@@ -3349,10 +3377,15 @@ export class FontCompilation {
                 skip_kerning?: boolean;
                 skip_outlines?: boolean;
                 produce_varc_table?: boolean;
+                skip_anchor_gpos_splice?: boolean;
             };
             usePatchedWorkerCache?: boolean;
             usePreviewDrawingOverlay?: boolean;
             previewOverlay?: WorkerLayerOverlayBase & {
+                sharedPreviewTargets?: Array<{
+                    glyphName: string;
+                    layerId: string;
+                }>;
                 kerningUpdates?: Array<{
                     masterId: string;
                     isRtl: boolean;
