@@ -13011,16 +13011,22 @@ export class OutlineEditor {
         }
     ): any | null {
         const fontModel = fontManager.currentFont?.fontModel;
-        if (!fontModel?.glyphs?.length) {
+        if (!fontModel) {
+            return null;
+        }
+        if (
+            typeof fontModel.glyphCount === 'number' &&
+            fontModel.glyphCount === 0
+        ) {
             return null;
         }
 
-        const glyphWrapper = fontModel.findGlyph?.(glyphName);
         const glyph =
-            glyphWrapper ||
-            fontModel.glyphs.find(
-                (candidate: any) => candidate.name === glyphName
-            );
+            typeof fontModel.findGlyph === 'function'
+                ? fontModel.findGlyph(glyphName)
+                : fontModel.glyphs?.find(
+                      (candidate: any) => candidate.name === glyphName
+                  );
         if (!glyph?.drawings?.length) {
             return null;
         }
@@ -22615,8 +22621,9 @@ export class OutlineEditor {
             parsedStack[parsedStack.length - 1]?.glyphName ??
             this.glyphCanvas.getCurrentGlyphName();
         const glyph =
-            fontModel.resolveGlyphView?.(glyphName) ??
-            fontModel.glyphs.find((g: any) => g.name === glyphName);
+            typeof fontModel.resolveGlyphView === 'function'
+                ? fontModel.resolveGlyphView(glyphName)
+                : fontModel.glyphs?.find((g: any) => g.name === glyphName);
         if (!glyph || !glyph.drawings) return null;
 
         const drawing = glyph.drawings.find((l: any) => l.id === drawingId);

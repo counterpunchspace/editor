@@ -3194,8 +3194,7 @@ class FontManager {
         }
         const decoder = new TextDecoder();
         const liveData = font.babelfontData as Babelfont.Font;
-        const liveGlyph = (name: string) =>
-            liveData.glyphs.find((glyph) => glyph.name === name);
+        const liveGlyph = (name: string) => this.getGlyph(name);
         const stations = liveData.masters || [];
         let glyphs: Babelfont.Glyph[];
 

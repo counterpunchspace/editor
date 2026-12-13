@@ -4258,15 +4258,24 @@ function recordAndMarkDirty(
     if (!isModelTrackChangesEnabled(modelObj)) {
         return;
     }
-    recordPathChangeAndMarkDirty([...modelObj.getPath(), prop], oldVal, newVal);
+    recordPathChangeAndMarkDirty(
+        [...modelObj.getPath(), prop],
+        oldVal,
+        newVal,
+        modelObj
+    );
 }
 
 function recordPathChangeAndMarkDirty(
     path: (string | number)[],
     oldVal: unknown,
-    newVal: unknown
+    newVal: unknown,
+    owner?: ModelBase
 ): void {
-    if (suppressModelRecordingDepth > 0) {
+    if (
+        suppressModelRecordingDepth > 0 ||
+        (owner && !isModelTrackChangesEnabled(owner))
+    ) {
         return;
     }
 
@@ -4286,9 +4295,13 @@ function recordPathChangeAndMarkDirty(
 function recordGranularNodesChange(
     basePath: (string | number)[],
     oldNodes: Babelfont.Node[],
-    newNodes: Babelfont.Node[]
+    newNodes: Babelfont.Node[],
+    owner?: ModelBase
 ): void {
-    if (suppressModelRecordingDepth > 0) {
+    if (
+        suppressModelRecordingDepth > 0 ||
+        (owner && !isModelTrackChangesEnabled(owner))
+    ) {
         return;
     }
 
@@ -4304,7 +4317,8 @@ function recordGranularNodesChange(
             recordPathChangeAndMarkDirty(
                 [...basePath, 'nodes'],
                 oldNodes,
-                newNodes
+                newNodes,
+                owner
             );
             return;
         }
@@ -4327,25 +4341,36 @@ function recordGranularNodesChange(
             recordPathChangeAndMarkDirty(
                 [...drawingPath, 'nodePositionsById', nodeId],
                 `${previous.x} ${previous.y}`,
-                `${next.x} ${next.y}`
+                `${next.x} ${next.y}`,
+                owner
             );
         }
         return;
     }
 
-    recordPathChangeAndMarkDirty([...basePath, 'nodes'], oldNodes, newNodes);
+    recordPathChangeAndMarkDirty(
+        [...basePath, 'nodes'],
+        oldNodes,
+        newNodes,
+        owner
+    );
 }
 
 function recordDrawingShapesGeometryChange(
     drawingPath: (string | number)[],
     oldShapes: unknown[],
-    newShapes: unknown[]
+    newShapes: unknown[],
+    owner?: ModelBase
 ): void {
+    if (owner && !isModelTrackChangesEnabled(owner)) {
+        return;
+    }
     if (oldShapes.length !== newShapes.length) {
         recordPathChangeAndMarkDirty(
             [...drawingPath, 'shapes'],
             oldShapes,
-            newShapes
+            newShapes,
+            owner
         );
         return;
     }
@@ -4390,7 +4415,8 @@ function recordDrawingShapesGeometryChange(
         recordPathChangeAndMarkDirty(
             [...drawingPath, 'shapes'],
             oldShapes,
-            newShapes
+            newShapes,
+            owner
         );
         return;
     }
@@ -4402,7 +4428,8 @@ function recordDrawingShapesGeometryChange(
             recordGranularNodesChange(
                 [...drawingPath, 'shapes', i],
                 oldShape.nodes as Babelfont.Node[],
-                newShape.nodes as Babelfont.Node[]
+                newShape.nodes as Babelfont.Node[],
+                owner
             );
             continue;
         }
@@ -4410,7 +4437,8 @@ function recordDrawingShapesGeometryChange(
             recordPathChangeAndMarkDirty(
                 [...drawingPath, 'shapes', i, 'transform'],
                 oldShape?.transform,
-                newShape?.transform
+                newShape?.transform,
+                owner
             );
         }
     }
@@ -4453,9 +4481,13 @@ function recomputeMetricsKeysForSelectableObject(
 function recordMutationAndMarkDirty(
     kind: 'add' | 'remove',
     path: (string | number)[],
-    value: unknown
+    value: unknown,
+    owner?: ModelBase
 ): void {
-    if (suppressModelRecordingDepth > 0) {
+    if (
+        suppressModelRecordingDepth > 0 ||
+        (owner && !isModelTrackChangesEnabled(owner))
+    ) {
         return;
     }
 
@@ -4470,24 +4502,30 @@ function recordMutationAndMarkDirty(
 
 function recordAddAndMarkDirty(
     path: (string | number)[],
-    value: unknown
+    value: unknown,
+    owner?: ModelBase
 ): void {
-    recordMutationAndMarkDirty('add', path, value);
+    recordMutationAndMarkDirty('add', path, value, owner);
 }
 
 function recordRemoveAndMarkDirty(
     path: (string | number)[],
-    oldValue: unknown
+    oldValue: unknown,
+    owner?: ModelBase
 ): void {
-    recordMutationAndMarkDirty('remove', path, oldValue);
+    recordMutationAndMarkDirty('remove', path, oldValue, owner);
 }
 
 function withBridgeTransaction<T>(
     label: string,
     compileChangeSource: string,
     compileEditType: string | null,
-    fn: () => T
+    fn: () => T,
+    owner?: ModelBase
 ): T {
+    if (owner && !isModelTrackChangesEnabled(owner)) {
+        return fn();
+    }
     return runBridgeTransaction(
         getPatchSyncEngine(),
         label,
@@ -4694,6 +4732,10 @@ function setFormatSpecificKey(
         const oldValue = cloneForHistory(data.format_specific[key]);
         delete data.format_specific[key];
 
+        if (!isModelTrackChangesEnabled(modelObj)) {
+            return;
+        }
+
         try {
             const bridge = getPatchSyncEngine();
             if (bridge && typeof (bridge as any).recordRemove === 'function') {
@@ -4719,7 +4761,8 @@ function setFormatSpecificKey(
             recordPathChangeAndMarkDirty(
                 [...modelObj.getPath(), 'format_specific', key],
                 undefined,
-                value
+                value,
+                modelObj
             );
         } catch (error) {
             delete data.format_specific;
@@ -4736,7 +4779,8 @@ function setFormatSpecificKey(
         recordPathChangeAndMarkDirty(
             [...modelObj.getPath(), 'format_specific', key],
             oldValue,
-            value
+            value,
+            modelObj
         );
     } catch (error) {
         if (hadKey) {
@@ -4997,14 +5041,16 @@ function getLiveMutableValue<T>(
     return getPreciseLiveMutableValue(
         [...modelObj.getPath(), prop],
         value,
-        getCurrentValue
+        getCurrentValue,
+        modelObj
     );
 }
 
 function getPreciseLiveMutableValue<T>(
     pathPrefix: (string | number)[],
     value: T,
-    getCurrentValue: () => T
+    getCurrentValue: () => T,
+    owner?: ModelBase
 ): T {
     if (!value || typeof value !== 'object') {
         return value;
@@ -5089,14 +5135,16 @@ function getPreciseLiveMutableValue<T>(
                                     recordPathChangeAndMarkDirty(
                                         currentPath,
                                         oldValue,
-                                        cloneForHistory(target)
+                                        cloneForHistory(target),
+                                        owner
                                     );
                                 } catch (error) {
                                     restoreCollectionContents(target, oldValue);
                                     throw error;
                                 }
                                 return operationResult;
-                            }
+                            },
+                            owner
                         );
                     };
                 }
@@ -5143,7 +5191,8 @@ function getPreciseLiveMutableValue<T>(
                         recordPathChangeAndMarkDirty(
                             path,
                             oldValue,
-                            cloneForHistory(readNext())
+                            cloneForHistory(readNext()),
+                            owner
                         );
                     } catch (error) {
                         rollback();
@@ -5219,7 +5268,8 @@ function getPreciseLiveMutableValue<T>(
                         recordPathChangeAndMarkDirty(
                             currentPath,
                             oldValue,
-                            cloneForHistory(target)
+                            cloneForHistory(target),
+                            owner
                         );
                     } catch (error) {
                         restoreArrayContents(target, oldValue);
@@ -5236,7 +5286,7 @@ function getPreciseLiveMutableValue<T>(
                 const oldValue = cloneForHistory(Reflect.get(target, key));
                 const success = Reflect.deleteProperty(target, key);
                 try {
-                    recordRemoveAndMarkDirty(propPath, oldValue);
+                    recordRemoveAndMarkDirty(propPath, oldValue, owner);
                 } catch (error) {
                     if (hadKey) {
                         Reflect.set(target, key, oldValue);
@@ -5690,7 +5740,8 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                                 nodeId
                             ],
                             `${oldX} ${oldY}`,
-                            `${axis === 'x' ? value : oldX} ${axis === 'y' ? value : oldY}`
+                            `${axis === 'x' ? value : oldX} ${axis === 'y' ? value : oldY}`,
+                            this
                         );
                     } catch (error) {
                         this.data[axis] = oldCoord;
@@ -5707,7 +5758,8 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                         'Move node',
                         'outline',
                         null,
-                        runNodeMove
+                        runNodeMove,
+                        this
                     );
                 } else {
                     runNodeMove();
@@ -5723,7 +5775,8 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                 recordGranularNodesChange(
                     basePath,
                     oldNodes,
-                    path.toJSON().nodes
+                    path.toJSON().nodes,
+                    this
                 );
             } catch (error) {
                 this.data[axis] = oldCoord;
@@ -5794,7 +5847,10 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
         }
         const path = this.parent();
         if (path instanceof Path) {
-            if (suppressModelRecordingDepth > 0) {
+            if (
+                suppressModelRecordingDepth > 0 ||
+                !isModelTrackChangesEnabled(this)
+            ) {
                 this.data[field] = value;
                 return;
             }
@@ -5812,7 +5868,8 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                 recordGranularNodesChange(
                     path.getPath(),
                     oldNodes,
-                    path.toJSON().nodes
+                    path.toJSON().nodes,
+                    this
                 );
             } catch (error) {
                 this.data[field] = oldValue;
@@ -6065,7 +6122,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         this.data.nodes = nextNodes;
         this._nodeWrappers = null;
         try {
-            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+            recordGranularNodesChange(
+                this.getPath(),
+                oldNodes,
+                nextNodes,
+                this
+            );
         } catch (error) {
             this.data.nodes = oldNodes;
             this._nodeWrappers = null;
@@ -6116,7 +6178,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                             recordGranularNodesChange(
                                 this.getPath(),
                                 oldNodes,
-                                normalizedNodes
+                                normalizedNodes,
+                                this
                             );
                         }
                         this.data.closed = nextClosed;
@@ -6129,7 +6192,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                         this.data.closed = old;
                         throw error;
                     }
-                }
+                },
+                this
             );
         });
     }
@@ -6184,7 +6248,8 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
                             Object.keys(attr).length > 0 ? attr : undefined
                         );
                     }
-                }
+                },
+                this
             );
         });
     }
@@ -6218,7 +6283,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             nodeArray.splice(index, 0, nodeData);
             this._nodeWrappers = null; // Invalidate cache
             try {
-                recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+                recordGranularNodesChange(
+                    this.getPath(),
+                    oldNodes,
+                    nodeArray,
+                    this
+                );
             } catch (error) {
                 nodeArray.splice(index, 1);
                 this._nodeWrappers = null;
@@ -6253,7 +6323,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
             }
             this._nodeWrappers = null; // Invalidate cache
             try {
-                recordGranularNodesChange(this.getPath(), oldNodes, nodeArray);
+                recordGranularNodesChange(
+                    this.getPath(),
+                    oldNodes,
+                    nodeArray,
+                    this
+                );
             } catch (error) {
                 nodeArray.splice(index, 0, removedNode);
                 this._nodeWrappers = null;
@@ -6400,7 +6475,12 @@ export class Path extends ArrayElementBase<PathData, Drawing | Shape> {
         this.data.closed = nextClosed;
         this._nodeWrappers = null;
         try {
-            recordGranularNodesChange(this.getPath(), oldNodes, nextNodes);
+            recordGranularNodesChange(
+                this.getPath(),
+                oldNodes,
+                nextNodes,
+                this
+            );
             recordAndMarkDirty(this, 'closed', oldClosed, nextClosed);
         } catch (error) {
             this.data.nodes = oldNodes;
@@ -7333,7 +7413,11 @@ function addGuideToOwner(
     invalidateWrappers();
     const index = data.guides.length - 1;
     try {
-        recordAddAndMarkDirty([...owner.getPath(), 'guides', index], guideData);
+        recordAddAndMarkDirty(
+            [...owner.getPath(), 'guides', index],
+            guideData,
+            owner
+        );
     } catch (error) {
         data.guides.splice(index, 1);
         if (!hadGuides) {
@@ -7388,7 +7472,8 @@ function removeGuideFromOwner(
     try {
         recordRemoveAndMarkDirty(
             [...owner.getPath(), 'guides', index],
-            removedGuide
+            removedGuide,
+            owner
         );
     } catch (error) {
         data.guides.splice(index, 0, removedGuide);
@@ -8222,7 +8307,8 @@ export class Drawing extends ArrayElementBase {
                     recordDrawingShapesGeometryChange(
                         this.getPath(),
                         oldShapes,
-                        cloneForHistory(drawingData.shapes || [])
+                        cloneForHistory(drawingData.shapes || []),
+                        this
                     );
                     if (
                         oldAnchors.length ||
@@ -8334,7 +8420,8 @@ export class Drawing extends ArrayElementBase {
             recordDrawingShapesGeometryChange(
                 background.getPath(),
                 oldShapes,
-                cloneForHistory(backgroundData.shapes || [])
+                cloneForHistory(backgroundData.shapes || []),
+                background
             );
             if (oldAnchors.length || (backgroundData.anchors || []).length) {
                 recordAndMarkDirty(
@@ -9886,7 +9973,8 @@ export class Drawing extends ArrayElementBase {
                     updateScope,
                     affectedGlyphNames: [...affectedGlyphNames]
                 };
-            }
+            },
+            this
         );
     }
 
@@ -10144,7 +10232,8 @@ export class Drawing extends ArrayElementBase {
                 this.getFont()?.recomputeMetricsKeys(
                     new Set([(this.parent() as Glyph)?.name].filter(Boolean))
                 );
-            }
+            },
+            this
         );
     }
 
@@ -10748,7 +10837,8 @@ export class Drawing extends ArrayElementBase {
                 const shape = this.addShape(shapeData);
                 this.enableAutomaticCompositionIfEligible();
                 return shape.asComponent();
-            }
+            },
+            this
         );
     }
 
@@ -10873,7 +10963,8 @@ export class Drawing extends ArrayElementBase {
         try {
             recordAddAndMarkDirty(
                 [...this.getPath(), 'shapes', boundedIndex],
-                recordedValue
+                recordedValue,
+                this
             );
         } catch (error) {
             this.data.shapes.splice(boundedIndex, 1);
@@ -11078,7 +11169,8 @@ export class Drawing extends ArrayElementBase {
             try {
                 recordAddAndMarkDirty(
                     [...this.getPath(), 'shapes', insertedShapeIndex],
-                    insertedShape
+                    insertedShape,
+                    this
                 );
             } catch (error) {
                 this.data.shapes.splice(insertedShapeIndex, 1);
@@ -11223,7 +11315,8 @@ export class Drawing extends ArrayElementBase {
                     }
                     recordRemoveAndMarkDirty(
                         [...this.getPath(), 'shapes', shapeIndex],
-                        removedShape
+                        removedShape,
+                        this
                     );
                 }
 
@@ -11233,7 +11326,8 @@ export class Drawing extends ArrayElementBase {
                 this._shapeWrappers = null;
                 recordAddAndMarkDirty(
                     [...this.getPath(), 'shapes', insertedShapeIndex],
-                    connectedShape
+                    connectedShape,
+                    this
                 );
             } catch (error) {
                 this.data.shapes = previousShapes;
@@ -11281,7 +11375,8 @@ export class Drawing extends ArrayElementBase {
             try {
                 recordRemoveAndMarkDirty(
                     [...this.getPath(), 'shapes', index],
-                    removedShape
+                    removedShape,
+                    this
                 );
             } catch (error) {
                 this.data.shapes.splice(index, 0, removedShape);
@@ -11337,7 +11432,8 @@ export class Drawing extends ArrayElementBase {
         try {
             recordAddAndMarkDirty(
                 [...this.getPath(), 'anchors', index],
-                anchorData
+                anchorData,
+                this
             );
         } catch (error) {
             this.data.anchors.splice(index, 1);
@@ -11389,7 +11485,8 @@ export class Drawing extends ArrayElementBase {
             try {
                 recordRemoveAndMarkDirty(
                     [...this.getPath(), 'anchors', index],
-                    removedAnchor
+                    removedAnchor,
+                    this
                 );
             } catch (error) {
                 this.data.anchors.splice(index, 0, removedAnchor);
@@ -12531,7 +12628,8 @@ export class Glyph extends ArrayElementBase {
         try {
             recordAddAndMarkDirty(
                 [...this.getPath(), 'layers', drawingData.id || index],
-                drawingData
+                drawingData,
+                this
             );
         } catch (error) {
             this.data.layers.splice(index, 1);
@@ -12690,7 +12788,8 @@ export class Glyph extends ArrayElementBase {
                 }
 
                 return new FeatureVariationGlyph(this, familyId);
-            }
+            },
+            this
         );
     }
 
@@ -12721,7 +12820,8 @@ export class Glyph extends ArrayElementBase {
                 for (const drawingId of drawingIds) {
                     this.removeDrawingById(drawingId);
                 }
-            }
+            },
+            this
         );
     }
 
@@ -12964,7 +13064,8 @@ export class Glyph extends ArrayElementBase {
                 }
 
                 return changed;
-            }
+            },
+            this
         );
     }
 
@@ -13348,7 +13449,8 @@ export class Glyph extends ArrayElementBase {
             try {
                 recordRemoveAndMarkDirty(
                     [...this.getPath(), 'layers', drawingKey],
-                    removedDrawing
+                    removedDrawing,
+                    this
                 );
             } catch (error) {
                 this.data.layers.splice(index, 0, removedDrawing);
@@ -13391,11 +13493,11 @@ export class Glyph extends ArrayElementBase {
         try {
             [removed] = layers.splice(index, 1);
             this._drawingWrappers = null;
-            recordRemoveAndMarkDirty(path, removed);
+            recordRemoveAndMarkDirty(path, removed, this);
             layers.splice(index, 0, drawingData);
             insertedReplacement = true;
             this._drawingWrappers = null;
-            recordAddAndMarkDirty(path, drawingData);
+            recordAddAndMarkDirty(path, drawingData, this);
         } catch (error) {
             if (removed !== undefined) {
                 if (insertedReplacement) {
@@ -13890,7 +13992,8 @@ export class FeatureVariationGlyph {
                     this.sourceGlyph,
                     nextFamilyId
                 );
-            }
+            },
+            this.sourceGlyph
         );
     }
 
@@ -14580,9 +14683,15 @@ function writePluginSettingInTransaction(
     settingId: string,
     value: unknown
 ): void {
-    withBridgeTransaction('Change plugin setting', 'model-edit', null, () => {
-        writePluginSettingValue(owner, pluginId, settingId, value);
-    });
+    withBridgeTransaction(
+        'Change plugin setting',
+        'model-edit',
+        null,
+        () => {
+            writePluginSettingValue(owner, pluginId, settingId, value);
+        },
+        owner
+    );
 }
 
 export function writePluginSettingValue(
@@ -14603,6 +14712,7 @@ type GlyphCodepointIndexEntry = {
     source: Unsafe[];
     index: Map<number, number>;
     duplicates: Set<number> | null;
+    rev?: number;
 };
 
 /**
@@ -14794,6 +14904,33 @@ export class Font extends ModelBase {
         this._stationWrappers = null;
     }
 
+    get glyphCount(): number {
+        if (this._docHandle > 0) {
+            return getRustDocBackend().doc_glyph_count(this._docHandle);
+        }
+        const glyphsData = this._doc().glyphs;
+        return Array.isArray(glyphsData) ? glyphsData.length : 0;
+    }
+
+    private _getGlyphWrapperAtIndex(index: number): Glyph | undefined {
+        if (index < 0) {
+            return undefined;
+        }
+        const glyphsData = this._doc().glyphs;
+        const glyphCount = this.glyphCount;
+        if (index >= glyphCount) {
+            return undefined;
+        }
+        if (
+            this._glyphWrappers &&
+            this._glyphWrappers.length === glyphCount &&
+            this._glyphWrappersHandle === this._docHandle
+        ) {
+            return this._glyphWrappers[index];
+        }
+        return new Glyph(glyphsData, index, this);
+    }
+
     get glyphs(): Glyph[] {
         const glyphsData = this._doc().glyphs;
         const glyphCount = getRustDocBackend().doc_glyph_count(this._docHandle);
@@ -14837,7 +14974,7 @@ export class Font extends ModelBase {
         const queue =
             changedGlyphNames && changedGlyphNames.size > 0
                 ? new Set(changedGlyphNames)
-                : new Set(this.glyphs.map((glyph) => glyph.name));
+                : new Set(this._readResidentGlyphNames());
         const visitCounts = new Map<string, number>();
         const maxVisitsPerGlyph = 8;
         const preferredDrawingId = options?.preferredDrawingId ?? null;
@@ -15583,7 +15720,7 @@ export class Font extends ModelBase {
             const initialGlyphNames =
                 changedGlyphNames && changedGlyphNames.size > 0
                     ? filterGlyphNames(changedGlyphNames)
-                    : filterGlyphNames(this.glyphs.map((glyph) => glyph.name));
+                    : filterGlyphNames(this._readResidentGlyphNames());
 
             const dependencyLookup = allowedGlyphNames
                 ? this.buildMetricsKeyDependencyLookup(
@@ -15958,7 +16095,8 @@ export class Font extends ModelBase {
         return getPreciseLiveMutableValue(
             this.getPath().concat('features'),
             this._doc().features,
-            () => this._doc().features
+            () => this._doc().features,
+            this
         );
     }
 
@@ -16350,124 +16488,145 @@ export class Font extends ModelBase {
             );
         };
 
-        withBridgeTransaction('Rename glyphs', 'model-edit', null, () => {
-            assertModelMutationAllowed();
-            // Preflight before any model writes — withBridgeTransaction commits
-            // buffered ops in `finally` even when the body throws.
-            const bridge = getPatchSyncEngine();
-            if (bridge && typeof bridge.hasGlyphInYDoc === 'function') {
-                for (const oldName of renames.keys()) {
-                    if (!bridge.hasGlyphInYDoc(oldName)) {
-                        throw new Error(`Cannot rename glyph "${oldName}".`);
+        withBridgeTransaction(
+            'Rename glyphs',
+            'model-edit',
+            null,
+            () => {
+                assertModelMutationAllowed();
+                // Preflight before any model writes — withBridgeTransaction commits
+                // buffered ops in `finally` even when the body throws.
+                if (isModelTrackChangesEnabled(this)) {
+                    const bridge = getPatchSyncEngine();
+                    if (bridge && typeof bridge.hasGlyphInYDoc === 'function') {
+                        for (const oldName of renames.keys()) {
+                            if (!bridge.hasGlyphInYDoc(oldName)) {
+                                throw new Error(
+                                    `Cannot rename glyph "${oldName}".`
+                                );
+                            }
+                        }
                     }
                 }
-            }
 
-            for (const glyph of this.glyphs) {
-                const rewire = renames.has(glyph.name)
-                    ? options?.referenceRewires?.get(glyph.name)
-                    : undefined;
-                const lookup = (name: string): string | undefined =>
-                    rewire?.get(name) ?? renames.get(name);
-                const replaceGlyphRef = (value: string): string =>
-                    lookup(value) || value;
-                const replaceGlyphMetricsKey = (
-                    value: string | undefined
-                ): string | undefined => replaceMetricsKey(value, lookup);
-                const leftMetricsKey = replaceGlyphMetricsKey(
-                    glyph.leftMetricsKey
-                );
-                const rightMetricsKey = replaceGlyphMetricsKey(
-                    glyph.rightMetricsKey
-                );
-                if (leftMetricsKey !== glyph.leftMetricsKey) {
-                    glyph.leftMetricsKey = leftMetricsKey;
-                }
-                if (rightMetricsKey !== glyph.rightMetricsKey) {
-                    glyph.rightMetricsKey = rightMetricsKey;
-                }
-                // Glyph.drawings hides backgrounds; Glyphs fonts often keep
-                // composite refs only there (e.g. Fustat ae → a).
-                glyph._rewriteStoredDrawingNameReferences(
-                    replaceGlyphRef,
-                    replaceGlyphMetricsKey
-                );
-            }
-
-            for (const station of this.stations || []) {
-                const nextKerning = remapFlatKerningPairKeys(
-                    flattenKerningMap(station.kerning),
-                    replaceName
-                );
-                if (!isDeepEqual(station.kerning, nextKerning)) {
-                    station.kerning = nextKerning;
+                for (const glyph of this.glyphs) {
+                    const rewire = renames.has(glyph.name)
+                        ? options?.referenceRewires?.get(glyph.name)
+                        : undefined;
+                    const lookup = (name: string): string | undefined =>
+                        rewire?.get(name) ?? renames.get(name);
+                    const replaceGlyphRef = (value: string): string =>
+                        lookup(value) || value;
+                    const replaceGlyphMetricsKey = (
+                        value: string | undefined
+                    ): string | undefined => replaceMetricsKey(value, lookup);
+                    const leftMetricsKey = replaceGlyphMetricsKey(
+                        glyph.leftMetricsKey
+                    );
+                    const rightMetricsKey = replaceGlyphMetricsKey(
+                        glyph.rightMetricsKey
+                    );
+                    if (leftMetricsKey !== glyph.leftMetricsKey) {
+                        glyph.leftMetricsKey = leftMetricsKey;
+                    }
+                    if (rightMetricsKey !== glyph.rightMetricsKey) {
+                        glyph.rightMetricsKey = rightMetricsKey;
+                    }
+                    // Glyph.drawings hides backgrounds; Glyphs fonts often keep
+                    // composite refs only there (e.g. Fustat ae → a).
+                    glyph._rewriteStoredDrawingNameReferences(
+                        replaceGlyphRef,
+                        replaceGlyphMetricsKey
+                    );
                 }
 
-                const nextRtlKerning = remapFlatKerningPairKeys(
-                    flattenKerningMap(station.kerning_rtl),
-                    replaceName
+                for (const station of this.stations || []) {
+                    const nextKerning = remapFlatKerningPairKeys(
+                        flattenKerningMap(station.kerning),
+                        replaceName
+                    );
+                    if (!isDeepEqual(station.kerning, nextKerning)) {
+                        station.kerning = nextKerning;
+                    }
+
+                    const nextRtlKerning = remapFlatKerningPairKeys(
+                        flattenKerningMap(station.kerning_rtl),
+                        replaceName
+                    );
+                    if (!isDeepEqual(station.kerning_rtl, nextRtlKerning)) {
+                        station.kerning_rtl = nextRtlKerning;
+                    }
+                }
+
+                const renameGroups = (
+                    groups: Record<string, string[]> | undefined
+                ) =>
+                    groups &&
+                    Object.fromEntries(
+                        Object.entries(groups).map(([name, members]) => [
+                            name,
+                            members.map(replaceName)
+                        ])
+                    );
+                const nextFirstGroups = renameGroups(this.first_kern_groups);
+                if (
+                    !kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)
+                ) {
+                    this.first_kern_groups = nextFirstGroups;
+                }
+                const nextSecondGroups = renameGroups(this.second_kern_groups);
+                if (
+                    !kerningGroupsEqual(
+                        this.second_kern_groups,
+                        nextSecondGroups
+                    )
+                ) {
+                    this.second_kern_groups = nextSecondGroups;
+                }
+
+                this._rewriteFeaturesCode(
+                    replaceFeatureCode,
+                    replaceFeatureCode
                 );
-                if (!isDeepEqual(station.kerning_rtl, nextRtlKerning)) {
-                    station.kerning_rtl = nextRtlKerning;
-                }
-            }
 
-            const renameGroups = (
-                groups: Record<string, string[]> | undefined
-            ) =>
-                groups &&
-                Object.fromEntries(
-                    Object.entries(groups).map(([name, members]) => [
-                        name,
-                        members.map(replaceName)
-                    ])
+                const glyphRenames = this._doc().glyphs.flatMap(
+                    (glyphData: Unsafe) => {
+                        const oldName = glyphData.name;
+                        const newName = renames.get(oldName);
+                        if (!newName) return [];
+                        return [{ oldName, newName }];
+                    }
                 );
-            const nextFirstGroups = renameGroups(this.first_kern_groups);
-            if (!kerningGroupsEqual(this.first_kern_groups, nextFirstGroups)) {
-                this.first_kern_groups = nextFirstGroups;
-            }
-            const nextSecondGroups = renameGroups(this.second_kern_groups);
-            if (
-                !kerningGroupsEqual(this.second_kern_groups, nextSecondGroups)
-            ) {
-                this.second_kern_groups = nextSecondGroups;
-            }
-
-            this._rewriteFeaturesCode(replaceFeatureCode, replaceFeatureCode);
-
-            const glyphRenames = this._doc().glyphs.flatMap(
-                (glyphData: Unsafe) => {
-                    const oldName = glyphData.name;
-                    const newName = renames.get(oldName);
-                    if (!newName) return [];
-                    return [{ oldName, newName }];
+                if (bridge && typeof bridge.renameGlyphs === 'function') {
+                    bridge.renameGlyphs(glyphRenames, 'Rename glyphs');
+                } else {
+                    markFontDirty();
                 }
-            );
-            if (bridge && typeof bridge.renameGlyphs === 'function') {
-                bridge.renameGlyphs(glyphRenames, 'Rename glyphs');
-            } else {
-                markFontDirty();
-            }
-            for (const glyphData of this._doc().glyphs) {
-                const newName = renames.get(glyphData.name);
-                if (newName) {
-                    glyphData.name = newName;
-                }
-            }
-            const rawGlyphOrder = (this._doc() as Unsafe).glyphOrder;
-            if (Array.isArray(rawGlyphOrder)) {
-                for (let i = 0; i < rawGlyphOrder.length; i += 1) {
-                    const newName = renames.get(rawGlyphOrder[i]);
+                for (const glyphData of this._doc().glyphs) {
+                    const newName = renames.get(glyphData.name);
                     if (newName) {
-                        rawGlyphOrder[i] = newName;
+                        glyphData.name = newName;
                     }
                 }
-            }
-            this._glyphWrappers = null;
-            this.invalidateGlyphNameIndex();
-            this.invalidateReverseComponentIndex();
-        });
+                const rawGlyphOrder = (this._doc() as Unsafe).glyphOrder;
+                if (Array.isArray(rawGlyphOrder)) {
+                    for (let i = 0; i < rawGlyphOrder.length; i += 1) {
+                        const newName = renames.get(rawGlyphOrder[i]);
+                        if (newName) {
+                            rawGlyphOrder[i] = newName;
+                        }
+                    }
+                }
+                this._glyphWrappers = null;
+                this.invalidateGlyphNameIndex();
+                this.invalidateReverseComponentIndex();
+            },
+            this
+        );
 
+        if (!isModelTrackChangesEnabled(this)) {
+            return;
+        }
         const applyUiContext = (): void => applyGlyphRenameUiContext(renames);
         const bridge = getPatchSyncEngine();
         if (bridge) {
@@ -16581,8 +16740,27 @@ export class Font extends ModelBase {
         if (!Array.isArray(glyphsData)) {
             return undefined;
         }
+        const docHandle = this._docHandle;
+        const isRustBacked = docHandle > 0;
+        const currentRev = isRustBacked
+            ? getRustDocBackend().doc_revision(docHandle)
+            : undefined;
         const entry = glyphCodepointIndexCache.get(this);
-        const indexIsCurrent = !!entry && entry.source === glyphsData;
+        if (
+            isRustBacked &&
+            entry &&
+            entry.source === glyphsData &&
+            entry.rev === currentRev
+        ) {
+            const cached = entry.index.get(codepoint);
+            return cached !== undefined
+                ? this._getGlyphWrapperAtIndex(cached)
+                : undefined;
+        }
+        const indexIsCurrent =
+            !!entry &&
+            entry.source === glyphsData &&
+            (!isRustBacked || entry.rev === currentRev);
         const cached = indexIsCurrent ? entry.index.get(codepoint) : undefined;
         if (
             cached !== undefined &&
@@ -16590,7 +16768,36 @@ export class Font extends ModelBase {
             glyphsData[cached].codepoints.includes(codepoint) &&
             !entry!.duplicates?.has(codepoint)
         ) {
-            return this.glyphs[cached];
+            return this._getGlyphWrapperAtIndex(cached);
+        }
+        if (isRustBacked) {
+            const nextIndex = new Map<number, number>();
+            let duplicates: Set<number> | null = null;
+            for (let i = 0; i < glyphsData.length; i++) {
+                const cps = glyphsData[i]?.codepoints;
+                if (!Array.isArray(cps)) continue;
+                for (let j = 0; j < cps.length; j++) {
+                    const cp = cps[j];
+                    if (typeof cp !== 'number') continue;
+                    if (nextIndex.has(cp)) {
+                        if (nextIndex.get(cp) !== i) {
+                            (duplicates ??= new Set()).add(cp);
+                        }
+                        continue;
+                    }
+                    nextIndex.set(cp, i);
+                }
+            }
+            glyphCodepointIndexCache.set(this, {
+                source: glyphsData,
+                index: nextIndex,
+                duplicates,
+                rev: currentRev
+            });
+            const found = nextIndex.get(codepoint);
+            return found !== undefined
+                ? this._getGlyphWrapperAtIndex(found)
+                : undefined;
         }
         // Codepoints can be mutated in place on raw data without touching the
         // index, so a miss or duplicate is confirmed against the live array
@@ -16627,7 +16834,7 @@ export class Font extends ModelBase {
                 duplicates
             });
         }
-        return index >= 0 ? this.glyphs[index] : undefined;
+        return index >= 0 ? this._getGlyphWrapperAtIndex(index) : undefined;
     }
 
     /**
@@ -17029,7 +17236,7 @@ export class Font extends ModelBase {
         this.invalidateGlyphNameIndex();
         this.invalidateReverseComponentIndex();
         try {
-            recordAddAndMarkDirty(['glyphs', newName], clonedData);
+            recordAddAndMarkDirty(['glyphs', newName], clonedData, this);
         } catch (error) {
             this._doc().glyphs.splice(insertIndex, 1);
             this._glyphWrappers = null;
@@ -17104,7 +17311,8 @@ export class Font extends ModelBase {
                     );
                 }
                 return created;
-            }
+            },
+            this
         );
     }
 
@@ -18243,7 +18451,7 @@ export class Font extends ModelBase {
             }
         });
         try {
-            recordAddAndMarkDirty(['glyphs', name], glyph.toJSON());
+            recordAddAndMarkDirty(['glyphs', name], glyph.toJSON(), this);
         } catch (error) {
             this._doc().glyphs.splice(insertIndex, 1);
             this._glyphWrappers = null;
@@ -18264,15 +18472,20 @@ export class Font extends ModelBase {
         }>
     ): Glyph[] {
         assertCanAddGlyphs(glyphs.length);
-        return withBridgeTransaction('Add glyphs', 'model-edit', null, () =>
-            glyphs.map((glyph) => {
-                const added = this.addGlyph(
-                    glyph.name,
-                    glyph.category || 'Base'
-                );
-                added.codepoints = glyph.codepoints;
-                return added;
-            })
+        return withBridgeTransaction(
+            'Add glyphs',
+            'model-edit',
+            null,
+            () =>
+                glyphs.map((glyph) => {
+                    const added = this.addGlyph(
+                        glyph.name,
+                        glyph.category || 'Base'
+                    );
+                    added.codepoints = glyph.codepoints;
+                    return added;
+                }),
+            this
         );
     }
 
@@ -18749,7 +18962,8 @@ export class Font extends ModelBase {
                         if (removedGlyph !== undefined) {
                             recordRemoveAndMarkDirty(
                                 ['glyphs', name],
-                                removedGlyph
+                                removedGlyph,
+                                this
                             );
                         }
                     }
@@ -18764,7 +18978,8 @@ export class Font extends ModelBase {
                 this._glyphWrappers = null;
                 this.invalidateGlyphNameIndex();
                 this.invalidateReverseComponentIndex();
-            }
+            },
+            this
         );
 
         applyGlyphDeleteUiContext(deletedNames, codepointsByDeletedName);
@@ -18778,9 +18993,7 @@ export class Font extends ModelBase {
      */
     removeGlyph(name: string): boolean {
         assertModelMutationAllowed();
-        const index = this._doc().glyphs.findIndex(
-            (g: Unsafe) => g.name === name
-        );
+        const index = this.findGlyphIndex(name);
         if (index >= 0) {
             assertModelMutationAllowed();
             const [removedGlyph] = this._doc().glyphs.splice(index, 1);
@@ -18791,7 +19004,7 @@ export class Font extends ModelBase {
             this.invalidateGlyphNameIndex();
             this.invalidateReverseComponentIndex();
             try {
-                recordRemoveAndMarkDirty(['glyphs', name], removedGlyph);
+                recordRemoveAndMarkDirty(['glyphs', name], removedGlyph, this);
             } catch (error) {
                 this._doc().glyphs.splice(index, 0, removedGlyph);
                 this._glyphWrappers = null;
@@ -19322,60 +19535,69 @@ export class Font extends ModelBase {
         const changedGlyphs: string[] = [];
         const liveDoc = this._doc();
         const trialDoc = trial._doc();
-        withBridgeTransaction(label, 'apply-delta', null, () => {
-            const trialGlyphs = new Map<string, Babelfont.Glyph>();
-            for (const g of trialDoc.glyphs || []) {
-                if (g?.name) {
-                    trialGlyphs.set(g.name, g);
+        withBridgeTransaction(
+            label,
+            'apply-delta',
+            null,
+            () => {
+                const trialGlyphs = new Map<string, Babelfont.Glyph>();
+                for (const g of trialDoc.glyphs || []) {
+                    if (g?.name) {
+                        trialGlyphs.set(g.name, g);
+                    }
                 }
-            }
-            // Remove glyphs deleted in trial first so indices are final before updates
-            for (let i = (liveDoc.glyphs || []).length - 1; i >= 0; i--) {
-                const name = liveDoc.glyphs[i]?.name;
-                if (name && !trialGlyphs.has(name)) {
-                    this.removeGlyph(name);
-                    changedGlyphs.push(name);
-                }
-            }
-            const liveByName = new Map<string, number>();
-            for (let i = 0; i < (liveDoc.glyphs || []).length; i++) {
-                const name = liveDoc.glyphs[i]?.name;
-                if (name) {
-                    liveByName.set(name, i);
-                }
-            }
-            // Update modified glyphs and add new glyphs
-            for (const [name, trialGlyph] of trialGlyphs) {
-                const trialJson = JSON.stringify(trialGlyph);
-                const liveIdx = liveByName.get(name);
-                if (liveIdx === undefined) {
-                    const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
-                    liveDoc.glyphs.push(cloned);
-                    this._glyphWrappers = null;
-                    this.invalidateGlyphNameIndex();
-                    this.invalidateReverseComponentIndex();
-                    recordAddAndMarkDirty(['glyphs', name], cloned);
-                    changedGlyphs.push(name);
-                } else {
-                    const liveGlyph = liveDoc.glyphs[liveIdx];
-                    if (JSON.stringify(liveGlyph) !== trialJson) {
-                        const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
-                        const prev = JSON.parse(
-                            JSON.stringify(liveGlyph)
-                        ) as Babelfont.Glyph;
-                        liveDoc.glyphs[liveIdx] = cloned;
-                        this._glyphWrappers = null;
-                        this.invalidateReverseComponentIndex();
-                        recordPathChangeAndMarkDirty(
-                            ['glyphs', name],
-                            prev,
-                            cloned
-                        );
+                // Remove glyphs deleted in trial first so indices are final before updates
+                for (let i = (liveDoc.glyphs || []).length - 1; i >= 0; i--) {
+                    const name = liveDoc.glyphs[i]?.name;
+                    if (name && !trialGlyphs.has(name)) {
+                        this.removeGlyph(name);
                         changedGlyphs.push(name);
                     }
                 }
-            }
-        });
+                const liveByName = new Map<string, number>();
+                for (let i = 0; i < (liveDoc.glyphs || []).length; i++) {
+                    const name = liveDoc.glyphs[i]?.name;
+                    if (name) {
+                        liveByName.set(name, i);
+                    }
+                }
+                // Update modified glyphs and add new glyphs
+                for (const [name, trialGlyph] of trialGlyphs) {
+                    const trialJson = JSON.stringify(trialGlyph);
+                    const liveIdx = liveByName.get(name);
+                    if (liveIdx === undefined) {
+                        const cloned = JSON.parse(trialJson) as Babelfont.Glyph;
+                        liveDoc.glyphs.push(cloned);
+                        this._glyphWrappers = null;
+                        this.invalidateGlyphNameIndex();
+                        this.invalidateReverseComponentIndex();
+                        recordAddAndMarkDirty(['glyphs', name], cloned, this);
+                        changedGlyphs.push(name);
+                    } else {
+                        const liveGlyph = liveDoc.glyphs[liveIdx];
+                        if (JSON.stringify(liveGlyph) !== trialJson) {
+                            const cloned = JSON.parse(
+                                trialJson
+                            ) as Babelfont.Glyph;
+                            const prev = JSON.parse(
+                                JSON.stringify(liveGlyph)
+                            ) as Babelfont.Glyph;
+                            liveDoc.glyphs[liveIdx] = cloned;
+                            this._glyphWrappers = null;
+                            this.invalidateReverseComponentIndex();
+                            recordPathChangeAndMarkDirty(
+                                ['glyphs', name],
+                                prev,
+                                cloned,
+                                this
+                            );
+                            changedGlyphs.push(name);
+                        }
+                    }
+                }
+            },
+            this
+        );
         return changedGlyphs;
     }
 
