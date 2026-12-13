@@ -502,7 +502,7 @@ impl CloudRoomState {
         core_dirty: bool,
     ) -> CoreResult<Vec<(String, Vec<u8>)>> {
         let mut touched_core = core_dirty || !removed_glyphs.is_empty();
-        let mut added_shards: Vec<(String, String)> = Vec::new(); // (glyph_id, glyph_name)
+        let mut catalog_glyphs: Vec<(String, String)> = Vec::new(); // (glyph_id, glyph_name) for added + dirty glyphs
         let mut removed_shard_ids: Vec<String> = Vec::new();
 
         // 1. Handle removed glyphs: tombstone in catalog & prune `glyph:<gid>` from `self.docs`
@@ -537,10 +537,13 @@ impl CloudRoomState {
                     let sid = format!("glyph:{new_uuid}");
                     self.glyph_name_to_shard
                         .insert(glyph_name.clone(), sid.clone());
-                    added_shards.push((new_uuid, glyph_name.clone()));
                     touched_core = true;
                     (sid, true)
                 };
+
+            if let Some(gid) = shard_id.strip_prefix("glyph:") {
+                catalog_glyphs.push((gid.to_string(), glyph_name.clone()));
+            }
 
             let doc = self.docs.entry(shard_id.clone()).or_insert_with(Doc::new);
             let before_sv = doc.transact().state_vector();
@@ -559,45 +562,69 @@ impl CloudRoomState {
             }
         }
 
-        // 3. Write font-core (and Room Layout 2 `features`, `catalog:*`, `kerning:*` shards)
+        // CT-26: Reconcile catalog metadata for added & modified glyphs (even when `touched_core` is false).
+        if let Some(layout) = self.room_layout.clone() {
+            for (gid, gname) in &catalog_glyphs {
+                let Some(glyph) = font.glyphs.get(gname.as_str()) else {
+                    continue;
+                };
+                let cdoc_id = layout.catalog_doc_id(gid);
+                let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
+                let before_sv = cdoc.transact().state_vector();
+                {
+                    let mut txn = cdoc.transact_mut();
+                    let cmap = txn.get_or_insert_map("catalog");
+                    sync_catalog_entry_into_ymap(&mut txn, &cmap, gid, glyph);
+                }
+                if cdoc.transact().state_vector() != before_sv {
+                    self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
+                }
+            }
+            for gid in &removed_shard_ids {
+                let cdoc_id = layout.catalog_doc_id(gid);
+                let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
+                let before_sv = cdoc.transact().state_vector();
+                {
+                    let mut txn = cdoc.transact_mut();
+                    let cmap = txn.get_or_insert_map("catalog");
+                    let entry = get_or_insert_child_map(&mut txn, &cmap, gid);
+                    set_if_changed_any(&mut txn, &entry, "deleted", Any::Bool(true));
+                }
+                if cdoc.transact().state_vector() != before_sv {
+                    self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
+                }
+            }
+        } else if !touched_core && !catalog_glyphs.is_empty() {
+            if let Some(core_doc) = self.docs.get_mut("font-core") {
+                let before_sv = core_doc.transact().state_vector();
+                {
+                    let mut txn = core_doc.transact_mut();
+                    if let Some(font_map) = txn.get_map("font") {
+                        if let Some(Value::YMap(cat_map)) = font_map.get(&txn, "glyphCatalog") {
+                            for (gid, gname) in &catalog_glyphs {
+                                if let Some(glyph) = font.glyphs.get(gname.as_str()) {
+                                    sync_catalog_entry_into_ymap(&mut txn, &cat_map, gid, glyph);
+                                }
+                            }
+                        }
+                    }
+                }
+                if core_doc.transact().state_vector() != before_sv {
+                    self.pending_base_sv
+                        .entry("font-core".to_string())
+                        .or_insert(before_sv);
+                }
+            }
+        }
+
+        // 3. Write font-core (and Room Layout 2 `features`, `kerning:*` shards)
         if touched_core {
             // CT-7: serialize only header fields — never `serde_json::to_value(font)` over all glyphs!
             let header_obj = serialize_font_header_fields(font)?;
             let glyph_order: Vec<&str> = font.glyphs.iter().map(|g| g.name.as_str()).collect();
 
-            // Room Layout 2: sync `catalog:<n>`, `features`, and `kerning:<n>` shards
+            // Room Layout 2: sync `features` and `kerning:<n>` shards
             if let Some(layout) = self.room_layout.clone() {
-                for (gid, gname) in &added_shards {
-                    let cdoc_id = layout.catalog_doc_id(gid);
-                    let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                    let before_sv = cdoc.transact().state_vector();
-                    {
-                        let mut txn = cdoc.transact_mut();
-                        let cmap = txn.get_or_insert_map("catalog");
-                        let entry = MapPrelim::from([(
-                            "name".to_string(),
-                            Any::String(gname.clone().into()),
-                        )]);
-                        cmap.insert(&mut txn, gid.as_str(), entry);
-                    }
-                    if cdoc.transact().state_vector() != before_sv {
-                        self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
-                    }
-                }
-                for gid in &removed_shard_ids {
-                    let cdoc_id = layout.catalog_doc_id(gid);
-                    let cdoc = self.docs.entry(cdoc_id.clone()).or_insert_with(Doc::new);
-                    let before_sv = cdoc.transact().state_vector();
-                    {
-                        let mut txn = cdoc.transact_mut();
-                        let cmap = txn.get_or_insert_map("catalog");
-                        let entry = get_or_insert_child_map(&mut txn, &cmap, gid);
-                        entry.insert(&mut txn, "deleted", Any::Bool(true));
-                    }
-                    if cdoc.transact().state_vector() != before_sv {
-                        self.pending_base_sv.entry(cdoc_id).or_insert(before_sv);
-                    }
-                }
 
                 // CT-4: Room Layout 2 `features` shard
                 if let Some(feat_val) = header_obj.get("features") {
@@ -689,7 +716,8 @@ impl CloudRoomState {
                     &header_obj,
                     &glyph_order,
                     is_layout2,
-                    &added_shards,
+                    font,
+                    &catalog_glyphs,
                     &removed_shard_ids,
                 )?;
             }
@@ -1223,24 +1251,8 @@ fn sync_glyph_json_into_ymap(
         }
     }
 
-    // Update `layerOrder` only if changed
-    let existing_order: Vec<String> = match glyph_map.get(txn, "layerOrder") {
-        Some(Value::YArray(arr)) => arr
-            .iter(txn)
-            .filter_map(|v| match v {
-                Value::Any(Any::String(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    if existing_order != desired_layer_ids {
-        let anys: Vec<Any> = desired_layer_ids
-            .into_iter()
-            .map(|s| Any::String(s.into()))
-            .collect();
-        glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(anys));
-    }
+    // Update `layerOrder` in place (CT-25)
+    diff_yarray_strings(txn, glyph_map, "layerOrder", &desired_layer_ids);
 
     Ok(())
 }
@@ -1637,13 +1649,7 @@ fn sync_indexed_items_into_ymap(
         }
     }
 
-    if existing_order != next_order {
-        let anys: Vec<Any> = next_order
-            .into_iter()
-            .map(|s| Any::String(s.into()))
-            .collect();
-        drawing_map.insert(txn, order_key, ArrayPrelim::from(anys));
-    }
+    diff_yarray_strings(txn, drawing_map, order_key, &next_order);
 }
 
 fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonValue>> {
@@ -1818,13 +1824,7 @@ fn sync_features_into_ymap(
             }
         }
 
-        if existing_order != next_order || features_map.get(txn, "featureOrder").is_none() {
-            let anys: Vec<Any> = next_order
-                .into_iter()
-                .map(|s| Any::String(s.into()))
-                .collect();
-            features_map.insert(txn, "featureOrder", ArrayPrelim::from(anys));
-        }
+        diff_yarray_strings(txn, features_map, "featureOrder", &next_order);
     }
 }
 
@@ -1834,7 +1834,8 @@ fn sync_core_font_into_ymap(
     font_obj: &JsonMap<String, JsonValue>,
     glyph_order: &[&str],
     is_layout2: bool,
-    added_shards: &[(String, String)],
+    font: &Font,
+    catalog_glyphs: &[(String, String)],
     removed_shard_ids: &[String],
 ) -> CoreResult<()> {
     // Scalar/object font metadata (nested objects/arrays written as Y.Map/Y.Array)
@@ -1937,41 +1938,21 @@ fn sync_core_font_into_ymap(
         }
     }
 
-    // Update `glyphOrder`
-    let existing_order: Vec<String> = match font_map.get(txn, "glyphOrder") {
-        Some(Value::YArray(arr)) => arr
-            .iter(txn)
-            .filter_map(|v| match v {
-                Value::Any(Any::String(s)) => Some(s.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    let order_matches = existing_order.len() == glyph_order.len()
-        && existing_order
-            .iter()
-            .zip(glyph_order.iter())
-            .all(|(a, b)| a.as_str() == *b);
-    if !order_matches {
-        let anys: Vec<Any> = glyph_order
-            .iter()
-            .map(|&s| Any::String(s.into()))
-            .collect();
-        font_map.insert(txn, "glyphOrder", ArrayPrelim::from(anys));
-    }
+    // Update `glyphOrder` in place (CT-25)
+    let desired_glyph_order: Vec<String> = glyph_order.iter().map(|&s| s.to_string()).collect();
+    diff_yarray_strings(txn, font_map, "glyphOrder", &desired_glyph_order);
 
-    // Update Layout 1 `glyphCatalog` if it exists in font-core
-    if !is_layout2 && (!added_shards.is_empty() || !removed_shard_ids.is_empty()) {
+    // Update Layout 1 `glyphCatalog` if it exists in font-core (CT-26)
+    if !is_layout2 && (!catalog_glyphs.is_empty() || !removed_shard_ids.is_empty()) {
         if let Some(Value::YMap(cat_map)) = font_map.get(txn, "glyphCatalog") {
-            for (gid, gname) in added_shards {
-                let entry =
-                    MapPrelim::from([("name".to_string(), Any::String(gname.clone().into()))]);
-                cat_map.insert(txn, gid.as_str(), entry);
+            for (gid, gname) in catalog_glyphs {
+                if let Some(glyph) = font.glyphs.get(gname.as_str()) {
+                    sync_catalog_entry_into_ymap(txn, &cat_map, gid, glyph);
+                }
             }
             for gid in removed_shard_ids {
                 let entry = get_or_insert_child_map(txn, &cat_map, gid);
-                entry.insert(txn, "deleted", Any::Bool(true));
+                set_if_changed_any(txn, &entry, "deleted", Any::Bool(true));
             }
         }
     }
@@ -1980,6 +1961,212 @@ fn sync_core_font_into_ymap(
 }
 
 // ── Low-Level yrs Type Conversion Helpers ───────────────────────────────────
+
+const MAX_LCS_DP_CELLS: usize = 2_000_000;
+
+/// Reconcile a `Y.Array<string>` order container in place using LCS diffing
+/// (matching JS `diffYArrayOrder`) so untouched items preserve their Yjs Item IDs
+/// and concurrent browser + Python inserts both survive Yjs merge (CT-25).
+fn diff_yarray_strings(
+    txn: &mut TransactionMut<'_>,
+    parent: &MapRef,
+    key: &str,
+    desired: &[String],
+) {
+    let Some(Value::YArray(arr)) = parent.get(txn, key) else {
+        let anys: Vec<Any> = desired
+            .iter()
+            .map(|s| Any::String(s.as_str().into()))
+            .collect();
+        parent.insert(txn, key, ArrayPrelim::from(anys));
+        return;
+    };
+
+    let current: Vec<Option<String>> = arr
+        .iter(txn)
+        .map(|v| match v {
+            Value::Any(Any::String(s)) => Some(s.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    if current.len() == desired.len()
+        && current
+            .iter()
+            .zip(desired.iter())
+            .all(|(c, d)| c.as_deref() == Some(d.as_str()))
+    {
+        return;
+    }
+
+    // Trim common prefix
+    let mut prefix = 0usize;
+    let min_len = current.len().min(desired.len());
+    while prefix < min_len && current[prefix].as_deref() == Some(desired[prefix].as_str()) {
+        prefix += 1;
+    }
+
+    // Trim common suffix (not overlapping prefix)
+    let mut cur_end = current.len();
+    let mut des_end = desired.len();
+    while cur_end > prefix
+        && des_end > prefix
+        && current[cur_end - 1].as_deref() == Some(desired[des_end - 1].as_str())
+    {
+        cur_end -= 1;
+        des_end -= 1;
+    }
+
+    let m = cur_end - prefix;
+    let n = des_end - prefix;
+
+    if m == 0 {
+        if n > 0 {
+            let batch: Vec<Any> = desired[prefix..des_end]
+                .iter()
+                .map(|s| Any::String(s.as_str().into()))
+                .collect();
+            arr.insert_range(txn, prefix as u32, batch);
+        }
+        return;
+    }
+    if n == 0 {
+        arr.remove_range(txn, prefix as u32, m as u32);
+        return;
+    }
+
+    if m.saturating_mul(n) > MAX_LCS_DP_CELLS {
+        arr.remove_range(txn, prefix as u32, m as u32);
+        let batch: Vec<Any> = desired[prefix..des_end]
+            .iter()
+            .map(|s| Any::String(s.as_str().into()))
+            .collect();
+        arr.insert_range(txn, prefix as u32, batch);
+        return;
+    }
+
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in 1..=m {
+        let cur_item = current[prefix + i - 1].as_deref();
+        for j in 1..=n {
+            let idx = i * cols + j;
+            if cur_item == Some(desired[prefix + j - 1].as_str()) {
+                dp[idx] = dp[(i - 1) * cols + (j - 1)] + 1;
+            } else {
+                let up = dp[(i - 1) * cols + j];
+                let left = dp[i * cols + (j - 1)];
+                dp[idx] = up.max(left);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum EditOp<'a> {
+        Keep,
+        Delete,
+        Insert(&'a str),
+    }
+
+    let mut ops: Vec<EditOp<'_>> = Vec::with_capacity(m + n);
+    let mut i = m;
+    let mut j = n;
+    while i > 0 || j > 0 {
+        if i > 0
+            && j > 0
+            && current[prefix + i - 1].as_deref() == Some(desired[prefix + j - 1].as_str())
+        {
+            ops.push(EditOp::Keep);
+            i -= 1;
+            j -= 1;
+        } else if j > 0 && (i == 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j]) {
+            ops.push(EditOp::Insert(desired[prefix + j - 1].as_str()));
+            j -= 1;
+        } else {
+            ops.push(EditOp::Delete);
+            i -= 1;
+        }
+    }
+    ops.reverse();
+
+    let mut cursor = prefix as u32;
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        match ops[idx] {
+            EditOp::Keep => {
+                cursor += 1;
+                idx += 1;
+            }
+            EditOp::Delete => {
+                let mut count = 0u32;
+                while idx < ops.len() && matches!(ops[idx], EditOp::Delete) {
+                    count += 1;
+                    idx += 1;
+                }
+                arr.remove_range(txn, cursor, count);
+            }
+            EditOp::Insert(_) => {
+                let mut batch: Vec<Any> = Vec::new();
+                while idx < ops.len() {
+                    if let EditOp::Insert(s) = ops[idx] {
+                        batch.push(Any::String(s.into()));
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let batch_len = batch.len() as u32;
+                arr.insert_range(txn, cursor, batch);
+                cursor += batch_len;
+            }
+        }
+    }
+}
+
+/// Reconcile a glyph's catalog `Y.Map` entry in place with all catalog-projected
+/// fields (`glyphId`, `name`, `codepoints`, `exported`, `deleted: false`, and
+/// optional `productionName`), emitting no Yjs writes when nothing changed (CT-26).
+fn sync_catalog_entry_into_ymap(
+    txn: &mut TransactionMut<'_>,
+    catalog_map: &MapRef,
+    gid: &str,
+    glyph: &babelfont::Glyph,
+) {
+    let existed = matches!(catalog_map.get(txn, gid), Some(Value::YMap(_)));
+    let entry = get_or_insert_child_map(txn, catalog_map, gid);
+    set_if_changed_any(txn, &entry, "glyphId", Any::String(gid.into()));
+    set_if_changed_any(txn, &entry, "name", Any::String(glyph.name.as_str().into()));
+    let codepoints_json = JsonValue::Array(
+        glyph
+            .codepoints
+            .iter()
+            .map(|&cp| JsonValue::from(cp))
+            .collect(),
+    );
+    set_if_changed_ytype(txn, &entry, "codepoints", &codepoints_json);
+    set_if_changed_any(txn, &entry, "exported", Any::Bool(glyph.exported));
+    // Write `deleted: false` for newly created entries (or if un-tombstoning),
+    // avoiding gratuitous writes over absent `deleted` on existing entries so
+    // concurrent remote tombstones (`deleted: true`) never lose an LWW tiebreak.
+    if !existed
+        || matches!(
+            entry.get(txn, "deleted"),
+            Some(Value::Any(Any::Bool(true)))
+        )
+    {
+        set_if_changed_any(txn, &entry, "deleted", Any::Bool(false));
+    }
+    match glyph.production_name.as_deref() {
+        Some(prod) => {
+            set_if_changed_any(txn, &entry, "productionName", Any::String(prod.into()));
+        }
+        None => {
+            if entry.get(txn, "productionName").is_some() {
+                entry.remove(txn, "productionName");
+            }
+        }
+    }
+}
 
 fn get_or_insert_child_map(txn: &mut TransactionMut<'_>, parent: &MapRef, key: &str) -> MapRef {
     if let Some(Value::YMap(existing)) = parent.get(txn, key) {
@@ -3233,5 +3420,247 @@ mod stage4b_tests {
         assert!(babelfont::FormatSpecific::is_empty(
             &l2.anchors[0].format_specific
         ));
+    }
+
+    #[test]
+    fn ct25_concurrent_browser_and_python_anchor_adds_both_survive_merge() {
+        // Shared initial state: glyph "A" with drawing "l1" and one anchor "a0".
+        let browser_doc = Doc::with_client_id(100);
+        {
+            let mut txn = browser_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "id", Any::String("gid-a".into()));
+            gmap.insert(&mut txn, "name", Any::String("A".into()));
+            let layers = gmap.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            gmap.insert(
+                &mut txn,
+                "layerOrder",
+                ArrayPrelim::from(vec![Any::String("l1".into())]),
+            );
+            let dmap = layers.insert(&mut txn, "l1", MapPrelim::<Any>::new());
+            dmap.insert(&mut txn, "id", Any::String("l1".into()));
+            dmap.insert(&mut txn, "width", Any::Number(500.0));
+            let by_id = dmap.insert(&mut txn, "anchorsById", MapPrelim::<Any>::new());
+            let a0 = by_id.insert(&mut txn, "a0", MapPrelim::<Any>::new());
+            a0.insert(&mut txn, "id", Any::String("a0".into()));
+            a0.insert(&mut txn, "name", Any::String("top".into()));
+            a0.insert(&mut txn, "x", Any::Number(250.0));
+            a0.insert(&mut txn, "y", Any::Number(700.0));
+            dmap.insert(
+                &mut txn,
+                "anchorOrder",
+                ArrayPrelim::from(vec![Any::String("a0".into())]),
+            );
+        }
+        let base_update = browser_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        // Python replica starts from the exact same base state.
+        let python_doc = Doc::with_client_id(200);
+        {
+            let mut txn = python_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(&base_update).unwrap());
+        }
+
+        // Browser concurrently adds anchor "browser-a" in place.
+        {
+            let mut txn = browser_doc.transact_mut();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!()
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "l1").unwrap() else {
+                panic!()
+            };
+            let Value::YMap(by_id) = dmap.get(&txn, "anchorsById").unwrap() else {
+                panic!()
+            };
+            let ab = by_id.insert(&mut txn, "browser-a", MapPrelim::<Any>::new());
+            ab.insert(&mut txn, "id", Any::String("browser-a".into()));
+            ab.insert(&mut txn, "name", Any::String("bottom".into()));
+            ab.insert(&mut txn, "x", Any::Number(250.0));
+            ab.insert(&mut txn, "y", Any::Number(0.0));
+            let Value::YArray(order) = dmap.get(&txn, "anchorOrder").unwrap() else {
+                panic!()
+            };
+            order.push_back(&mut txn, Any::String("browser-a".into()));
+        }
+
+        // Python concurrently adds anchor "py-a" via `sync_glyph_json_into_ymap` -> `diff_yarray_strings`.
+        let py_glyph_json = serde_json::json!({
+            "name": "A",
+            "layers": [{
+                "id": "l1",
+                "width": 500.0,
+                "anchors": [
+                    { "name": "top", "x": 250.0, "y": 700.0 },
+                    { "name": "ogonek", "x": 400.0, "y": 0.0 }
+                ]
+            }]
+        });
+        {
+            let mut txn = python_doc.transact_mut();
+            let gmap = txn.get_map("glyph").unwrap();
+            sync_glyph_json_into_ymap(&mut txn, &gmap, &py_glyph_json).unwrap();
+        }
+
+        // Exchange updates in both directions and verify both concurrent anchor adds survive.
+        let browser_diff = browser_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let python_diff = python_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        {
+            let mut txn = browser_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(&python_diff).unwrap());
+        }
+        {
+            let mut txn = python_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(&browser_diff).unwrap());
+        }
+
+        for doc in [&browser_doc, &python_doc] {
+            let txn = doc.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!()
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "l1").unwrap() else {
+                panic!()
+            };
+            let Value::YMap(by_id) = dmap.get(&txn, "anchorsById").unwrap() else {
+                panic!()
+            };
+            let Value::YArray(order) = dmap.get(&txn, "anchorOrder").unwrap() else {
+                panic!()
+            };
+            let order_ids: Vec<String> = order
+                .iter(&txn)
+                .filter_map(|v| match v {
+                    Value::Any(Any::String(s)) => Some(s.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(by_id.len(&txn), 3, "all 3 anchors must survive in anchorsById");
+            assert_eq!(order_ids.len(), 3, "all 3 anchor IDs must survive in anchorOrder");
+            assert!(order_ids.contains(&"a0".to_string()));
+            assert!(order_ids.contains(&"browser-a".to_string()));
+            let py_id = order_ids
+                .iter()
+                .find(|id| id.as_str() != "a0" && id.as_str() != "browser-a")
+                .expect("python anchor ID must be present in anchorOrder");
+            assert!(by_id.get(&txn, py_id.as_str()).is_some());
+        }
+    }
+
+    #[test]
+    fn ct26_catalog_reconciles_full_metadata_for_added_and_modified_glyphs() {
+        let layout = RoomLayout {
+            version: 2,
+            catalog_buckets: 4,
+            kerning_buckets: 4,
+            catalog_base: 0,
+            kerning_base: 0,
+        };
+        let core_doc = Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(&mut txn, "version", ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]));
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "masters", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+            let room_layout = txn.get_or_insert_map("layout");
+            room_layout.insert(&mut txn, "version", Any::Number(2.0));
+            room_layout.insert(&mut txn, "catalogBuckets", Any::Number(4.0));
+            room_layout.insert(&mut txn, "kerningBuckets", Any::Number(4.0));
+            room_layout.insert(&mut txn, "catalogBase", Any::Number(0.0));
+            room_layout.insert(&mut txn, "kerningBase", Any::Number(0.0));
+        }
+        let core_bytes = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+        let (mut state, mut font) =
+            CloudRoomState::from_document_set(&[("font-core", &core_bytes)]).unwrap();
+        assert_eq!(state.room_layout, Some(layout.clone()));
+
+        let mut g = babelfont::Glyph::new("A");
+        g.codepoints = vec![0x0041];
+        g.exported = true;
+        g.production_name = Some("uni0041".into());
+        font.glyphs.push(g);
+
+        // 1. Add glyph "A"
+        let updates1 = state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        state.commit_push();
+
+        let gid = state
+            .glyph_name_to_shard
+            .get("A")
+            .unwrap()
+            .strip_prefix("glyph:")
+            .unwrap()
+            .to_string();
+        let cdoc_id = layout.catalog_doc_id(&gid);
+        assert!(updates1.iter().any(|(id, _)| id == &cdoc_id));
+
+        let read_entry = |state: &CloudRoomState| -> JsonValue {
+            let doc = state.docs.get(&cdoc_id).unwrap();
+            let txn = doc.transact();
+            let cmap = txn.get_map("catalog").unwrap();
+            let Value::YMap(entry) = cmap.get(&txn, gid.as_str()).unwrap() else {
+                panic!("missing catalog entry")
+            };
+            ymap_to_json(&txn, &entry)
+        };
+
+        let e1 = read_entry(&state);
+        assert_eq!(e1["glyphId"], gid);
+        assert_eq!(e1["name"], "A");
+        assert_eq!(e1["codepoints"], serde_json::json!([65]));
+        assert_eq!(e1["exported"], true);
+        assert_eq!(e1["deleted"], false);
+        assert_eq!(e1["productionName"], "uni0041");
+
+        // 2. Non-catalog edit (width change only) must NOT emit a catalog update
+        font.glyphs
+            .get_mut("A")
+            .unwrap()
+            .layers
+            .push(babelfont::Layer::new(600.0));
+        let updates2 = state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        state.commit_push();
+        assert!(
+            !updates2.iter().any(|(id, _)| id == &cdoc_id),
+            "unchanged catalog fields must not emit a catalog shard update"
+        );
+
+        // 3. Modify codepoints, exported, and clear production_name (core_dirty = false)
+        {
+            let ga = font.glyphs.get_mut("A").unwrap();
+            ga.codepoints = vec![0x0041, 0x0391];
+            ga.exported = false;
+            ga.production_name = None;
+        }
+        let updates3 = state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        state.commit_push();
+        assert!(updates3.iter().any(|(id, _)| id == &cdoc_id));
+
+        let e3 = read_entry(&state);
+        assert_eq!(e3["codepoints"], serde_json::json!([65, 913]));
+        assert_eq!(e3["exported"], false);
+        assert_eq!(e3["deleted"], false);
+        assert!(e3.get("productionName").is_none());
     }
 }

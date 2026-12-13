@@ -104,6 +104,11 @@ pub fn plan_sparse_package_save(dirty: &DirtyReport, format: PackageFormat) -> S
             if dirty.features_dirty {
                 plan.write_metadata_files.push("features.fea".to_string());
             }
+            if dirty.format_specific_dirty
+                && !plan.write_metadata_files.iter().any(|f| f == "lib.plist")
+            {
+                plan.write_metadata_files.push("lib.plist".to_string());
+            }
             if matches!(format, PackageFormat::Designspace)
                 && (dirty.axes_dirty || dirty.stations_dirty || dirty.instances_dirty)
             {
@@ -211,4 +216,33 @@ fn sync_changed_files_only(src_dir: &Path, dst_dir: &Path) -> CoreResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_sparse_package_save_includes_lib_plist_for_format_specific_dirty() {
+        let mut dirty = DirtyReport::default();
+        dirty.format_specific_dirty = true;
+
+        for format in [PackageFormat::Ufo, PackageFormat::Designspace] {
+            let plan = plan_sparse_package_save(&dirty, format);
+            assert_eq!(plan.write_metadata_files, vec!["lib.plist".to_string()]);
+        }
+
+        // Must not duplicate `lib.plist` when `glyph_order_dirty` also requests it.
+        dirty.glyph_order_dirty = true;
+        for format in [PackageFormat::Ufo, PackageFormat::Designspace] {
+            let plan = plan_sparse_package_save(&dirty, format);
+            assert_eq!(
+                plan.write_metadata_files
+                    .iter()
+                    .filter(|f| f.as_str() == "lib.plist")
+                    .count(),
+                1
+            );
+        }
+    }
 }

@@ -40,33 +40,40 @@ pub fn materialize_for_compile(
     handle: FontHandle,
     request: &CompileRequest,
 ) -> CoreResult<babelfont::Font> {
-    let subset_set: Option<HashSet<SmolStr>> = request.subset_glyphs.as_ref().map(|names| {
-        let mut set: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
-        // Always include `.notdef` if present in the font
-        set.insert(SmolStr::new(".notdef"));
-        // Include component dependencies so subset compiles remain self-contained
-        let layer = arena.layer(handle).ok();
-        if let Some(layer) = layer {
-            let mut stack: Vec<SmolStr> = set.iter().cloned().collect();
-            while let Some(gname) = stack.pop() {
-                if let Some(g) = layer.get_glyph(&gname) {
-                    for d in &g.layers {
-                        if d.is_background {
-                            continue;
-                        }
-                        for s in &d.shapes {
-                            if let babelfont::Shape::Component(c) = s {
-                                if set.insert(c.reference.clone()) {
-                                    stack.push(c.reference.clone());
+    // CW-25: When `skip_features` is false, keep the full glyph universe so
+    // `RetainGlyphs`/`SubsetLayout` has the complete `old_glyphs` set when
+    // parsing `font.features` before subsetting.
+    let subset_set: Option<HashSet<SmolStr>> = if request.skip_features {
+        request.subset_glyphs.as_ref().map(|names| {
+            let mut set: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
+            // Always include `.notdef` if present in the font
+            set.insert(SmolStr::new(".notdef"));
+            // Include component dependencies so subset compiles remain self-contained
+            let layer = arena.layer(handle).ok();
+            if let Some(layer) = layer {
+                let mut stack: Vec<SmolStr> = set.iter().cloned().collect();
+                while let Some(gname) = stack.pop() {
+                    if let Some(g) = layer.get_glyph(&gname) {
+                        for d in &g.layers {
+                            if d.is_background {
+                                continue;
+                            }
+                            for s in &d.shapes {
+                                if let babelfont::Shape::Component(c) = s {
+                                    if set.insert(c.reference.clone()) {
+                                        stack.push(c.reference.clone());
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-        set
-    });
+            set
+        })
+    } else {
+        None
+    };
 
     arena.materialize_font(handle, subset_set.as_ref())
 }
@@ -242,9 +249,10 @@ pub fn compile_materialized_font(
     mut font: babelfont::Font,
     request: &CompileRequest,
 ) -> CoreResult<Vec<u8>> {
-    // CW-18: Honor `request.subset_glyphs` (plus component closure + `.notdef`)
-    // directly inside `compile_materialized_font` so `doc_compile` also subsets.
-    if let Some(names) = &request.subset_glyphs {
+    // CW-18 / CW-25: Compute `request.subset_glyphs` (plus component closure + `.notdef`)
+    // without raw `font.glyphs.0.retain(...)` so `RetainGlyphs`/`SubsetLayout` sees
+    // the full `old_glyphs` universe when subsetting OpenType features and kerning.
+    let subset_keep: Option<HashSet<SmolStr>> = request.subset_glyphs.as_ref().map(|names| {
         let mut keep: HashSet<SmolStr> = names.iter().map(SmolStr::new).collect();
         keep.insert(SmolStr::new(".notdef"));
         let mut stack: Vec<SmolStr> = keep.iter().cloned().collect();
@@ -264,8 +272,8 @@ pub fn compile_materialized_font(
                 }
             }
         }
-        font.glyphs.0.retain(|g| keep.contains(&g.name));
-    }
+        keep
+    });
 
     sanitize_dangling_axis_references(&mut font);
 
@@ -312,14 +320,19 @@ pub fn compile_materialized_font(
             .map_err(|e| CoreError::Compile(format!("RewriteSmartAxes failed: {e:?}")))?;
     }
 
-    if font.glyphs.iter().any(|g| !g.exported) {
-        let exported: Vec<String> = font
+    if subset_keep.is_some() || font.glyphs.iter().any(|g| !g.exported) {
+        let keep: Vec<String> = font
             .glyphs
             .iter()
-            .filter(|g| g.exported)
+            .filter(|g| {
+                g.exported
+                    && subset_keep
+                        .as_ref()
+                        .map_or(true, |set| set.contains(&g.name))
+            })
             .map(|g| g.name.to_string())
             .collect();
-        RetainGlyphs::new(exported)
+        RetainGlyphs::new(keep)
             .apply(&mut font)
             .map_err(|e| CoreError::Compile(format!("RetainGlyphs failed: {e:?}")))?;
     }
@@ -350,4 +363,56 @@ pub fn compile_materialized_font(
 
     BabelfontIrSource::compile(font, opts)
         .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handles::FontOpenOptions;
+
+    #[test]
+    fn subset_compile_with_features_referencing_excluded_glyph_succeeds() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+
+        let make_glyph = |name: &str, cp: Option<u32>| {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = true;
+            if let Some(c) = cp {
+                g.codepoints.push(c);
+            }
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            g.layers.push(l);
+            g
+        };
+
+        font.glyphs.push(make_glyph(".notdef", None));
+        font.glyphs.push(make_glyph("a", Some(0x0061)));
+        font.glyphs.push(make_glyph("a.alt", None));
+        let fea_code = serde_json::from_value(serde_json::json!({
+            "code": "sub a by a.alt;\n",
+            "automatic": false
+        }))
+        .unwrap();
+        font.features.features.push((SmolStr::new("ss01"), fea_code));
+
+        let mut arena = SessionArena::new();
+        let handle = arena.open_font(font, FontOpenOptions::live_editable(false));
+        let bytes = compile_font_handle(
+            &arena,
+            handle,
+            &CompileRequest {
+                subset_glyphs: Some(vec!["a".to_string()]),
+                skip_features: false,
+                ..Default::default()
+            },
+        )
+        .expect("subset compile with feature referencing excluded glyph should succeed");
+        assert!(bytes.len() > 100);
+    }
 }

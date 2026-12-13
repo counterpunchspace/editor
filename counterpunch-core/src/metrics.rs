@@ -42,27 +42,23 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
     }
     let body = trimmed.strip_prefix('=')?;
     let body = body.trim();
+    let body = body.strip_prefix('=').unwrap_or(body).trim();
     if body.is_empty() {
         return None;
     }
 
-    // `==50` explicit drawing-level absolute
-    if let Some(rest) = body.strip_prefix('=') {
-        if let Ok(val) = rest.trim().parse::<f64>() {
-            return Some(ParsedMetricsKey::Absolute(val));
-        }
-    }
-
-    // Relative offset: `=+25` or `=-15`
+    // Relative offset: `=+25`, `=-15`, `==+25`, `==-15`
     if body.starts_with('+') || body.starts_with('-') {
         if let Ok(offset) = body.parse::<f64>() {
-            return Some(ParsedMetricsKey::RelativeOffset(offset));
+            return offset
+                .is_finite()
+                .then_some(ParsedMetricsKey::RelativeOffset(offset));
         }
     }
 
-    // Pure numeric: `=50`
+    // Pure numeric: `=50`, `==50`
     if let Ok(val) = body.parse::<f64>() {
-        return Some(ParsedMetricsKey::Absolute(val));
+        return val.is_finite().then_some(ParsedMetricsKey::Absolute(val));
     }
 
     let (opposite_side, expr) = match body.strip_prefix('|') {
@@ -74,7 +70,11 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
     let mut split_idx: Option<usize> = None;
     for (idx, ch) in expr.char_indices().skip(1) {
         if ch == '+' || ch == '-' {
-            if expr[idx..].trim().parse::<f64>().is_ok() {
+            if expr[idx..]
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(f64::is_finite)
+            {
                 split_idx = Some(idx);
                 break;
             }
@@ -84,7 +84,11 @@ pub fn parse_metrics_key(raw: &str) -> Option<ParsedMetricsKey> {
     let (glyph_name, delta) = match split_idx {
         Some(idx) => {
             let name = expr[..idx].trim();
-            let d = expr[idx..].trim().parse::<f64>().ok()?;
+            let d = expr[idx..]
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())?;
             (name, d)
         }
         None => (expr.trim(), 0.0),
@@ -309,4 +313,50 @@ pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) ->
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_double_equals_drawing_level_metrics_keys() {
+        assert_eq!(
+            parse_metrics_key("==+15"),
+            Some(ParsedMetricsKey::RelativeOffset(15.0))
+        );
+        assert_eq!(
+            parse_metrics_key("==-10"),
+            Some(ParsedMetricsKey::RelativeOffset(-10.0))
+        );
+        assert_eq!(
+            parse_metrics_key("==100"),
+            Some(ParsedMetricsKey::Absolute(100.0))
+        );
+        assert_eq!(
+            parse_metrics_key("==a"),
+            Some(ParsedMetricsKey::GlyphRef {
+                glyph_name: "a".to_string(),
+                delta: 0.0,
+                opposite_side: false,
+            })
+        );
+        assert_eq!(
+            parse_metrics_key("==|a"),
+            Some(ParsedMetricsKey::GlyphRef {
+                glyph_name: "a".to_string(),
+                delta: 0.0,
+                opposite_side: true,
+            })
+        );
+        assert_eq!(
+            parse_metrics_key("==a+20"),
+            Some(ParsedMetricsKey::GlyphRef {
+                glyph_name: "a".to_string(),
+                delta: 20.0,
+                opposite_side: false,
+            })
+        );
+        assert_eq!(parse_metrics_key("==NaN"), None);
+    }
 }

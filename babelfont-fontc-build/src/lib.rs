@@ -2334,13 +2334,16 @@ pub fn sync_shared_font_on_worker(
         refs
     };
 
+    let deleted_glyph = changed_glyphs
+        .iter()
+        .any(|name| shared.get_glyph(name.as_str()).is_none());
+
     // CW-05: acquire SUBSET_FONT_CACHE alone, patch in-place or drop, then release.
-    let (subset_cache_was_warm, subset_cleared, patched_subset, components_changed) = {
+    let (subset_cache_was_warm, subset_cleared, patched_subset) = {
         let mut subset_guard = lock_unpoisoned(&SUBSET_FONT_CACHE);
         match subset_guard.as_mut() {
             Some((_, ref mut cached_epoch, ref mut subset_font)) => {
                 let mut must_clear = false;
-                let mut components_changed = false;
                 let mut patches: Vec<&babelfont::Glyph> = Vec::new();
                 for name in &changed_glyphs {
                     let Some(subset_glyph) = subset_font.glyphs.get(name.as_str()) else {
@@ -2356,7 +2359,6 @@ pub fn sync_shared_font_on_worker(
                         break;
                     }
                     if collect_component_refs(subset_glyph) != collect_component_refs(new_glyph) {
-                        components_changed = true;
                         must_clear = true;
                         break;
                     }
@@ -2375,7 +2377,7 @@ pub fn sync_shared_font_on_worker(
                 if must_clear {
                     *subset_guard = None;
                     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(0, Ordering::Relaxed);
-                    (true, true, false, components_changed)
+                    (true, true, false)
                 } else if !patches.is_empty() {
                     for new_glyph in patches {
                         if let Some(slot) = subset_font.glyphs.get_mut(new_glyph.name.as_str()) {
@@ -2386,12 +2388,12 @@ pub fn sync_shared_font_on_worker(
                         SUBSET_CACHE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
                     *cached_epoch = next_subset_epoch;
                     SUBSET_FONT_CACHE_BUILT_AT_EPOCH.store(next_subset_epoch, Ordering::Relaxed);
-                    (true, false, true, false)
+                    (true, false, true)
                 } else {
-                    (true, false, false, false)
+                    (true, false, false)
                 }
             }
-            None => (false, false, false, false),
+            None => (false, false, false),
         }
     };
 
@@ -2416,19 +2418,25 @@ pub fn sync_shared_font_on_worker(
     FONT_CACHE_BUILT_AT_EPOCH.store(next_epoch, Ordering::Relaxed);
     rotate_debug_font_caches_for_document_epoch(next_epoch);
 
+    let mut layout_closure_cleared = false;
     if subset_untouched {
         reconcile_off_subset_compiled_caches(prev_epoch, next_epoch, &changed_glyphs);
     } else {
         *lock_unpoisoned(&FILTERED_FONT_CACHE) = None;
         invalidate_last_compiled_ttf();
-        if components_changed {
-            clear_layout_closure_caches();
+        if subset_cleared || !subset_cache_was_warm {
+            if deleted_glyph {
+                invalidate_feature_and_closure_caches();
+            } else {
+                clear_layout_closure_caches();
+            }
+            layout_closure_cleared = true;
         }
         FILTER_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(format!(
-        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":{components_changed}}}"#,
+        r#"{{"ok":true,"epoch":{next_epoch},"changedGlyphs":{},"layoutClosureCleared":{layout_closure_cleared}}}"#,
         changed_glyphs.len()
     ))
 }

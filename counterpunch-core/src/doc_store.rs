@@ -1375,7 +1375,7 @@ impl RustDoc {
             if k == "glyphs" {
                 if path.len() == 1 {
                     let s = start.min(self.glyphs.len());
-                    let end = (s + delete_count).min(self.glyphs.len());
+                    let end = s.saturating_add(delete_count).min(self.glyphs.len());
                     let replacement: Vec<GlyphSlot> =
                         items.into_iter().map(GlyphSlot::from_value).collect();
                     let removed: Vec<Value> = self
@@ -1401,7 +1401,7 @@ impl RustDoc {
         }
         let arr = self.get_meta_array_mut(path)?;
         let s = start.min(arr.len());
-        let end = (s + delete_count).min(arr.len());
+        let end = s.saturating_add(delete_count).min(arr.len());
         let removed: Vec<Value> = arr.splice(s..end, items).collect();
         self.revision += 1;
         self.meta_revision += 1;
@@ -2780,7 +2780,7 @@ fn splice_glyph_slot_array(
             }
             let arr = cur.as_array_mut()?;
             let s = start.min(arr.len());
-            let end = (s + delete_count).min(arr.len());
+            let end = s.saturating_add(delete_count).min(arr.len());
             Some(arr.splice(s..end, items).collect())
         }
         GlyphSlot::Typed(t) => {
@@ -2791,7 +2791,7 @@ fn splice_glyph_slot_array(
             }
             let arr = cur.as_array_mut()?;
             let s = start.min(arr.len());
-            let end = (s + delete_count).min(arr.len());
+            let end = s.saturating_add(delete_count).min(arr.len());
             let removed: Vec<Value> = arr.splice(s..end, items).collect();
             *slot = GlyphSlot::from_value(val);
             Some(removed)
