@@ -13653,7 +13653,10 @@ test.describe('cloud collaboration fuzz', () => {
                                             appliedWalCount: records.filter(
                                                 (r: any) =>
                                                     r.state === 'applied'
-                                            ).length
+                                            ).length,
+                                            readyBarrierIdle:
+                                                ls?.readyBarrierState?.kind ===
+                                                'idle'
                                         };
                                     }, partedDocId),
                                 {
@@ -13665,7 +13668,8 @@ test.describe('cloud collaboration fuzz', () => {
                             )
                             .toEqual({
                                 awaiting: 0,
-                                appliedWalCount: 1
+                                appliedWalCount: 1,
+                                readyBarrierIdle: true
                             });
 
                         const o2LocalAfterHydrate =
