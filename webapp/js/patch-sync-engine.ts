@@ -991,14 +991,50 @@ function historyPathSegmentsOverlap(
     return false;
 }
 
-function historyPathsOverlap(left: string, right: string): boolean {
-    if (left === right) {
-        return true;
+type KerningPairTarget = {
+    stationIndex: number;
+    kerningField: 'kerning' | 'kerning_rtl';
+    pair: string;
+};
+
+function parseKerningPairTarget(
+    pathSegments: ReadonlyArray<string | number>
+): KerningPairTarget | null {
+    if (pathSegments.length !== 4 || pathSegments[0] !== 'masters') {
+        return null;
     }
-    return historyPathSegmentsOverlap(
-        historyPathSegments(left),
-        historyPathSegments(right)
-    );
+    const stationIndex = Number(pathSegments[1]);
+    const field = pathSegments[2];
+    if (
+        !Number.isInteger(stationIndex) ||
+        stationIndex < 0 ||
+        String(stationIndex) !== String(pathSegments[1]) ||
+        (field !== 'kerning' && field !== 'kerning_rtl') ||
+        typeof pathSegments[3] !== 'string' ||
+        pathSegments[3].length === 0
+    ) {
+        return null;
+    }
+    return {
+        stationIndex,
+        kerningField: field,
+        pair: pathSegments[3]
+    };
+}
+
+function collectSidebearingKeyMetadataGlyphNames(
+    entries: ReadonlyArray<ChangeLogEntry>
+): Set<string> {
+    const glyphNames = new Set<string>();
+    for (const entry of entries) {
+        if (isSidebearingKeyMetadataPath(entry.path)) {
+            const glyphName = deriveGlyphNameFromPath(entry.path);
+            if (glyphName) {
+                glyphNames.add(glyphName);
+            }
+        }
+    }
+    return glyphNames;
 }
 
 const INDEXED_COLLABORATOR_COLLECTION_KEYS = new Set([
@@ -11068,15 +11104,6 @@ export class PatchSyncEngine {
         });
     }
 
-    runWithDeferredAfterSync<T>(fn: () => T): T {
-        this.beginDeferredAfterSync();
-        try {
-            return fn();
-        } finally {
-            this.endDeferredAfterSync();
-        }
-    }
-
     private _remoteAfterSyncBatch: {
         pending: boolean;
         entries: ChangeLogEntry[];
@@ -11085,8 +11112,9 @@ export class PatchSyncEngine {
     /**
      * Apply several remote updates in one synchronous batch (a linked-window
      * BroadcastChannel flush) with one after-sync model rebuild at the end.
-     * Unlike `runWithDeferredAfterSync`, this never spans an await, so it
-     * cannot hold back a cloud packet that lands during an async catch-up.
+     * Unlike `beginDeferredAfterSync` / `endDeferredAfterSync`, this never
+     * spans an await, so it cannot hold back a cloud packet that lands during
+     * an async catch-up.
      */
     runWithBatchedRemoteAfterSync(fn: () => void): void {
         if (this._remoteAfterSyncBatch) {
@@ -14988,11 +15016,7 @@ export class PatchSyncEngine {
         const glyphNames = new Set<string>();
         const topLevelKeys = new Set<string>();
         let allMastersEntriesAreKerningPairs = true;
-        const kerningPairTargets: Array<{
-            stationIndex: number;
-            kerningField: 'kerning' | 'kerning_rtl';
-            pair: string;
-        }> = [];
+        const kerningPairTargets: KerningPairTarget[] = [];
         let syncEntireFont = entries.length === 0;
 
         const parsedEntries: Array<{
@@ -15034,22 +15058,9 @@ export class PatchSyncEngine {
             if (topLevelKey !== 'glyphs') {
                 topLevelKeys.add(topLevelKey);
                 if (topLevelKey === 'masters') {
-                    const stationIndex = Number(pathSegments[1]);
-                    const field = pathSegments[2];
-                    if (
-                        pathSegments.length === 4 &&
-                        Number.isInteger(stationIndex) &&
-                        stationIndex >= 0 &&
-                        String(stationIndex) === String(pathSegments[1]) &&
-                        (field === 'kerning' || field === 'kerning_rtl') &&
-                        typeof pathSegments[3] === 'string' &&
-                        pathSegments[3].length > 0
-                    ) {
-                        kerningPairTargets.push({
-                            stationIndex,
-                            kerningField: field,
-                            pair: pathSegments[3]
-                        });
+                    const target = parseKerningPairTarget(pathSegments);
+                    if (target) {
+                        kerningPairTargets.push(target);
                     } else {
                         allMastersEntriesAreKerningPairs = false;
                     }
@@ -15774,13 +15785,7 @@ export class PatchSyncEngine {
      * directly from the kerning shard (layout 2) or station Y.Map (legacy),
      * avoiding `_readAllKerningPairsByStation()` and a full `masters` rewrite.
      */
-    private _patchKerningPairsFromYDoc(
-        targets: Array<{
-            stationIndex: number;
-            kerningField: 'kerning' | 'kerning_rtl';
-            pair: string;
-        }>
-    ): boolean {
+    private _patchKerningPairsFromYDoc(targets: KerningPairTarget[]): boolean {
         const fontRecord = this._docView() as Record<string, unknown> | null;
         if (!fontRecord || !Array.isArray(fontRecord.masters)) {
             return false;
@@ -19610,11 +19615,7 @@ export class PatchSyncEngine {
         }
         if (touchesStationKerning) {
             let allMastersEntriesAreKerningPairs = true;
-            const kerningPairTargets: Array<{
-                stationIndex: number;
-                kerningField: 'kerning' | 'kerning_rtl';
-                pair: string;
-            }> = [];
+            const kerningPairTargets: KerningPairTarget[] = [];
             for (const entry of item.entries) {
                 const pathSegments = this._getPathSegments(
                     String(entry.path || '')
@@ -19622,22 +19623,9 @@ export class PatchSyncEngine {
                 if (pathSegments[0] !== 'masters') {
                     continue;
                 }
-                const stationIndex = Number(pathSegments[1]);
-                const field = pathSegments[2];
-                if (
-                    pathSegments.length === 4 &&
-                    Number.isInteger(stationIndex) &&
-                    stationIndex >= 0 &&
-                    String(stationIndex) === String(pathSegments[1]) &&
-                    (field === 'kerning' || field === 'kerning_rtl') &&
-                    typeof pathSegments[3] === 'string' &&
-                    pathSegments[3].length > 0
-                ) {
-                    kerningPairTargets.push({
-                        stationIndex,
-                        kerningField: field,
-                        pair: pathSegments[3]
-                    });
+                const target = parseKerningPairTarget(pathSegments);
+                if (target) {
+                    kerningPairTargets.push(target);
                 } else {
                     allMastersEntriesAreKerningPairs = false;
                     break;
@@ -19676,11 +19664,26 @@ export class PatchSyncEngine {
             ...rebuiltGlyphNames,
             ...metricsDeps
         ]);
+        return this._persistSettledReplayDrawingsForGlyphs(
+            fontModel,
+            touchedGlyphNames,
+            syncedTargets,
+            (target) => !historyItemWritesDrawing(item, target)
+        );
+    }
+
+    private _persistSettledReplayDrawingsForGlyphs(
+        fontModel: Unsafe,
+        glyphNames: Iterable<string>,
+        syncedTargets: Set<string> | undefined,
+        recordDependent: (
+            target: WorkerReplayTarget,
+            isBackground: boolean
+        ) => boolean
+    ): WorkerReplayTarget[] {
         const written: WorkerReplayTarget[] = [];
         const seen = new Set<string>();
-        const recordDependent = (target: WorkerReplayTarget): boolean =>
-            !historyItemWritesDrawing(item, target);
-        for (const glyphName of touchedGlyphNames) {
+        for (const glyphName of glyphNames) {
             const glyph = fontModel.findGlyph?.(glyphName);
             for (const drawing of glyph?.drawings ?? []) {
                 const drawingId = drawing?.id;
@@ -19896,15 +19899,9 @@ export class PatchSyncEngine {
             return [];
         }
 
-        const metadataGlyphNames = new Set<string>();
-        for (const entry of item.entries) {
-            if (isSidebearingKeyMetadataPath(entry.path)) {
-                const glyphName = deriveGlyphNameFromPath(entry.path);
-                if (glyphName) {
-                    metadataGlyphNames.add(glyphName);
-                }
-            }
-        }
+        const metadataGlyphNames = collectSidebearingKeyMetadataGlyphNames(
+            item.entries
+        );
         if (metadataGlyphNames.size > 0) {
             for (const glyphName of metadataGlyphNames) {
                 this._patchGlyphFromYDoc(glyphName);
@@ -20018,15 +20015,9 @@ export class PatchSyncEngine {
         ) {
             return [];
         }
-        const metricsKeyGlyphNames = new Set<string>();
-        for (const entry of item.entries) {
-            if (isSidebearingKeyMetadataPath(entry.path)) {
-                const glyphName = deriveGlyphNameFromPath(entry.path);
-                if (glyphName) {
-                    metricsKeyGlyphNames.add(glyphName);
-                }
-            }
-        }
+        const metricsKeyGlyphNames = collectSidebearingKeyMetadataGlyphNames(
+            item.entries
+        );
         if (!metricsKeyGlyphNames.size) {
             return [];
         }
@@ -20043,26 +20034,12 @@ export class PatchSyncEngine {
             ...metricsKeyGlyphNames,
             ...recomputedGlyphNames
         ]);
-        const written: WorkerReplayTarget[] = [];
-        const seen = new Set<string>();
-        const recordDependent = (): boolean => true;
-        for (const glyphName of touchedGlyphNames) {
-            const glyph = fontModel.findGlyph?.(glyphName);
-            for (const drawing of glyph?.drawings ?? []) {
-                const drawingId = drawing?.id;
-                if (!drawingId) {
-                    continue;
-                }
-                this._persistSettledReplayDrawingWithBackground(
-                    { glyphName, layerId: drawingId },
-                    seen,
-                    written,
-                    syncedTargets,
-                    recordDependent
-                );
-            }
-        }
-        return written;
+        return this._persistSettledReplayDrawingsForGlyphs(
+            fontModel,
+            touchedGlyphNames,
+            syncedTargets,
+            () => true
+        );
     }
 
     /**

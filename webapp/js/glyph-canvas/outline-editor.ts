@@ -1927,6 +1927,24 @@ export class OutlineEditor {
         return glyphNames;
     }
 
+    private finishSyncTransactionIfNeeded(
+        bridge: any,
+        shouldStart: boolean,
+        failed: boolean
+    ): void {
+        if (!shouldStart) {
+            return;
+        }
+        if (failed && typeof bridge.abortTransaction === 'function') {
+            bridge.abortTransaction({
+                restoreModel: true,
+                glyphNames: this.getActiveTransactionAbortGlyphNames()
+            });
+        } else {
+            bridge.endTransaction();
+        }
+    }
+
     private withSyncTransaction<T>(
         label: string,
         fn: (bridge: any) => T,
@@ -1943,16 +1961,7 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            if (shouldStart) {
-                if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames: this.getActiveTransactionAbortGlyphNames()
-                    });
-                } else {
-                    bridge.endTransaction();
-                }
-            }
+            this.finishSyncTransactionIfNeeded(bridge, shouldStart, failed);
         }
     }
 
@@ -1972,16 +1981,7 @@ export class OutlineEditor {
             failed = true;
             throw error;
         } finally {
-            if (shouldStart) {
-                if (failed && typeof bridge.abortTransaction === 'function') {
-                    bridge.abortTransaction({
-                        restoreModel: true,
-                        glyphNames: this.getActiveTransactionAbortGlyphNames()
-                    });
-                } else {
-                    bridge.endTransaction();
-                }
-            }
+            this.finishSyncTransactionIfNeeded(bridge, shouldStart, failed);
         }
     }
     marqueeInitialPoints: Point[] = [];
@@ -11894,27 +11894,40 @@ export class OutlineEditor {
         return this.activeEditTool === 'cut';
     }
 
+    private flushPendingEditsBeforeModeChange(): Promise<boolean> | null {
+        const needsDragFlush =
+            this.isDragCommitInFlight ||
+            this.draggingSomething ||
+            this._hasOpenDragTransaction;
+        const needsKeyboardFlush = this.hasPendingKeyboardPreviewCommit();
+        if (!needsDragFlush && !needsKeyboardFlush) {
+            return null;
+        }
+        return (async () => {
+            if (needsDragFlush) {
+                await this.prepareForHistoryUndoRedo();
+                if (!this.active) {
+                    return false;
+                }
+            }
+            if (this.hasPendingKeyboardPreviewCommit()) {
+                await this.flushPendingKeyboardPreviewCommit();
+                if (!this.active) {
+                    return false;
+                }
+            }
+            return true;
+        })();
+    }
+
     async requestExitGlyphEditMode(): Promise<void> {
         if (!this.active) {
             return;
         }
 
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return;
-            }
-        }
-
-        if (this.hasPendingKeyboardPreviewCommit()) {
-            await this.flushPendingKeyboardPreviewCommit();
-            if (!this.active) {
-                return;
-            }
+        const flushPromise = this.flushPendingEditsBeforeModeChange();
+        if (flushPromise && !(await flushPromise)) {
+            return;
         }
 
         if (this.glyphCanvas.axesManager?.isLoopAnimating) {
@@ -14847,6 +14860,49 @@ export class OutlineEditor {
         }
 
         this.glyphCanvas.render();
+    }
+
+    /**
+     * PM-46: Seed the pointer drag baseline from `mousedown` without running
+     * snapping, sliding, timers, dirty flags, or rendering. Keeps quick
+     * single-rAF drags working under `LatestSamplePump` while preventing
+     * zero-movement clicks on overshoot points from snapping/committing.
+     */
+    seedDragBaseline(e: { clientX: number; clientY: number }): void {
+        if (
+            !this.canvas ||
+            !this.drawingData ||
+            this.lastGlyphX !== null ||
+            this.isDraggingSidebearing
+        ) {
+            return;
+        }
+        const hasActiveDrag =
+            (this.isDraggingGuide && this.selectedGuideHandle !== null) ||
+            (this.isDraggingComponent && this.selectedComponents.length > 0) ||
+            (this.isDraggingAnchor && this.selectedAnchors.length > 0) ||
+            (this.isDraggingPoint && this.selectedPoints.length > 0) ||
+            this.isDraggingTransientAnchor;
+        if (!hasActiveDrag) {
+            return;
+        }
+
+        const rect = this.canvas.getBoundingClientRect();
+        this.glyphCanvas.mouseX = e.clientX - rect.left;
+        this.glyphCanvas.mouseY = e.clientY - rect.top;
+
+        const rawPointer = this.isDraggingGuide
+            ? this.transformMouseToRootSpace()
+            : this.transformMouseToComponentSpace();
+        this._shiftDragOriginX = rawPointer.glyphX;
+        this._shiftDragOriginY = rawPointer.glyphY;
+        this.lastGlyphX = rawPointer.glyphX;
+        this.lastGlyphY = rawPointer.glyphY;
+        if (this.usesSharedSnapDrag()) {
+            this._snapDragStartMouseX = rawPointer.glyphX;
+            this._snapDragStartMouseY = rawPointer.glyphY;
+            this._snapDragStartNodePos = this._getPrimaryDragNodePos();
+        }
     }
 
     /**
@@ -24396,21 +24452,9 @@ export class OutlineEditor {
         // With glyph_stack approach: we DON'T swap drawingData, we just update the stack
         // drawingData ALWAYS remains the root glyph's data
         // skipUIUpdate: if true, skip UI updates (useful when rebuilding component stack)
-        if (
-            this.isDragCommitInFlight ||
-            this.draggingSomething ||
-            this._hasOpenDragTransaction
-        ) {
-            await this.prepareForHistoryUndoRedo();
-            if (!this.active) {
-                return;
-            }
-        }
-        if (this.hasPendingKeyboardPreviewCommit()) {
-            await this.flushPendingKeyboardPreviewCommit();
-            if (!this.active) {
-                return;
-            }
+        const flushPromise = this.flushPendingEditsBeforeModeChange();
+        if (flushPromise && !(await flushPromise)) {
+            return;
         }
 
         // Get the component shape from current position in stack
