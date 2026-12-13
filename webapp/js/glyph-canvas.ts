@@ -2326,6 +2326,16 @@ class GlyphCanvas {
             window.getSelection()?.removeAllRanges();
             this.pointerMoves.flush();
             this.onMouseDown(e);
+            // PM-45: Seed the drag baseline from the real mousedown event so a
+            // quick drag whose mousemove events coalesce into a single rAF tick
+            // under LatestSamplePump still applies its full delta instead of 0.
+            if (
+                this.outlineEditor.draggingSomething &&
+                this.outlineEditor.lastGlyphX === null &&
+                !this.outlineEditor.isDraggingSidebearing
+            ) {
+                this.onMouseMove(e);
+            }
         });
         this.canvas!.addEventListener('mousemove', (e) =>
             this.pointerMoves.push(e)
