@@ -3308,36 +3308,19 @@ fn find_matching_typed_layer<'a>(
         .or_else(|| glyph.layers.first())
 }
 
-fn accumulate_typed_path_bounds(
-    path: &babelfont::Path,
-    transform: kurbo::Affine,
+fn accumulate_points_bounds(
+    pts: &[(kurbo::Point, bool)],
+    closed: bool,
     bounds: &mut Option<kurbo::Rect>,
 ) {
     use kurbo::{CubicBez, Line, Point, QuadBez, Shape as KurboShape};
 
-    if path.nodes.is_empty() {
-        return;
-    }
-    let mut pts: Vec<(Point, u8)> = Vec::with_capacity(path.nodes.len());
-    for n in &path.nodes {
-        if !n.x.is_finite() || !n.y.is_finite() {
-            continue;
-        }
-        let kind = match n.nodetype {
-            babelfont::NodeType::OffCurve => 2u8,
-            babelfont::NodeType::Move => 0u8,
-            babelfont::NodeType::QCurve => 4u8,
-            babelfont::NodeType::Curve => 3u8,
-            _ => 1u8,
-        };
-        pts.push((transform * Point::new(n.x, n.y), kind));
-    }
     if pts.is_empty() {
         return;
     }
-    let first_on = pts.iter().position(|&(_, k)| k != 2);
+    let first_on = pts.iter().position(|&(_, is_off)| !is_off);
     let Some(start_idx) = first_on else {
-        for &(p, _) in &pts {
+        for &(p, _) in pts {
             union_rect(bounds, kurbo::Rect::new(p.x, p.y, p.x, p.y));
         }
         return;
@@ -3348,10 +3331,10 @@ fn accumulate_typed_path_bounds(
     union_rect(bounds, kurbo::Rect::new(prev_on.x, prev_on.y, prev_on.x, prev_on.y));
 
     let mut off: Vec<Point> = Vec::with_capacity(4);
-    let step_count = if path.closed { n } else { n - 1 - start_idx };
+    let step_count = if closed { n } else { n - 1 - start_idx };
     for step in 1..=step_count {
-        let (pt, kind) = pts[(start_idx + step) % n];
-        if kind == 2 {
+        let (pt, is_off) = pts[(start_idx + step) % n];
+        if is_off {
             off.push(pt);
             continue;
         }
@@ -3381,6 +3364,25 @@ fn accumulate_typed_path_bounds(
         off.clear();
         prev_on = pt;
     }
+}
+
+fn accumulate_typed_path_bounds(
+    path: &babelfont::Path,
+    transform: kurbo::Affine,
+    bounds: &mut Option<kurbo::Rect>,
+) {
+    if path.nodes.is_empty() {
+        return;
+    }
+    let mut pts: Vec<(kurbo::Point, bool)> = Vec::with_capacity(path.nodes.len());
+    for n in &path.nodes {
+        if !n.x.is_finite() || !n.y.is_finite() {
+            continue;
+        }
+        let is_off = matches!(n.nodetype, babelfont::NodeType::OffCurve);
+        pts.push((transform * kurbo::Point::new(n.x, n.y), is_off));
+    }
+    accumulate_points_bounds(&pts, path.closed, bounds);
 }
 
 fn is_tagged_drawing_station(val: &Value) -> bool {
@@ -3544,8 +3546,6 @@ fn accumulate_path_bounds(
     transform: kurbo::Affine,
     bounds: &mut Option<kurbo::Rect>,
 ) {
-    use kurbo::{CubicBez, Line, Point, QuadBez, Shape as KurboShape};
-
     let Some(nodes) = path_obj.get("nodes").and_then(Value::as_array) else {
         return;
     };
@@ -3557,7 +3557,7 @@ fn accumulate_path_bounds(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let mut pts: Vec<(Point, u8)> = Vec::with_capacity(nodes.len());
+    let mut pts: Vec<(kurbo::Point, bool)> = Vec::with_capacity(nodes.len());
     for n in nodes {
         let (Some(x), Some(y)) = (
             n.get("x").and_then(Value::as_f64),
@@ -3568,65 +3568,13 @@ fn accumulate_path_bounds(
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        let kind = match n.get("nodetype").and_then(Value::as_str).unwrap_or("Line") {
-            "OffCurve" | "offcurve" => 2u8,
-            "Move" | "move" => 0u8,
-            "QCurve" | "qcurve" => 4u8,
-            "Curve" | "curve" => 3u8,
-            _ => 1u8,
-        };
-        pts.push((transform * Point::new(x, y), kind));
+        let is_off = matches!(
+            n.get("nodetype").and_then(Value::as_str),
+            Some("OffCurve" | "offcurve")
+        );
+        pts.push((transform * kurbo::Point::new(x, y), is_off));
     }
-    if pts.is_empty() {
-        return;
-    }
-
-    let first_on = pts.iter().position(|&(_, k)| k != 2);
-    let Some(start_idx) = first_on else {
-        for &(p, _) in &pts {
-            union_rect(bounds, kurbo::Rect::new(p.x, p.y, p.x, p.y));
-        }
-        return;
-    };
-
-    let n = pts.len();
-    let mut prev_on = pts[start_idx].0;
-    union_rect(bounds, kurbo::Rect::new(prev_on.x, prev_on.y, prev_on.x, prev_on.y));
-
-    let mut off: Vec<Point> = Vec::with_capacity(4);
-    let step_count = if closed { n } else { n - 1 - start_idx };
-    for step in 1..=step_count {
-        let (pt, kind) = pts[(start_idx + step) % n];
-        if kind == 2 {
-            off.push(pt);
-            continue;
-        }
-        match off.len() {
-            0 => union_rect(bounds, Line::new(prev_on, pt).bounding_box()),
-            1 => union_rect(bounds, QuadBez::new(prev_on, off[0], pt).bounding_box()),
-            2 => union_rect(
-                bounds,
-                CubicBez::new(prev_on, off[0], off[1], pt).bounding_box(),
-            ),
-            _ => {
-                let mut cur_start = prev_on;
-                for idx in 0..off.len() - 1 {
-                    let implied = off[idx].midpoint(off[idx + 1]);
-                    union_rect(
-                        bounds,
-                        QuadBez::new(cur_start, off[idx], implied).bounding_box(),
-                    );
-                    cur_start = implied;
-                }
-                union_rect(
-                    bounds,
-                    QuadBez::new(cur_start, *off.last().unwrap(), pt).bounding_box(),
-                );
-            }
-        }
-        off.clear();
-        prev_on = pt;
-    }
+    accumulate_points_bounds(&pts, closed, bounds);
 }
 
 pub fn normalize_babelfont_feature_code(features: &mut Value) {

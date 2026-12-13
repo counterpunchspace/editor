@@ -45,18 +45,7 @@ impl CachedShaperFont {
     /// Return a new `CachedShaperFont` sharing the same `ttf_bytes` and `base_font`
     /// with updated variation coordinates.
     pub fn with_variations(&self, variations: &[(&str, f32)]) -> Self {
-        let active_font = if variations.is_empty() {
-            self.base_font.clone()
-        } else {
-            let hr_vars: Vec<harfrust::font::Variation> = variations
-                .iter()
-                .filter_map(|(tag_str, val)| {
-                    let tag = Tag::from_str(tag_str).ok()?;
-                    Some(harfrust::font::Variation::new(tag, *val))
-                })
-                .collect();
-            self.base_font.instance_builder().variations(hr_vars).build()
-        };
+        let active_font = instantiate_hr_font(&self.base_font, variations);
         let skrifa_location = skrifa::FontRef::new(self.ttf_bytes.as_slice())
             .map(|f| f.axes().location(variations.iter().copied()))
             .unwrap_or_default();
@@ -79,49 +68,14 @@ impl CachedShaperFont {
         script: Option<&str>,
         language: Option<&str>,
     ) -> CoreResult<Vec<i32>> {
-        let shaper_font = ShaperFont::new(&self.active_font);
-        let mut buffer = Buffer::new();
-        buffer.push_str(text);
-
-        if let Some(dir_str) = direction {
-            let dir = match dir_str.to_ascii_lowercase().as_str() {
-                "ltr" => Some(Direction::LeftToRight),
-                "rtl" => Some(Direction::RightToLeft),
-                "ttb" => Some(Direction::TopToBottom),
-                "btt" => Some(Direction::BottomToTop),
-                _ => None,
-            };
-            if let Some(d) = dir {
-                buffer.set_direction(d);
-            }
-        }
-        if let Some(script_str) = script {
-            if !script_str.is_empty() {
-                if let Ok(sc) = Script::from_str(script_str) {
-                    buffer.set_script(Some(sc));
-                }
-            }
-        }
-        if let Some(lang_str) = language {
-            if !lang_str.is_empty() {
-                if let Ok(lang) = Language::from_str(lang_str) {
-                    buffer.set_language(Some(lang));
-                }
-            }
-        }
-        buffer.guess_segment_properties();
-
-        let hr_features: Vec<Feature> = features
-            .iter()
-            .filter_map(|f| Feature::from_str(f).ok())
-            .collect();
-
-        harfrust::shape(
-            &shaper_font,
-            &mut buffer,
-            ShapeOptions::new().features(&hr_features),
-        )
-        .map_err(|e| CoreError::Shaping(format!("harfrust shaping failed: {e:?}")))?;
+        let buffer = shape_into_buffer(
+            &self.active_font,
+            text,
+            features,
+            direction,
+            script,
+            language,
+        )?;
 
         let infos = buffer.glyph_infos();
         let positions = buffer.glyph_positions();
@@ -246,34 +200,29 @@ pub fn shape_ttf_bytes(
     shape_ttf_bytes_ex(ttf_bytes, text, variations, features, None, None, None)
 }
 
-/// Shape `text` with optional explicit direction (`"ltr"`/`"rtl"`/`"ttb"`/`"btt"`),
-/// script tag (e.g. `"Arab"`, `"Latn"`), and BCP-47 language tag (e.g. `"ar"`, `"en"`).
-pub fn shape_ttf_bytes_ex(
-    ttf_bytes: &[u8],
+fn instantiate_hr_font(base_font: &HrFont, variations: &[(&str, f32)]) -> HrFont {
+    if variations.is_empty() {
+        return base_font.clone();
+    }
+    let hr_vars: Vec<harfrust::font::Variation> = variations
+        .iter()
+        .filter_map(|(tag_str, val)| {
+            let tag = Tag::from_str(tag_str).ok()?;
+            Some(harfrust::font::Variation::new(tag, *val))
+        })
+        .collect();
+    base_font.instance_builder().variations(hr_vars).build()
+}
+
+fn shape_into_buffer(
+    font: &HrFont,
     text: &str,
-    variations: &[(&str, f32)],
     features: &[&str],
     direction: Option<&str>,
     script: Option<&str>,
     language: Option<&str>,
-) -> CoreResult<Vec<ShapedGlyph>> {
-    let base_font = HrFont::new(ttf_bytes.to_vec(), 0)
-        .ok_or_else(|| CoreError::Shaping("Failed to parse compiled font bytes".to_string()))?;
-
-    let font = if variations.is_empty() {
-        base_font
-    } else {
-        let hr_vars: Vec<harfrust::font::Variation> = variations
-            .iter()
-            .filter_map(|(tag_str, val)| {
-                let tag = Tag::from_str(tag_str).ok()?;
-                Some(harfrust::font::Variation::new(tag, *val))
-            })
-            .collect();
-        base_font.instance_builder().variations(hr_vars).build()
-    };
-
-    let shaper_font = ShaperFont::new(&font);
+) -> CoreResult<Buffer> {
+    let shaper_font = ShaperFont::new(font);
     let mut buffer = Buffer::new();
     buffer.push_str(text);
 
@@ -316,6 +265,25 @@ pub fn shape_ttf_bytes_ex(
         ShapeOptions::new().features(&hr_features),
     )
     .map_err(|e| CoreError::Shaping(format!("harfrust shaping failed: {e:?}")))?;
+
+    Ok(buffer)
+}
+
+/// Shape `text` with optional explicit direction (`"ltr"`/`"rtl"`/`"ttb"`/`"btt"`),
+/// script tag (e.g. `"Arab"`, `"Latn"`), and BCP-47 language tag (e.g. `"ar"`, `"en"`).
+pub fn shape_ttf_bytes_ex(
+    ttf_bytes: &[u8],
+    text: &str,
+    variations: &[(&str, f32)],
+    features: &[&str],
+    direction: Option<&str>,
+    script: Option<&str>,
+    language: Option<&str>,
+) -> CoreResult<Vec<ShapedGlyph>> {
+    let base_font = HrFont::new(ttf_bytes.to_vec(), 0)
+        .ok_or_else(|| CoreError::Shaping("Failed to parse compiled font bytes".to_string()))?;
+    let font = instantiate_hr_font(&base_font, variations);
+    let buffer = shape_into_buffer(&font, text, features, direction, script, language)?;
 
     let infos = buffer.glyph_infos();
     let positions = buffer.glyph_positions();

@@ -604,12 +604,12 @@ impl SessionArena {
 
     // ── Glyph & Drawing Queries ──────────────────────────────────────────────
 
-    pub fn drawing_lsb(
+    fn resolve_drawing(
         &self,
         handle: FontHandle,
         glyph_name: &str,
         drawing_id: &str,
-    ) -> CoreResult<f64> {
+    ) -> CoreResult<(&FontLayer, &Glyph, &Layer)> {
         let layer = &self.slot(handle)?.layer;
         let glyph = layer
             .get_glyph(glyph_name)
@@ -619,6 +619,16 @@ impl SessionArena {
             .iter()
             .find(|d| d.id.as_deref() == Some(drawing_id))
             .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        Ok((layer, glyph, drawing))
+    }
+
+    pub fn drawing_lsb(
+        &self,
+        handle: FontHandle,
+        glyph_name: &str,
+        drawing_id: &str,
+    ) -> CoreResult<f64> {
+        let (layer, _, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
         Ok(drawing_lsb(layer, drawing))
     }
 
@@ -628,15 +638,7 @@ impl SessionArena {
         glyph_name: &str,
         drawing_id: &str,
     ) -> CoreResult<f64> {
-        let layer = &self.slot(handle)?.layer;
-        let glyph = layer
-            .get_glyph(glyph_name)
-            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-        let drawing = glyph
-            .layers
-            .iter()
-            .find(|d| d.id.as_deref() == Some(drawing_id))
-            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let (layer, _, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
         Ok(drawing_rsb(layer, drawing))
     }
 
@@ -646,15 +648,7 @@ impl SessionArena {
         glyph_name: &str,
         drawing_id: &str,
     ) -> CoreResult<bool> {
-        let layer = &self.slot(handle)?.layer;
-        let glyph = layer
-            .get_glyph(glyph_name)
-            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-        let drawing = glyph
-            .layers
-            .iter()
-            .find(|d| d.id.as_deref() == Some(drawing_id))
-            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let (_, _, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
         Ok(is_automatic_aligned_drawing(drawing))
     }
 
@@ -664,15 +658,7 @@ impl SessionArena {
         glyph_name: &str,
         drawing_id: &str,
     ) -> CoreResult<Layer> {
-        let layer = &self.slot(handle)?.layer;
-        let glyph = layer
-            .get_glyph(glyph_name)
-            .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-        let drawing = glyph
-            .layers
-            .iter()
-            .find(|d| d.id.as_deref() == Some(drawing_id))
-            .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+        let (_, glyph, drawing) = self.resolve_drawing(handle, glyph_name, drawing_id)?;
         Ok(to_compile_drawing(
             glyph,
             drawing,
@@ -1925,23 +1911,6 @@ impl SessionArena {
         slot.layer.put_glyph(glyph, None);
         slot.revision = slot.revision.wrapping_add(1);
         Ok(())
-    }
-
-    /// Remove a glyph due to remote Y.Doc sync without emitting local `ChangeOp`s.
-    pub fn remove_glyph_from_remote(
-        &mut self,
-        handle: FontHandle,
-        glyph_name: &str,
-    ) -> CoreResult<bool> {
-        let slot = self
-            .fonts
-            .get_mut(&handle)
-            .ok_or(CoreError::FontNotFound(handle.0))?;
-        let removed = slot.layer.remove_glyph(glyph_name);
-        if removed {
-            slot.revision = slot.revision.wrapping_add(1);
-        }
-        Ok(removed)
     }
 }
 

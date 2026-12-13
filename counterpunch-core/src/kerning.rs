@@ -12,11 +12,6 @@ pub fn parse_pair_key(key: &str) -> Option<(SmolStr, SmolStr)> {
     Some((SmolStr::new(&key[..sep]), SmolStr::new(&key[sep + 1..])))
 }
 
-/// Format `(left, right)` as `"left:right"`.
-pub fn format_pair_key(left: &str, right: &str) -> String {
-    format!("{left}:{right}")
-}
-
 /// Find the `@group` key in `first_kern_groups` containing `glyph_name`, if any.
 pub fn first_kern_group_key(layer: &FontLayer, glyph_name: &str) -> Option<SmolStr> {
     for (group_name, members) in layer.first_kern_groups() {

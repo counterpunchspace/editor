@@ -681,13 +681,7 @@ impl CloudRoomState {
                         let had_deletes = {
                             let mut txn = kdoc.transact_mut();
                             let kmap = txn.get_or_insert_map("kerning");
-                            let existing_keys: Vec<String> =
-                                kmap.iter(&txn).map(|(k, _)| k.to_string()).collect();
-                            for ek in existing_keys {
-                                if !desired.contains_key(&ek) {
-                                    kmap.remove(&mut txn, ek.as_str());
-                                }
-                            }
+                            retain_ymap_keys(&mut txn, &kmap, |k| desired.contains_key(k));
                             for (k, v) in desired {
                                 let same = kmap
                                     .get(&txn, k.as_str())
@@ -1203,23 +1197,7 @@ fn sync_glyph_json_into_ymap(
     }
 
     // CT-24: Reconcile `glyph.format_specific` in place as a child Y.Map.
-    if let Some(JsonValue::Object(fs_obj)) = obj.get("format_specific") {
-        let fs_map = get_or_insert_child_map(txn, glyph_map, "format_specific");
-        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ek in existing_keys {
-            if !fs_obj.contains_key(&ek) {
-                fs_map.remove(txn, ek.as_str());
-            }
-        }
-        for (fk, fv) in fs_obj {
-            set_if_changed_ytype(txn, &fs_map, fk, fv);
-        }
-    } else if let Some(Value::YMap(fs_map)) = glyph_map.get(txn, "format_specific") {
-        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ek in existing_keys {
-            fs_map.remove(txn, ek.as_str());
-        }
-    }
+    reconcile_optional_format_specific_ymap(txn, glyph_map, obj.get("format_specific"));
 
     // Codepoints membership map `{ "65": true }`
     let desired_cps: HashSet<String> = obj
@@ -1232,17 +1210,7 @@ fn sync_glyph_json_into_ymap(
         })
         .unwrap_or_default();
     let cp_map = get_or_insert_child_map(txn, glyph_map, "codepoints");
-    let existing_cps: Vec<String> = cp_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-    for k in existing_cps {
-        if !desired_cps.contains(&k) {
-            cp_map.remove(txn, k.as_str());
-        }
-    }
-    for cp in desired_cps {
-        if cp_map.get(txn, cp.as_str()).is_none() {
-            cp_map.insert(txn, cp.as_str(), Any::Bool(true));
-        }
-    }
+    sync_membership_ymap(txn, &cp_map, &desired_cps);
 
     // Layers map + layerOrder array
     let layers_map = get_or_insert_child_map(txn, glyph_map, "layers");
@@ -1269,13 +1237,7 @@ fn sync_glyph_json_into_ymap(
     }
 
     // Remove deleted layers
-    let existing_layer_ids: Vec<String> =
-        layers_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-    for old_id in existing_layer_ids {
-        if !desired_layer_set.contains(&old_id) {
-            layers_map.remove(txn, old_id.as_str());
-        }
-    }
+    retain_ymap_keys(txn, &layers_map, |k| desired_layer_set.contains(k));
 
     // Update `layerOrder` in place (CT-25)
     diff_yarray_strings(txn, glyph_map, "layerOrder", &desired_layer_ids);
@@ -1346,24 +1308,7 @@ fn sync_drawing_json_into_ymap(
     }
 
     // `format_specific` child Y.Map
-    if let Some(JsonValue::Object(fs_obj)) = lobj.get("format_specific") {
-        let fs_map = get_or_insert_child_map(txn, drawing_map, "format_specific");
-        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ek in existing_keys {
-            if !fs_obj.contains_key(&ek) {
-                fs_map.remove(txn, ek.as_str());
-            }
-        }
-        for (fk, fv) in fs_obj {
-            set_if_changed_ytype(txn, &fs_map, fk, fv);
-        }
-    } else if let Some(Value::YMap(fs_map)) = drawing_map.get(txn, "format_specific") {
-        // CT-24: Empty `format_specific` in place, preserving the Y.Map container.
-        let existing_keys: Vec<String> = fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ek in existing_keys {
-            fs_map.remove(txn, ek.as_str());
-        }
-    }
+    reconcile_optional_format_specific_ymap(txn, drawing_map, lobj.get("format_specific"));
 
     // Normalized geometry (`geometryTopology`, `nodePositionsById`, `shapeDataById`)
     let shapes = lobj
@@ -1548,12 +1493,7 @@ fn sync_drawing_geometry_into_ymap(
 
     // Update `nodePositionsById` — only write changed positions!
     let pos_map = get_or_insert_child_map(txn, drawing_map, "nodePositionsById");
-    let existing_pos_keys: Vec<String> = pos_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-    for ek in existing_pos_keys {
-        if !desired_positions.contains_key(&ek) {
-            pos_map.remove(txn, ek.as_str());
-        }
-    }
+    retain_ymap_keys(txn, &pos_map, |k| desired_positions.contains_key(k));
     for (nid, packed) in desired_positions {
         let same = match pos_map.get(txn, nid.as_str()) {
             Some(Value::Any(Any::String(cur))) => cur.as_ref() == packed.as_str(),
@@ -1566,23 +1506,10 @@ fn sync_drawing_geometry_into_ymap(
 
     // Update `shapeDataById`
     let sd_map = get_or_insert_child_map(txn, drawing_map, "shapeDataById");
-    let existing_sd_keys: Vec<String> = sd_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-    for ek in existing_sd_keys {
-        if !desired_shape_data.contains_key(&ek) {
-            sd_map.remove(txn, ek.as_str());
-        }
-    }
-    for (sid, data_obj) in desired_shape_data {
-        let entry_map = get_or_insert_child_map(txn, &sd_map, &sid);
-        let cur_keys: Vec<String> = entry_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ck in cur_keys {
-            if !data_obj.contains_key(&ck) {
-                entry_map.remove(txn, ck.as_str());
-            }
-        }
-        for (dk, dv) in data_obj {
-            set_if_changed_ytype(txn, &entry_map, &dk, &dv);
-        }
+    retain_ymap_keys(txn, &sd_map, |k| desired_shape_data.contains_key(k));
+    for (sid, data_obj) in &desired_shape_data {
+        let entry_map = get_or_insert_child_map(txn, &sd_map, sid);
+        reconcile_ymap_from_json_object(txn, &entry_map, data_obj, None);
     }
 
     Ok(())
@@ -1653,27 +1580,11 @@ fn sync_indexed_items_into_ymap(
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
         set_if_changed_any(txn, &item_map, "id", Any::String(item_id.clone().into()));
         // CT-24: Remove keys omitted by serde (e.g. cleared anchor/guide name, color, format_specific).
-        let existing_keys: Vec<String> = item_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for ek in existing_keys {
-            if ek != "id" && !iobj.contains_key(&ek) {
-                item_map.remove(txn, ek.as_str());
-            }
-        }
-        for (k, v) in iobj {
-            if k == "id" {
-                continue;
-            }
-            set_if_changed_ytype(txn, &item_map, k, v);
-        }
+        reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"));
     }
 
     // Remove deleted entries
-    let cur_keys: Vec<String> = by_id.iter(txn).map(|(k, _)| k.to_string()).collect();
-    for ck in cur_keys {
-        if !used_ids.contains(&ck) {
-            by_id.remove(txn, ck.as_str());
-        }
-    }
+    retain_ymap_keys(txn, &by_id, |k| used_ids.contains(k));
 
     diff_yarray_strings(txn, drawing_map, order_key, &next_order);
 }
@@ -1754,15 +1665,7 @@ fn sync_features_into_ymap(
     for map_key in ["classes", "prefixes"] {
         if let Some(JsonValue::Object(desired)) = fobj.get(map_key) {
             let child = get_or_insert_child_map(txn, features_map, map_key);
-            let cur_keys: Vec<String> = child.iter(txn).map(|(k, _)| k.to_string()).collect();
-            for ck in cur_keys {
-                if !desired.contains_key(&ck) {
-                    child.remove(txn, ck.as_str());
-                }
-            }
-            for (k, v) in desired {
-                set_if_changed_ytype(txn, &child, k, v);
-            }
+            reconcile_ymap_from_json_object(txn, &child, desired, None);
         }
     }
 
@@ -1843,12 +1746,7 @@ fn sync_features_into_ymap(
             set_if_changed_ytype(txn, &entry_map, "code", code_val);
         }
 
-        let cur_ids: Vec<String> = by_id.iter(txn).map(|(k, _)| k.to_string()).collect();
-        for cid in cur_ids {
-            if !used_ids.contains(&cid) {
-                by_id.remove(txn, cid.as_str());
-            }
-        }
+        retain_ymap_keys(txn, &by_id, |k| used_ids.contains(k));
 
         diff_yarray_strings(txn, features_map, "featureOrder", &next_order);
     }
@@ -1911,12 +1809,7 @@ fn sync_core_font_into_ymap(
         if let Some(JsonValue::Object(groups)) = font_obj.get(key) {
             if !groups.is_empty() || font_map.get(txn, key).is_some() {
                 let gmap = get_or_insert_child_map(txn, font_map, key);
-                let cur_groups: Vec<String> = gmap.iter(txn).map(|(k, _)| k.to_string()).collect();
-                for cg in cur_groups {
-                    if !groups.contains_key(&cg) {
-                        gmap.remove(txn, cg.as_str());
-                    }
-                }
+                retain_ymap_keys(txn, &gmap, |k| groups.contains_key(k));
                 for (gname, members) in groups {
                     let mmap = get_or_insert_child_map(txn, &gmap, gname);
                     let desired: HashSet<String> = members
@@ -1927,17 +1820,7 @@ fn sync_core_font_into_ymap(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let cur_m: Vec<String> = mmap.iter(txn).map(|(k, _)| k.to_string()).collect();
-                    for cm in cur_m {
-                        if !desired.contains(&cm) {
-                            mmap.remove(txn, cm.as_str());
-                        }
-                    }
-                    for dm in desired {
-                        if mmap.get(txn, dm.as_str()).is_none() {
-                            mmap.insert(txn, dm.as_str(), Any::Bool(true));
-                        }
-                    }
+                    sync_membership_ymap(txn, &mmap, &desired);
                 }
             }
         }
@@ -1948,19 +1831,7 @@ fn sync_core_font_into_ymap(
     if let Some(JsonValue::Object(fs_obj)) = font_obj.get("format_specific") {
         if !fs_obj.is_empty() || font_map.get(txn, "format_specific").is_some() {
             let fs_map = get_or_insert_child_map(txn, font_map, "format_specific");
-            let existing_keys: Vec<String> =
-                fs_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-            for ek in existing_keys {
-                if ek != "com.counterpunch.cloud" && !fs_obj.contains_key(&ek) {
-                    fs_map.remove(txn, ek.as_str());
-                }
-            }
-            for (fk, fv) in fs_obj {
-                if fk == "com.counterpunch.cloud" {
-                    continue;
-                }
-                set_if_changed_ytype(txn, &fs_map, fk, fv);
-            }
+            reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, Some("com.counterpunch.cloud"));
         }
     }
 
@@ -2201,6 +2072,59 @@ fn get_or_insert_child_map(txn: &mut TransactionMut<'_>, parent: &MapRef, key: &
     parent.insert(txn, key, MapPrelim::<Any>::new())
 }
 
+fn retain_ymap_keys(txn: &mut TransactionMut<'_>, map: &MapRef, mut keep: impl FnMut(&str) -> bool) {
+    let stale: Vec<String> = map
+        .iter(txn)
+        .filter(|(k, _)| !keep(k))
+        .map(|(k, _)| k.to_string())
+        .collect();
+    for k in stale {
+        map.remove(txn, k.as_str());
+    }
+}
+
+fn reconcile_ymap_from_json_object(
+    txn: &mut TransactionMut<'_>,
+    map: &MapRef,
+    obj: &JsonMap<String, JsonValue>,
+    skip_key: Option<&str>,
+) {
+    retain_ymap_keys(txn, map, |k| skip_key == Some(k) || obj.contains_key(k));
+    for (k, v) in obj {
+        if skip_key == Some(k.as_str()) {
+            continue;
+        }
+        set_if_changed_ytype(txn, map, k, v);
+    }
+}
+
+fn reconcile_optional_format_specific_ymap(
+    txn: &mut TransactionMut<'_>,
+    parent: &MapRef,
+    fs_val: Option<&JsonValue>,
+) {
+    if let Some(JsonValue::Object(fs_obj)) = fs_val {
+        let fs_map = get_or_insert_child_map(txn, parent, "format_specific");
+        reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, None);
+    } else if let Some(Value::YMap(fs_map)) = parent.get(txn, "format_specific") {
+        // CT-24: Empty `format_specific` in place, preserving the Y.Map container.
+        retain_ymap_keys(txn, &fs_map, |_| false);
+    }
+}
+
+fn sync_membership_ymap(
+    txn: &mut TransactionMut<'_>,
+    map: &MapRef,
+    desired: &HashSet<String>,
+) {
+    retain_ymap_keys(txn, map, |k| desired.contains(k));
+    for key in desired {
+        if map.get(txn, key.as_str()).is_none() {
+            map.insert(txn, key.as_str(), Any::Bool(true));
+        }
+    }
+}
+
 fn canonicalize_component_transform(raw: Option<&JsonValue>) -> JsonValue {
     let obj = raw.and_then(|v| v.as_object());
     let pair = |key: &str, default: [f64; 2], forbid_zero: bool| -> JsonValue {
@@ -2285,16 +2209,7 @@ fn set_if_changed_ytype(
         // CT-21: Reconcile nested Y.Maps in place instead of replacing the whole
         // container so concurrent edits to sibling keys merge cleanly in CRDT.
         if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
-            let existing_keys: Vec<String> =
-                child_map.iter(txn).map(|(k, _)| k.to_string()).collect();
-            for ek in existing_keys {
-                if !obj.contains_key(&ek) {
-                    child_map.remove(txn, ek.as_str());
-                }
-            }
-            for (k, v) in obj {
-                set_if_changed_ytype(txn, child_map, k, v);
-            }
+            reconcile_ymap_from_json_object(txn, child_map, obj, None);
             return;
         }
         let same_container = match (val, &existing) {

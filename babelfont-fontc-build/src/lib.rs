@@ -4874,31 +4874,41 @@ fn collect_fast_patch_mini_font_from_source(
     }
     let expanded_dirty_glyphs: Vec<SmolStr> = expanded_dirty_set.iter().cloned().collect();
 
+    let push_component_refs =
+        |glyph: &babelfont::Glyph, needed: &HashSet<SmolStr>, stack: &mut Vec<SmolStr>| {
+            for layer in &glyph.layers {
+                if layer.is_background {
+                    continue;
+                }
+                for shape in &layer.shapes {
+                    if let babelfont::Shape::Component(comp) = shape {
+                        if !needed.contains(&comp.reference) {
+                            stack.push(comp.reference.clone());
+                        }
+                    }
+                }
+            }
+        };
+    let collect_transitive_deps =
+        |mut stack: Vec<SmolStr>, needed: &mut HashSet<SmolStr>| -> Option<()> {
+            while let Some(name) = stack.pop() {
+                if !needed.insert(name.clone()) {
+                    continue;
+                }
+                let glyph = subset_font.glyphs.get(&name)?;
+                if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases) {
+                    return None;
+                }
+                push_component_refs(glyph, needed, &mut stack);
+            }
+            Some(())
+        };
+
     // Collect dirty glyphs + transitive component targets.
     let mut needed: HashSet<SmolStr> = HashSet::new();
     let mut stack: Vec<SmolStr> = expanded_dirty_glyphs.clone();
     stack.extend(extra_overlay_components.iter().cloned());
-    while let Some(name) = stack.pop() {
-        if !needed.insert(name.clone()) {
-            continue;
-        }
-        let glyph = subset_font.glyphs.get(&name)?;
-        if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases) {
-            return None;
-        }
-        for layer in &glyph.layers {
-            if layer.is_background {
-                continue;
-            }
-            for shape in &layer.shapes {
-                if let babelfont::Shape::Component(comp) = shape {
-                    if !needed.contains(&comp.reference) {
-                        stack.push(comp.reference.clone());
-                    }
-                }
-            }
-        }
-    }
+    collect_transitive_deps(stack, &mut needed)?;
     if let Some(notdef) = subset_font.glyphs.get(".notdef") {
         if notdef.exported && !needed.contains(".notdef") {
             // `.notdef` is never spliced into `base_ttf` when not dirty, but
@@ -4914,39 +4924,8 @@ fn collect_fast_patch_mini_font_from_source(
             needed.insert(SmolStr::from(".notdef"));
             if !glyph_has_incompatible_components(notdef) {
                 let mut notdef_stack: Vec<SmolStr> = Vec::new();
-                for layer in &notdef.layers {
-                    if layer.is_background {
-                        continue;
-                    }
-                    for shape in &layer.shapes {
-                        if let babelfont::Shape::Component(comp) = shape {
-                            if !needed.contains(&comp.reference) {
-                                notdef_stack.push(comp.reference.clone());
-                            }
-                        }
-                    }
-                }
-                while let Some(name) = notdef_stack.pop() {
-                    if !needed.insert(name.clone()) {
-                        continue;
-                    }
-                    let glyph = subset_font.glyphs.get(&name)?;
-                    if !glyph_eligible_for_fast_patch(glyph, var_suffix_bases) {
-                        return None;
-                    }
-                    for layer in &glyph.layers {
-                        if layer.is_background {
-                            continue;
-                        }
-                        for shape in &layer.shapes {
-                            if let babelfont::Shape::Component(comp) = shape {
-                                if !needed.contains(&comp.reference) {
-                                    notdef_stack.push(comp.reference.clone());
-                                }
-                            }
-                        }
-                    }
-                }
+                push_component_refs(notdef, &needed, &mut notdef_stack);
+                collect_transitive_deps(notdef_stack, &mut needed)?;
             } else if !options.drop_incompatible_paths {
                 return None;
             }
@@ -5748,11 +5727,26 @@ fn expand_closure_with_component_deps_lookup<'a>(
     }
 }
 
-fn expand_closure_with_component_deps_with_index(
-    glyph_index: &HashMap<&str, &babelfont::Glyph>,
-    result: &mut Vec<String>,
-) {
-    expand_closure_with_component_deps_lookup(|name| glyph_index.get(name).copied(), result);
+fn normalize_closure_result<'a>(
+    closure_set: HashSet<SmolStr>,
+    filter_to_loaded: bool,
+    lookup: impl Fn(&str) -> Option<&'a babelfont::Glyph>,
+) -> Vec<String> {
+    let mut result: Vec<String> = if filter_to_loaded {
+        closure_set
+            .into_iter()
+            .filter(|name| lookup(name.as_str()).is_some())
+            .map(|s| s.to_string())
+            .collect()
+    } else {
+        closure_set.into_iter().map(|s| s.to_string()).collect()
+    };
+    let _component_deps_span = PerfSpan::start("layout_closure_cached.normalize.component_deps");
+    expand_closure_with_component_deps_lookup(lookup, &mut result);
+    drop(_component_deps_span);
+    result.sort();
+    result.dedup();
+    result
 }
 
 /// Shared GSUB layout-closure + transitive component-dependency expansion.
@@ -5783,7 +5777,7 @@ fn close_and_expand_glyph_names(
     let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
     // CW-05: acquire CANONICAL_GLYPH_INDEX_CACHE alone (no other lock held).
     let index_guard = lock_unpoisoned(&CANONICAL_GLYPH_INDEX_CACHE);
-    let mut result: Vec<String> = if let Some(index_map) = index_guard.as_ref() {
+    let result = if let Some(index_map) = index_guard.as_ref() {
         let lookup = |name: &str| -> Option<&babelfont::Glyph> {
             if let Some(&idx) = index_map.get(name) {
                 if let Some(glyph) = font
@@ -5796,42 +5790,15 @@ fn close_and_expand_glyph_names(
             }
             font.glyphs.get(name)
         };
-        let mut res: Vec<String> = if filter_to_loaded {
-            closure_set
-                .into_iter()
-                .filter(|name| lookup(name.as_str()).is_some())
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            closure_set.into_iter().map(|s| s.to_string()).collect()
-        };
-        let _component_deps_span =
-            PerfSpan::start("layout_closure_cached.normalize.component_deps");
-        expand_closure_with_component_deps_lookup(lookup, &mut res);
-        drop(_component_deps_span);
-        res
+        normalize_closure_result(closure_set, filter_to_loaded, lookup)
     } else {
         drop(index_guard);
         let glyph_index: HashMap<&str, &babelfont::Glyph> =
             font.glyphs.iter().map(|g| (g.name.as_str(), g)).collect();
-        let mut res: Vec<String> = if filter_to_loaded {
-            closure_set
-                .into_iter()
-                .filter(|name| glyph_index.contains_key(name.as_str()))
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            closure_set.into_iter().map(|s| s.to_string()).collect()
-        };
-        let _component_deps_span =
-            PerfSpan::start("layout_closure_cached.normalize.component_deps");
-        expand_closure_with_component_deps_with_index(&glyph_index, &mut res);
-        drop(_component_deps_span);
-        res
+        normalize_closure_result(closure_set, filter_to_loaded, |name| {
+            glyph_index.get(name).copied()
+        })
     };
-
-    result.sort();
-    result.dedup();
     drop(_normalize_span);
     Ok(result)
 }
@@ -5931,24 +5898,35 @@ fn close_and_expand_glyph_names_from_shared(
     drop(_close_layout_span);
 
     let _normalize_span = PerfSpan::start("layout_closure_cached.normalize");
-    let lookup = |name: &str| -> Option<&babelfont::Glyph> { shared.get_glyph(name) };
-    let mut result: Vec<String> = if filter_to_loaded {
-        closure_set
-            .into_iter()
-            .filter(|name| lookup(name.as_str()).is_some())
-            .map(|s| s.to_string())
-            .collect()
-    } else {
-        closure_set.into_iter().map(|s| s.to_string()).collect()
-    };
-    let _component_deps_span = PerfSpan::start("layout_closure_cached.normalize.component_deps");
-    expand_closure_with_component_deps_lookup(lookup, &mut result);
-    drop(_component_deps_span);
-
-    result.sort();
-    result.dedup();
+    let result = normalize_closure_result(closure_set, filter_to_loaded, |name| {
+        shared.get_glyph(name)
+    });
     drop(_normalize_span);
     Ok(result)
+}
+
+/// Dispatch layout closure + component expansion against the active font,
+/// preferring zero-clone `SHARED_ACTIVE_FONT` when `FONT_CACHE` is cold
+/// (CW-05: checks `FONT_CACHE` and drops the guard before any closure work).
+fn close_and_expand_active_font(
+    glyph_set: HashSet<SmolStr>,
+    filter_to_loaded: bool,
+    fallback_to_seeds_on_err: bool,
+) -> Result<Vec<String>, JsValue> {
+    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
+    if let Some(shared) = shared_guard.as_deref() {
+        if lock_unpoisoned(&FONT_CACHE).is_none() {
+            return close_and_expand_glyph_names_from_shared(
+                shared,
+                glyph_set,
+                filter_to_loaded,
+                fallback_to_seeds_on_err,
+            );
+        }
+    }
+    drop(shared_guard);
+    let font = get_or_rebuild_font_cache()?;
+    close_and_expand_glyph_names(&font, glyph_set, filter_to_loaded, fallback_to_seeds_on_err)
 }
 
 fn compute_layout_closure_cached_internal(
@@ -5980,18 +5958,7 @@ fn compute_layout_closure_cached_internal(
     drop(_to_set_span);
 
     let _compute_span = PerfSpan::start("layout_closure_cached.compute");
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let result = if let Some(shared) = shared_guard.as_deref() {
-        if lock_unpoisoned(&FONT_CACHE).is_none() {
-            close_and_expand_glyph_names_from_shared(shared, glyph_set, true, true)?
-        } else {
-            let font = get_or_rebuild_font_cache()?;
-            close_and_expand_glyph_names(&font, glyph_set, true, true)?
-        }
-    } else {
-        let font = get_or_rebuild_font_cache()?;
-        close_and_expand_glyph_names(&font, glyph_set, true, true)?
-    };
+    let result = close_and_expand_active_font(glyph_set, true, true)?;
     drop(_compute_span);
 
     let _store_span = PerfSpan::start("layout_closure_cached.store");
@@ -11991,18 +11958,7 @@ pub fn get_layout_closure(glyph_names_json: &str) -> Result<String, JsValue> {
     // (<0.1 ms), reading directly from SHARED_ACTIVE_FONT in unified mode without
     // deep-cloning all glyphs.
     let _compute_span = PerfSpan::start("get_layout_closure.compute");
-    let shared_guard = crate::model_bridge::SHARED_ACTIVE_FONT.load();
-    let result = if let Some(shared) = shared_guard.as_deref() {
-        if lock_unpoisoned(&FONT_CACHE).is_none() {
-            close_and_expand_glyph_names_from_shared(shared, glyph_set, false, false)?
-        } else {
-            let font = get_or_rebuild_font_cache()?;
-            close_and_expand_glyph_names(&font, glyph_set, false, false)?
-        }
-    } else {
-        let font = get_or_rebuild_font_cache()?;
-        close_and_expand_glyph_names(&font, glyph_set, false, false)?
-    };
+    let result = close_and_expand_active_font(glyph_set, false, false)?;
     drop(_compute_span);
 
     let _result_span = PerfSpan::start("get_layout_closure.result_serialize");
