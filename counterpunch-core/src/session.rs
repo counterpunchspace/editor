@@ -1260,6 +1260,44 @@ impl SessionArena {
         Ok(result)
     }
 
+    fn mutate_station(
+        &mut self,
+        handle: FontHandle,
+        station_id: &str,
+        op_name: &str,
+        f: impl FnOnce(&mut babelfont::Master),
+    ) -> CoreResult<&mut FontSlot> {
+        let slot = self.slot_mut_writable(handle, op_name)?;
+        let station = slot
+            .layer
+            .stations_mut()
+            .iter_mut()
+            .find(|s| s.id == station_id)
+            .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
+        f(station);
+        if slot.options.track_changes {
+            slot.pending_changes.push(ChangeOp::StationChanged {
+                station_id: station_id.to_string(),
+            });
+        }
+        Ok(slot)
+    }
+
+    fn apply_kerning_pair_edit(
+        kerning: &mut indexmap::IndexMap<(SmolStr, SmolStr), i16>,
+        pair: (SmolStr, SmolStr),
+        value: Option<i16>,
+    ) {
+        match value {
+            Some(v) => {
+                kerning.insert(pair, v);
+            }
+            None => {
+                kerning.shift_remove(&pair);
+            }
+        }
+    }
+
     /// 5a. Set or delete an LTR kerning pair (`"A:V"` or `"@kern1_A:@kern2_V"`)
     /// -> eager cascade to automatic ligatures when `automatics=True`.
     pub fn set_kerning_pair(
@@ -1272,30 +1310,13 @@ impl SessionArena {
         let (first, second) = parse_pair_key(pair_key).ok_or_else(|| {
             CoreError::InvalidArgument(format!("Invalid kerning pair key '{pair_key}'"))
         })?;
-        let slot = self.slot_mut_writable(handle, "set_kerning_pair")?;
-        {
-            let station = slot
-                .layer
-                .stations_mut()
-                .iter_mut()
-                .find(|s| s.id == station_id)
-                .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
-            match value {
-                Some(v) => {
-                    station.kerning.insert((first.clone(), second.clone()), v);
-                }
-                None => {
-                    station
-                        .kerning
-                        .shift_remove(&(first.clone(), second.clone()));
-                }
-            }
-        }
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::StationChanged {
-                station_id: station_id.to_string(),
-            });
-        }
+        let slot = self.mutate_station(handle, station_id, "set_kerning_pair", |station| {
+            Self::apply_kerning_pair_edit(
+                &mut station.kerning,
+                (first.clone(), second.clone()),
+                value,
+            );
+        })?;
         if slot.options.automatics {
             let cascaded =
                 recompose_for_kerning_pair(&mut slot.layer, &first, &second, Some(station_id));
@@ -1761,19 +1782,9 @@ impl SessionArena {
     ) -> CoreResult<()> {
         let metric_type: MetricType = serde_json::from_value(serde_json::json!(metric_name))
             .map_err(|_| CoreError::InvalidArgument(format!("Unknown metric '{metric_name}'")))?;
-        let slot = self.slot_mut_writable(handle, "set_station_metric")?;
-        let station = slot
-            .layer
-            .stations_mut()
-            .iter_mut()
-            .find(|s| s.id == station_id)
-            .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
-        station.metrics.insert(metric_type, value);
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::StationChanged {
-                station_id: station_id.to_string(),
-            });
-        }
+        self.mutate_station(handle, station_id, "set_station_metric", |station| {
+            station.metrics.insert(metric_type, value);
+        })?;
         Ok(())
     }
 
@@ -1785,29 +1796,12 @@ impl SessionArena {
         pair_key: &str,
         value: Option<i16>,
     ) -> CoreResult<()> {
-        let (first, second) = parse_pair_key(pair_key).ok_or_else(|| {
+        let pair = parse_pair_key(pair_key).ok_or_else(|| {
             CoreError::InvalidArgument(format!("Invalid RTL kerning pair '{pair_key}'"))
         })?;
-        let slot = self.slot_mut_writable(handle, "set_kerning_rtl_pair")?;
-        let station = slot
-            .layer
-            .stations_mut()
-            .iter_mut()
-            .find(|s| s.id == station_id)
-            .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
-        match value {
-            Some(v) => {
-                station.kerning_rtl.insert((first, second), v);
-            }
-            None => {
-                station.kerning_rtl.shift_remove(&(first, second));
-            }
-        }
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::StationChanged {
-                station_id: station_id.to_string(),
-            });
-        }
+        self.mutate_station(handle, station_id, "set_kerning_rtl_pair", |station| {
+            Self::apply_kerning_pair_edit(&mut station.kerning_rtl, pair, value);
+        })?;
         Ok(())
     }
 

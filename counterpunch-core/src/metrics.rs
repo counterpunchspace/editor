@@ -287,8 +287,10 @@ pub fn apply_direct_rsb(layer: &FontLayer, drawing: &mut Layer, target_rsb: f64)
 
 /// Produce a compile-facing clone of `drawing`: for automatic composites with
 /// relative `=+/-=` metrics keys, bake the left offset into component X translations
-/// and anchor X coordinates, while resting `toJSON()` keeps the logical drawing.
-/// (`drawing.width` already includes `left_offset + right_offset` from recomposition.)
+/// (leaving explicit anchors untouched, matching `Layer.toCompileJSON()` and
+/// `bake_automatic_sidebearing_offset_on_layer()`), while resting `toJSON()` keeps
+/// the logical drawing. (`drawing.width` already includes `left_offset + right_offset`
+/// from recomposition.)
 pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) -> Layer {
     let mut out = drawing.clone();
     if !is_automatic {
@@ -307,9 +309,6 @@ pub fn to_compile_drawing(glyph: &Glyph, drawing: &Layer, is_automatic: bool) ->
             if let Shape::Component(comp) = shape {
                 comp.transform.translation.0 += left_offset;
             }
-        }
-        for anchor in &mut out.anchors {
-            anchor.x += left_offset;
         }
     }
     out
@@ -358,5 +357,37 @@ mod tests {
             })
         );
         assert_eq!(parse_metrics_key("==NaN"), None);
+    }
+
+    #[test]
+    fn cw40_to_compile_drawing_shifts_components_but_preserves_explicit_anchors() {
+        let mut glyph = Glyph::new("adieresis");
+        let mut drawing = Layer::new(520.0);
+        drawing.format_specific.insert(
+            DRAWING_METRIC_LEFT_KEY.to_string(),
+            serde_json::json!("=+25"),
+        );
+        let mut comp = babelfont::Component::default();
+        comp.reference = "a".into();
+        comp.transform.translation = (10.0, 5.0);
+        drawing.shapes.push(Shape::Component(comp));
+        let mut anchor = babelfont::Anchor::default();
+        anchor.name = "top".to_string();
+        anchor.x = 250.0;
+        anchor.y = 700.0;
+        drawing.anchors.push(anchor);
+        glyph.layers.push(drawing.clone());
+
+        let compiled = to_compile_drawing(&glyph, &drawing, true);
+        let Shape::Component(compiled_comp) = &compiled.shapes[0] else {
+            panic!("expected component shape");
+        };
+        assert!((compiled_comp.transform.translation.0 - 35.0).abs() < 1e-6);
+        assert!((compiled_comp.transform.translation.1 - 5.0).abs() < 1e-6);
+        assert!(
+            (compiled.anchors[0].x - 250.0).abs() < 1e-6,
+            "CW-40: explicit anchor X must not be shifted by left_offset"
+        );
+        assert!((compiled.anchors[0].y - 700.0).abs() < 1e-6);
     }
 }

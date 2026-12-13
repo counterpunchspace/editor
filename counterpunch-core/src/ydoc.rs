@@ -912,6 +912,35 @@ fn normalize_core_font_json(obj: &mut JsonMap<String, JsonValue>) {
     }
 }
 
+fn take_ordered_map_entries(
+    obj: &mut JsonMap<String, JsonValue>,
+    order_key: &str,
+    map_key: &str,
+) -> Option<Vec<JsonValue>> {
+    let order: Vec<String> = obj
+        .remove(order_key)
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(JsonValue::Object(mut by_id)) = obj.remove(map_key) else {
+        return None;
+    };
+    let mut entries = Vec::with_capacity(by_id.len());
+    for id in order {
+        if let Some(entry) = by_id.remove(&id) {
+            entries.push(entry);
+        }
+    }
+    for (_, entry) in by_id {
+        entries.push(entry);
+    }
+    Some(entries)
+}
+
 fn normalize_features_json(val: &mut JsonValue) {
     let Some(obj) = val.as_object_mut() else {
         return;
@@ -920,31 +949,19 @@ fn normalize_features_json(val: &mut JsonValue) {
         .or_insert_with(|| JsonValue::Object(JsonMap::new()));
     obj.entry("prefixes".to_string())
         .or_insert_with(|| JsonValue::Object(JsonMap::new()));
-    let order: Vec<String> = obj
-        .remove("featureOrder")
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(JsonValue::Object(mut by_id)) = obj.remove("featuresById") {
-        let mut features = Vec::new();
-        for fid in order {
-            if let Some(JsonValue::Object(entry)) = by_id.remove(&fid) {
-                if let (Some(tag), Some(code)) = (entry.get("tag"), entry.get("code")) {
-                    features.push(JsonValue::Array(vec![tag.clone(), code.clone()]));
-                }
-            }
-        }
-        for (_, entry) in by_id {
-            if let JsonValue::Object(entry) = entry {
-                if let (Some(tag), Some(code)) = (entry.get("tag"), entry.get("code")) {
-                    features.push(JsonValue::Array(vec![tag.clone(), code.clone()]));
-                }
-            }
-        }
+    if let Some(entries) = take_ordered_map_entries(obj, "featureOrder", "featuresById") {
+        let features = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let JsonValue::Object(map) = entry else {
+                    return None;
+                };
+                Some(JsonValue::Array(vec![
+                    map.get("tag")?.clone(),
+                    map.get("code")?.clone(),
+                ]))
+            })
+            .collect();
         obj.insert("features".to_string(), JsonValue::Array(features));
     } else {
         obj.entry("features".to_string())
@@ -976,29 +993,11 @@ fn reconstruct_glyph_json<T: ReadTxn>(txn: &T, glyph_map: &MapRef) -> CoreResult
     }
 
     // Reconstruct ordered `layers` array from `layers` map + `layerOrder`
-    let layer_order: Vec<String> = obj
-        .remove("layerOrder")
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if let Some(JsonValue::Object(mut layers_map)) = obj.remove("layers") {
-        let mut layers_vec = Vec::new();
-        let mut used = HashSet::new();
-        for lid in layer_order {
-            if used.insert(lid.clone()) {
-                if let Some(layer_val) = layers_map.remove(&lid) {
-                    layers_vec.push(reconstruct_layer_json(layer_val)?);
-                }
-            }
-        }
-        for (_, layer_val) in layers_map {
-            layers_vec.push(reconstruct_layer_json(layer_val)?);
-        }
+    if let Some(layer_vals) = take_ordered_map_entries(&mut obj, "layerOrder", "layers") {
+        let layers_vec = layer_vals
+            .into_iter()
+            .map(reconstruct_layer_json)
+            .collect::<CoreResult<Vec<_>>>()?;
         obj.insert("layers".to_string(), JsonValue::Array(layers_vec));
     }
 
@@ -1035,48 +1034,12 @@ fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
     }
 
     // Reconstruct `anchors` from `anchorsById` + `anchorOrder`
-    let anchor_order: Vec<String> = obj
-        .remove("anchorOrder")
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(JsonValue::Object(mut anc_map)) = obj.remove("anchorsById") {
-        let mut anchors = Vec::new();
-        for aid in anchor_order {
-            if let Some(a) = anc_map.remove(&aid) {
-                anchors.push(a);
-            }
-        }
-        for (_, a) in anc_map {
-            anchors.push(a);
-        }
+    if let Some(anchors) = take_ordered_map_entries(&mut obj, "anchorOrder", "anchorsById") {
         obj.insert("anchors".to_string(), JsonValue::Array(anchors));
     }
 
     // Reconstruct `guides` from `guidesById` + `guideOrder`
-    let guide_order: Vec<String> = obj
-        .remove("guideOrder")
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(JsonValue::Object(mut guide_map)) = obj.remove("guidesById") {
-        let mut guides = Vec::new();
-        for gid in guide_order {
-            if let Some(g) = guide_map.remove(&gid) {
-                guides.push(g);
-            }
-        }
-        for (_, g) in guide_map {
-            guides.push(g);
-        }
+    if let Some(guides) = take_ordered_map_entries(&mut obj, "guideOrder", "guidesById") {
         obj.insert("guides".to_string(), JsonValue::Array(guides));
     }
 

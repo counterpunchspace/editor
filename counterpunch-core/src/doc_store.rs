@@ -1482,10 +1482,35 @@ impl RustDoc {
         }
     }
 
+    fn finite_json_pair(x: f64, y: f64) -> Option<(serde_json::Number, serde_json::Number)> {
+        Some((
+            serde_json::Number::from_f64(x)?,
+            serde_json::Number::from_f64(y)?,
+        ))
+    }
+
+    fn get_raw_layer_mut(g: &mut Arc<Value>, layer_idx: usize) -> Option<&mut Value> {
+        Arc::make_mut(g)
+            .get_mut("layers")?
+            .as_array_mut()?
+            .get_mut(layer_idx)
+    }
+
+    fn get_raw_shape_mut(
+        g: &mut Arc<Value>,
+        layer_idx: usize,
+        shape_idx: usize,
+    ) -> Option<&mut Value> {
+        Self::get_raw_layer_mut(g, layer_idx)?
+            .get_mut("shapes")?
+            .as_array_mut()?
+            .get_mut(shape_idx)
+    }
+
     pub fn drawing_set_width(&mut self, glyph_idx: usize, layer_idx: usize, width: f64) -> bool {
-        if !width.is_finite() {
+        let Some(num) = serde_json::Number::from_f64(width) else {
             return false;
-        }
+        };
         let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
             return false;
         };
@@ -1499,15 +1524,9 @@ impl RustDoc {
                 true
             }
             GlyphSlot::Raw(g) => {
-                let Some(layer) = Arc::make_mut(g)
-                    .get_mut("layers")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(layer_idx))
-                    .and_then(Value::as_object_mut)
+                let Some(layer) =
+                    Self::get_raw_layer_mut(g, layer_idx).and_then(Value::as_object_mut)
                 else {
-                    return false;
-                };
-                let Some(num) = serde_json::Number::from_f64(width) else {
                     return false;
                 };
                 layer.insert("width".to_string(), Value::Number(num));
@@ -1605,9 +1624,9 @@ impl RustDoc {
         x: f64,
         y: f64,
     ) -> bool {
-        if !x.is_finite() || !y.is_finite() {
+        let Some((nx, ny)) = Self::finite_json_pair(x, y) else {
             return false;
-        }
+        };
         let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
             return false;
         };
@@ -1634,20 +1653,7 @@ impl RustDoc {
                 false
             }
             GlyphSlot::Raw(g) => {
-                let (Some(nx), Some(ny)) = (
-                    serde_json::Number::from_f64(x),
-                    serde_json::Number::from_f64(y),
-                ) else {
-                    return false;
-                };
-                let Some(shape) = Arc::make_mut(g)
-                    .get_mut("layers")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(layer_idx))
-                    .and_then(|l| l.get_mut("shapes"))
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(shape_idx))
-                else {
+                let Some(shape) = Self::get_raw_shape_mut(g, layer_idx, shape_idx) else {
                     return false;
                 };
                 let nodes = if shape.get("nodes").is_some() {
@@ -1717,9 +1723,9 @@ impl RustDoc {
         x: f64,
         y: f64,
     ) -> bool {
-        if !x.is_finite() || !y.is_finite() {
+        let Some((nx, ny)) = Self::finite_json_pair(x, y) else {
             return false;
-        }
+        };
         let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
             return false;
         };
@@ -1740,16 +1746,7 @@ impl RustDoc {
                 true
             }
             GlyphSlot::Raw(g) => {
-                let (Some(nx), Some(ny)) = (
-                    serde_json::Number::from_f64(x),
-                    serde_json::Number::from_f64(y),
-                ) else {
-                    return false;
-                };
-                let Some(anchor) = Arc::make_mut(g)
-                    .get_mut("layers")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(layer_idx))
+                let Some(anchor) = Self::get_raw_layer_mut(g, layer_idx)
                     .and_then(|l| l.get_mut("anchors"))
                     .and_then(Value::as_array_mut)
                     .and_then(|a| a.get_mut(anchor_idx))
@@ -1773,9 +1770,9 @@ impl RustDoc {
         tx: f64,
         ty: f64,
     ) -> bool {
-        if !tx.is_finite() || !ty.is_finite() {
+        let Some((ntx, nty)) = Self::finite_json_pair(tx, ty) else {
             return false;
-        }
+        };
         let Some(slot) = self.glyphs.get_mut(glyph_idx) else {
             return false;
         };
@@ -1801,19 +1798,7 @@ impl RustDoc {
                 false
             }
             GlyphSlot::Raw(g) => {
-                let (Some(ntx), Some(nty)) = (
-                    serde_json::Number::from_f64(tx),
-                    serde_json::Number::from_f64(ty),
-                ) else {
-                    return false;
-                };
-                let Some(shape) = Arc::make_mut(g)
-                    .get_mut("layers")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(layer_idx))
-                    .and_then(|l| l.get_mut("shapes"))
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(shape_idx))
+                let Some(shape) = Self::get_raw_shape_mut(g, layer_idx, shape_idx)
                     .and_then(Value::as_object_mut)
                 else {
                     return false;
