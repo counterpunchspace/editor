@@ -2224,7 +2224,7 @@ export class OutlineEditor {
             return null;
         }
 
-        return fontModel.glyphs.find((glyph: any) => glyph.name === glyphName);
+        return fontModel.findGlyph(glyphName) ?? null;
     }
 
     private getGlyphViewByName(
@@ -23591,7 +23591,6 @@ export class OutlineEditor {
                 >;
             }> = [];
             const fontModel = fontManager.currentFont?.fontModel;
-            const storedGlyphs = fontManager.currentFont?.babelfontData?.glyphs;
             if (fontModel) {
                 const currentDrawingData =
                     this.getCurrentDrawingDataFromStack();
@@ -23695,15 +23694,6 @@ export class OutlineEditor {
                     })
                 ]);
 
-                const storedGlyphByName = new Map<string, any>();
-                if (Array.isArray(storedGlyphs)) {
-                    for (const glyph of storedGlyphs) {
-                        if (glyph?.name) {
-                            storedGlyphByName.set(glyph.name, glyph);
-                        }
-                    }
-                }
-
                 for (const target of snapshotTargets) {
                     const modelGlyph = fontModel.findGlyph(target.glyphName);
                     const modelDrawing = modelGlyph?.findDrawingById?.(
@@ -23749,14 +23739,17 @@ export class OutlineEditor {
                         continue;
                     }
                     const storedGlyph =
-                        storedGlyphByName.get(target.glyphName) ?? null;
+                        fontManager.getGlyph(target.glyphName) ?? null;
                     const storedDrawings = storedGlyph?.layers;
                     const storedDrawingIndex = Array.isArray(storedDrawings)
                         ? storedDrawings.findIndex(
                               (drawing: any) => drawing?.id === target.layerId
                           )
                         : -1;
-                    if (storedDrawingIndex < 0) {
+                    if (
+                        !Array.isArray(storedDrawings) ||
+                        storedDrawingIndex < 0
+                    ) {
                         throw new Error(
                             `[OutlineEditor] Missing stored drawing ${target.glyphName}/${target.layerId} for committed drawing snapshot sync.`
                         );

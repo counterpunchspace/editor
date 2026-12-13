@@ -15,7 +15,11 @@ import {
     markTerminalWorkerDocumentError,
     terminalWorkerErrorDocumentId
 } from './font-compilation';
-import { unwrapRustDocProxiesForStructuredClone } from './rust-doc-store';
+import {
+    getRustDocBackend,
+    getRustDocHandle,
+    unwrapRustDocProxiesForStructuredClone
+} from './rust-doc-store';
 import { get_glyph_order } from './opentype-table-reader';
 import { prepareCompileFilters } from './compile-filter-host';
 import { callSourceWasmOp } from './source-wasm-ops';
@@ -6179,15 +6183,23 @@ class FontManager {
         byName: Map<string, Babelfont.Glyph>;
     } | null = null;
 
-    private getGlyph(glyphName: string): Babelfont.Glyph | null {
-        // Get glyph data for a specific glyph name in O(1) via a self-validating index.
-        if (!this.currentFont) {
+    getGlyph(glyphName: string): Babelfont.Glyph | null {
+        // Get glyph data for a specific glyph name in O(1) via RustDoc index or a self-validating JS index.
+        if (typeof glyphName !== 'string' || !glyphName || !this.currentFont) {
             return null;
         }
         const glyphs: Babelfont.Glyph[] | undefined =
             this.currentFont.babelfontData?.glyphs;
         if (!glyphs) {
             return null;
+        }
+        const docHandle = getRustDocHandle(glyphs);
+        if (docHandle !== null) {
+            const idx = getRustDocBackend().doc_glyph_index_by_name(
+                docHandle,
+                glyphName
+            );
+            return idx >= 0 ? (glyphs[idx] ?? null) : null;
         }
         let cache = this._glyphByNameCache;
         if (

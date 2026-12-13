@@ -452,15 +452,34 @@ const glyphReadWindows = new Map<
     }
 >();
 
-const dirtyCodepointGlyphs = new Map<number, Set<number>>();
+const dirtyCodepointGlyphs = new Map<number, Set<string>>();
 
-function markGlyphCodepointsDirty(handle: number, glyphIdx: number): void {
+function markGlyphCodepointsDirty(
+    handle: number,
+    glyphName: string | undefined
+): void {
+    if (!glyphName) return;
     let set = dirtyCodepointGlyphs.get(handle);
     if (!set) {
         set = new Set();
         dirtyCodepointGlyphs.set(handle, set);
     }
-    set.add(glyphIdx);
+    set.add(glyphName);
+}
+
+function markInsertedGlyphItemsDirty(handle: number, items: unknown[]): void {
+    for (const item of items) {
+        if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).name === 'string'
+        ) {
+            markGlyphCodepointsDirty(
+                handle,
+                (item as Record<string, unknown>).name as string
+            );
+        }
+    }
 }
 
 function getDocReadWindow(backend: RustDocBackend, handle: number) {
@@ -585,8 +604,10 @@ function readCachedGlyphCodepoints(
     if (win.glyphCodepoints.has(glyphIdx)) {
         return win.glyphCodepoints.get(glyphIdx);
     }
+    const name = readCachedGlyphName(backend, handle, glyphIdx);
     const isDirtyCodepoints =
-        dirtyCodepointGlyphs.get(handle)?.has(glyphIdx) === true;
+        Boolean(name) &&
+        dirtyCodepointGlyphs.get(handle)?.has(name as string) === true;
     if (!isDirtyCodepoints) {
         if (win.catalogCodepointsByName === undefined) {
             const catMeta = readCachedMetaField(
@@ -620,13 +641,14 @@ function readCachedGlyphCodepoints(
                 win.catalogCodepointsByName = null;
             }
         }
-        if (win.catalogCodepointsByName !== null) {
-            const name = readCachedGlyphName(backend, handle, glyphIdx);
-            if (name && win.catalogCodepointsByName.has(name)) {
-                const cps = win.catalogCodepointsByName.get(name)!;
-                win.glyphCodepoints.set(glyphIdx, cps);
-                return cps;
-            }
+        if (
+            win.catalogCodepointsByName !== null &&
+            name &&
+            win.catalogCodepointsByName.has(name)
+        ) {
+            const cps = win.catalogCodepointsByName.get(name)!;
+            win.glyphCodepoints.set(glyphIdx, cps);
+            return cps;
         }
     }
     const raw = backend.doc_get_path_json(
@@ -769,7 +791,203 @@ function patchReadWindowAfterGlyphWrite(
     isDelete: boolean,
     preSerializedJson?: string
 ): void {
-    if (path.length === 1 && path[0] === 'glyphs') {
+    const win = glyphReadWindows.get(handle);
+    const isWarmWin = Boolean(win && win.rev === prevRev);
+    const oldGlyphName =
+        isWarmWin &&
+        path.length === 2 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
+            ? (win!.glyphNames?.[path[1]] ??
+              (typeof win!.glyphs.get(path[1])?.name === 'string'
+                  ? (win!.glyphs.get(path[1])!.name as string)
+                  : undefined))
+            : undefined;
+
+    if (isWarmWin && win) {
+        const nextRev = backend.doc_revision(handle);
+        if (
+            path.length >= 3 &&
+            path[0] === 'glyphs' &&
+            typeof path[1] === 'number'
+        ) {
+            const gIdx = path[1];
+            const cachedGlyph = win.glyphs.get(gIdx);
+            if (cachedGlyph !== undefined) {
+                let parent: unknown = cachedGlyph;
+                for (let i = 2; i < path.length - 1; i++) {
+                    if (
+                        parent === null ||
+                        parent === undefined ||
+                        typeof parent !== 'object'
+                    ) {
+                        parent = undefined;
+                        break;
+                    }
+                    parent = (parent as Record<string | number, unknown>)[
+                        path[i]
+                    ];
+                }
+                const lastKey = path[path.length - 1];
+                if (
+                    parent !== null &&
+                    parent !== undefined &&
+                    typeof parent === 'object'
+                ) {
+                    if (isDelete) {
+                        delete (parent as Record<string | number, unknown>)[
+                            lastKey
+                        ];
+                    } else if (value === null || typeof value !== 'object') {
+                        (parent as Record<string | number, unknown>)[lastKey] =
+                            value;
+                    } else if (getRustDocHandle(value) === null) {
+                        // Keep glyph warm in read window on plain object/array writes
+                        // (e.g. component.transform during automatic recomposition)
+                        try {
+                            (parent as Record<string | number, unknown>)[
+                                lastKey
+                            ] = JSON.parse(
+                                preSerializedJson !== undefined
+                                    ? preSerializedJson
+                                    : JSON.stringify(value)
+                            );
+                        } catch {
+                            win.glyphs.delete(gIdx);
+                        }
+                    } else {
+                        // Evict only this one glyph so metaFields & glyphNames stay warm
+                        win.glyphs.delete(gIdx);
+                    }
+                } else {
+                    win.glyphs.delete(gIdx);
+                }
+            }
+            if (path.length === 3 && path[2] === 'name') {
+                win.glyphCodepoints.delete(gIdx);
+                if (win.glyphNames) {
+                    if (typeof value === 'string') {
+                        win.glyphNames[gIdx] = value;
+                    } else {
+                        win.glyphNames = null;
+                    }
+                }
+            }
+            if (path[2] === 'codepoints') {
+                win.glyphCodepoints.delete(gIdx);
+                if (win.catalogCodepointsByName) {
+                    const gName = win.glyphNames?.[gIdx];
+                    if (gName) {
+                        win.catalogCodepointsByName.delete(gName);
+                    } else {
+                        win.catalogCodepointsByName = undefined;
+                    }
+                }
+            }
+            win.rev = nextRev;
+        } else if (
+            path.length === 2 &&
+            path[0] === 'glyphs' &&
+            typeof path[1] === 'number'
+        ) {
+            const gIdx = path[1];
+            win.glyphs.delete(gIdx);
+            win.glyphCodepoints.delete(gIdx);
+            if (win.catalogCodepointsByName) {
+                win.catalogCodepointsByName = undefined;
+            }
+            if (win.glyphNames) {
+                const newName =
+                    !isDelete &&
+                    value &&
+                    typeof value === 'object' &&
+                    typeof (value as Record<string, unknown>).name === 'string'
+                        ? ((value as Record<string, unknown>).name as string)
+                        : null;
+                if (newName !== null && gIdx < win.glyphNames.length) {
+                    win.glyphNames[gIdx] = newName;
+                } else {
+                    win.glyphNames = null;
+                }
+            }
+            win.rev = nextRev;
+        } else if (
+            path.length >= 3 &&
+            path[0] === 'masters' &&
+            typeof path[1] === 'number' &&
+            (path[2] === 'kerning' || path[2] === 'kerning_rtl')
+        ) {
+            const cachedMasters = win.metaFields.get('masters');
+            if (win.metaFields.has('masters')) {
+                const master =
+                    Array.isArray(cachedMasters) &&
+                    cachedMasters[path[1]] &&
+                    typeof cachedMasters[path[1]] === 'object'
+                        ? (cachedMasters[path[1]] as Record<string, unknown>)
+                        : null;
+                if (master && path.length === 4) {
+                    const kernField = path[2];
+                    const pairKey = path[3];
+                    let kernObj = master[kernField] as
+                        Record<string | number, unknown> | undefined;
+                    if (isDelete) {
+                        if (kernObj && typeof kernObj === 'object') {
+                            delete kernObj[pairKey];
+                        }
+                    } else if (value === null || typeof value !== 'object') {
+                        if (!kernObj || typeof kernObj !== 'object') {
+                            kernObj = {};
+                            master[kernField] = kernObj;
+                        }
+                        kernObj[pairKey] = value;
+                    } else {
+                        win.metaFields.delete('masters');
+                    }
+                } else if (master && path.length === 3) {
+                    if (isDelete) {
+                        delete master[path[2]];
+                    } else if (
+                        value &&
+                        typeof value === 'object' &&
+                        getRustDocHandle(value) === null
+                    ) {
+                        try {
+                            master[path[2]] = JSON.parse(
+                                preSerializedJson !== undefined
+                                    ? preSerializedJson
+                                    : JSON.stringify(value)
+                            );
+                        } catch {
+                            win.metaFields.delete('masters');
+                        }
+                    } else {
+                        win.metaFields.delete('masters');
+                    }
+                } else {
+                    win.metaFields.delete('masters');
+                }
+            }
+            win.rev = nextRev;
+        } else if (
+            path.length >= 1 &&
+            typeof path[0] === 'string' &&
+            CACHED_SMALL_META_KEYS.has(path[0])
+        ) {
+            win.metaFields.delete(path[0]);
+            if (path[0] === 'glyphCatalog') {
+                win.catalogCodepointsByName = undefined;
+                win.glyphCodepoints.clear();
+            }
+            win.rev = nextRev;
+        }
+    }
+
+    // Update dirtyCodepointGlyphs after warm-window patching so any fallback
+    // readCachedGlyphName() sees the updated revision and never wipes `win`.
+    if (
+        (path.length === 1 && path[0] === 'glyphs') ||
+        (path.length >= 1 && path[0] === 'glyphCatalog')
+    ) {
         dirtyCodepointGlyphs.delete(handle);
     } else if (
         path.length >= 3 &&
@@ -777,186 +995,38 @@ function patchReadWindowAfterGlyphWrite(
         typeof path[1] === 'number' &&
         path[2] === 'codepoints'
     ) {
-        markGlyphCodepointsDirty(handle, path[1]);
+        markGlyphCodepointsDirty(
+            handle,
+            readCachedGlyphName(backend, handle, path[1])
+        );
     } else if (
-        path.length === 2 &&
+        path.length === 3 &&
         path[0] === 'glyphs' &&
-        typeof path[1] === 'number'
-    ) {
-        markGlyphCodepointsDirty(handle, path[1]);
-    }
-    const win = glyphReadWindows.get(handle);
-    if (!win || win.rev !== prevRev) {
-        return;
-    }
-    const nextRev = backend.doc_revision(handle);
-    if (
-        path.length >= 3 &&
-        path[0] === 'glyphs' &&
-        typeof path[1] === 'number'
-    ) {
-        const gIdx = path[1];
-        const cachedGlyph = win.glyphs.get(gIdx);
-        if (cachedGlyph !== undefined) {
-            let parent: unknown = cachedGlyph;
-            for (let i = 2; i < path.length - 1; i++) {
-                if (
-                    parent === null ||
-                    parent === undefined ||
-                    typeof parent !== 'object'
-                ) {
-                    parent = undefined;
-                    break;
-                }
-                parent = (parent as Record<string | number, unknown>)[path[i]];
-            }
-            const lastKey = path[path.length - 1];
-            if (
-                parent !== null &&
-                parent !== undefined &&
-                typeof parent === 'object'
-            ) {
-                if (isDelete) {
-                    delete (parent as Record<string | number, unknown>)[
-                        lastKey
-                    ];
-                } else if (value === null || typeof value !== 'object') {
-                    (parent as Record<string | number, unknown>)[lastKey] =
-                        value;
-                } else if (getRustDocHandle(value) === null) {
-                    // Keep glyph warm in read window on plain object/array writes
-                    // (e.g. component.transform during automatic recomposition)
-                    try {
-                        (parent as Record<string | number, unknown>)[lastKey] =
-                            JSON.parse(
-                                preSerializedJson !== undefined
-                                    ? preSerializedJson
-                                    : JSON.stringify(value)
-                            );
-                    } catch {
-                        win.glyphs.delete(gIdx);
-                    }
-                } else {
-                    // Evict only this one glyph so metaFields & glyphNames stay warm
-                    win.glyphs.delete(gIdx);
-                }
-            } else {
-                win.glyphs.delete(gIdx);
-            }
-        }
-        if (path.length === 3 && path[2] === 'name' && win.glyphNames) {
-            if (typeof value === 'string') {
-                win.glyphNames[gIdx] = value;
-            } else {
-                win.glyphNames = null;
-            }
-        }
-        if (path[2] === 'codepoints') {
-            win.glyphCodepoints.delete(gIdx);
-            if (win.catalogCodepointsByName) {
-                const gName = win.glyphNames?.[gIdx];
-                if (gName) {
-                    win.catalogCodepointsByName.delete(gName);
-                } else {
-                    win.catalogCodepointsByName = undefined;
-                }
-            }
-        }
-        win.rev = nextRev;
-    } else if (
-        path.length === 2 &&
-        path[0] === 'glyphs' &&
-        typeof path[1] === 'number'
-    ) {
-        const gIdx = path[1];
-        win.glyphs.delete(gIdx);
-        win.glyphCodepoints.delete(gIdx);
-        if (win.catalogCodepointsByName) {
-            win.catalogCodepointsByName = undefined;
-        }
-        if (win.glyphNames) {
-            const newName =
-                !isDelete &&
-                value &&
-                typeof value === 'object' &&
-                typeof (value as Record<string, unknown>).name === 'string'
-                    ? ((value as Record<string, unknown>).name as string)
-                    : null;
-            if (newName !== null && gIdx < win.glyphNames.length) {
-                win.glyphNames[gIdx] = newName;
-            } else {
-                win.glyphNames = null;
-            }
-        }
-        win.rev = nextRev;
-    } else if (
-        path.length >= 3 &&
-        path[0] === 'masters' &&
         typeof path[1] === 'number' &&
-        (path[2] === 'kerning' || path[2] === 'kerning_rtl')
+        path[2] === 'name'
     ) {
-        const cachedMasters = win.metaFields.get('masters');
-        if (win.metaFields.has('masters')) {
-            const master =
-                Array.isArray(cachedMasters) &&
-                cachedMasters[path[1]] &&
-                typeof cachedMasters[path[1]] === 'object'
-                    ? (cachedMasters[path[1]] as Record<string, unknown>)
-                    : null;
-            if (master && path.length === 4) {
-                const kernField = path[2];
-                const pairKey = path[3];
-                let kernObj = master[kernField] as
-                    Record<string | number, unknown> | undefined;
-                if (isDelete) {
-                    if (kernObj && typeof kernObj === 'object') {
-                        delete kernObj[pairKey];
-                    }
-                } else if (value === null || typeof value !== 'object') {
-                    if (!kernObj || typeof kernObj !== 'object') {
-                        kernObj = {};
-                        master[kernField] = kernObj;
-                    }
-                    kernObj[pairKey] = value;
-                } else {
-                    win.metaFields.delete('masters');
-                }
-            } else if (master && path.length === 3) {
-                if (isDelete) {
-                    delete master[path[2]];
-                } else if (
-                    value &&
-                    typeof value === 'object' &&
-                    getRustDocHandle(value) === null
-                ) {
-                    try {
-                        master[path[2]] = JSON.parse(
-                            preSerializedJson !== undefined
-                                ? preSerializedJson
-                                : JSON.stringify(value)
-                        );
-                    } catch {
-                        win.metaFields.delete('masters');
-                    }
-                } else {
-                    win.metaFields.delete('masters');
-                }
-            } else {
-                win.metaFields.delete('masters');
-            }
+        if (!isDelete && typeof value === 'string' && value) {
+            markGlyphCodepointsDirty(handle, value);
         }
-        win.rev = nextRev;
     } else if (
-        path.length >= 1 &&
-        typeof path[0] === 'string' &&
-        CACHED_SMALL_META_KEYS.has(path[0])
+        path.length === 2 &&
+        path[0] === 'glyphs' &&
+        typeof path[1] === 'number'
     ) {
-        win.metaFields.delete(path[0]);
-        if (path[0] === 'glyphCatalog') {
-            win.catalogCodepointsByName = undefined;
-            win.glyphCodepoints.clear();
+        if (oldGlyphName) {
+            markGlyphCodepointsDirty(handle, oldGlyphName);
         }
-        win.rev = nextRev;
+        if (
+            !isDelete &&
+            value &&
+            typeof value === 'object' &&
+            typeof (value as Record<string, unknown>).name === 'string'
+        ) {
+            markGlyphCodepointsDirty(
+                handle,
+                (value as Record<string, unknown>).name as string
+            );
+        }
     }
 }
 
@@ -966,7 +1036,48 @@ function patchReadWindowAfterSubArrayMutation(
     prevRev: number,
     basePath: (string | number)[]
 ): void {
-    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+    const win = glyphReadWindows.get(handle);
+    if (win && win.rev === prevRev) {
+        const nextRev = backend.doc_revision(handle);
+        if (
+            basePath.length >= 2 &&
+            basePath[0] === 'glyphs' &&
+            typeof basePath[1] === 'number'
+        ) {
+            const gIdx = basePath[1];
+            win.glyphs.delete(gIdx);
+            if (basePath.length >= 3 && basePath[2] === 'codepoints') {
+                win.glyphCodepoints.delete(gIdx);
+                if (win.catalogCodepointsByName) {
+                    const gName = win.glyphNames?.[gIdx];
+                    if (gName) {
+                        win.catalogCodepointsByName.delete(gName);
+                    } else {
+                        win.catalogCodepointsByName = undefined;
+                    }
+                }
+            }
+            win.rev = nextRev;
+        } else if (basePath.length === 1 && basePath[0] === 'glyphs') {
+            win.glyphs.clear();
+            win.glyphCodepoints.clear();
+            win.glyphNames = null;
+            win.rev = nextRev;
+        } else if (
+            basePath.length >= 1 &&
+            typeof basePath[0] === 'string' &&
+            CACHED_SMALL_META_KEYS.has(basePath[0])
+        ) {
+            win.metaFields.delete(basePath[0]);
+            if (basePath[0] === 'glyphCatalog') {
+                win.catalogCodepointsByName = undefined;
+                win.glyphCodepoints.clear();
+            }
+            win.rev = nextRev;
+        }
+    }
+
+    if (basePath.length >= 1 && basePath[0] === 'glyphCatalog') {
         dirtyCodepointGlyphs.delete(handle);
     } else if (
         basePath.length >= 3 &&
@@ -974,48 +1085,10 @@ function patchReadWindowAfterSubArrayMutation(
         typeof basePath[1] === 'number' &&
         basePath[2] === 'codepoints'
     ) {
-        markGlyphCodepointsDirty(handle, basePath[1]);
-    }
-    const win = glyphReadWindows.get(handle);
-    if (!win || win.rev !== prevRev) {
-        return;
-    }
-    const nextRev = backend.doc_revision(handle);
-    if (
-        basePath.length >= 2 &&
-        basePath[0] === 'glyphs' &&
-        typeof basePath[1] === 'number'
-    ) {
-        const gIdx = basePath[1];
-        win.glyphs.delete(gIdx);
-        if (basePath.length >= 3 && basePath[2] === 'codepoints') {
-            win.glyphCodepoints.delete(gIdx);
-            if (win.catalogCodepointsByName) {
-                const gName = win.glyphNames?.[gIdx];
-                if (gName) {
-                    win.catalogCodepointsByName.delete(gName);
-                } else {
-                    win.catalogCodepointsByName = undefined;
-                }
-            }
-        }
-        win.rev = nextRev;
-    } else if (basePath.length === 1 && basePath[0] === 'glyphs') {
-        win.glyphs.clear();
-        win.glyphCodepoints.clear();
-        win.glyphNames = null;
-        win.rev = nextRev;
-    } else if (
-        basePath.length >= 1 &&
-        typeof basePath[0] === 'string' &&
-        CACHED_SMALL_META_KEYS.has(basePath[0])
-    ) {
-        win.metaFields.delete(basePath[0]);
-        if (basePath[0] === 'glyphCatalog') {
-            win.catalogCodepointsByName = undefined;
-            win.glyphCodepoints.clear();
-        }
-        win.rev = nextRev;
+        markGlyphCodepointsDirty(
+            handle,
+            readCachedGlyphName(backend, handle, basePath[1])
+        );
     }
 }
 
@@ -1217,6 +1290,9 @@ function createRustDocArrayProxy(
                             safeJsonStringify(item) ?? 'null'
                         );
                     }
+                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                        markInsertedGlyphItemsDirty(handle, items);
+                    }
                     const win = glyphReadWindows.get(handle);
                     if (
                         win &&
@@ -1306,6 +1382,9 @@ function createRustDocArrayProxy(
                         0,
                         JSON.stringify(items)
                     );
+                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                        markInsertedGlyphItemsDirty(handle, items);
+                    }
                     patchReadWindowAfterSubArrayMutation(
                         backend,
                         handle,
@@ -1339,6 +1418,9 @@ function createRustDocArrayProxy(
                         dc,
                         JSON.stringify(items)
                     );
+                    if (basePath.length === 1 && basePath[0] === 'glyphs') {
+                        markInsertedGlyphItemsDirty(handle, items);
+                    }
                     const win = glyphReadWindows.get(handle);
                     if (
                         win &&
@@ -1346,7 +1428,6 @@ function createRustDocArrayProxy(
                         basePath.length === 1 &&
                         basePath[0] === 'glyphs'
                     ) {
-                        dirtyCodepointGlyphs.delete(handle);
                         win.glyphs.clear();
                         win.glyphCodepoints.clear();
                         if (win.glyphNames) {
