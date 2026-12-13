@@ -9603,10 +9603,49 @@ test.describe('cloud collaboration fuzz', () => {
                     step++;
                 }
 
-                // 2. Anchor + composite cascade (top anchor on `a` → `adieresis` cascades)
+                // 2. Anchor + composite cascade (top anchor on `a` → auto-aligned composite cascades)
                 {
+                    // FH-10: Random Phase 1 steps may toggle automatic alignment
+                    // off on `adieresis/M1`. Pick an auto-aligned composite of `a`
+                    // (or re-enable automatic alignment on `adieresis/M1` if all
+                    // candidates were turned off) before asserting anchor cascade.
+                    const hasAutoCompositeOfA = (
+                        glyphName: string
+                    ): boolean => {
+                        const shapes = ((snapshot.glyphs[glyphName] as any)?.M1
+                            ?.shapes ?? []) as Array<Record<string, any>>;
+                        const refsA = shapes.some(
+                            (s) => s && s.reference === 'a'
+                        );
+                        const hasAutoMark = shapes.some(
+                            (s) =>
+                                s &&
+                                typeof s.reference === 'string' &&
+                                s.reference !== 'a' &&
+                                s.automatic === true
+                        );
+                        return refsA && hasAutoMark;
+                    };
+                    let dependentGlyph =
+                        ['adieresis', 'aacute', 'adieresis.ss01'].find((g) =>
+                            hasAutoCompositeOfA(g)
+                        ) ?? null;
+                    if (!dependentGlyph) {
+                        await applyFuzzEdit(mainPage, {
+                            kind: 'align',
+                            glyph: 'adieresis',
+                            master: 'M1',
+                            automatic: true
+                        });
+                        snapshot = await checkAll(
+                            'Phase 2f-py (2/7): re-enable adieresis/M1 automatic alignment'
+                        );
+                        dependentGlyph = 'adieresis';
+                    }
                     const beforeFlat = flatten(snapshot);
-                    record('Phase 2f-py (2/7): anchor + composite cascade');
+                    record(
+                        `Phase 2f-py (2/7): anchor + composite cascade (a -> ${dependentGlyph})`
+                    );
                     const editRes = await pyPeer.applyBidirectionalEdit(
                         'anchor_cascade',
                         {
@@ -9615,17 +9654,17 @@ test.describe('cloud collaboration fuzz', () => {
                             anchor: 'top',
                             dx: 14,
                             dy: 8,
-                            dependent_glyph: 'adieresis'
+                            dependent_glyph: dependentGlyph
                         }
                     );
                     expect(
                         editRes.push.pushed_shards.length,
                         'Phase 2f-py (2/7): Python pushed anchor + composite cascade'
                     ).toBeGreaterThan(0);
-                    // Verify Python itself cascaded adieresis before push.
+                    // Verify Python itself cascaded the dependent composite before push.
                     expect(
                         JSON.stringify(editRes.detail.dependentAfter),
-                        'Phase 2f-py (2/7): Python cascaded adieresis on top anchor move'
+                        `Phase 2f-py (2/7): Python cascaded ${dependentGlyph} on top anchor move`
                     ).not.toBe(JSON.stringify(editRes.detail.dependentBefore));
                     snapshot = await checkAll(
                         'Phase 2f-py (2/7): anchor + composite cascade',
