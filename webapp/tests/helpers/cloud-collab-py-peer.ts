@@ -30,8 +30,23 @@ export type PyShapedGlyph = {
     y_offset: number;
 };
 
+export type PyPeerLayerPropsTuple = [
+    string,
+    string | null,
+    Record<string, number> | null,
+    string | null
+];
+
+export type PyPeerGlyphProps = {
+    category: unknown;
+    production_name: string | null;
+    exported: boolean;
+    layers: Record<string, PyPeerLayerPropsTuple>;
+};
+
 export type PyPeerSnapshot = {
     glyphs: Record<string, unknown>;
+    props: Record<string, PyPeerGlyphProps | null>;
     catalog: Record<string, number[]>;
     kerning: Record<string, Record<string, number>>;
     kerningRtl: Record<string, Record<string, number>>;
@@ -187,6 +202,33 @@ function normalizeNameEntry(
     return null;
 }
 
+function projectBrowserGlyphProps(raw: unknown): PyPeerGlyphProps | null {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+    const obj = raw as Record<string, unknown>;
+    const rawLayers =
+        obj.layers && typeof obj.layers === 'object'
+            ? (obj.layers as Record<string, unknown>)
+            : {};
+    const layers: Record<string, PyPeerLayerPropsTuple> = {};
+    for (const layerId of Object.keys(rawLayers).sort()) {
+        const entry = rawLayers[layerId];
+        if (Array.isArray(entry)) {
+            layers[layerId] = entry.slice(0, 4) as PyPeerLayerPropsTuple;
+        }
+    }
+    return {
+        category: obj.category ?? null,
+        production_name:
+            typeof obj.production_name === 'string'
+                ? obj.production_name
+                : null,
+        exported: obj.exported !== false,
+        layers
+    };
+}
+
 /**
  * Strictly compare a Python `PyPeerSnapshot` against a browser `FuzzSnapshot`.
  * Returns a list of concrete diff strings (empty when 100% identical).
@@ -244,6 +286,21 @@ export function diffPySnapshotAgainstBrowser(
                 pLayers[layerId]
             );
         }
+    }
+
+    // 1b. Glyph & layer metadata props (CT-24, FH-17)
+    const propNames = Array.from(
+        new Set([
+            ...Object.keys(browser.props ?? {}),
+            ...Object.keys(py.props ?? {})
+        ])
+    ).sort();
+    for (const name of propNames) {
+        check(
+            `props:${name}`,
+            projectBrowserGlyphProps(browser.props?.[name]),
+            py.props?.[name] ?? null
+        );
     }
 
     // 2. Catalog codepoints

@@ -357,6 +357,17 @@ def _normalize_features(
     return features_code, feature_set
 
 
+_BUILTIN_CATEGORIES = frozenset({"Base", "Mark", "Unknown", "Ligature"})
+
+
+def _normalize_category(value: Any) -> Any:
+    if isinstance(value, dict) and isinstance(value.get("Custom"), str):
+        return {"Custom": value["Custom"]}
+    if isinstance(value, str):
+        return value if value in _BUILTIN_CATEGORIES else {"Custom": value}
+    return "Unknown"
+
+
 def _build_snapshot(
     font: Font,
     glyph_names: list[str],
@@ -379,16 +390,20 @@ def _build_snapshot(
     all_names.extend(extra)
 
     glyphs: dict[str, Any] = {}
+    props: dict[str, Any] = {}
     catalog: dict[str, list[int]] = {}
     for name in all_names:
         g = raw_glyph_by_name.get(name)
         if g is None:
             glyphs[name] = None
+            props[name] = None
             catalog[name] = []
             continue
         catalog[name] = sorted(int(cp) for cp in (g.get("codepoints") or []))
         layers_out: dict[str, Any] = {}
-        for layer in g.get("layers") or []:
+        props_layers: dict[str, list[Any]] = {}
+        raw_layers = g.get("layers") or []
+        for layer in raw_layers:
             layer_id = str(layer.get("id", ""))
             layers_out[layer_id] = {
                 "width": _round3(layer.get("width", 0)),
@@ -396,7 +411,38 @@ def _build_snapshot(
                 "anchors": _anchors_of(layer.get("anchors")),
                 "guides": _guides_of(layer.get("guides")),
             }
+        for layer in sorted(raw_layers, key=lambda l: str(l.get("id", ""))):
+            layer_id = str(layer.get("id", ""))
+            master = layer.get("master")
+            if layer.get("is_background") is True:
+                layer_kind = "background"
+            elif isinstance(master, dict) and master.get("type") is not None:
+                layer_kind = str(master["type"])
+            elif isinstance(master, str) and master:
+                layer_kind = master
+            else:
+                # babelfont-rs omits `master` when it is the default `FreeFloating`
+                layer_kind = "FreeFloating"
+            master_id = master.get("master") if isinstance(master, dict) else None
+            raw_loc = layer.get("location")
+            location = (
+                {str(k): _round3(v) for k, v in sorted(raw_loc.items())}
+                if isinstance(raw_loc, dict)
+                else None
+            )
+            props_layers[layer_id] = [
+                layer_kind,
+                master_id,
+                location,
+                layer.get("background_layer_id"),
+            ]
         glyphs[name] = layers_out
+        props[name] = {
+            "category": _normalize_category(g.get("category")),
+            "production_name": g.get("production_name"),
+            "exported": g.get("exported") is not False,
+            "layers": props_layers,
+        }
 
     kerning: dict[str, dict[str, Any]] = {}
     kerning_rtl: dict[str, dict[str, Any]] = {}
@@ -422,6 +468,7 @@ def _build_snapshot(
 
     return {
         "glyphs": glyphs,
+        "props": props,
         "catalog": catalog,
         "kerning": kerning,
         "kerningRtl": kerning_rtl,
