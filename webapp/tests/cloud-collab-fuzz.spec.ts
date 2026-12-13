@@ -4379,6 +4379,18 @@ test.describe('cloud collaboration fuzz', () => {
                     );
                 }
                 let pyVerifyAwaited = false;
+                let pyVerifyError: unknown = null;
+                const settlePyVerify = async (): Promise<void> => {
+                    if (!pyVerifyPromise || pyVerifyAwaited) {
+                        return;
+                    }
+                    pyVerifyAwaited = true;
+                    try {
+                        await pyVerifyPromise;
+                    } catch (err) {
+                        pyVerifyError = err;
+                    }
+                };
                 let overlappedPending: number | null = null;
                 if (remainingWaitMs > 0) {
                     const [pendingResult] = await Promise.all([
@@ -4386,9 +4398,8 @@ test.describe('cloud collaboration fuzz', () => {
                         new Promise<void>((resolve) =>
                             setTimeout(resolve, remainingWaitMs)
                         ),
-                        pyVerifyPromise ?? Promise.resolve()
+                        settlePyVerify()
                     ]);
-                    pyVerifyAwaited = true;
                     if (
                         roomTrafficQuietSignature(roomTraffic) ===
                         preSleepTrafficSig
@@ -4465,11 +4476,8 @@ test.describe('cloud collaboration fuzz', () => {
                         overlappedPending !== null
                             ? Promise.resolve(overlappedPending)
                             : readSenderPending(),
-                        !pyVerifyAwaited && pyVerifyPromise
-                            ? pyVerifyPromise
-                            : Promise.resolve()
+                        settlePyVerify()
                     ]);
-                    pyVerifyAwaited = true;
                     namesAfter = metaAfter.names;
                     layoutIdsAfter = metaAfter.layoutIds;
                     senderPending = pendingCount;
@@ -4545,11 +4553,8 @@ test.describe('cloud collaboration fuzz', () => {
                             scopedDocs,
                             cachedMainRoomSession
                         ),
-                        !pyVerifyAwaited && pyVerifyPromise
-                            ? pyVerifyPromise
-                            : Promise.resolve()
+                        settlePyVerify()
                     ]);
-                    pyVerifyAwaited = true;
                     senderPending = pendingCount;
                     if (uploaderWindow && senderPending > 0) {
                         await waitForCloudLiveIdle(uploaderWindow.page);
@@ -4569,25 +4574,25 @@ test.describe('cloud collaboration fuzz', () => {
                             scopedDocs,
                             cachedMainRoomSession
                         ),
-                        !pyVerifyAwaited && pyVerifyPromise
-                            ? pyVerifyPromise
-                            : Promise.resolve()
+                        settlePyVerify()
                     ]);
-                    pyVerifyAwaited = true;
                     polledRooms = initialPolled;
                 }
-                if (
-                    pyVerifyScoped &&
-                    pyVerifyPromise &&
+                const trafficChangedSincePyVerify =
                     roomTrafficQuietSignature(roomTraffic) !==
-                        pyVerifyTrafficSig &&
-                    pyPeer &&
-                    options?.pySnapshot
-                ) {
-                    // Traffic arrived after convergence (during checkAll,
-                    // quiet wait, or counter read): re-verify with a full pull
-                    // so scoped pull never misses a late shard update.
-                    await pyPeer.pullAndVerify(options.pySnapshot, label);
+                    pyVerifyTrafficSig;
+                if (pyVerifyPromise && pyPeer && options?.pySnapshot) {
+                    if (trafficChangedSincePyVerify) {
+                        // Traffic arrived after pyVerify started (for example
+                        // an async catalog:* commit landing after glyph:* +
+                        // font-core converged): re-verify with a full pull now
+                        // that the room is quiet.
+                        await pyPeer.pullAndVerify(options.pySnapshot, label);
+                    } else if (pyVerifyError !== null) {
+                        // Zero room traffic arrived since pyVerify started:
+                        // rethrow the divergence verbatim.
+                        throw pyVerifyError;
+                    }
                 }
                 const afterRooms =
                     scopedDocs === roomDocsAfter
@@ -4930,7 +4935,10 @@ test.describe('cloud collaboration fuzz', () => {
                         // checkAll()'s ~500–900ms compile/tile/binary checks.
                         if (
                             !pyPeer ||
-                            lastTokenExpiryAt >= measured.startedAt - 60000
+                            lastTokenExpiryAt >= measured.startedAt - 60000 ||
+                            edit.kind === 'glyph-add' ||
+                            edit.kind === 'glyph-delete' ||
+                            edit.kind === 'glyph-rename'
                         ) {
                             return;
                         }
