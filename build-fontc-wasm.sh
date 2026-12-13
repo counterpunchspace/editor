@@ -10,10 +10,15 @@ WASM_DIR="$SCRIPT_DIR/babelfont-fontc-build"
 
 BUILD_NODE_WASM="${BUILD_NODE_WASM:-0}"
 SKIP_WASM_OPT="${SKIP_WASM_OPT:-0}"
+CARGO_PROFILE="${CARGO_PROFILE:-release}"
 for arg in "$@"; do
     case "$arg" in
         --with-node) BUILD_NODE_WASM=1 ;;
-        --no-opt|--dev) SKIP_WASM_OPT=1 ;;
+        --no-opt) SKIP_WASM_OPT=1 ;;
+        --dev)
+            SKIP_WASM_OPT=1
+            CARGO_PROFILE="dev-fast"
+            ;;
         *)
             echo "❌ Unknown option: $arg (supported: --with-node, --no-opt, --dev)"
             exit 1
@@ -96,8 +101,9 @@ fi
 
 # Build shared-memory WASM so main thread (model + harfrust) and fontc-worker
 # share a single WebAssembly.Memory (SharedArrayBuffer) with zero font copies.
+echo "⚙️  Cargo profile: $CARGO_PROFILE (wasm-opt: $([ "$SKIP_WASM_OPT" = "1" ] && echo "skipped" || echo "enabled"))"
 RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
-    rustup run nightly cargo rustc --release --lib --target wasm32-unknown-unknown \
+    rustup run nightly cargo rustc --profile "$CARGO_PROFILE" --lib --target wasm32-unknown-unknown \
     -Z build-std=panic_abort,std -- \
     -C link-arg=--shared-memory \
     -C link-arg=--import-memory \
@@ -109,7 +115,7 @@ RUSTFLAGS="-C target-feature=+atomics,+bulk-memory,+mutable-globals" \
     -C link-arg=--export=__tls_base
 
 mkdir -p "$WASM_DIR/pkg"
-wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/release/babelfont_fontc_web.wasm" \
+wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/$CARGO_PROFILE/babelfont_fontc_web.wasm" \
     --out-dir "$WASM_DIR/pkg" \
     --typescript \
     --target web
@@ -147,10 +153,10 @@ if [ $? -eq 0 ]; then
     # unit/integration tests when --with-node is passed (or BUILD_NODE_WASM=1).
     if [ "$BUILD_NODE_WASM" = "1" ]; then
         echo ""
-        echo "🔨 Building Node-target WASM module for Jest (webapp/wasm-dist-node)..."
-        rustup run nightly cargo rustc --release --lib --target wasm32-unknown-unknown
+        echo "🔨 Building Node-target WASM module for Jest (webapp/wasm-dist-node, profile: $CARGO_PROFILE)..."
+        rustup run nightly cargo rustc --profile "$CARGO_PROFILE" --lib --target wasm32-unknown-unknown
         mkdir -p "$WASM_DIR/pkg-node"
-        wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/release/babelfont_fontc_web.wasm" \
+        wasm-bindgen "$SCRIPT_DIR/target/wasm32-unknown-unknown/$CARGO_PROFILE/babelfont_fontc_web.wasm" \
             --out-dir "$WASM_DIR/pkg-node" \
             --typescript \
             --target nodejs

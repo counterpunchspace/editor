@@ -9,3 +9,17 @@ resolver = "2"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Fast incremental dev profile: keeps dependencies (fontc, harfrust, babelfont,
+# yrs, skrifa) optimized at opt-level 2 while compiling workspace crates
+# incrementally without LTO (~5–10s per edit instead of ~60–95s).
+[profile.dev-fast]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+incremental = true
+debug = 0
+
+[profile.dev-fast.package."*"]
+opt-level = 2

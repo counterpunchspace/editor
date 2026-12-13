@@ -81,8 +81,14 @@ Every proposed change MUST pass one of three strict gates:
 
 - **Keep Counterpunch Dev Servers OFF** during fuzzing to preserve RAM and CPU.
 - **2-Wide Concurrency Threshold:** Before launching full seeds, check `memory_pressure` and `sysctl vm.swapusage`:
-  - If **`memory_pressure` free `≥ 35%`** AND **`vm.swapusage` used `< 7168 MB` (7 GB)**: run **2-wide** (`+20s` stagger between slots: seed 1 & 2, then seed 3 & 4).
+  - If **`memory_pressure` free `≥ 35%`** AND **`vm.swapusage` used `< 7168 MB` (7 GB)**: run **2-wide** using CORS-allowed fuzz ports in `9100..9109` (e.g. `--port 9100` and `--port 9101`), waiting until slot 1’s local `:8787`/`:8788` stack is listening before starting slot 2 so both slots share the stack cleanly without colliding.
   - Drop to **solo** (`1` seed at a time) only if `memory_pressure` free `< 35%` OR swap used `≥ 7168 MB`.
+- **Fast Rust Dev Builds & Verification Hygiene:**
+  - **Use `[profile.dev-fast]` for all local dev/refinement Rust rebuilds** (keeps dependencies at `opt-level = 2` for fast fuzzing while compiling workspace crates incrementally with `opt-level = 1`, `lto = false`, `codegen-units = 16`; release builds stay on `[profile.release]` + `wasm-opt -Os`):
+    - Browser/Node WASM: `./build-fontc-wasm.sh --dev` (add `--with-node` only when Jest needs Node WASM).
+    - `counterpunch-py`: `VIRTUAL_ENV=/Users/yanone/Code/Counterpunch/.venv maturin develop --profile dev-fast`.
+  - **Batch Rust fixes per wave and rebuild only affected consumers:** Changes in `counterpunch-core/src/ydoc.rs` or `counterpunch-core/src/compile.rs` only require rebuilding `counterpunch-py` (not WASM or webpack); TS-only edits only require `--build-only`.
+  - **Fast local repros before the 8-minute smoke:** On any Rust/Python smoke or fuzz failure, add a 1–2s `cargo test --all-features` / `pytest` repro and inspect sibling edge cases in the same file before kicking off the Playwright smoke run.
 - **Build & Smoke Policy:**
   - **Rust/WASM, `counterpunch-py`, or fuzz spec/helpers (`cloud-collab-fuzz.spec.ts`, `fuzz-binary-checks.ts`) changed:** rebuild affected artifacts + run `--no-build --steps 1` smoke before full seeds.
   - **TS-only prod changes (no Rust/WASM, no `counterpunch-py`, no fuzz spec/helper changes):** run `--build-only` + Jest, **skip `--steps 1` smoke**, and go straight into 2-wide `4 × 375`.
