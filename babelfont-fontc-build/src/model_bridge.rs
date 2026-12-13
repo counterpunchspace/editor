@@ -388,15 +388,8 @@ pub fn doc_get_path_json(handle: u32, path_json: &str) -> Result<String, JsValue
         if segs.is_empty() {
             return doc.to_json_string().map_err(err_to_js);
         }
-        if segs.len() == 1 {
-            if let PathSeg::Key(k) = &segs[0] {
-                if k == "glyphs" {
-                    return serde_json::to_string(&doc.glyphs).map_err(err_to_js);
-                }
-            }
-        }
-        match doc.get_path(&segs) {
-            Some(v) => serde_json::to_string(v.as_ref()).map_err(err_to_js),
+        match doc.get_path_json_string(&segs).map_err(err_to_js)? {
+            Some(s) => Ok(s),
             None => Ok(String::new()),
         }
     })

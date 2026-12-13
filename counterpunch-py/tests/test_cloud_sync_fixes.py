@@ -241,8 +241,10 @@ def test_ct5_cloud_session_proactive_refresh_and_401_retry() -> None:
 
     acquire_calls = 0
 
-    def fake_acquire() -> None:
+    def fake_acquire(*, expected_old_token: str | None = None) -> None:
         nonlocal acquire_calls
+        if expected_old_token is not None and session.room_token != expected_old_token:
+            return
         acquire_calls += 1
         session.room_token = f"fresh-token-{acquire_calls}"
         session.room_url = "https://rooms.example.test/room/asset-1"
@@ -477,3 +479,81 @@ def test_cw18_cw19_style_name_alias_and_revision_cache() -> None:
         assert font.glyphs["A"].drawings[0].width == 720
     finally:
         font.close()
+
+
+def test_cw36_parallel_live_tail_401_coalesces_room_token_refresh() -> None:
+    """CW-36: Parallel fetch_live_tail workers hitting 401 coalesce into a single room-token refresh."""
+    import io
+    import threading
+    import time
+    import urllib.error
+
+    from counterpunch.cloud import CloudSession
+
+    session = CloudSession(
+        asset_id="asset-cw36",
+        api_token="api-tok",
+        api_url="https://counterpunch.space",
+        read_only=False,
+        room_token="expired-tok",
+        room_url="https://rooms.counterpunch.space/r/asset-cw36",
+        room_token_acquired_at=time.monotonic(),
+    )
+
+    refresh_calls = 0
+    refresh_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    def fake_urlopen(req: Any, **kwargs: Any) -> FakeResp:
+        nonlocal refresh_calls
+        url = req.full_url
+        if url.endswith("/room-token"):
+            time.sleep(0.05)
+            with refresh_lock:
+                refresh_calls += 1
+            return FakeResp(
+                json.dumps(
+                    {
+                        "token": "fresh-tok",
+                        "roomUrl": "https://rooms.counterpunch.space/r/asset-cw36",
+                        "role": "editor",
+                    }
+                ).encode("utf-8")
+            )
+        auth = req.headers.get("Authorization", "")
+        if auth == "Bearer expired-tok":
+            barrier.wait(timeout=5)
+            raise urllib.error.HTTPError(
+                url, 401, "Unauthorized", {}, io.BytesIO(b"expired")
+            )
+        assert auth == "Bearer fresh-tok"
+        return FakeResp(b'{"updates": []}')
+
+    requested = [f"glyph:g-{i}" for i in range(4)]
+    pack_bytes = _encode_cpk1({sid: f"ckpt-{sid}".encode() for sid in requested})
+
+    def fake_urlopen_with_pack(req: Any, **kwargs: Any) -> FakeResp:
+        if req.full_url.endswith("/pack"):
+            return FakeResp(pack_bytes)
+        return fake_urlopen(req, **kwargs)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen_with_pack):
+        updates = session.fetch_shard_updates(requested)
+
+    assert refresh_calls == 1, f"expected 1 coalesced room-token refresh, got {refresh_calls}"
+    assert session.room_token == "fresh-tok"
+    assert len(updates) == 4

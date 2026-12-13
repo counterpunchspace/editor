@@ -200,40 +200,61 @@ impl SessionArena {
     }
 
     /// Merge remote binary Yjs v1 updates into a cloud font's live `yrs::Doc`
-    /// shards, re-hydrate the base font, preserve any unpushed local `FontDelta`
-    /// edits on top, and re-settle automatic composites.
+    /// shards, letting `yrs` CRDT-merge any unpushed local edits with remote
+    /// sibling edits at the field/key/anchor/kerning-pair level, re-hydrate
+    /// the merged font, and re-settle automatic composites.
     #[cfg(feature = "ydoc")]
     pub fn apply_cloud_remote_updates(
         &mut self,
         handle: FontHandle,
         updates: &[(&str, &[u8])],
     ) -> CoreResult<()> {
-        let (local_delta, dirty, automatics) = {
+        let (dirty, automatics, staged_font) = {
             let slot = self.slot(handle)?;
             if slot.cloud_state.is_none() {
                 return Err(CoreError::InvalidArgument(
                     "Font was not opened from cloud".into(),
                 ));
             }
-            (
-                slot.layer.flatten_delta(),
-                slot.layer.dirty_report(),
-                slot.options.automatics,
-            )
+            let dirty = slot.layer.dirty_report();
+            let staged_font = if !dirty.is_empty() {
+                Some(slot.layer.materialize_font(None))
+            } else {
+                None
+            };
+            (dirty, slot.options.automatics, staged_font)
         };
 
         let merged_base = {
             let slot = self.slot_mut_unchecked(handle)?;
             let state = slot.cloud_state.as_mut().unwrap();
+            if let Some(font) = &staged_font {
+                let dirty_glyphs: Vec<String> = dirty
+                    .modified_glyphs
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let removed_glyphs: Vec<String> = dirty
+                    .deleted_glyphs
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let core_dirty = dirty.stations_dirty
+                    || dirty.axes_dirty
+                    || dirty.instances_dirty
+                    || dirty.features_dirty
+                    || dirty.names_dirty
+                    || dirty.kerning_groups_dirty
+                    || dirty.glyph_order_dirty
+                    || dirty.format_specific_dirty
+                    || dirty.font_info_dirty;
+                state.stage_local_edits(font, &dirty_glyphs, &removed_glyphs, core_dirty)?;
+            }
             state.apply_remote_updates(updates)?
         };
 
         let slot = self.slot_mut_unchecked(handle)?;
-        let mut next_layer = FontLayer::from_base(Arc::new(merged_base));
-        if !dirty.is_empty() {
-            next_layer.apply_delta(&local_delta);
-        }
-        slot.layer = next_layer;
+        slot.layer = FontLayer::from_base(Arc::new(merged_base));
         slot.revision = slot.revision.wrapping_add(1);
 
         if automatics && !dirty.modified_glyphs.is_empty() {
@@ -2013,5 +2034,125 @@ impl SessionArena {
             slot.revision = slot.revision.wrapping_add(1);
         }
         Ok(removed)
+    }
+}
+
+#[cfg(all(test, feature = "ydoc"))]
+mod cloud_pull_merge_tests {
+    use super::*;
+    use yrs::{Any, ArrayPrelim, Doc, Map as YMapTrait, ReadTxn, Transact, WriteTxn};
+
+    #[test]
+    fn cw33_pull_while_dirty_preserves_remote_sibling_edit_and_push() {
+        // 1. Seed a minimal cloud room with one station ("m1") and glyph "A" (width 600, no anchors).
+        let core_doc = Doc::new();
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "masters", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+        }
+        let empty_core = core_doc
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let mut seed_arena = SessionArena::new();
+        let seed_h = seed_arena
+            .open_cloud_document_set(&[("font-core", &empty_core)], false)
+            .unwrap();
+        {
+            let slot = seed_arena.slot_mut_unchecked(seed_h).unwrap();
+            let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+            master.id = "m1".to_string();
+            slot.layer.stations_mut().push(master);
+
+            let mut glyph = babelfont::Glyph::new("A");
+            let mut layer = babelfont::Layer::new(600.0);
+            layer.id = Some("l1".to_string());
+            layer.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            glyph.layers.push(layer);
+            slot.layer.put_glyph(glyph, None);
+        }
+        let seed_updates = seed_arena.export_cloud_push_updates(seed_h).unwrap();
+        let mut initial_docs: Vec<(&str, &[u8])> = vec![("font-core", &empty_core)];
+        for (sid, bytes) in &seed_updates {
+            initial_docs.push((sid.as_str(), bytes.as_slice()));
+        }
+
+        // 2. Open two independent cloud sessions (local and peer) from the same initial room state.
+        let mut local = SessionArena::new();
+        let local_h = local
+            .open_cloud_document_set(&initial_docs, false)
+            .unwrap();
+
+        let mut peer = SessionArena::new();
+        let peer_h = peer
+            .open_cloud_document_set(&initial_docs, false)
+            .unwrap();
+
+        // 3. Local edits width on glyph "A" (600 -> 750), leaving local dirty.
+        local.set_drawing_width(local_h, "A", "l1", 750.0).unwrap();
+
+        // 4. Remote peer adds anchor "top" at (300, 700) on glyph "A" and pushes.
+        peer.add_anchor(peer_h, "A", "l1", 300.0, 700.0, "top".to_string())
+            .unwrap();
+        let remote_updates = peer.export_cloud_push_updates(peer_h).unwrap();
+        peer.commit_cloud_push(peer_h).unwrap();
+        assert!(!remote_updates.is_empty());
+
+        // 5. Local pulls remote updates while dirty.
+        let remote_refs: Vec<(&str, &[u8])> = remote_updates
+            .iter()
+            .map(|(sid, bytes)| (sid.as_str(), bytes.as_slice()))
+            .collect();
+        local
+            .apply_cloud_remote_updates(local_h, &remote_refs)
+            .unwrap();
+
+        // Both local width (750) and remote anchor ("top" @ 300, 700) must survive locally.
+        {
+            let local_a = local.slot(local_h).unwrap().layer.get_glyph("A").unwrap();
+            let l = &local_a.layers[0];
+            assert_eq!(l.width, 750.0, "local width edit must survive pull");
+            assert_eq!(
+                l.anchors.len(),
+                1,
+                "remote anchor must survive pull while dirty"
+            );
+            assert_eq!(l.anchors[0].name, "top");
+            assert_eq!((l.anchors[0].x, l.anchors[0].y), (300.0, 700.0));
+        }
+
+        // 6. Local pushes its staged edits; applying them to peer must preserve peer's remote anchor.
+        let local_push = local.export_cloud_push_updates(local_h).unwrap();
+        assert!(
+            !local_push.is_empty(),
+            "staged local edits must still be emitted on subsequent push"
+        );
+        let local_push_refs: Vec<(&str, &[u8])> = local_push
+            .iter()
+            .map(|(sid, bytes)| (sid.as_str(), bytes.as_slice()))
+            .collect();
+        peer.apply_cloud_remote_updates(peer_h, &local_push_refs)
+            .unwrap();
+
+        let peer_a = peer.slot(peer_h).unwrap().layer.get_glyph("A").unwrap();
+        let pl = &peer_a.layers[0];
+        assert_eq!(pl.width, 750.0, "peer must receive local width edit");
+        assert_eq!(
+            pl.anchors.len(),
+            1,
+            "local push must NOT delete peer's remote anchor"
+        );
+        assert_eq!(pl.anchors[0].name, "top");
+        assert_eq!((pl.anchors[0].x, pl.anchors[0].y), (300.0, 700.0));
     }
 }

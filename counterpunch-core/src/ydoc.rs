@@ -490,17 +490,18 @@ impl CloudRoomState {
             .map_err(|e| CoreError::Hydration(format!("Failed to deserialize hydrated font: {e}")))
     }
 
-    /// Encode minimal incremental Yjs v1 updates (`encode_diff_v1`) for every
-    /// modified glyph and font-core/layout shard relative to the last committed
-    /// `yrs::Doc` state. Retry-safe: uncommitted base state vectors are retained
-    /// in `pending_base_sv` until `commit_push()` is called.
-    pub fn encode_push_updates(
+    /// Stage pending local edits into `self.docs` and record pre-mutation base
+    /// state vectors in `self.pending_base_sv` (without clearing or encoding
+    /// diffs yet). Called by both `apply_cloud_remote_updates` (so `yrs` merges
+    /// local + remote edits at the field/key/anchor/kerning-pair level) and
+    /// `encode_push_updates`.
+    pub fn stage_local_edits(
         &mut self,
         font: &Font,
         dirty_glyphs: &[String],
         removed_glyphs: &[String],
         core_dirty: bool,
-    ) -> CoreResult<Vec<(String, Vec<u8>)>> {
+    ) -> CoreResult<()> {
         let mut touched_core = core_dirty || !removed_glyphs.is_empty();
         let mut catalog_glyphs: Vec<(String, String)> = Vec::new(); // (glyph_id, glyph_name) for added + dirty glyphs
         let mut removed_shard_ids: Vec<String> = Vec::new();
@@ -734,6 +735,22 @@ impl CloudRoomState {
                     .or_insert(before_sv);
             }
         }
+
+        Ok(())
+    }
+
+    /// Encode minimal incremental Yjs v1 updates (`encode_diff_v1`) for every
+    /// modified glyph and font-core/layout shard relative to the last committed
+    /// `yrs::Doc` state. Retry-safe: uncommitted base state vectors are retained
+    /// in `pending_base_sv` until `commit_push()` is called.
+    pub fn encode_push_updates(
+        &mut self,
+        font: &Font,
+        dirty_glyphs: &[String],
+        removed_glyphs: &[String],
+        core_dirty: bool,
+    ) -> CoreResult<Vec<(String, Vec<u8>)>> {
+        self.stage_local_edits(font, dirty_glyphs, removed_glyphs, core_dirty)?;
 
         // Emit diffs for every shard with uncommitted mutations relative to its
         // pre-push base state vector (retry-safe across partial push failures),

@@ -205,13 +205,14 @@ class CloudSession:
 
     def _ensure_fresh_room_token(self) -> None:
         with self._token_lock:
+            old_token = self.room_token
             needs_refresh = (
                 not self.room_token
                 or not self.room_url
                 or (time.monotonic() - self.room_token_acquired_at) > ROOM_TOKEN_REFRESH_AGE_SECONDS
             )
         if needs_refresh:
-            self.acquire_room_token()
+            self.acquire_room_token(expected_old_token=old_token)
 
     def _request_with_retry(
         self,
@@ -228,6 +229,7 @@ class CloudSession:
         refreshed_token = False
         transient_attempt = 0
         while True:
+            used_token = self.room_token
             req = make_request()
             try:
                 with urllib.request.urlopen(
@@ -247,7 +249,7 @@ class CloudSession:
                 if exc.code in (401, 403):
                     if allow_token_refresh and not refreshed_token:
                         refreshed_token = True
-                        self.acquire_room_token()
+                        self.acquire_room_token(expected_old_token=used_token)
                         continue
                     raise PermissionError(
                         f"{auth_error_label} ({exc.code}): {err_body}"
@@ -281,8 +283,10 @@ class CloudSession:
                     continue
                 raise RuntimeError(f"{error_label} (network error): {exc}") from exc
 
-    def acquire_room_token(self) -> None:
+    def acquire_room_token(self, *, expected_old_token: str | None = None) -> None:
         with self._token_lock:
+            if expected_old_token is not None and self.room_token != expected_old_token:
+                return
             base = self.api_url.rstrip("/")
             url = f"{base}/api/cloud/assets/{self.asset_id}/room-token"
             body = json.dumps({"roomLayout": 2, "readOnly": self.read_only}).encode("utf-8")

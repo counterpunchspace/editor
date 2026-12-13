@@ -86,7 +86,13 @@ openstep-plist = { path = \"$LOCAL_GLYPHSLIB/openstep-plist\" }
 fi
 if [ -n "$LOCAL_PATCHES" ]; then
     mkdir -p "$SCRIPT_DIR/.cargo"
-    printf '%s' "$LOCAL_PATCHES" > "$SCRIPT_DIR/.cargo/config.toml"
+    TMP_CARGO_CFG="$SCRIPT_DIR/.cargo/config.toml.tmp"
+    printf '%s' "$LOCAL_PATCHES" > "$TMP_CARGO_CFG"
+    if [ ! -f "$SCRIPT_DIR/.cargo/config.toml" ] || ! cmp -s "$TMP_CARGO_CFG" "$SCRIPT_DIR/.cargo/config.toml"; then
+        mv "$TMP_CARGO_CFG" "$SCRIPT_DIR/.cargo/config.toml"
+    else
+        rm -f "$TMP_CARGO_CFG"
+    fi
     # A patch whose version differs from Cargo.lock is silently ignored, so
     # check that every local checkout is really in the build.
     if cargo metadata --format-version 1 --manifest-path "$SCRIPT_DIR/Cargo.toml" 2>&1 >/dev/null \

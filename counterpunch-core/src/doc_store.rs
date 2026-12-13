@@ -1093,6 +1093,39 @@ impl RustDoc {
         None
     }
 
+    /// Stream JSON directly from `TypedGlyph`, `TypedLayerSliceSer`,
+    /// `TypedLayerSer`, `TypedShapeSliceSer`, `TypedShapeSer`,
+    /// `TypedNodeSliceSer`, and `TypedGuideSliceSer` with zero intermediate
+    /// `serde_json::Value` DOM allocation, falling back to `get_path` for
+    /// `Raw` slots, font metadata, and rare sub-paths.
+    pub fn get_path_json_string(
+        &self,
+        path: &[PathSeg],
+    ) -> Result<Option<String>, serde_json::Error> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        if let PathSeg::Key(k) = &path[0] {
+            if k == "glyphs" {
+                if path.len() == 1 {
+                    return Ok(Some(serde_json::to_string(&self.glyphs)?));
+                }
+                let Some(g_idx) = self.resolve_glyph_index(&path[1]) else {
+                    return Ok(None);
+                };
+                if let GlyphSlot::Typed(t) = &self.glyphs[g_idx] {
+                    if let Some(res) = get_typed_glyph_path_json_string(t, &path[2..]) {
+                        return res;
+                    }
+                }
+            }
+        }
+        match self.get_path(path) {
+            Some(v) => Ok(Some(serde_json::to_string(v.as_ref())?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_path_kind(&self, path: &[PathSeg]) -> u8 {
         if path.is_empty() {
             return 7;
@@ -2262,6 +2295,93 @@ fn get_glyph_slot_path<'a>(slot: &'a GlyphSlot, sub: &[PathSeg]) -> Option<Cow<'
     }
 }
 
+fn get_typed_glyph_path_json_string(
+    t: &TypedGlyph,
+    sub: &[PathSeg],
+) -> Option<Result<Option<String>, serde_json::Error>> {
+    let g = t.glyph.as_ref();
+    let emit_smooth = (t.json_flags & FLAG_EMIT_SMOOTH_FALSE) != 0;
+    match sub {
+        [] => Some(serde_json::to_string(t).map(Some)),
+        [PathSeg::Key(k)] if k == "layers" => {
+            Some(serde_json::to_string(&TypedLayerSliceSer(&g.layers, t.json_flags)).map(Some))
+        }
+        [PathSeg::Key(k), PathSeg::Index(l)] if k == "layers" => match g.layers.get(*l) {
+            Some(layer) => {
+                Some(serde_json::to_string(&TypedLayerSer(layer, t.json_flags)).map(Some))
+            }
+            None => Some(Ok(None)),
+        },
+        [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)] if k == "layers" => {
+            let Some(layer) = g.layers.get(*l) else {
+                return Some(Ok(None));
+            };
+            match f.as_str() {
+                "shapes" => {
+                    Some(serde_json::to_string(&TypedShapeSliceSer(&layer.shapes, emit_smooth)).map(Some))
+                }
+                "guides" => {
+                    if layer.guides.is_empty() && (t.json_flags & FLAG_EMIT_EMPTY_GUIDES) == 0 {
+                        Some(Ok(None))
+                    } else {
+                        Some(serde_json::to_string(&TypedGuideSliceSer(&layer.guides)).map(Some))
+                    }
+                }
+                "anchors" => {
+                    if layer.anchors.is_empty() && (t.json_flags & FLAG_EMIT_EMPTY_ANCHORS) == 0 {
+                        Some(Ok(None))
+                    } else {
+                        Some(serde_json::to_string(&layer.anchors).map(Some))
+                    }
+                }
+                _ => None,
+            }
+        }
+        [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si)]
+            if k == "layers" && s == "shapes" =>
+        {
+            match g.layers.get(*l).and_then(|ly| ly.shapes.get(*si)) {
+                Some(shape) => {
+                    Some(serde_json::to_string(&TypedShapeSer(shape, emit_smooth)).map(Some))
+                }
+                None => Some(Ok(None)),
+            }
+        }
+        [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n)]
+            if k == "layers" && s == "shapes" && n == "nodes" =>
+        {
+            match g.layers.get(*l).and_then(|ly| ly.shapes.get(*si)) {
+                Some(babelfont::Shape::Path(p)) => {
+                    Some(serde_json::to_string(&TypedNodeSliceSer(&p.nodes, emit_smooth)).map(Some))
+                }
+                _ => Some(Ok(None)),
+            }
+        }
+        [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n), PathSeg::Index(ni)]
+            if k == "layers" && s == "shapes" && n == "nodes" =>
+        {
+            match g.layers.get(*l).and_then(|ly| ly.shapes.get(*si)) {
+                Some(babelfont::Shape::Path(p)) => match p.nodes.get(*ni) {
+                    Some(node) => {
+                        Some(serde_json::to_string(&TypedNodeSer(node, emit_smooth)).map(Some))
+                    }
+                    None => Some(Ok(None)),
+                },
+                _ => Some(Ok(None)),
+            }
+        }
+        [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(gd), PathSeg::Index(gi)]
+            if k == "layers" && gd == "guides" =>
+        {
+            match g.layers.get(*l).and_then(|ly| ly.guides.get(*gi)) {
+                Some(guide) => Some(serde_json::to_string(&TypedGuideSer(guide)).map(Some)),
+                None => Some(Ok(None)),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn get_typed_glyph_path(t: &TypedGlyph, sub: &[PathSeg]) -> Option<Value> {
     if sub.is_empty() {
         return Some(t.to_value());
@@ -2738,6 +2858,65 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                         return true;
                     }
                 }
+                [PathSeg::Key(k), PathSeg::Index(l)] if k == "layers" => {
+                    if *l < t.glyph.layers.len() {
+                        if let Some(lo) = value.as_object() {
+                            let guides_ok = lo
+                                .get("guides")
+                                .and_then(Value::as_array)
+                                .is_none_or(|guides| {
+                                    !guides.iter().any(|gd| {
+                                        gd.as_object().is_some_and(|go| {
+                                            go.contains_key("angle")
+                                                || go.get("pos").is_some_and(Value::is_array)
+                                        })
+                                    })
+                                });
+                            if lo.contains_key("shapes")
+                                && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
+                                && guides_ok
+                            {
+                                if let Ok(layer) =
+                                    serde_json::from_value::<babelfont::Layer>(value.clone())
+                                {
+                                    let no_opaque = layer.shapes.iter().all(|s| {
+                                        matches!(
+                                            s,
+                                            babelfont::Shape::Path(_)
+                                                | babelfont::Shape::Component(_)
+                                        )
+                                    });
+                                    if no_opaque {
+                                        if lo.contains_key("anchors") {
+                                            t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
+                                        }
+                                        if lo.contains_key("guides") {
+                                            t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
+                                        }
+                                        if lo.contains_key("format_specific") {
+                                            t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                                        }
+                                        if let Some(Value::Array(shapes)) = lo.get("shapes") {
+                                            if shapes.iter().any(|s| {
+                                                s.get("nodes").and_then(Value::as_array).is_some_and(
+                                                    |nodes| {
+                                                        nodes
+                                                            .iter()
+                                                            .any(|n| n.get("smooth").is_some())
+                                                    },
+                                                )
+                                            }) {
+                                                t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                            }
+                                        }
+                                        Arc::make_mut(&mut t.glyph).layers[*l] = layer;
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
                     if k == "layers" && f == "width" =>
                 {
@@ -2745,6 +2924,141 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                         if *l < t.glyph.layers.len() {
                             Arc::make_mut(&mut t.glyph).layers[*l].width = w as f32;
                             return true;
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
+                    if k == "layers" && f == "shapes" =>
+                {
+                    if *l < t.glyph.layers.len() {
+                        if let Some(arr) = value.as_array() {
+                            if let Ok(shapes) =
+                                serde_json::from_value::<Vec<babelfont::Shape>>(value.clone())
+                            {
+                                let no_opaque = shapes.iter().all(|s| {
+                                    matches!(
+                                        s,
+                                        babelfont::Shape::Path(_) | babelfont::Shape::Component(_)
+                                    )
+                                });
+                                if no_opaque {
+                                    if arr.iter().any(|s| {
+                                        s.get("nodes").and_then(Value::as_array).is_some_and(
+                                            |nodes| nodes.iter().any(|n| n.get("smooth").is_some()),
+                                        )
+                                    }) {
+                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                    }
+                                    Arc::make_mut(&mut t.glyph).layers[*l].shapes = shapes;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
+                    if k == "layers" && f == "anchors" =>
+                {
+                    if *l < t.glyph.layers.len() && value.is_array() {
+                        if let Ok(anchors) =
+                            serde_json::from_value::<Vec<babelfont::Anchor>>(value.clone())
+                        {
+                            t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
+                            Arc::make_mut(&mut t.glyph).layers[*l].anchors = anchors;
+                            return true;
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
+                    if k == "layers" && f == "guides" =>
+                {
+                    if *l < t.glyph.layers.len() {
+                        if let Some(arr) = value.as_array() {
+                            let has_legacy = arr.iter().any(|gd| {
+                                gd.as_object().is_some_and(|go| {
+                                    go.contains_key("angle")
+                                        || go.get("pos").is_some_and(Value::is_array)
+                                })
+                            });
+                            if !has_legacy {
+                                if let Ok(guides) =
+                                    serde_json::from_value::<Vec<babelfont::Guide>>(value.clone())
+                                {
+                                    t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
+                                    Arc::make_mut(&mut t.glyph).layers[*l].guides = guides;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f)]
+                    if k == "layers" && f == "format_specific" =>
+                {
+                    if *l < t.glyph.layers.len() && value.is_object() {
+                        if let Ok(fs) =
+                            serde_json::from_value::<babelfont::FormatSpecific>(value.clone())
+                        {
+                            t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                            Arc::make_mut(&mut t.glyph).layers[*l].format_specific = fs;
+                            return true;
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(f), PathSeg::Key(fk)]
+                    if k == "layers" && f == "format_specific" =>
+                {
+                    if *l < t.glyph.layers.len() {
+                        Arc::make_mut(&mut t.glyph).layers[*l]
+                            .format_specific
+                            .insert(fk.clone(), value);
+                        t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                        return true;
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si)]
+                    if k == "layers" && s == "shapes" =>
+                {
+                    if *l < t.glyph.layers.len() && *si < t.glyph.layers[*l].shapes.len() {
+                        if let Ok(shape) =
+                            serde_json::from_value::<babelfont::Shape>(value.clone())
+                        {
+                            if matches!(
+                                shape,
+                                babelfont::Shape::Path(_) | babelfont::Shape::Component(_)
+                            ) {
+                                if let Some(nodes) = value.get("nodes").and_then(Value::as_array) {
+                                    if nodes.iter().any(|n| n.get("smooth").is_some()) {
+                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                    }
+                                }
+                                Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si] = shape;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                [PathSeg::Key(k), PathSeg::Index(l), PathSeg::Key(s), PathSeg::Index(si), PathSeg::Key(n)]
+                    if k == "layers" && s == "shapes" && n == "nodes" =>
+                {
+                    if matches!(
+                        t.glyph.layers.get(*l).and_then(|ly| ly.shapes.get(*si)),
+                        Some(babelfont::Shape::Path(_))
+                    ) {
+                        if let Some(arr) = value.as_array() {
+                            if let Ok(nodes) =
+                                serde_json::from_value::<Vec<babelfont::Node>>(value.clone())
+                            {
+                                if arr.iter().any(|nd| nd.get("smooth").is_some()) {
+                                    t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+                                }
+                                if let babelfont::Shape::Path(p) =
+                                    &mut Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si]
+                                {
+                                    p.nodes = nodes;
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
@@ -3720,5 +4034,277 @@ mod tests {
             !shared.glyph_universe.contains(&SmolStr::new("DeletedGlyph")),
             "tombstoned glyphCatalog entries must not appear in glyph_universe"
         );
+    }
+
+    #[test]
+    fn cw34_typed_fast_path_set_roundtrips_and_fallback_safety() {
+        let mut store = RustDocStore::new();
+        let h = store
+            .open_json(
+                r#"{
+                    "upm": 1000,
+                    "glyphs": [{
+                        "id": "g1",
+                        "name": "A",
+                        "category": "Base",
+                        "layers": [{
+                            "id": "l1",
+                            "width": 600,
+                            "master": {"type": "DefaultForMaster", "master": "m1"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 0.0, "y": 0.0, "nodetype": "Line"},
+                                    {"x": 100.0, "y": 0.0, "nodetype": "Line"},
+                                    {"x": 100.0, "y": 500.0, "nodetype": "Line"}
+                                ],
+                                "closed": true
+                            }]
+                        }]
+                    }]
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 1);
+
+        // 1. Set shapes[0].nodes in-place (stays Typed, sets FLAG_EMIT_SMOOTH_FALSE)
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("nodes".into()),
+            ],
+            serde_json::json!([
+                {"x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false},
+                {"x": 200.0, "y": 20.0, "nodetype": "Line", "smooth": true}
+            ]),
+        ));
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 1);
+        let nodes_v = store
+            .get(h)
+            .unwrap()
+            .get_path(&[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("nodes".into()),
+            ])
+            .unwrap();
+        assert_eq!(nodes_v.as_array().unwrap().len(), 2);
+        assert_eq!(nodes_v[0]["smooth"], false);
+
+        // 2. Set shapes[0] in-place
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+            ],
+            serde_json::json!({
+                "nodes": [{"x": 5.0, "y": 6.0, "nodetype": "Line", "smooth": false}],
+                "closed": false
+            }),
+        ));
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 1);
+
+        // 3. Set anchors, guides, format_specific, format_specific[k] in-place
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("anchors".into()),
+            ],
+            serde_json::json!([{"name": "top", "x": 300.0, "y": 700.0}]),
+        ));
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("guides".into()),
+            ],
+            serde_json::json!([{"pos": {"x": 0.0, "y": 500.0, "angle": 0.0}, "name": "mid"}]),
+        ));
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+            ],
+            serde_json::json!({"com.example.a": 1}),
+        ));
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("format_specific".into()),
+                PathSeg::Key("com.example.b".into()),
+            ],
+            serde_json::json!("hello"),
+        ));
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 1);
+
+        // 4. Set layers[0] in-place
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+            ],
+            serde_json::json!({
+                "id": "l1",
+                "width": 720.0,
+                "master": {"type": "DefaultForMaster", "master": "m1"},
+                "shapes": [],
+                "anchors": [],
+                "guides": [],
+                "format_specific": {}
+            }),
+        ));
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 1);
+        assert_eq!(store.get(h).unwrap().drawing_get_width(0, 0), 720.0);
+
+        // 5. Fallback safety: legacy guide format falls back to Raw losslessly
+        assert!(store.get_mut(h).unwrap().set_path(
+            &[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("guides".into()),
+            ],
+            serde_json::json!([{"pos": [10, 20], "angle": 45}]),
+        ));
+        assert_eq!(store.get(h).unwrap().typed_glyph_count(), 0);
+        let legacy_guides = store
+            .get(h)
+            .unwrap()
+            .get_path(&[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("guides".into()),
+            ])
+            .unwrap();
+        assert_eq!(legacy_guides[0]["angle"], 45);
+    }
+
+    #[test]
+    fn cw35_get_path_json_string_matches_get_path() {
+        let mut store = RustDocStore::new();
+        let h = store
+            .open_json(
+                r#"{
+                    "upm": 1000,
+                    "glyphs": [{
+                        "id": "g1",
+                        "name": "A",
+                        "category": "Base",
+                        "layers": [{
+                            "id": "l1",
+                            "width": 600,
+                            "master": {"type": "DefaultForMaster", "master": "m1"},
+                            "shapes": [{
+                                "nodes": [
+                                    {"x": 0.0, "y": 0.0, "nodetype": "Line", "smooth": false},
+                                    {"x": 100.0, "y": 500.0, "nodetype": "Line", "smooth": true}
+                                ],
+                                "closed": true
+                            }],
+                            "anchors": [{"name": "top", "x": 300.0, "y": 700.0}],
+                            "guides": [{"pos": {"x": 0.0, "y": 500.0, "angle": 0.0}, "name": "mid"}]
+                        }]
+                    }]
+                }"#,
+            )
+            .unwrap();
+        let doc = store.get(h).unwrap();
+        assert_eq!(doc.typed_glyph_count(), 1);
+
+        let paths: Vec<Vec<PathSeg>> = vec![
+            vec![PathSeg::Key("upm".into())],
+            vec![PathSeg::Key("glyphs".into()), PathSeg::Index(0)],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("shapes".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("nodes".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("guides".into()),
+            ],
+            vec![
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("layers".into()),
+                PathSeg::Index(0),
+                PathSeg::Key("anchors".into()),
+            ],
+        ];
+        for p in &paths {
+            let streamed = doc.get_path_json_string(p).unwrap().unwrap();
+            let via_val = serde_json::to_string(doc.get_path(p).unwrap().as_ref()).unwrap();
+            let v1: Value = serde_json::from_str(&streamed).unwrap();
+            let v2: Value = serde_json::from_str(&via_val).unwrap();
+            assert_eq!(v1, v2, "mismatch for path {:?}", p);
+        }
+        assert!(doc
+            .get_path_json_string(&[
+                PathSeg::Key("glyphs".into()),
+                PathSeg::Index(99),
+            ])
+            .unwrap()
+            .is_none());
     }
 }
