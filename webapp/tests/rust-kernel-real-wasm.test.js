@@ -235,5 +235,32 @@ function decodePackedShape(packed) {
                 wasm.doc_close(docHandle);
             }
         });
+
+        test('PM-19: setting leftMetricsKey/rightMetricsKey on a typed RustDoc drawing with empty format_specific succeeds', () => {
+            const {
+                openRustDoc,
+                createRustDocRootView,
+                closeRustDoc
+            } = require('../js/rust-doc-store');
+            const { Font } = require('../js/babelfont-model');
+
+            const docHandle = openRustDoc(makeMinimalFontJson());
+            try {
+                const proxy = createRustDocRootView(docHandle);
+                const font = new Font(proxy);
+                const glyph = font.findGlyph('A');
+                const drawing = glyph.drawings[0];
+                expect(drawing).toBeDefined();
+                expect(drawing.leftMetricsKey).toBeUndefined();
+
+                drawing.leftMetricsKey = '=+15';
+                drawing.rightMetricsKey = '=-10';
+
+                expect(drawing.leftMetricsKey).toBe('==+15');
+                expect(drawing.rightMetricsKey).toBe('==-10');
+            } finally {
+                closeRustDoc(docHandle);
+            }
+        });
     }
 );

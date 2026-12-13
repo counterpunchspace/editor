@@ -4676,31 +4676,6 @@ function getModelFormatSpecific(
         .format_specific;
 }
 
-function ensureModelFormatSpecific(
-    modelObj: ModelBase
-): Record<string, Unsafe> {
-    assertModelMutationAllowed();
-    const data = modelObj.toJSON() as {
-        format_specific?: Record<string, Unsafe>;
-    };
-
-    if (!data.format_specific) {
-        data.format_specific = {};
-        try {
-            recordPathChangeAndMarkDirty(
-                [...modelObj.getPath(), 'format_specific'],
-                undefined,
-                data.format_specific
-            );
-        } catch (error) {
-            delete data.format_specific;
-            throw error;
-        }
-    }
-
-    return data.format_specific;
-}
-
 function setFormatSpecificKey(
     modelObj: ModelBase,
     key: string,
@@ -4735,8 +4710,25 @@ function setFormatSpecificKey(
         return;
     }
 
-    const hadFormatSpecific = Boolean(data.format_specific);
-    const formatSpecific = ensureModelFormatSpecific(modelObj);
+    if (!data.format_specific) {
+        // Assign a non-empty object directly: typed RustDoc slots omit empty
+        // `FormatSpecific` maps on serialization (`skip_serializing_if = is_empty`),
+        // so assigning `{}` and reading `data.format_specific` back yields `undefined`.
+        data.format_specific = { [key]: value };
+        try {
+            recordPathChangeAndMarkDirty(
+                [...modelObj.getPath(), 'format_specific', key],
+                undefined,
+                value
+            );
+        } catch (error) {
+            delete data.format_specific;
+            throw error;
+        }
+        return;
+    }
+
+    const formatSpecific = data.format_specific;
     const hadKey = Object.prototype.hasOwnProperty.call(formatSpecific, key);
     const oldValue = cloneForHistory(formatSpecific[key]);
     formatSpecific[key] = value;
@@ -4751,9 +4743,6 @@ function setFormatSpecificKey(
             formatSpecific[key] = oldValue;
         } else {
             delete formatSpecific[key];
-        }
-        if (!hadFormatSpecific) {
-            delete data.format_specific;
         }
         throw error;
     }
@@ -14547,7 +14536,9 @@ function pluginValuesBag(
     pluginId: string
 ): Record<string, unknown> {
     if (!owner.format_specific || typeof owner.format_specific !== 'object') {
-        owner.format_specific = {};
+        owner.format_specific = {
+            [FONT_PLUGIN_SETTINGS_KEY]: { [pluginId]: { values: {} } }
+        };
     }
     const root = owner.format_specific;
     if (
