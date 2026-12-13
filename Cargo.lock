@@ -2669,8 +2669,6 @@ dependencies = [
 [[package]]
 name = "yrs"
 version = "0.18.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da227d69095141c331d9b60c11496d0a3c6505cd9f8e200898b197219e8e394f"
 dependencies = [
  "arc-swap",
  "atomic_refcell",

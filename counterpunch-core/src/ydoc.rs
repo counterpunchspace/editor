@@ -2680,4 +2680,69 @@ mod stage4b_tests {
             cmap.get(&cat_txn, "g-A").unwrap()
         ));
     }
+
+    #[test]
+    fn ct17b_apply_delete_handles_merged_delete_range_starting_on_gc_block() {
+        // Reproduces seed 1001 step 348:
+        // 1. Client A writes key "k0" (clock 0) and key "free2" (clock 1).
+        // 2. Client B deletes "k0" and compacts with GC so clock 0 becomes Block::GC
+        //    while "free2" at clock 1 is still live.
+        // 3. Peer C applies that compacted state -> its Doc has [GC(0..1), Item(1, "free2")].
+        // 4. Client B then deletes "free2" and compacts again -> DeleteSet merges into [0..2).
+        // 5. Peer C applies the second compacted update -> yrs TransactionMut::apply_delete
+        //    pivots onto GC(0..1) and MUST still delete live Item(1, "free2").
+        let doc_a = Doc::with_client_id(10);
+        {
+            let mut txn = doc_a.transact_mut();
+            let map = txn.get_or_insert_map("layers");
+            map.insert(&mut txn, "k0", "v0");
+            map.insert(&mut txn, "free2", "v2");
+        }
+        let u_initial = doc_a
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        let doc_b = Doc::with_client_id(20);
+        {
+            let mut txn = doc_b.transact_mut();
+            txn.apply_update(Update::decode_v1(&u_initial).unwrap());
+            let map = txn.get_or_insert_map("layers");
+            map.remove(&mut txn, "k0");
+        }
+        // Snapshot 1: clock 0 is GC'd, clock 1 ("free2") is live
+        let u_after_k0_gc = doc_b
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        // Peer C hydrates from Snapshot 1 (so its store has [GC(0..1), Item(1, "free2")])
+        let doc_c = Doc::with_client_id(30);
+        {
+            let mut txn = doc_c.transact_mut();
+            txn.apply_update(Update::decode_v1(&u_after_k0_gc).unwrap());
+            let map = txn.get_map("layers").unwrap();
+            assert!(map.get(&txn, "k0").is_none());
+            assert!(map.get(&txn, "free2").is_some());
+        }
+
+        // Client B deletes "free2" -> merged DeleteSet for client 10 is [0..2)
+        {
+            let mut txn = doc_b.transact_mut();
+            let map = txn.get_or_insert_map("layers");
+            map.remove(&mut txn, "free2");
+        }
+        let u_after_free2_del = doc_b
+            .transact()
+            .encode_state_as_update_v1(&yrs::StateVector::default());
+
+        // Peer C applies Snapshot 2: MUST delete "free2" even though clock 0 is Block::GC!
+        {
+            let mut txn = doc_c.transact_mut();
+            txn.apply_update(Update::decode_v1(&u_after_free2_del).unwrap());
+            let map = txn.get_map("layers").unwrap();
+            assert!(
+                map.get(&txn, "free2").is_none(),
+                "CT-17b: live item following a GC block in a merged DeleteSet range must be deleted"
+            );
+        }
+    }
 }

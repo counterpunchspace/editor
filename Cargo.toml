@@ -23,3 +23,9 @@ debug = 0
 
 [profile.dev-fast.package."*"]
 opt-level = 2
+
+# CT-17b: Patch upstream yrs 0.18.8 TransactionMut::apply_delete where a
+# misplaced closing brace skipped the delete loop whenever a merged DeleteSet
+# range started on a Block::GC (leaving deleted items alive after compaction).
+[patch.crates-io]
+yrs = { path = "vendor/yrs-0.18.8" }
