@@ -1452,6 +1452,8 @@ export async function readFuzzConvergeState(
                                     (k) =>
                                         k !== 'com.counterpunch.cloud' &&
                                         k !== 'space.counterpunch.cloud' &&
+                                        k !==
+                                            'org.context.fonteditor.display_string' &&
                                         rawFs[k] !== null
                                 )
                                 .sort();

@@ -278,7 +278,11 @@ def _normalize_names(names: dict[str, Any] | None) -> dict[str, Any]:
 
 
 _EXCLUDED_FONT_FORMAT_SPECIFIC_KEYS = frozenset(
-    {"com.counterpunch.cloud", "space.counterpunch.cloud"}
+    {
+        "com.counterpunch.cloud",
+        "space.counterpunch.cloud",
+        "org.context.fonteditor.display_string",
+    }
 )
 
 
