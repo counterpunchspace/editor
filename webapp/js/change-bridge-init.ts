@@ -2292,6 +2292,22 @@ function traceLocalCommit(entries: ChangeLogEntry[], documentId?: string) {
  * What a window does to show a collaborator’s cascade ahead of its
  * documents (see remote-cascade-preview.ts).
  */
+function expandGlyphNamesWithComponentDependents(
+    glyphNames: string[]
+): string[] {
+    const expanded = new Set<string>(glyphNames);
+    const fontModel =
+        window.fontManager?.currentFont?.fontModel ?? window.currentFontModel;
+    if (fontModel?.collectComponentDependentGlyphs && expanded.size > 0) {
+        for (const dependentGlyphName of fontModel.collectComponentDependentGlyphs(
+            expanded
+        )) {
+            expanded.add(dependentGlyphName);
+        }
+    }
+    return [...expanded];
+}
+
 export function createRemoteCascadePreviewHost(
     bridge: PatchSyncEngine,
     /**
@@ -2304,9 +2320,14 @@ export function createRemoteCascadePreviewHost(
         if (!glyphNames.length) {
             return;
         }
+        const expandedNames =
+            expandGlyphNamesWithComponentDependents(glyphNames);
         window.dispatchEvent(
             new CustomEvent('glyphChanged', {
-                detail: { glyphName: glyphNames[0], glyphNames }
+                detail: {
+                    glyphName: expandedNames[0],
+                    glyphNames: expandedNames
+                }
             })
         );
     };
@@ -2486,11 +2507,13 @@ export function createLinkedPreviewHost(
             Promise.resolve(false),
         requestCompile: (compile) => requestPreviewOverlayCompile(compile),
         repaint: async (glyphNames) => {
+            const expandedNames =
+                expandGlyphNamesWithComponentDependents(glyphNames);
             window.dispatchEvent(
                 new CustomEvent('glyphChanged', {
                     detail: {
-                        glyphName: glyphNames[0],
-                        glyphNames
+                        glyphName: expandedNames[0],
+                        glyphNames: expandedNames
                     }
                 })
             );
