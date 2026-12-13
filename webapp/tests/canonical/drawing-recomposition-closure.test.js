@@ -1350,4 +1350,132 @@ describe('undo/redo derived-layer resettle helpers', () => {
             changedDrawingTargets.map((target) => target.glyphName).sort()
         ).toEqual(['a', 'adieresis', 'l', 'n']);
     });
+
+    test('CT-33: collaborator touch on derived composite does not block undoing base glyph edit when derived drawings resettle on replay', () => {
+        const fontData = {
+            upm: 1000,
+            version: [1, 0],
+            axes: [],
+            instances: [],
+            masters: [makeStation('M1')],
+            glyphs: [
+                {
+                    name: 'a',
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [],
+                            anchors: [{ name: 'top', x: 250, y: 520 }],
+                            guides: [],
+                            format_specific: {}
+                        }
+                    ]
+                },
+                {
+                    name: 'dieresis',
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 300,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [],
+                            anchors: [{ name: '_top', x: 150, y: 520 }],
+                            guides: [],
+                            format_specific: {}
+                        }
+                    ]
+                },
+                {
+                    name: 'adieresis',
+                    layers: [
+                        {
+                            id: 'M1',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'M1' },
+                            shapes: [
+                                makeComponent('a', 0, 0),
+                                makeComponent('dieresis', 100, 0)
+                            ],
+                            anchors: [],
+                            guides: [],
+                            format_specific: {}
+                        }
+                    ]
+                }
+            ]
+        };
+
+        const bridge = new ChangeBridge('ct-33-derived-undo-test');
+        const font = Font.fromData(JSON.parse(JSON.stringify(fontData)));
+        const prevFontManager = window.fontManager;
+        window.fontManager = {
+            currentFont: { fontModel: font, markDirty: () => {} }
+        };
+        try {
+            bridge.initFromJson(JSON.parse(JSON.stringify(fontData)));
+            const aDrawing = font.findGlyph('a').findDrawingById('M1');
+            const compDrawing = font
+                .findGlyph('adieresis')
+                .findDrawingById('M1');
+
+            // Local user edits base `a/M1` (+20 width) and recomposes derived `adieresis/M1`.
+            const prevA = JSON.parse(
+                JSON.stringify(fontData.glyphs[0].layers[0])
+            );
+            const prevComp = JSON.parse(
+                JSON.stringify(fontData.glyphs[2].layers[0])
+            );
+            const nextA = { ...prevA, width: 520 };
+            const nextComp = { ...prevComp, width: 520 };
+            aDrawing.width = 520;
+            compDrawing.width = 520;
+            bridge.beginTransaction('Arrow key', 'layer', {
+                originatingGlyphName: 'a',
+                originatingDrawingId: 'M1',
+                compileChangeSource: 'outline-editor',
+                compileEditType: 'sidebearing'
+            });
+            bridge.recordChange(['glyphs', 'a', 'layers'], 'M1', prevA, nextA);
+            bridge.recordChange(
+                ['glyphs', 'adieresis', 'layers'],
+                'M1',
+                prevComp,
+                nextComp
+            );
+            bridge.endTransaction();
+
+            // Simulate a late collaborator touch / catch-up arriving on derived `adieresis/M1`
+            // after the local `a/M1` commit (e.g. in-flight HTTP catch-up from an earlier
+            // collaborator cascade or a collaborator anchor edit on `adieresis/M1`).
+            bridge._noteCollaboratorTouches(['glyphs.adieresis:layers.M1']);
+
+            // Because `adieresis/M1` is a derived drawing that resettles on replay,
+            // author-only undo on `a/M1` must STILL succeed (not be falsely blocked).
+            const problems = [];
+            bridge.onHistoryReplayProblem((p) => problems.push(p));
+            const undone = bridge.undo('a', 'M1', null, 'canvas');
+            expect(undone).toBeTruthy();
+            expect(problems).toHaveLength(0);
+            expect(bridge.getDocView().glyphs[0].layers[0].width).toBe(500);
+
+            // Redo back to 520, then record a collaborator touch on the originating glyph `a/M1`.
+            expect(bridge.redo('a', 'M1', null, 'canvas')).toBeTruthy();
+            bridge._noteCollaboratorTouches(['glyphs.a:layers.M1']);
+
+            // Author-only undo on `a/M1` MUST still be blocked when a collaborator touched `a/M1`.
+            const blockedUndo = bridge.undo('a', 'M1', null, 'canvas');
+            expect(blockedUndo).toBeNull();
+            expect(problems).toHaveLength(1);
+            expect(problems[0]).toMatchObject({
+                kind: 'blocked',
+                reason: 'collaborator-edit',
+                historyAction: 'undo'
+            });
+        } finally {
+            window.fontManager = prevFontManager;
+            bridge.destroy();
+        }
+    });
 });

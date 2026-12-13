@@ -21167,8 +21167,22 @@ export class PatchSyncEngine {
             );
             return true;
         }
+        const resettleDerivedDrawings =
+            shouldResettleDerivedDrawingsOnHistoryReplay(
+                item,
+                !!this._getResettleFontModel()
+            );
+        const eligibleEntries = resettleDerivedDrawings
+            ? item.entries.filter(
+                  (entry) =>
+                      !isDerivedDrawingChangePath(
+                          entry.path,
+                          item.originatingGlyphName
+                      )
+              )
+            : item.entries;
         const matchesPath = this._createHistoryPathOverlapMatcher(
-            item.entries.flatMap(conflictTouchPathsForEntry)
+            eligibleEntries.flatMap(conflictTouchPathsForEntry)
         );
         for (let i = this._collaboratorTouches.length - 1; i >= 0; i -= 1) {
             const touch = this._collaboratorTouches[i];
@@ -21189,7 +21203,7 @@ export class PatchSyncEngine {
         // never interpolate, so entries on a background drawing (including
         // contour/shape sub-paths like `layers.<bgId>.shapes.0`) are excluded.
         const { structurallyChangedGlyphs, drawingSetChangedGlyphs } =
-            this._interpolatingConflictGlyphSets(item);
+            this._interpolatingConflictGlyphSets(item, eligibleEntries);
         if (structurallyChangedGlyphs.size > 0) {
             for (
                 let i = this._collaboratorDrawingSetTouches.length - 1;
