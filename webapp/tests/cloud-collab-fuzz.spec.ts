@@ -34189,10 +34189,16 @@ test.describe('cloud collaboration fuzz', () => {
                             vm.panY += targetScreenY - sc.y;
                             gc.render();
                             sc = vm.fontToScreenCoordinates(fontX, fontY);
+                            const anchorSc = vm.fontToScreenCoordinates(
+                                origin.x + Number(topAnchor.x),
+                                (origin.y || 0) + Number(topAnchor.y)
+                            );
                             const rect = gc.canvas.getBoundingClientRect();
                             return {
                                 clientX: rect.left + sc.x,
                                 clientY: rect.top + sc.y,
+                                anchorClientX: rect.left + anchorSc.x,
+                                anchorClientY: rect.top + anchorSc.y,
                                 nx0: Number(node.x),
                                 ny0: Number(node.y),
                                 ax0: Number(topAnchor.x),
@@ -34215,15 +34221,31 @@ test.describe('cloud collaboration fuzz', () => {
                     record(
                         `mixed point+anchor drag (FH-217a / PM-411 + PM-409c): M drags selected node (${contourIndex}:${nodeIndex}) + top anchor on ${dragGlyph}/M1 while O2 commits width +5`
                     );
-                    await mainPage.mouse.move(
-                        preMixedDrag!.clientX,
-                        preMixedDrag!.clientY
+                    let mixedDragStartX = preMixedDrag!.clientX;
+                    let mixedDragStartY = preMixedDrag!.clientY;
+                    await mainPage.mouse.move(mixedDragStartX, mixedDragStartY);
+                    // FH-31: If a random Phase 1 station/drawing guide crosses
+                    // node (0:0), drag from the co-selected `top` anchor instead
+                    // so pointer hit-testing drags the mixed selection, not the guide.
+                    const hitGuideAtNode = await mainPage.evaluate(() =>
+                        Boolean(
+                            (window as any).glyphCanvas?.outlineEditor
+                                ?.hoveredGuideHandle
+                        )
                     );
+                    if (hitGuideAtNode) {
+                        mixedDragStartX = preMixedDrag!.anchorClientX;
+                        mixedDragStartY = preMixedDrag!.anchorClientY;
+                        await mainPage.mouse.move(
+                            mixedDragStartX,
+                            mixedDragStartY
+                        );
+                    }
                     await mainPage.mouse.down();
                     mouseDown = true;
                     await mainPage.mouse.move(
-                        preMixedDrag!.clientX + 24,
-                        preMixedDrag!.clientY - 18,
+                        mixedDragStartX + 24,
+                        mixedDragStartY - 18,
                         { steps: 6 }
                     );
                     await expect
