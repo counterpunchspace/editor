@@ -244,6 +244,29 @@ pub fn sanitize_dangling_axis_references(font: &mut babelfont::Font) {
     }
 }
 
+fn can_compile_already_filtered(font: &babelfont::Font, options: &CompilationOptions) -> bool {
+    if !font.cross_axis_mappings.is_empty() || !font.variation_sequences.is_empty() {
+        return false;
+    }
+    if font
+        .format_specific
+        .get("com.counterpunch.cmap.symbolEncoding")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    if options.produce_varc_table
+        && font
+            .glyphs
+            .iter()
+            .any(|g| g.layers.iter().any(|l| l.is_smart_composite()))
+    {
+        return false;
+    }
+    true
+}
+
 /// Compile an already-materialized `babelfont::Font` to binary TTF bytes via `fontc`.
 pub fn compile_materialized_font(
     mut font: babelfont::Font,
@@ -361,8 +384,17 @@ pub fn compile_materialized_font(
     opts.skip_features = request.skip_features;
     opts.produce_varc_table = request.produce_varc_table;
 
-    BabelfontIrSource::compile(font, opts)
-        .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
+    // CW-37: Skip duplicate 8-filter + double FEA AST parse in `BabelfontIrSource::compile`
+    // whenever no rare post-compile table (avar2, cmap14, symbolEncoding, VARC smart composites)
+    // is needed.
+    if can_compile_already_filtered(&font, &opts) {
+        let source = BabelfontIrSource::new(font, opts);
+        fontc::generate_font(Box::new(source), fontc::Options::default())
+            .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
+    } else {
+        BabelfontIrSource::compile(font, opts)
+            .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
+    }
 }
 
 #[cfg(test)]
@@ -414,5 +446,95 @@ mod tests {
         )
         .expect("subset compile with feature referencing excluded glyph should succeed");
         assert!(bytes.len() > 100);
+    }
+
+    fn zero_head_timestamps_for_test(mut font_data: Vec<u8>) -> Vec<u8> {
+        let sfnt_checksum = |bytes: &[u8]| -> u32 {
+            bytes.chunks(4).fold(0u32, |sum, chunk| {
+                let mut word = [0u8; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                sum.wrapping_add(u32::from_be_bytes(word))
+            })
+        };
+        let num_tables = u16::from_be_bytes([font_data[4], font_data[5]]) as usize;
+        let head_tag = u32::from_be_bytes(*b"head").to_be_bytes();
+        for i in 0..num_tables {
+            let entry_offset = 12 + i * 16;
+            if font_data[entry_offset..entry_offset + 4] == head_tag {
+                let table_offset = u32::from_be_bytes([
+                    font_data[entry_offset + 8],
+                    font_data[entry_offset + 9],
+                    font_data[entry_offset + 10],
+                    font_data[entry_offset + 11],
+                ]) as usize;
+                let table_len = u32::from_be_bytes([
+                    font_data[entry_offset + 12],
+                    font_data[entry_offset + 13],
+                    font_data[entry_offset + 14],
+                    font_data[entry_offset + 15],
+                ]) as usize;
+                // Zero checkSumAdjustment (8..12) and created/modified timestamps (20..36)
+                font_data[table_offset + 8..table_offset + 12].fill(0);
+                font_data[table_offset + 20..table_offset + 36].fill(0);
+                let head_cs = sfnt_checksum(&font_data[table_offset..table_offset + table_len]);
+                font_data[entry_offset + 4..entry_offset + 8]
+                    .copy_from_slice(&head_cs.to_be_bytes());
+                let font_cs = sfnt_checksum(&font_data);
+                let adjustment = 0xB1B0AFBAu32.wrapping_sub(font_cs);
+                font_data[table_offset + 8..table_offset + 12]
+                    .copy_from_slice(&adjustment.to_be_bytes());
+                break;
+            }
+        }
+        font_data
+    }
+
+    #[test]
+    fn cw37_compile_materialized_font_matches_babelfont_ir_source_compile_byte_for_byte() {
+        let mut font = babelfont::Font::new();
+        font.upm = 1000;
+        let mut master = babelfont::Master::new("Regular", "m1", Default::default());
+        master.metrics.insert(babelfont::MetricType::Ascender, 800);
+        master.metrics.insert(babelfont::MetricType::Descender, -200);
+        font.masters.push(master);
+
+        let make_glyph = |name: &str, cp: Option<u32>, exported: bool| {
+            let mut g = babelfont::Glyph::new(name);
+            g.exported = exported;
+            if let Some(c) = cp {
+                g.codepoints.push(c);
+            }
+            let mut l = babelfont::Layer::new(500.0);
+            l.master = babelfont::LayerType::DefaultForMaster("m1".to_string());
+            g.layers.push(l);
+            g
+        };
+
+        font.glyphs.push(make_glyph(".notdef", None, true));
+        font.glyphs.push(make_glyph("a", Some(0x0061), true));
+        font.glyphs.push(make_glyph("a.alt", None, true));
+        font.glyphs.push(make_glyph("_helper", None, false));
+        let fea_code = serde_json::from_value(serde_json::json!({
+            "code": "sub a by a.alt;\n",
+            "automatic": false
+        }))
+        .unwrap();
+        font.features.features.push((SmolStr::new("ss01"), fea_code));
+
+        let opts = CompilationOptions::default();
+        assert!(can_compile_already_filtered(&font, &opts));
+
+        let fast_ttf = zero_head_timestamps_for_test(
+            compile_materialized_font(font.clone(), &CompileRequest::default())
+                .expect("CW-37 direct fontc compile_materialized_font"),
+        );
+        let ref_ttf = zero_head_timestamps_for_test(
+            BabelfontIrSource::compile(font, opts).expect("reference BabelfontIrSource::compile"),
+        );
+
+        assert_eq!(
+            fast_ttf, ref_ttf,
+            "CW-37: direct fontc::generate_font in compile_materialized_font must match BabelfontIrSource::compile byte-for-byte"
+        );
     }
 }

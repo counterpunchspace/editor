@@ -5555,6 +5555,7 @@ fn compile_with_feature_debug_context(
 /// Compile a cached font without cloning `font.features` on the happy path;
 /// on error, reconstruct FEA text lazily from the worker cache (matching
 /// `compile_filtered_with_feature_debug_context`).
+#[cfg(test)]
 fn compile_cached_with_feature_debug_context(
     mut font: babelfont::Font,
     options: &CompilationOptions,
@@ -13105,10 +13106,13 @@ fn try_fast_patch_kerning_gpos(
 
 fn drop_preview_kerning_ttf_cache() {
     let mut ttf_guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
-    if ttf_guard
-        .as_ref()
-        .is_some_and(|entry| matches!(entry.overlay, CompiledTtfOverlayKind::PreviewKerning))
-    {
+    if ttf_guard.as_ref().is_some_and(|entry| {
+        matches!(
+            entry.overlay,
+            CompiledTtfOverlayKind::PreviewKerning
+                | CompiledTtfOverlayKind::PreviewAnchorOutlines { .. }
+        )
+    }) {
         *ttf_guard = None;
     }
 }
@@ -13561,10 +13565,8 @@ fn compile_cached_font_inner(
     if !kerning_overlay_entries.is_empty() {
         apply_kerning_overlay_entries_to_font(&mut font_clone, &kerning_overlay_entries);
     }
-    // Required (CW-120): `compile_cached_with_feature_debug_context` invokes
-    // `BabelfontIrSource::compile` directly (bypassing `apply_filter_pipeline_inner`),
-    // so background layers at a station location would otherwise fail fontir with
-    // `BadGlyph(DuplicateLocation)`.
+    // Strip background layers and dangling axis references before subsetting;
+    // `apply_filter_pipeline_owned` below runs the single-pass filter pipeline.
     remove_background_layers_for_generation(&mut font_clone);
     sanitize_dangling_axis_references(&mut font_clone);
     drop(_cache_read_span);
@@ -13588,18 +13590,28 @@ fn compile_cached_font_inner(
     }
     drop(_subset_span);
 
-    if font_has_fip001_boolean(&font_clone) {
-        Fip001Boolean
-            .apply(&mut font_clone)
-            .map_err(|e| JsValue::from_str(&format!("Fip001Boolean failed: {:?}", e)))?;
-    }
-    drop_incompatible_paths_and_components(&mut font_clone, &compilation_options)?;
+    // CW-37: Run `prepare_features_for_compile` + `apply_filter_pipeline_owned` once,
+    // then invoke `fontc::generate_font` directly whenever no rare post-compile table
+    // is needed, avoiding the duplicate 8-filter + double FEA AST parse in
+    // `BabelfontIrSource::compile`.
+    prepare_features_for_compile(&mut font_clone, &compilation_options);
+    let filtered = apply_filter_pipeline_owned(font_clone, &compilation_options, false)?;
 
     let _ir_compile_span = PerfSpan::start("compile_cached_font.ir_compile");
-    let compiled_font = compile_cached_with_feature_debug_context(
-        font_clone,
+    let result = if can_compile_already_filtered(&filtered, &compilation_options) {
+        let source = BabelfontIrSource::new(filtered, compilation_options.clone());
+        fontc::generate_font(Box::new(source), fontc::Options::default())
+            .map_err(convert_fontc_error)
+    } else {
+        // Rare post-compile tables (avar2, cmap14, symbol_cmap, VARC smart composites):
+        // delegate to BabelfontIrSource::compile.
+        BabelfontIrSource::compile(filtered, compilation_options.clone())
+    };
+    let compiled_font = finalize_cached_compile_result(
+        result,
         &compilation_options,
         "compile_cached_font",
+        false,
     )?;
     drop(_ir_compile_span);
 
@@ -29543,8 +29555,22 @@ mod tests {
             let guard = lock_unpoisoned(&LAST_COMPILED_TTF_CACHE);
             if let Some(entry) = guard.as_ref() {
                 assert!(
-                    matches!(entry.overlay, CompiledTtfOverlayKind::PreviewKerning),
-                    "CM-1: combined drawing + kerning preview must never cache TTF without PreviewKerning"
+                    matches!(
+                        entry.overlay,
+                        CompiledTtfOverlayKind::PreviewKerning
+                            | CompiledTtfOverlayKind::PreviewAnchorOutlines { .. }
+                    ),
+                    "CM-1: combined drawing + kerning preview must never cache TTF without PreviewKerning or PreviewAnchorOutlines"
+                );
+                assert!(
+                    !entry
+                        .overlay
+                        .is_patchable_for(Some(&[SmolStr::from("A")]), false, false),
+                    "CM-1: combined drawing + kerning preview cache must not be patchable without overwriting GPOS"
+                );
+                assert!(
+                    !entry.overlay.is_patchable_for(None, false, true),
+                    "CM-1: combined drawing + kerning preview cache must not be patchable for kerning-only splice"
                 );
             }
         }
@@ -31719,5 +31745,59 @@ mod tests {
 
         crate::model_bridge::SHARED_ACTIVE_FONT.store(None);
         reset_ydoc_set();
+    }
+
+    #[test]
+    fn cw37_compile_cached_font_inner_matches_babelfont_ir_source_compile_byte_for_byte() {
+        clear_font_cache();
+        reset_ydoc_set();
+        set_compile_feature_overlay("");
+
+        let mut font_json: serde_json::Value = serde_json::from_str(TEST_FONT_JSON).unwrap();
+        let mut glyph_b = font_json["glyphs"][0].clone();
+        glyph_b["name"] = serde_json::json!("B");
+        glyph_b["codepoints"] = serde_json::json!([66]);
+        glyph_b["layers"][0]["width"] = serde_json::json!(550.0);
+        font_json["glyphs"].as_array_mut().unwrap().push(glyph_b);
+
+        let mut glyph_hidden = font_json["glyphs"][0].clone();
+        glyph_hidden["name"] = serde_json::json!("_hidden");
+        glyph_hidden["codepoints"] = serde_json::json!([]);
+        glyph_hidden["exported"] = serde_json::json!(false);
+        font_json["glyphs"]
+            .as_array_mut()
+            .unwrap()
+            .push(glyph_hidden);
+
+        let mut font: babelfont::Font = serde_json::from_value(font_json).unwrap();
+        let fea_code = serde_json::from_value(serde_json::json!({
+            "code": "sub A by B;\n",
+            "automatic": false
+        }))
+        .unwrap();
+        font.features.features.push((SmolStr::new("ss01"), fea_code));
+
+        store_font(&serde_json::to_string(&font).unwrap()).expect("store font");
+
+        let opts = CompilationOptions::default();
+        assert!(can_compile_already_filtered(&font, &opts));
+
+        let fast_ttf = compile_cached_font_inner(opts.clone(), false, None)
+            .expect("CW-37 direct fontc compile_cached_font_inner");
+
+        let mut ref_font = get_or_rebuild_font_cache_owned().unwrap();
+        ref_font = prepare_compile_facing_font(ref_font, &[]).unwrap();
+        remove_background_layers_for_generation(&mut ref_font);
+        sanitize_dangling_axis_references(&mut ref_font);
+        prepare_features_for_compile(&mut ref_font, &opts);
+        let ref_ttf = zero_head_timestamps(
+            BabelfontIrSource::compile(ref_font, opts).expect("reference BabelfontIrSource::compile"),
+        );
+
+        assert_eq!(
+            fast_ttf, ref_ttf,
+            "CW-37: direct fontc::generate_font in compile_cached_font_inner must match BabelfontIrSource::compile byte-for-byte"
+        );
+        clear_font_cache();
     }
 }
