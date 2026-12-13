@@ -2174,42 +2174,49 @@ impl RustDoc {
                     let Some(&ref_idx) = self.glyph_index.get(comp.reference.as_str()) else {
                         continue;
                     };
-                    if !visited.insert(ref_idx) {
-                        continue;
-                    }
                     let comp_affine = comp.transform.as_affine();
-                    match self.glyphs.get(ref_idx) {
-                        Some(GlyphSlot::Typed(ref_t)) => {
-                            if let Some(ref_layer) =
-                                find_matching_typed_layer(&ref_t.glyph, station_id)
-                            {
-                                self.accumulate_typed_layer_bounds(
-                                    ref_layer,
-                                    transform * comp_affine,
-                                    station_id,
-                                    visited,
-                                    bounds,
-                                );
-                            }
-                        }
-                        Some(GlyphSlot::Raw(ref_g)) => {
-                            if let Some(ref_layer) = find_matching_layer(ref_g, station_id) {
-                                self.accumulate_raw_layer_bounds(
-                                    ref_layer,
-                                    transform * comp_affine,
-                                    station_id,
-                                    visited,
-                                    bounds,
-                                );
-                            }
-                        }
-                        None => {}
-                    }
-                    visited.remove(&ref_idx);
+                    self.accumulate_glyph_ref_bounds(
+                        ref_idx,
+                        transform * comp_affine,
+                        station_id,
+                        visited,
+                        bounds,
+                    );
                 }
                 _ => {}
             }
         }
+    }
+
+    fn accumulate_glyph_ref_bounds(
+        &self,
+        ref_idx: usize,
+        transform: kurbo::Affine,
+        station_id: Option<&str>,
+        visited: &mut HashSet<usize>,
+        bounds: &mut Option<kurbo::Rect>,
+    ) {
+        if !visited.insert(ref_idx) {
+            return;
+        }
+        match self.glyphs.get(ref_idx) {
+            Some(GlyphSlot::Typed(ref_t)) => {
+                if let Some(ref_layer) = find_matching_typed_layer(&ref_t.glyph, station_id) {
+                    self.accumulate_typed_layer_bounds(
+                        ref_layer, transform, station_id, visited, bounds,
+                    );
+                }
+            }
+            Some(GlyphSlot::Raw(ref_g)) => {
+                if let Some(ref_layer) = find_matching_layer(ref_g, station_id) {
+                    self.accumulate_raw_layer_bounds(
+                        ref_layer, transform, station_id, visited, bounds,
+                    );
+                }
+            }
+            None => {}
+        }
+        visited.remove(&ref_idx);
     }
 
     fn accumulate_raw_layer_bounds(
@@ -2242,37 +2249,14 @@ impl RustDoc {
                 let Some(&ref_idx) = self.glyph_index.get(ref_name) else {
                     continue;
                 };
-                if !visited.insert(ref_idx) {
-                    continue;
-                }
                 let comp_affine = parse_component_affine(comp.get("transform"));
-                match self.glyphs.get(ref_idx) {
-                    Some(GlyphSlot::Typed(ref_t)) => {
-                        if let Some(ref_layer) = find_matching_typed_layer(&ref_t.glyph, station_id)
-                        {
-                            self.accumulate_typed_layer_bounds(
-                                ref_layer,
-                                transform * comp_affine,
-                                station_id,
-                                visited,
-                                bounds,
-                            );
-                        }
-                    }
-                    Some(GlyphSlot::Raw(ref_g)) => {
-                        if let Some(ref_layer) = find_matching_layer(ref_g, station_id) {
-                            self.accumulate_raw_layer_bounds(
-                                ref_layer,
-                                transform * comp_affine,
-                                station_id,
-                                visited,
-                                bounds,
-                            );
-                        }
-                    }
-                    None => {}
-                }
-                visited.remove(&ref_idx);
+                self.accumulate_glyph_ref_bounds(
+                    ref_idx,
+                    transform * comp_affine,
+                    station_id,
+                    visited,
+                    bounds,
+                );
             }
         }
     }
@@ -3645,7 +3629,7 @@ fn accumulate_path_bounds(
     }
 }
 
-fn normalize_babelfont_feature_code(features: &mut Value) {
+pub fn normalize_babelfont_feature_code(features: &mut Value) {
     let Some(obj) = features.as_object_mut() else {
         return;
     };

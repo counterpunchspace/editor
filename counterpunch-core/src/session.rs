@@ -734,6 +734,82 @@ impl SessionArena {
 
     // ── Eager Automatics Mutations (ALL 7 Edit Types) ────────────────────────
 
+    fn mutate_drawing<R>(
+        &mut self,
+        handle: FontHandle,
+        op: &str,
+        glyph_name: &str,
+        drawing_id: &str,
+        run_automatics: bool,
+        f: impl FnOnce(&mut Layer) -> CoreResult<R>,
+    ) -> CoreResult<R> {
+        let slot = self.slot_mut_writable(handle, op)?;
+        let (station_id, out) = {
+            let glyph = slot
+                .layer
+                .get_glyph_mut(glyph_name)
+                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
+            let drawing = glyph
+                .layers
+                .iter_mut()
+                .find(|d| d.id.as_deref() == Some(drawing_id))
+                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
+            let station_id = drawing_station_id(drawing).map(str::to_string);
+            let out = f(drawing)?;
+            (station_id, out)
+        };
+        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
+        if run_automatics {
+            Self::run_automatics_for_glyphs(
+                slot,
+                &[SmolStr::new(glyph_name)],
+                station_id.as_deref(),
+            );
+        }
+        Ok(out)
+    }
+
+    fn mutate_drawing_with_snapshot(
+        &mut self,
+        handle: FontHandle,
+        op: &str,
+        glyph_name: &str,
+        drawing_id: &str,
+        f: impl FnOnce(&FontLayer, &mut Layer),
+    ) -> CoreResult<()> {
+        let read_layer = self.slot_mut_writable(handle, op)?.layer.clone();
+        self.mutate_drawing(handle, op, glyph_name, drawing_id, true, |drawing| {
+            f(&read_layer, drawing);
+            Ok(())
+        })
+    }
+
+    fn find_path_mut(drawing: &mut Layer, shape_index: usize) -> CoreResult<&mut Path> {
+        let shape = drawing
+            .shapes
+            .get_mut(shape_index)
+            .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
+        match shape {
+            Shape::Path(path) => Ok(path),
+            _ => Err(CoreError::InvalidArgument(
+                "Shape at index is not a Path".to_string(),
+            )),
+        }
+    }
+
+    fn find_component_mut(drawing: &mut Layer, shape_index: usize) -> CoreResult<&mut Component> {
+        let shape = drawing
+            .shapes
+            .get_mut(shape_index)
+            .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
+        match shape {
+            Shape::Component(comp) => Ok(comp),
+            _ => Err(CoreError::InvalidArgument(
+                "Shape at index is not a Component".to_string(),
+            )),
+        }
+    }
+
     /// 1a. Move a node `(x, y)` on a path -> eager cascade when `automatics=True`.
     pub fn set_node_position(
         &mut self,
@@ -745,41 +821,27 @@ impl SessionArena {
         x: f64,
         y: f64,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_node_position")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Path(path) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Path".to_string(),
-                ));
-            };
-            let node = path
-                .nodes
-                .get_mut(node_index)
-                .ok_or_else(|| CoreError::NodeNotFound(node_index.to_string()))?;
-            node.x = x;
-            node.y = y;
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_node_position",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                let node = path
+                    .nodes
+                    .get_mut(node_index)
+                    .ok_or_else(|| CoreError::NodeNotFound(node_index.to_string()))?;
+                node.x = x;
+                node.y = y;
+                Ok(())
+            },
+        )
     }
 
     /// 1b. Insert a node into a path -> eager cascade when `automatics=True`.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_node(
         &mut self,
         handle: FontHandle,
@@ -792,47 +854,32 @@ impl SessionArena {
         nodetype: NodeType,
         smooth: bool,
     ) -> CoreResult<String> {
-        let slot = self.slot_mut_writable(handle, "insert_node")?;
-        let node_id = generate_stable_id();
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Path(path) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Path".to_string(),
-                ));
-            };
-            if node_index > path.nodes.len() {
-                return Err(CoreError::NodeNotFound(node_index.to_string()));
-            }
-            path.nodes.insert(
-                node_index,
-                Node {
-                    id: Some(node_id.clone()),
-                    x,
-                    y,
-                    nodetype,
-                    smooth,
-                    format_specific: Default::default(),
-                },
-            );
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(node_id)
+        self.mutate_drawing(
+            handle,
+            "insert_node",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                if node_index > path.nodes.len() {
+                    return Err(CoreError::NodeNotFound(node_index.to_string()));
+                }
+                let node_id = generate_stable_id();
+                path.nodes.insert(
+                    node_index,
+                    Node {
+                        id: Some(node_id.clone()),
+                        x,
+                        y,
+                        nodetype,
+                        smooth,
+                        format_specific: Default::default(),
+                    },
+                );
+                Ok(node_id)
+            },
+        )
     }
 
     /// 1c. Remove a node from a path -> eager cascade when `automatics=True`.
@@ -844,36 +891,21 @@ impl SessionArena {
         shape_index: usize,
         node_index: usize,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "remove_node")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Path(path) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Path".to_string(),
-                ));
-            };
-            if node_index >= path.nodes.len() {
-                return Err(CoreError::NodeNotFound(node_index.to_string()));
-            }
-            path.nodes.remove(node_index);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "remove_node",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                if node_index >= path.nodes.len() {
+                    return Err(CoreError::NodeNotFound(node_index.to_string()));
+                }
+                path.nodes.remove(node_index);
+                Ok(())
+            },
+        )
     }
 
     /// 2a. Set drawing advance `width` -> eager cascade when `automatics=True`.
@@ -887,24 +919,17 @@ impl SessionArena {
         if !width.is_finite() {
             return Err(CoreError::InvalidArgument("width must be finite".into()));
         }
-        let slot = self.slot_mut_writable(handle, "set_drawing_width")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            drawing.width = round_metric(width);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_drawing_width",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                drawing.width = round_metric(width);
+                Ok(())
+            },
+        )
     }
 
     /// 2b. Set drawing `lsb` -> shifts geometry, updates width, eager cascade when `automatics=True`.
@@ -918,25 +943,15 @@ impl SessionArena {
         if !target_lsb.is_finite() {
             return Err(CoreError::InvalidArgument("lsb must be finite".into()));
         }
-        let slot = self.slot_mut_writable(handle, "set_drawing_lsb")?;
-        let read_layer = slot.layer.clone();
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            apply_direct_lsb(&read_layer, drawing, target_lsb);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing_with_snapshot(
+            handle,
+            "set_drawing_lsb",
+            glyph_name,
+            drawing_id,
+            |read_layer, drawing| {
+                apply_direct_lsb(read_layer, drawing, target_lsb);
+            },
+        )
     }
 
     /// 2c. Set drawing `rsb` -> adjusts width, eager cascade when `automatics=True`.
@@ -950,28 +965,19 @@ impl SessionArena {
         if !target_rsb.is_finite() {
             return Err(CoreError::InvalidArgument("rsb must be finite".into()));
         }
-        let slot = self.slot_mut_writable(handle, "set_drawing_rsb")?;
-        let read_layer = slot.layer.clone();
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            apply_direct_rsb(&read_layer, drawing, target_rsb);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing_with_snapshot(
+            handle,
+            "set_drawing_rsb",
+            glyph_name,
+            drawing_id,
+            |read_layer, drawing| {
+                apply_direct_rsb(read_layer, drawing, target_rsb);
+            },
+        )
     }
 
     /// 3a. Move or rename an anchor -> eager cascade when `automatics=True`.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_anchor(
         &mut self,
         handle: FontHandle,
@@ -982,36 +988,29 @@ impl SessionArena {
         y: Option<f64>,
         name: Option<String>,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "update_anchor")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let anc = drawing
-                .anchors
-                .get_mut(anchor_index)
-                .ok_or_else(|| CoreError::AnchorNotFound(anchor_index.to_string()))?;
-            if let Some(nx) = x {
-                anc.x = nx;
-            }
-            if let Some(ny) = y {
-                anc.y = ny;
-            }
-            if let Some(nn) = name {
-                anc.name = nn;
-            }
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "update_anchor",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let anc = drawing
+                    .anchors
+                    .get_mut(anchor_index)
+                    .ok_or_else(|| CoreError::AnchorNotFound(anchor_index.to_string()))?;
+                if let Some(nx) = x {
+                    anc.x = nx;
+                }
+                if let Some(ny) = y {
+                    anc.y = ny;
+                }
+                if let Some(nn) = name {
+                    anc.name = nn;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// 3b. Add an anchor -> eager cascade when `automatics=True`.
@@ -1024,31 +1023,24 @@ impl SessionArena {
         y: f64,
         name: String,
     ) -> CoreResult<String> {
-        let slot = self.slot_mut_writable(handle, "add_anchor")?;
-        let anc_id = generate_stable_id();
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            drawing.anchors.push(Anchor {
-                id: Some(anc_id.clone()),
-                x,
-                y,
-                name,
-                format_specific: Default::default(),
-            });
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(anc_id)
+        self.mutate_drawing(
+            handle,
+            "add_anchor",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let anc_id = generate_stable_id();
+                drawing.anchors.push(Anchor {
+                    id: Some(anc_id.clone()),
+                    x,
+                    y,
+                    name,
+                    format_specific: Default::default(),
+                });
+                Ok(anc_id)
+            },
+        )
     }
 
     /// 3c. Remove an anchor -> eager cascade when `automatics=True`.
@@ -1059,27 +1051,20 @@ impl SessionArena {
         drawing_id: &str,
         anchor_index: usize,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "remove_anchor")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            if anchor_index >= drawing.anchors.len() {
-                return Err(CoreError::AnchorNotFound(anchor_index.to_string()));
-            }
-            drawing.anchors.remove(anchor_index);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "remove_anchor",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                if anchor_index >= drawing.anchors.len() {
+                    return Err(CoreError::AnchorNotFound(anchor_index.to_string()));
+                }
+                drawing.anchors.remove(anchor_index);
+                Ok(())
+            },
+        )
     }
 
     /// Set a glyph's Unicode codepoints list.
@@ -1111,37 +1096,25 @@ impl SessionArena {
         shape_index: usize,
         is_subtraction: bool,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_path_is_subtraction")?;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Path(path) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Path".into(),
-                ));
-            };
-            if is_subtraction {
-                path.format_specific.insert(
-                    "fip001-boolean".to_string(),
-                    serde_json::Value::String("subtraction".to_string()),
-                );
-            } else {
-                path.format_specific.remove("fip001-boolean");
-            }
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_path_is_subtraction",
+            glyph_name,
+            drawing_id,
+            false,
+            |drawing| {
+                let path = Self::find_path_mut(drawing, shape_index)?;
+                if is_subtraction {
+                    path.format_specific.insert(
+                        "fip001-boolean".to_string(),
+                        serde_json::Value::String("subtraction".to_string()),
+                    );
+                } else {
+                    path.format_specific.remove("fip001-boolean");
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Update decomposed transform fields (`translation`, `scale`, `rotation`, `skew`)
@@ -1158,44 +1131,29 @@ impl SessionArena {
         rotation: Option<f64>,
         skew: Option<(f64, f64)>,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_component_transform")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Component(comp) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Component".into(),
-                ));
-            };
-            if let Some((tx, ty)) = translation {
-                comp.transform.translation = (tx, ty);
-            }
-            if let Some((sx, sy)) = scale {
-                comp.transform.scale = (sx, sy);
-            }
-            if let Some(rot) = rotation {
-                comp.transform.rotation = rot;
-            }
-            if let Some((kx, ky)) = skew {
-                comp.transform.skew = (kx, ky);
-            }
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_component_transform",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let comp = Self::find_component_mut(drawing, shape_index)?;
+                if let Some((tx, ty)) = translation {
+                    comp.transform.translation = (tx, ty);
+                }
+                if let Some((sx, sy)) = scale {
+                    comp.transform.scale = (sx, sy);
+                }
+                if let Some(rot) = rotation {
+                    comp.transform.rotation = rot;
+                }
+                if let Some((kx, ky)) = skew {
+                    comp.transform.skew = (kx, ky);
+                }
+                Ok(())
+            },
+        )
     }
 
     /// 4a. Swap a component's referenced glyph -> eager cascade when `automatics=True`.
@@ -1207,33 +1165,18 @@ impl SessionArena {
         shape_index: usize,
         reference: &str,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_component_reference")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Component(comp) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Component".into(),
-                ));
-            };
-            comp.reference = SmolStr::new(reference);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_component_reference",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let comp = Self::find_component_mut(drawing, shape_index)?;
+                comp.reference = SmolStr::new(reference);
+                Ok(())
+            },
+        )
     }
 
     /// 4b. Toggle `component.automaticAlignment` -> eager cascade when `automatics=True`.
@@ -1245,39 +1188,18 @@ impl SessionArena {
         shape_index: usize,
         automatic: bool,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "set_component_automatic_alignment")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let shape = drawing
-                .shapes
-                .get_mut(shape_index)
-                .ok_or_else(|| CoreError::ShapeNotFound(shape_index.to_string()))?;
-            let Shape::Component(comp) = shape else {
-                return Err(CoreError::InvalidArgument(
-                    "Shape at index is not a Component".into(),
-                ));
-            };
-            set_component_automatic(comp, automatic);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        if automatic {
-            Self::run_automatics_for_glyphs(
-                slot,
-                &[SmolStr::new(glyph_name)],
-                station_id.as_deref(),
-            );
-        }
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "set_component_automatic_alignment",
+            glyph_name,
+            drawing_id,
+            automatic,
+            |drawing| {
+                let comp = Self::find_component_mut(drawing, shape_index)?;
+                set_component_automatic(comp, automatic);
+                Ok(())
+            },
+        )
     }
 
     /// 4c. Add a component to a drawing -> eager cascade when `automatics=True`.
@@ -1289,31 +1211,24 @@ impl SessionArena {
         reference: &str,
         automatic: bool,
     ) -> CoreResult<String> {
-        let slot = self.slot_mut_writable(handle, "add_component")?;
-        let comp_id = generate_stable_id();
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            let mut comp = Component {
-                id: Some(comp_id.clone()),
-                reference: SmolStr::new(reference),
-                ..Default::default()
-            };
-            set_component_automatic(&mut comp, automatic);
-            drawing.shapes.push(Shape::Component(comp));
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(comp_id)
+        self.mutate_drawing(
+            handle,
+            "add_component",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                let comp_id = generate_stable_id();
+                let mut comp = Component {
+                    id: Some(comp_id.clone()),
+                    reference: SmolStr::new(reference),
+                    ..Default::default()
+                };
+                set_component_automatic(&mut comp, automatic);
+                drawing.shapes.push(Shape::Component(comp));
+                Ok(comp_id)
+            },
+        )
     }
 
     /// 4d. Remove a shape from a drawing -> eager cascade when `automatics=True`.
@@ -1324,27 +1239,20 @@ impl SessionArena {
         drawing_id: &str,
         shape_index: usize,
     ) -> CoreResult<()> {
-        let slot = self.slot_mut_writable(handle, "remove_shape")?;
-        let station_id: Option<String>;
-        {
-            let glyph = slot
-                .layer
-                .get_glyph_mut(glyph_name)
-                .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
-            let drawing = glyph
-                .layers
-                .iter_mut()
-                .find(|d| d.id.as_deref() == Some(drawing_id))
-                .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
-            station_id = drawing_station_id(drawing).map(str::to_string);
-            if shape_index >= drawing.shapes.len() {
-                return Err(CoreError::ShapeNotFound(shape_index.to_string()));
-            }
-            drawing.shapes.remove(shape_index);
-        }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
-        Self::run_automatics_for_glyphs(slot, &[SmolStr::new(glyph_name)], station_id.as_deref());
-        Ok(())
+        self.mutate_drawing(
+            handle,
+            "remove_shape",
+            glyph_name,
+            drawing_id,
+            true,
+            |drawing| {
+                if shape_index >= drawing.shapes.len() {
+                    return Err(CoreError::ShapeNotFound(shape_index.to_string()));
+                }
+                drawing.shapes.remove(shape_index);
+                Ok(())
+            },
+        )
     }
 
     /// 4e. Convert matching manual composites to automatic.

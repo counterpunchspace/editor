@@ -323,13 +323,16 @@ class CloudSession:
             self.role = str(payload.get("role", ""))
             self.room_token_acquired_at = time.monotonic()
 
-    def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
+    def _fetch_pack_with_receipts(
+        self, shard_ids: list[str]
+    ) -> tuple[dict[str, bytes], dict[str, int]]:
         if not shard_ids:
-            return {}
+            return {}, {}
         self._ensure_fresh_room_token()
 
         pending = list(dict.fromkeys(shard_ids))
         collected: dict[str, bytes] = {}
+        receipts: dict[str, int] = {}
 
         while pending:
             batch = pending[:PACK_BATCH_SIZE]
@@ -358,11 +361,16 @@ class CloudSession:
             )
             assert res is not None
             raw, _headers = res
-            got, _receipts, deferred = parse_cpk1_pack_with_receipts(raw)
+            got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
             collected.update(got)
+            receipts.update(got_receipts)
             if deferred:
                 pending = deferred + pending
 
+        return collected, receipts
+
+    def fetch_pack_shards(self, shard_ids: list[str]) -> dict[str, bytes]:
+        collected, _receipts = self._fetch_pack_with_receipts(shard_ids)
         return collected
 
     def fetch_live_tail(self, shard_id: str, after_log_id: int = 0) -> list[bytes]:
@@ -412,45 +420,8 @@ class CloudSession:
         """Fetch compacted checkpoints via `/pack` plus uncompacted DO live tails."""
         if not shard_ids:
             return []
-        self._ensure_fresh_room_token()
-
         requested = list(dict.fromkeys(shard_ids))
-        pending = list(requested)
-        checkpoints: dict[str, bytes] = {}
-        receipts: dict[str, int] = {}
-
-        while pending:
-            batch = pending[:PACK_BATCH_SIZE]
-            pending = pending[PACK_BATCH_SIZE:]
-            body = json.dumps({"ids": batch}).encode("utf-8")
-
-            def _make_req(payload_bytes: bytes = body) -> urllib.request.Request:
-                url = f"{self.room_url}/pack"
-                return urllib.request.Request(
-                    url,
-                    data=payload_bytes,
-                    headers={
-                        "Authorization": f"Bearer {self.room_token}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/vnd.counterpunch.shard-pack",
-                        "User-Agent": "counterpunch-py/0.1.0",
-                    },
-                    method="POST",
-                )
-
-            res = self._request_with_retry(
-                _make_req,
-                allow_token_refresh=True,
-                error_label="Counterpunch collab pack request failed",
-                auth_error_label="Counterpunch collab pack auth failed",
-            )
-            assert res is not None
-            raw, _headers = res
-            got, got_receipts, deferred = parse_cpk1_pack_with_receipts(raw)
-            checkpoints.update(got)
-            receipts.update(got_receipts)
-            if deferred:
-                pending = deferred + pending
+        checkpoints, receipts = self._fetch_pack_with_receipts(requested)
 
         # CT-17 / CT-23: Always fetch the uncompacted DO live tail after
         # `throughLogId` for every shard (including `glyph:*`), using bounded

@@ -7,6 +7,10 @@ use babelfont::{
     },
     BabelfontError, Font, Glyph, LayerType, NodeType,
 };
+pub(crate) use counterpunch_core::compile::{
+    can_compile_already_filtered, sanitize_dangling_axis_references,
+};
+use counterpunch_core::doc_store::normalize_babelfont_feature_code;
 use fea_rs::{
     parse::{parse_root, SourceLoadError, SourceResolver},
     Diagnostic, GlyphMap,
@@ -2766,38 +2770,11 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
                     })
                     .collect(),
             );
-            let mut retained: HashSet<SmolStr> = closure_subset
-                .iter()
-                .map(|name| SmolStr::from(name.as_str()))
-                .collect();
-            retained.insert(SmolStr::from(".notdef"));
-            let cached = shared.header.as_ref();
-            let mut font = babelfont::Font {
-                upm: cached.upm,
-                version: cached.version,
-                axes: cached.axes.clone(),
-                cross_axis_mappings: cached.cross_axis_mappings.clone(),
-                instances: cached.instances.clone(),
-                masters: Vec::with_capacity(cached.masters.len()),
+            return Ok(assemble_subset_font_from_header(
+                shared.header.as_ref(),
                 glyphs,
-                note: cached.note.clone(),
-                date: cached.date,
-                names: cached.names.clone(),
-                custom_ot_values: cached.custom_ot_values.clone(),
-                variation_sequences: cached.variation_sequences.clone(),
-                features: cached.features.clone(),
-                first_kern_groups: prune_kern_groups(&cached.first_kern_groups, &retained),
-                second_kern_groups: prune_kern_groups(&cached.second_kern_groups, &retained),
-                format_specific: cached.format_specific.clone(),
-                source: cached.source.clone(),
-            };
-            font.masters = clone_pruned_masters_with_retained(
-                &cached.masters,
-                &retained,
-                |name| font.first_kern_groups.contains_key(name),
-                |name| font.second_kern_groups.contains_key(name),
-            );
-            return Ok(font);
+                closure_subset,
+            ));
         }
     }
     let cached = get_or_rebuild_font_cache()?;
@@ -2815,6 +2792,18 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
             })
             .collect(),
     );
+    Ok(assemble_subset_font_from_header(
+        &cached,
+        glyphs,
+        closure_subset,
+    ))
+}
+
+fn assemble_subset_font_from_header(
+    cached: &babelfont::Font,
+    glyphs: babelfont::GlyphList,
+    closure_subset: &[String],
+) -> babelfont::Font {
     let mut retained: HashSet<SmolStr> = closure_subset
         .iter()
         .map(|name| SmolStr::from(name.as_str()))
@@ -2845,7 +2834,7 @@ fn subset_source_font(closure_subset: &[String]) -> Result<babelfont::Font, JsVa
         |name| font.first_kern_groups.contains_key(name),
         |name| font.second_kern_groups.contains_key(name),
     );
-    Ok(font)
+    font
 }
 
 /// Compute a fingerprint for compilation options that affect filtering.
@@ -3358,170 +3347,6 @@ fn path_free_cached_font() -> Result<babelfont::Font, JsValue> {
 fn remove_background_layers_for_generation(font: &mut babelfont::Font) {
     for glyph in font.glyphs.iter_mut() {
         glyph.layers.retain(|layer| !layer.is_background);
-    }
-}
-
-/// Strip dangling references to axes that no longer exist in `font.axes`
-/// (CW-256). Deleting an axis can leave stale axis tags in master/instance
-/// locations, cross-axis mappings, free-drawing `layer.location` maps, and
-/// positional `axisRules` arrays on feature-variation layers, which otherwise
-/// cause `fontir` / `fontdrasil` to fail with `UnknownAxis` or
-/// `BadGlyph(DuplicateLocation)`.
-pub(crate) fn sanitize_dangling_axis_references(font: &mut babelfont::Font) {
-    let valid_tags: HashSet<babelfont::Tag> = font.axes.iter().map(|axis| axis.tag).collect();
-    let axis_count = font.axes.len();
-
-    for master in &mut font.masters {
-        master.location.retain(|tag, _| valid_tags.contains(tag));
-    }
-    for instance in &mut font.instances {
-        instance.location.retain(|tag, _| valid_tags.contains(tag));
-    }
-    font.cross_axis_mappings.retain_mut(|mapping| {
-        mapping.input.retain(|tag, _| valid_tags.contains(tag));
-        mapping.output.retain(|tag, _| valid_tags.contains(tag));
-        mapping.input.iter().next().is_some() && mapping.output.iter().next().is_some()
-    });
-
-    let master_locations: HashMap<String, fontdrasil::coords::DesignLocation> = font
-        .masters
-        .iter()
-        .map(|master| (master.id.clone(), master.location.clone()))
-        .collect();
-    let drasil_axes = font.fontdrasil_axes().ok();
-
-    let normalize = |loc: &fontdrasil::coords::DesignLocation|
-     -> Option<fontdrasil::coords::NormalizedLocation> {
-        drasil_axes
-            .as_ref()
-            .and_then(|axes| loc.to_normalized(axes).ok())
-    };
-
-    let effective_normalized_loc =
-        |layer: &babelfont::Layer| -> Option<fontdrasil::coords::NormalizedLocation> {
-            let loc = if let Some(loc) = layer.location.as_ref() {
-                Some(loc)
-            } else {
-                match &layer.master {
-                    babelfont::LayerType::DefaultForMaster(id) => master_locations.get(id),
-                    babelfont::LayerType::AssociatedWithMaster(id)
-                        if layer.is_feature_variation() =>
-                    {
-                        master_locations.get(id)
-                    }
-                    _ => None,
-                }
-            }?;
-            normalize(loc)
-        };
-
-    let layer_group_key = |layer: &babelfont::Layer| -> Option<String> {
-        layer
-            .feature_variation_rules()
-            .map(|rules| serde_json::to_string(rules).unwrap_or_default())
-    };
-
-    for glyph in font.glyphs.iter_mut() {
-        // 1. Truncate positional `axisRules` to `axis_count`, pop trailing
-        //    empty `{}` objects, and drop variation layers whose rules become
-        //    empty.
-        glyph.layers.retain_mut(|layer| {
-            let mut drop_layer = false;
-            if let Some(mut attrs) = layer
-                .format_specific
-                .remove(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY)
-            {
-                if let Some(rules) = attrs
-                    .as_object_mut()
-                    .and_then(|obj| obj.get_mut("axisRules"))
-                    .and_then(|rules| rules.as_array_mut())
-                {
-                    if rules.len() > axis_count {
-                        rules.truncate(axis_count);
-                    }
-                    while rules
-                        .last()
-                        .and_then(|entry| entry.as_object())
-                        .is_some_and(|obj| obj.is_empty())
-                    {
-                        rules.pop();
-                    }
-                    if rules.is_empty()
-                        && !layer.is_background
-                        && matches!(layer.master, babelfont::LayerType::AssociatedWithMaster(_))
-                    {
-                        drop_layer = true;
-                    }
-                }
-                if !drop_layer {
-                    layer.format_specific.insert(
-                        babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
-                        attrs,
-                    );
-                }
-            }
-            !drop_layer
-        });
-
-        // 2. Strip unknown axis tags from `layer.location`; clear to `None` if
-        //    emptied, otherwise record for duplicate-location deduplication.
-        let mut stripped_indices: Vec<usize> = Vec::new();
-        for (idx, layer) in glyph.layers.iter_mut().enumerate() {
-            if let Some(loc) = layer.location.as_mut() {
-                if loc.iter().any(|(tag, _)| !valid_tags.contains(tag)) {
-                    loc.retain(|tag, _| valid_tags.contains(tag));
-                    if loc.iter().next().is_none() {
-                        layer.location = None;
-                    } else {
-                        stripped_indices.push(idx);
-                    }
-                }
-            }
-        }
-
-        // 3. Clear `layer.location = None` on any stripped non-`DefaultForMaster`
-        //    non-background layer whose normalized location collides with an
-        //    already-claimed location in the same variation group.
-        if !stripped_indices.is_empty() {
-            let stripped_set: HashSet<usize> = stripped_indices.iter().copied().collect();
-            let mut claimed: HashMap<
-                Option<String>,
-                HashSet<fontdrasil::coords::NormalizedLocation>,
-            > = HashMap::new();
-            for (idx, layer) in glyph.layers.iter().enumerate() {
-                if layer.is_background {
-                    continue;
-                }
-                let is_default_master =
-                    matches!(layer.master, babelfont::LayerType::DefaultForMaster(_));
-                if stripped_set.contains(&idx) && !is_default_master {
-                    continue;
-                }
-                if let Some(norm) = effective_normalized_loc(layer) {
-                    claimed
-                        .entry(layer_group_key(layer))
-                        .or_default()
-                        .insert(norm);
-                }
-            }
-            for idx in stripped_indices {
-                let layer = &glyph.layers[idx];
-                if layer.is_background
-                    || matches!(layer.master, babelfont::LayerType::DefaultForMaster(_))
-                {
-                    continue;
-                }
-                let group = layer_group_key(layer);
-                let collides = layer
-                    .location
-                    .as_ref()
-                    .and_then(normalize)
-                    .is_some_and(|norm| !claimed.entry(group).or_default().insert(norm));
-                if collides {
-                    glyph.layers[idx].location = None;
-                }
-            }
-        }
     }
 }
 
@@ -4327,29 +4152,6 @@ pub fn set_compile_feature_overlay(text: &str) {
         invalidate_last_compiled_ttf();
         lock_unpoisoned(&DEBUG_SETTINGS_TO_FONT_HASH_CACHE).clear();
     }
-}
-
-fn can_compile_already_filtered(font: &babelfont::Font, options: &CompilationOptions) -> bool {
-    if !font.cross_axis_mappings.is_empty() || !font.variation_sequences.is_empty() {
-        return false;
-    }
-    if font
-        .format_specific
-        .get("com.counterpunch.cmap.symbolEncoding")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    if options.produce_varc_table
-        && font
-            .glyphs
-            .iter()
-            .any(|g| g.layers.iter().any(|l| l.is_smart_composite()))
-    {
-        return false;
-    }
-    true
 }
 
 fn convert_fontc_error(e: fontc::Error) -> BabelfontError {
@@ -6905,53 +6707,6 @@ fn is_babelfont_features_object(obj: &serde_json::Map<String, serde_json::Value>
     matches!(obj.get("classes"), Some(serde_json::Value::Object(_)))
         || matches!(obj.get("prefixes"), Some(serde_json::Value::Object(_)))
         || matches!(obj.get("features"), Some(serde_json::Value::Array(_)))
-}
-
-/// Y.Doc feature exports are not always babelfont `PossiblyAutomaticCode`.
-/// Classes are sometimes a raw source string, and a code object can be written
-/// without its `code` string. Both must deserialize as `{ code, automatic? }`.
-fn normalize_babelfont_feature_code(features: &mut serde_json::Value) {
-    let Some(obj) = features.as_object_mut() else {
-        return;
-    };
-    for key in ["classes", "prefixes"] {
-        if let Some(serde_json::Value::Object(entries)) = obj.get_mut(key) {
-            for value in entries.values_mut() {
-                normalize_possibly_automatic_code(value);
-            }
-        }
-    }
-    if let Some(serde_json::Value::Array(entries)) = obj.get_mut("features") {
-        for entry in entries {
-            let Some(pair) = entry.as_array_mut() else {
-                continue;
-            };
-            if pair.len() >= 2 {
-                normalize_possibly_automatic_code(&mut pair[1]);
-            }
-        }
-    }
-}
-
-fn normalize_possibly_automatic_code(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(code) => {
-            *value = serde_json::json!({ "code": code });
-        }
-        serde_json::Value::Null => {
-            *value = serde_json::json!({ "code": "" });
-        }
-        serde_json::Value::Object(map) => match map.get("code") {
-            Some(serde_json::Value::String(_)) => {}
-            Some(serde_json::Value::Null) | None => {
-                map.insert("code".to_string(), serde_json::Value::String(String::new()));
-            }
-            Some(_) => {}
-        },
-        _ => {
-            *value = serde_json::json!({ "code": "" });
-        }
-    }
 }
 
 /// JS stores kern groups as nested true-maps (`{ A: { B: true } }`).

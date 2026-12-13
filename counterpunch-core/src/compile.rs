@@ -244,7 +244,7 @@ pub fn sanitize_dangling_axis_references(font: &mut babelfont::Font) {
     }
 }
 
-fn can_compile_already_filtered(font: &babelfont::Font, options: &CompilationOptions) -> bool {
+pub fn can_compile_already_filtered(font: &babelfont::Font, options: &CompilationOptions) -> bool {
     if !font.cross_axis_mappings.is_empty() || !font.variation_sequences.is_empty() {
         return false;
     }

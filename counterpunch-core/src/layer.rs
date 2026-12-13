@@ -272,22 +272,30 @@ impl FontLayer {
         self.delta.glyph_order.as_mut().unwrap()
     }
 
-    pub fn stations(&self) -> &[Master] {
-        if let Some(stations) = &self.delta.stations {
-            return stations;
+    fn resolve_field<'a, T: ?Sized>(
+        &'a self,
+        from_delta: impl Fn(&'a FontDelta) -> Option<&'a T>,
+        from_base: impl FnOnce(&'a Font) -> &'a T,
+    ) -> &'a T {
+        if let Some(value) = from_delta(&self.delta) {
+            return value;
         }
         let mut cursor = &self.parent;
         loop {
             match cursor {
-                FontParent::Base(base) => return &base.masters,
+                FontParent::Base(base) => return from_base(base),
                 FontParent::Layer(layer) => {
-                    if let Some(stations) = &layer.delta.stations {
-                        return stations;
+                    if let Some(value) = from_delta(&layer.delta) {
+                        return value;
                     }
                     cursor = &layer.parent;
                 }
             }
         }
+    }
+
+    pub fn stations(&self) -> &[Master] {
+        self.resolve_field(|d| d.stations.as_deref(), |b| &b.masters)
     }
 
     pub fn stations_mut(&mut self) -> &mut Vec<Master> {
@@ -299,99 +307,19 @@ impl FontLayer {
     }
 
     pub fn axes(&self) -> &[Axis] {
-        if let Some(axes) = &self.delta.axes {
-            return axes;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.axes,
-                FontParent::Layer(layer) => {
-                    if let Some(axes) = &layer.delta.axes {
-                        return axes;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
-    }
-
-    pub fn axes_mut(&mut self) -> &mut Vec<Axis> {
-        if self.delta.axes.is_none() {
-            let current = self.axes().to_vec();
-            self.delta.axes = Some(current);
-        }
-        self.delta.axes.as_mut().unwrap()
+        self.resolve_field(|d| d.axes.as_deref(), |b| &b.axes)
     }
 
     pub fn instances(&self) -> &[Instance] {
-        if let Some(instances) = &self.delta.instances {
-            return instances;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.instances,
-                FontParent::Layer(layer) => {
-                    if let Some(instances) = &layer.delta.instances {
-                        return instances;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
-    }
-
-    pub fn instances_mut(&mut self) -> &mut Vec<Instance> {
-        if self.delta.instances.is_none() {
-            let current = self.instances().to_vec();
-            self.delta.instances = Some(current);
-        }
-        self.delta.instances.as_mut().unwrap()
+        self.resolve_field(|d| d.instances.as_deref(), |b| &b.instances)
     }
 
     pub fn features(&self) -> &Features {
-        if let Some(features) = &self.delta.features {
-            return features;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.features,
-                FontParent::Layer(layer) => {
-                    if let Some(features) = &layer.delta.features {
-                        return features;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
-    }
-
-    pub fn features_mut(&mut self) -> &mut Features {
-        if self.delta.features.is_none() {
-            let current = self.features().clone();
-            self.delta.features = Some(current);
-        }
-        self.delta.features.as_mut().unwrap()
+        self.resolve_field(|d| d.features.as_ref(), |b| &b.features)
     }
 
     pub fn names(&self) -> &Names {
-        if let Some(names) = &self.delta.names {
-            return names;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.names,
-                FontParent::Layer(layer) => {
-                    if let Some(names) = &layer.delta.names {
-                        return names;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
+        self.resolve_field(|d| d.names.as_ref(), |b| &b.names)
     }
 
     pub fn names_mut(&mut self) -> &mut Names {
@@ -403,21 +331,7 @@ impl FontLayer {
     }
 
     pub fn first_kern_groups(&self) -> &IndexMap<SmolStr, Vec<SmolStr>> {
-        if let Some(groups) = &self.delta.first_kern_groups {
-            return groups;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.first_kern_groups,
-                FontParent::Layer(layer) => {
-                    if let Some(groups) = &layer.delta.first_kern_groups {
-                        return groups;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
+        self.resolve_field(|d| d.first_kern_groups.as_ref(), |b| &b.first_kern_groups)
     }
 
     pub fn first_kern_groups_mut(&mut self) -> &mut IndexMap<SmolStr, Vec<SmolStr>> {
@@ -429,21 +343,7 @@ impl FontLayer {
     }
 
     pub fn second_kern_groups(&self) -> &IndexMap<SmolStr, Vec<SmolStr>> {
-        if let Some(groups) = &self.delta.second_kern_groups {
-            return groups;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.second_kern_groups,
-                FontParent::Layer(layer) => {
-                    if let Some(groups) = &layer.delta.second_kern_groups {
-                        return groups;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
+        self.resolve_field(|d| d.second_kern_groups.as_ref(), |b| &b.second_kern_groups)
     }
 
     pub fn second_kern_groups_mut(&mut self) -> &mut IndexMap<SmolStr, Vec<SmolStr>> {
@@ -455,21 +355,7 @@ impl FontLayer {
     }
 
     pub fn format_specific(&self) -> &babelfont::FormatSpecific {
-        if let Some(fs) = &self.delta.format_specific {
-            return fs;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return &base.format_specific,
-                FontParent::Layer(layer) => {
-                    if let Some(fs) = &layer.delta.format_specific {
-                        return fs;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
+        self.resolve_field(|d| d.format_specific.as_ref(), |b| &b.format_specific)
     }
 
     pub fn format_specific_mut(&mut self) -> &mut babelfont::FormatSpecific {
@@ -481,47 +367,11 @@ impl FontLayer {
     }
 
     pub fn upm(&self) -> u16 {
-        if let Some(upm) = self.delta.upm {
-            return upm;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return base.upm,
-                FontParent::Layer(layer) => {
-                    if let Some(upm) = layer.delta.upm {
-                        return upm;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
-    }
-
-    pub fn set_upm(&mut self, upm: u16) {
-        self.delta.upm = Some(upm);
+        *self.resolve_field(|d| d.upm.as_ref(), |b| &b.upm)
     }
 
     pub fn version(&self) -> (u16, u16) {
-        if let Some(v) = self.delta.version {
-            return v;
-        }
-        let mut cursor = &self.parent;
-        loop {
-            match cursor {
-                FontParent::Base(base) => return base.version,
-                FontParent::Layer(layer) => {
-                    if let Some(v) = layer.delta.version {
-                        return v;
-                    }
-                    cursor = &layer.parent;
-                }
-            }
-        }
-    }
-
-    pub fn set_version(&mut self, version: (u16, u16)) {
-        self.delta.version = Some(version);
+        *self.resolve_field(|d| d.version.as_ref(), |b| &b.version)
     }
 
     /// Collect raw pointers of all frozen `Arc<FontLayer>` ancestors of `self`
