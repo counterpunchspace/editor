@@ -1,5 +1,16 @@
 /* tslint:disable */
 /* eslint-disable */
+export const get_font_axes: (a: number, b: number) => [number, number, number, number];
+export const get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+export const get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+export const get_glyph_order: (a: number, b: number) => [number, number, number, number];
+export const get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
+export const add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
+export const add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
+export const refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+export const reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
+export const remove_masters_yjs: (a: number, b: number) => [number, number, number];
 export const adopt_preview_layout_closure_from_last: () => number;
 export const apply_preview_layer_overlay: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const apply_shared_preview_layer_overlay: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -61,17 +72,6 @@ export const ufo_glyph_files_for_paths: (a: number, b: number, c: number, d: num
 export const unload_ydoc_documents: (a: number, b: number) => [number, number, number];
 export const validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
 export const version: () => [number, number];
-export const get_font_axes: (a: number, b: number) => [number, number, number, number];
-export const get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-export const get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-export const get_glyph_order: (a: number, b: number) => [number, number, number, number];
-export const get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
-export const add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
-export const add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
-export const refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
-export const reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
-export const reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
-export const remove_masters_yjs: (a: number, b: number) => [number, number, number];
 export const doc_anchor_get_x: (a: number, b: number, c: number, d: number) => number;
 export const doc_anchor_get_y: (a: number, b: number, c: number, d: number) => number;
 export const doc_anchor_set_xy: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
