@@ -16597,10 +16597,19 @@ export class Font extends ModelBase {
                         return [{ oldName, newName }];
                     }
                 );
-                if (bridge && typeof bridge.renameGlyphs === 'function') {
-                    bridge.renameGlyphs(glyphRenames, 'Rename glyphs');
-                } else {
-                    markFontDirty();
+                if (isModelTrackChangesEnabled(this)) {
+                    const renameBridge = getPatchSyncEngine();
+                    if (
+                        renameBridge &&
+                        typeof renameBridge.renameGlyphs === 'function'
+                    ) {
+                        renameBridge.renameGlyphs(
+                            glyphRenames,
+                            'Rename glyphs'
+                        );
+                    } else {
+                        markFontDirty();
+                    }
                 }
                 for (const glyphData of this._doc().glyphs) {
                     const newName = renames.get(glyphData.name);
