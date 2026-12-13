@@ -412,11 +412,16 @@ class CloudSession:
             ckpt = checkpoints.get(sid)
             if ckpt:
                 updates.append((sid, ckpt))
-            if not sid.startswith("glyph:") or not ckpt:
-                tail_updates = self.fetch_live_tail(sid, receipts.get(sid, 0))
-                for tail_bytes in tail_updates:
-                    if tail_bytes:
-                        updates.append((sid, tail_bytes))
+            # CT-17: Always fetch the uncompacted DO live tail after `throughLogId`
+            # for every shard (including `glyph:*`). `/pack` can serve an R2-only
+            # checkpoint when `listLiveGlyphRooms` omits a shard or a live write
+            # lands right after the pack manifest read; when the tail is already
+            # folded through `throughLogId`, `/live?afterLogId=<throughLogId>`
+            # returns empty cleanly.
+            tail_updates = self.fetch_live_tail(sid, receipts.get(sid, 0))
+            for tail_bytes in tail_updates:
+                if tail_bytes:
+                    updates.append((sid, tail_bytes))
         return updates
 
     def hydrate_all_shards(self) -> list[tuple[str, bytes]]:

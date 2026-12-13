@@ -287,3 +287,42 @@ def test_ct5_cloud_session_proactive_refresh_and_401_retry() -> None:
     assert resp == {"ok": True}
     assert acquire_calls == 2
     assert attempt_tokens == ["Bearer fresh-token-1", "Bearer fresh-token-2"]
+
+
+def test_ct17_fetch_shard_updates_always_reads_glyph_live_tail() -> None:
+    """CT-17: fetch_shard_updates also reads /live after throughLogId for glyph:* shards."""
+    session = CloudSession(
+        asset_id="asset-1",
+        api_token="pat-secret",
+        api_url="https://example.test",
+        read_only=False,
+        room_token="tok",
+        room_url="https://rooms.example.test/room/asset-1",
+        room_token_acquired_at=time.monotonic(),
+    )
+    pack_bytes = _encode_cpk1({"glyph:g-p": b"ckpt-bytes"})
+    live_calls: list[tuple[str, int]] = []
+
+    class FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+    def fake_fetch_live_tail(shard_id: str, after_log_id: int = 0) -> list[bytes]:
+        live_calls.append((shard_id, after_log_id))
+        return [b"tail-delete-layer"]
+
+    session.fetch_live_tail = fake_fetch_live_tail  # type: ignore[method-assign]
+    with patch("urllib.request.urlopen", return_value=FakeResp(pack_bytes)):
+        updates = session.fetch_shard_updates(["glyph:g-p"])
+
+    assert live_calls == [("glyph:g-p", 0)]
+    assert updates == [("glyph:g-p", b"ckpt-bytes"), ("glyph:g-p", b"tail-delete-layer")]
