@@ -116,11 +116,24 @@ export type CatchUpRefreshState =
           workerForwards: Promise<void>[];
       };
 
+type PendingUndoRedoRequest = {
+    action: 'undo' | 'redo';
+    glyphName?: string;
+    refreshRootGlyphName?: string;
+    drawingId?: string | null;
+    historyTargetKey?: string | null;
+    surface?: HistoryUndoSurface | null;
+    resolve: () => void;
+};
+
+const MAX_PENDING_UNDO_REDO_QUEUE = 16;
+
 let bridgeSyncQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshQueue: Promise<void> = Promise.resolve();
 let committedChangeRefreshGeneration = 0;
 let undoRedoLifecycleState: UndoRedoLifecycleState = { kind: 'idle' };
 let catchUpRefreshState: CatchUpRefreshState = { kind: 'idle' };
+let pendingUndoRedoQueue: PendingUndoRedoRequest[] = [];
 
 export function getUndoRedoLifecycleState(): UndoRedoLifecycleState {
     return undoRedoLifecycleState;
@@ -130,9 +143,21 @@ export function getCatchUpRefreshState(): CatchUpRefreshState {
     return catchUpRefreshState;
 }
 
+function clearPendingUndoRedoQueue(): void {
+    if (pendingUndoRedoQueue.length === 0) {
+        return;
+    }
+    const queued = pendingUndoRedoQueue;
+    pendingUndoRedoQueue = [];
+    for (const item of queued) {
+        item.resolve();
+    }
+}
+
 function resetBridgeLifecycleStates(): void {
     undoRedoLifecycleState = { kind: 'idle' };
     catchUpRefreshState = { kind: 'idle' };
+    clearPendingUndoRedoQueue();
 }
 
 type Unsafe = ReturnType<typeof JSON.parse>;
@@ -3237,7 +3262,8 @@ const OVERVIEW_OUTLINE_UNAFFECTED_ROOTS = new Set([
     'date',
     'note',
     'format_specific',
-    'glyphCatalog'
+    'glyphCatalog',
+    'custom_ot_values'
 ]);
 
 const OVERVIEW_OUTLINE_UNAFFECTED_STATION_FIELDS = new Set([
@@ -3398,6 +3424,32 @@ export function committedEntriesTouchAxes(entries: ChangeLogEntry[]): boolean {
     });
 }
 
+function entriesTouchMasters(entries: ChangeLogEntry[]): boolean {
+    return entries.some((entry) => {
+        if (entry.semanticChangeLogEntries?.length) {
+            return entriesTouchMasters(entry.semanticChangeLogEntries);
+        }
+        const segments = getPathSegments(entry.path ?? '');
+        return segments[0] === 'masters';
+    });
+}
+
+function entriesTouchOnlyGlyphs(entries: ChangeLogEntry[]): boolean {
+    if (entries.length === 0) {
+        return false;
+    }
+    return entries.every((entry) => {
+        if (entry.glyphRenames?.length) {
+            return false;
+        }
+        if (entry.semanticChangeLogEntries?.length) {
+            return entriesTouchOnlyGlyphs(entry.semanticChangeLogEntries);
+        }
+        const segments = getPathSegments(entry.path ?? '');
+        return segments.length >= 2 && segments[0] === 'glyphs';
+    });
+}
+
 type RemoteChangeRefreshDeps = {
     requestCompile?: (
         changeSource: string,
@@ -3436,14 +3488,23 @@ export async function handleCommittedChangeRefresh(
         isUndoRedoCommittedPacket(entries) ||
         dependencies?.localUndoRedoContext !== undefined;
 
+    const deferIntermediateUndoBurstCompile =
+        origin === 'local' &&
+        isUndoRedoPacket &&
+        pendingUndoRedoQueue.length > 0;
+
     const requestCompile =
         dependencies?.requestCompile ??
         ((changeSource, editType) =>
             requestCommittedEditingFontCompile(changeSource, editType, {
-                forceTrigger: origin === 'remote' || isUndoRedoPacket,
+                forceTrigger:
+                    origin === 'remote' ||
+                    (isUndoRedoPacket && !deferIntermediateUndoBurstCompile),
                 waitForCompletion:
                     origin === 'remote' ||
-                    (origin === 'local' && isUndoRedoPacket)
+                    (origin === 'local' &&
+                        isUndoRedoPacket &&
+                        !deferIntermediateUndoBurstCompile)
             }));
     const localCompileContext =
         origin === 'local'
@@ -3481,13 +3542,6 @@ export async function handleCommittedChangeRefresh(
                       localCompileContext
                   )
                 : null;
-        await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
-        const settledWorkerCachePromise =
-            (
-                window.fontManager as
-                    | { workerCacheUpdatePromise?: Promise<void> | null }
-                    | undefined
-            )?.workerCacheUpdatePromise ?? null;
 
         const replayTargets = collectReplayTargetsFromEntries(entries);
         const selectedDrawingId =
@@ -3512,36 +3566,59 @@ export async function handleCommittedChangeRefresh(
         const isOutlineUnaffectedCommit =
             entries.length > 0 &&
             entries.every(isOverviewOutlineUnaffectedEntry);
+        const changedGlyphNames = collectChangedGlyphNamesFromEntries(entries);
+        const parsedStack =
+            window.glyphCanvas?.outlineEditor?.parseGlyphStack?.() || [];
+        const openRootGlyphName = parsedStack[0]?.glyphName ?? null;
+        let isUnrelatedGlyphOnlyCommit = false;
+        if (
+            changedGlyphNames.size > 0 &&
+            entriesTouchOnlyGlyphs(entries) &&
+            (!!selectedGlyphName || !!openRootGlyphName)
+        ) {
+            const affectedGlyphNames = new Set(
+                expandGlyphNamesWithComponentDependents([...changedGlyphNames])
+            );
+            const touchesSelectedGlyph =
+                !!selectedGlyphName &&
+                affectedGlyphNames.has(selectedGlyphName);
+            const touchesRootGlyph =
+                !!openRootGlyphName &&
+                affectedGlyphNames.has(openRootGlyphName);
+            isUnrelatedGlyphOnlyCommit =
+                !touchesSelectedGlyph && !touchesRootGlyph;
+        }
+        const selectedDrawing =
+            selectedGlyphName && selectedDrawingId
+                ? window.fontManager?.currentFont?.fontModel
+                      ?.findGlyph?.(selectedGlyphName)
+                      ?.findDrawingById?.(selectedDrawingId)
+                : null;
+        const requiresBackgroundDrawingRefresh =
+            selectedDrawing?.is_background === true ||
+            (selectedDrawingId?.startsWith('background-') ?? false);
+        const canPreferExactVisualRefresh =
+            !isUndoRedoPacket &&
+            !requiresBackgroundDrawingRefresh &&
+            !committedEntriesTouchAxes(entries) &&
+            !entriesTouchMasters(entries) &&
+            selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
+
         let refreshOptions: Parameters<
             typeof refreshCanvasFromCommittedModelSync
         >[2];
         if (isRemote) {
             refreshOptions = {
                 skipDeferredCanvasRepaint: appliedIdleViewLock,
-                ...(isOutlineUnaffectedCommit
+                ...(isOutlineUnaffectedCommit || isUnrelatedGlyphOnlyCommit
                     ? { skipLayerDataFetch: true }
                     : {}),
+                preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(Object.keys(liveAdvanceDeltas).length > 0
                     ? { liveAdvanceDeltas }
                     : {})
             };
         } else {
-            const selectedDrawing =
-                selectedGlyphName && selectedDrawingId
-                    ? window.fontManager?.currentFont?.fontModel
-                          ?.findGlyph(selectedGlyphName)
-                          ?.findDrawingById(selectedDrawingId)
-                    : null;
-            const requiresBackgroundDrawingRefresh =
-                selectedDrawing?.is_background === true ||
-                (selectedDrawingId?.startsWith('background-') ?? false);
-            const canPreferExactLocalVisualRefresh =
-                !isUndoRedoPacket &&
-                !requiresBackgroundDrawingRefresh &&
-                (localCompileContext?.editType === 'outline' ||
-                    localCompileContext?.editType === 'anchor' ||
-                    localCompileContext?.editType === 'sidebearing') &&
-                selectedDrawing?.isAutomaticAlignedDrawing?.() !== true;
             const hasLiveAdvancePreview =
                 !isUndoRedoPacket && hasLocalLiveAdvancePreview(entries);
             // A sidebearing packet's raw drawing-width entries are not shaped
@@ -3565,19 +3642,58 @@ export async function handleCommittedChangeRefresh(
                         .deferAdvanceRefreshUntilCommittedCanvas,
                 skipLayerDataFetch:
                     localUndoRedoVisualSync!.skipLayerDataFetch ||
-                    isOutlineUnaffectedCommit,
-                preferExactDrawingDataRefresh: canPreferExactLocalVisualRefresh,
+                    isOutlineUnaffectedCommit ||
+                    isUnrelatedGlyphOnlyCommit,
+                preferExactDrawingDataRefresh: canPreferExactVisualRefresh,
                 ...(includeLiveAdvanceDeltas ? { liveAdvanceDeltas } : {})
             };
         }
-        await refreshCanvasFromCommittedModelSync(undefined, undefined, {
-            ...refreshOptions,
-            ...(replayTargets.length > 0
-                ? { workerReplayTargets: replayTargets }
-                : {})
-        });
 
-        reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+        const isInterpolatingActiveGlyph = Boolean(
+            window.glyphCanvas?.outlineEditor?.active && !selectedDrawingId
+        );
+        const canRefreshBeforeWorkerSync =
+            !isInterpolatingActiveGlyph &&
+            (refreshOptions.skipLayerDataFetch === true ||
+                (refreshOptions.preferExactDrawingDataRefresh === true &&
+                    window.glyphCanvas?.outlineEditor?.canRefreshSelectedDrawingFromModelExactly?.() ===
+                        true));
+
+        let settledWorkerCachePromise: Promise<void> | null;
+        if (canRefreshBeforeWorkerSync) {
+            const workerSettledPromise =
+                awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+            workerSettledPromise.catch(() => undefined);
+            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+                ...refreshOptions,
+                ...(replayTargets.length > 0
+                    ? { workerReplayTargets: replayTargets }
+                    : {})
+            });
+            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+            await workerSettledPromise;
+            settledWorkerCachePromise =
+                (
+                    window.fontManager as
+                        | { workerCacheUpdatePromise?: Promise<void> | null }
+                        | undefined
+                )?.workerCacheUpdatePromise ?? null;
+        } else {
+            await awaitCommittedWorkerCacheSettled(awaitWorkerSync);
+            settledWorkerCachePromise =
+                (
+                    window.fontManager as
+                        | { workerCacheUpdatePromise?: Promise<void> | null }
+                        | undefined
+                )?.workerCacheUpdatePromise ?? null;
+            await refreshCanvasFromCommittedModelSync(undefined, undefined, {
+                ...refreshOptions,
+                ...(replayTargets.length > 0
+                    ? { workerReplayTargets: replayTargets }
+                    : {})
+            });
+            reapplyIdleViewLockAfterModelSync(appliedIdleViewLock);
+        }
 
         if (
             !(await awaitCommittedEditingCompileReady(
@@ -3628,128 +3744,170 @@ export function runBridgeUndoRedo(
     surface?: HistoryUndoSurface | null
 ): Promise<void> {
     if (undoRedoLifecycleState.kind === 'running') {
-        return Promise.resolve();
+        if (pendingUndoRedoQueue.length >= MAX_PENDING_UNDO_REDO_QUEUE) {
+            return Promise.resolve();
+        }
+        return new Promise<void>((resolve) => {
+            pendingUndoRedoQueue.push({
+                action,
+                glyphName,
+                refreshRootGlyphName,
+                drawingId,
+                historyTargetKey,
+                surface,
+                resolve
+            });
+        });
     }
     const runState: Extract<UndoRedoLifecycleState, { kind: 'running' }> = {
         kind: 'running',
         context: null
     };
     undoRedoLifecycleState = runState;
-    return enqueueBridgeSync(async () => {
-        try {
-            window.glyphCanvas?.flushLiveKerningPreview?.();
-            await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
-            await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
-            const activeElement = document.activeElement;
+    const executeSingleUndoRedo = async (
+        step: Omit<PendingUndoRedoRequest, 'resolve'>
+    ): Promise<boolean> => {
+        window.glyphCanvas?.flushLiveKerningPreview?.();
+        await window.glyphCanvas?.outlineEditor?.prepareForHistoryUndoRedo?.();
+        await window.glyphCanvas?.outlineEditor?.flushPendingKeyboardPreviewCommit?.();
 
-            const fontInfoRoot = document.querySelector(
-                '#view-fontinfo.focused'
-            ) as HTMLElement | null;
-            const restoreFontInfoScroll =
-                (
-                    window.fontInfoManager as
-                        | {
-                              captureScrollPosition?: (
-                                  root: HTMLElement | null
-                              ) => () => void;
-                          }
-                        | undefined
-                )?.captureScrollPosition?.(fontInfoRoot) ?? (() => {});
+        const activeElement = document.activeElement;
 
-            if (
-                activeElement instanceof HTMLElement &&
-                activeElement.classList.contains('fontinfo-axis-map-input')
-            ) {
-                activeElement.blur();
-                restoreFontInfoScroll();
-            }
+        const fontInfoRoot = document.querySelector(
+            '#view-fontinfo.focused'
+        ) as HTMLElement | null;
+        const restoreFontInfoScroll =
+            (
+                window.fontInfoManager as
+                    | {
+                          captureScrollPosition?: (
+                              root: HTMLElement | null
+                          ) => () => void;
+                      }
+                    | undefined
+            )?.captureScrollPosition?.(fontInfoRoot) ?? (() => {});
 
-            const bridge = window.patchSyncEngine;
-            if (!bridge) {
-                return;
-            }
-            await awaitWorkerCacheUpdateOrReport(
-                window.fontManager?.awaitWorkerCacheUpdate?.bind(
-                    window.fontManager
-                )
-            );
-            if (window.patchSyncEngine !== bridge) {
-                restoreFontInfoScroll();
-                return;
-            }
-            // Always undo/redo the glyph currently being edited.
-            // This is the last glyph in glyph stack, passed as glyphName.
-            const targetGlyph = glyphName;
-            const editedGlyphName = getActiveEditedGlyphName() ?? targetGlyph;
-            const localUndoRedoContext: LocalUndoRedoVisualContext = {
-                rootGlyphName: refreshRootGlyphName,
-                requestedGlyphName: glyphName,
-                editedGlyphName,
-                layerId: drawingId ?? null
-            };
-            const committedGenerationBefore = committedChangeRefreshGeneration;
-            runState.context = localUndoRedoContext;
-
-            let appliedChange: ReturnType<PatchSyncEngine['undo']>;
-            try {
-                appliedChange =
-                    action === 'redo'
-                        ? bridge.redo(
-                              targetGlyph,
-                              drawingId,
-                              historyTargetKey,
-                              surface
-                          )
-                        : bridge.undo(
-                              targetGlyph,
-                              drawingId,
-                              historyTargetKey,
-                              surface
-                          );
-            } catch (error) {
-                runState.context = null;
-                restoreFontInfoScroll();
-                reportRefusedEdit(error);
-                return;
-            }
-
-            if (!appliedChange) {
-                runState.context = null;
-                restoreFontInfoScroll();
-                return;
-            }
-
+        if (
+            activeElement instanceof HTMLElement &&
+            activeElement.classList.contains('fontinfo-axis-map-input')
+        ) {
+            activeElement.blur();
             restoreFontInfoScroll();
+        }
 
-            if (
-                committedChangeRefreshGeneration !== committedGenerationBefore
-            ) {
-                await committedChangeRefreshQueue;
-                return;
-            }
+        const bridge = window.patchSyncEngine;
+        if (!bridge) {
+            clearPendingUndoRedoQueue();
+            return false;
+        }
+        await awaitWorkerCacheUpdateOrReport(
+            window.fontManager?.awaitWorkerCacheUpdate?.bind(window.fontManager)
+        );
+        if (window.patchSyncEngine !== bridge) {
+            restoreFontInfoScroll();
+            clearPendingUndoRedoQueue();
+            return false;
+        }
+        // Always undo/redo the glyph currently being edited.
+        // This is the last glyph in glyph stack, passed as glyphName.
+        const targetGlyph = step.glyphName;
+        const editedGlyphName = getActiveEditedGlyphName() ?? targetGlyph;
+        const localUndoRedoContext: LocalUndoRedoVisualContext = {
+            rootGlyphName: step.refreshRootGlyphName,
+            requestedGlyphName: step.glyphName,
+            editedGlyphName,
+            layerId: step.drawingId ?? null
+        };
+        const committedGenerationBefore = committedChangeRefreshGeneration;
+        runState.context = localUndoRedoContext;
 
+        let appliedChange: ReturnType<PatchSyncEngine['undo']>;
+        try {
+            appliedChange =
+                step.action === 'redo'
+                    ? bridge.redo(
+                          targetGlyph,
+                          step.drawingId,
+                          step.historyTargetKey,
+                          step.surface
+                      )
+                    : bridge.undo(
+                          targetGlyph,
+                          step.drawingId,
+                          step.historyTargetKey,
+                          step.surface
+                      );
+        } catch (error) {
             runState.context = null;
+            restoreFontInfoScroll();
+            reportRefusedEdit(error);
+            clearPendingUndoRedoQueue();
+            return false;
+        }
 
-            const historyItem =
-                appliedChange.historyItem as HistoryStackItem | null;
-            const fallbackEntries = getFallbackUndoRedoCommittedEntries(
-                historyItem,
-                action,
-                localUndoRedoContext
-            );
-            if (!fallbackEntries.length) {
-                return;
+        if (!appliedChange) {
+            runState.context = null;
+            restoreFontInfoScroll();
+            return true;
+        }
+
+        restoreFontInfoScroll();
+
+        if (committedChangeRefreshGeneration !== committedGenerationBefore) {
+            await committedChangeRefreshQueue;
+            runState.context = null;
+            return true;
+        }
+
+        runState.context = null;
+
+        const historyItem =
+            appliedChange.historyItem as HistoryStackItem | null;
+        const fallbackEntries = getFallbackUndoRedoCommittedEntries(
+            historyItem,
+            step.action,
+            localUndoRedoContext
+        );
+        if (!fallbackEntries.length) {
+            return true;
+        }
+
+        await handleCommittedChangeRefresh(fallbackEntries, 'local', {
+            localUndoRedoContext
+        });
+        return true;
+    };
+
+    return enqueueBridgeSync(async () => {
+        let current: PendingUndoRedoRequest | null = {
+            action,
+            glyphName,
+            refreshRootGlyphName,
+            drawingId,
+            historyTargetKey,
+            surface,
+            resolve: () => {}
+        };
+        try {
+            while (current && undoRedoLifecycleState === runState) {
+                let shouldContinue = false;
+                try {
+                    shouldContinue = await executeSingleUndoRedo(current);
+                } finally {
+                    current.resolve();
+                }
+                if (!shouldContinue || undoRedoLifecycleState !== runState) {
+                    break;
+                }
+                current = pendingUndoRedoQueue.shift() ?? null;
             }
-
-            await handleCommittedChangeRefresh(fallbackEntries, 'local', {
-                localUndoRedoContext
-            });
         } finally {
             runState.context = null;
             if (undoRedoLifecycleState === runState) {
                 undoRedoLifecycleState = { kind: 'idle' };
             }
+            clearPendingUndoRedoQueue();
         }
     });
 }

@@ -15904,4 +15904,125 @@ describe('ChangeBridge _syncJsonFromYDoc scope-aware undo regression', () => {
             engine.destroy();
         }
     });
+
+    test('CT-35: _patchDrawingFromYDoc writes directly to RustDoc array and _syncPatchedDrawingsIntoObjectModel skips redundant writeback when sharing RustDoc target', () => {
+        const { Drawing, Font } = require('../js/babelfont-model');
+        const { getRustDocHandle } = require('../js/rust-doc-store');
+        const originalFontManager = window.fontManager;
+        const engine = new ChangeBridge('ct-35-rustdoc-direct');
+        const invalidateSpy = jest.spyOn(
+            Drawing.prototype,
+            'invalidateContentCaches'
+        );
+        try {
+            const fontJson = makeMinimalFont();
+            engine.initFromJson(fontJson);
+            const fontModel = new Font(getRustDocHandle(engine.getDocView()));
+            window.fontManager = { currentFont: { fontModel } };
+
+            const assignInPlaceSpy = jest.spyOn(
+                engine,
+                '_assignJsonObjectInPlace'
+            );
+            const applyModelSpy = jest.spyOn(
+                engine,
+                '_applyDrawingDataToModelDrawing'
+            );
+            const modelDrawing = fontModel
+                .findGlyph('A')
+                .findDrawingById('layer-1');
+
+            // Mutate drawing width in Y.Doc and patch back into doc + model.
+            const drawingMap = engine.getYValue([
+                'glyphs',
+                'A',
+                'layers',
+                'layer-1'
+            ]);
+            drawingMap.doc.transact(() => {
+                drawingMap.set('width', 777);
+            });
+
+            const patched = engine._syncPatchedDrawingTargetsFromYDoc([
+                { glyphName: 'A', layerId: 'layer-1' }
+            ]);
+            expect(patched).toEqual([{ glyphName: 'A', layerId: 'layer-1' }]);
+            expect(assignInPlaceSpy).not.toHaveBeenCalled();
+            expect(applyModelSpy).not.toHaveBeenCalled();
+            expect(invalidateSpy).toHaveBeenCalled();
+            expect(modelDrawing.width).toBe(777);
+        } finally {
+            invalidateSpy.mockRestore();
+            window.fontManager = originalFontManager;
+            engine.destroy();
+        }
+    });
+
+    test('CT-36: _recomposeAutomaticLigaturesAfterKerningReplay skips masters sync when no automatic ligatures exist and patches kerning pairs directly when they do', () => {
+        const engine = new ChangeBridge('ct-36-kerning-replay');
+        try {
+            const fontJson = makeMinimalFont();
+            fontJson.masters[0].kerning = { 'A:A': -20 };
+            engine.initFromJson(fontJson);
+
+            const syncTopLevelSpy = jest.spyOn(
+                engine,
+                '_syncTopLevelFontKeyFromYDoc'
+            );
+            const patchKerningSpy = jest.spyOn(
+                engine,
+                '_patchKerningPairsFromYDoc'
+            );
+
+            // Case 1: font has no automatic ligatures -> early return without syncing masters.
+            const noLigFontModel = {
+                glyphs: [],
+                rebuildAutomaticCompositesForGlyphs: jest.fn(() => new Set())
+            };
+            jest.spyOn(engine, '_getResettleFontModel').mockReturnValue(
+                noLigFontModel
+            );
+            const resultEmpty =
+                engine._recomposeAutomaticLigaturesAfterKerningReplay({
+                    entries: [{ path: 'masters.0.kerning.A:A', op: 'set' }]
+                });
+            expect(resultEmpty).toEqual([]);
+            expect(syncTopLevelSpy).not.toHaveBeenCalled();
+            expect(patchKerningSpy).not.toHaveBeenCalled();
+
+            // Case 2: font has an automatic ligature -> uses _patchKerningPairsFromYDoc, not _syncTopLevelFontKeyFromYDoc('masters').
+            const ligFontModel = {
+                glyphs: [
+                    {
+                        name: 'f_i',
+                        drawings: [
+                            {
+                                id: 'layer-1',
+                                isAutomaticAlignedDrawing: () => true,
+                                components: [
+                                    { reference: 'f' },
+                                    { reference: 'i' }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                rebuildAutomaticCompositesForGlyphs: jest.fn(() => new Set())
+            };
+            jest.spyOn(engine, '_getResettleFontModel').mockReturnValue(
+                ligFontModel
+            );
+            const resultLig =
+                engine._recomposeAutomaticLigaturesAfterKerningReplay({
+                    entries: [{ path: 'masters.0.kerning.A:A', op: 'set' }]
+                });
+            expect(resultLig).toEqual([]);
+            expect(patchKerningSpy).toHaveBeenCalledWith([
+                { stationIndex: 0, kerningField: 'kerning', pair: 'A:A' }
+            ]);
+            expect(syncTopLevelSpy).not.toHaveBeenCalledWith('masters');
+        } finally {
+            engine.destroy();
+        }
+    });
 });

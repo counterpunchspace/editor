@@ -8463,4 +8463,117 @@ describe('automatic composite recomposition on removeShape and component.referen
             window.patchSyncEngine = prevBridge;
         }
     });
+
+    test('PM-40: deleteGlyphs and renameGlyphs skip untouched glyph wrappers while updating referencing glyphs and kerning', () => {
+        const fontData = {
+            upm: 1000,
+            axes: [],
+            instances: [],
+            masters: [
+                {
+                    id: 'm1',
+                    name: { en: 'Regular' },
+                    location: {},
+                    guides: [],
+                    metrics: {},
+                    kerning: { 'target:untouched': -30 }
+                }
+            ],
+            glyphs: [
+                {
+                    name: 'target',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-target',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    name: 'untouched',
+                    category: 'Base',
+                    exported: true,
+                    layers: [
+                        {
+                            id: 'l-untouched',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: []
+                        }
+                    ]
+                },
+                {
+                    name: 'composite',
+                    category: 'Base',
+                    exported: true,
+                    format_specific: {
+                        metric_left: 'target'
+                    },
+                    layers: [
+                        {
+                            id: 'l-composite',
+                            width: 500,
+                            master: { type: 'DefaultForMaster', master: 'm1' },
+                            shapes: [
+                                {
+                                    reference: 'target',
+                                    transform: [1, 0, 0, 1, 0, 0]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            names: { family_name: { en: 'PM-40 Test' } },
+            note: '',
+            date: '2026-04-12',
+            features: {},
+            first_kern_groups: {},
+            second_kern_groups: {},
+            custom_ot_values: [],
+            variation_sequences: [],
+            format_specific: {}
+        };
+
+        // Rename: only 'composite' wrapper should be constructed in the reference rewrite loop.
+        const renameFont = Font.fromData(JSON.parse(JSON.stringify(fontData)));
+        const renameWrapperSpy = jest.spyOn(
+            renameFont,
+            '_getGlyphWrapperAtIndex'
+        );
+        renameFont.renameGlyphs([['target', 'target.alt']]);
+        // Index 1 ('untouched') must not be wrapped for reference rewriting.
+        expect(
+            renameWrapperSpy.mock.calls.filter(([idx]) => idx === 1)
+        ).toHaveLength(0);
+        const renamedComposite = renameFont.findGlyph('composite');
+        expect(renamedComposite.leftMetricsKey).toBe('target.alt');
+        expect(renamedComposite.drawings[0].components[0].reference).toBe(
+            'target.alt'
+        );
+        expect(renameFont.stations[0].kerning['target.alt:untouched']).toBe(
+            -30
+        );
+
+        // Delete: only 'composite' wrapper should be constructed in the reference cleanup loop.
+        const deleteFont = Font.fromData(JSON.parse(JSON.stringify(fontData)));
+        const deleteWrapperSpy = jest.spyOn(
+            deleteFont,
+            '_getGlyphWrapperAtIndex'
+        );
+        deleteFont.deleteGlyphs(['target']);
+        expect(
+            deleteWrapperSpy.mock.calls.filter(([idx]) => idx === 1)
+        ).toHaveLength(0);
+        const deletedComposite = deleteFont.findGlyph('composite');
+        expect(deletedComposite.leftMetricsKey).toBeUndefined();
+        expect(deletedComposite.drawings[0].components).toHaveLength(0);
+        expect(
+            deleteFont.stations[0].kerning['target:untouched']
+        ).toBeUndefined();
+    });
 });

@@ -5,6 +5,7 @@ const {
     syncRustCacheAndRefreshCanvas,
     buildCascadingRecompositionOperations,
     runBridgeUndoRedo,
+    getUndoRedoLifecycleState,
     committedEntriesTouchAxes,
     getCommittedChangeRefreshPromise
 } = require('../js/change-bridge-init');
@@ -6283,7 +6284,7 @@ describe('committed undo/redo compile requests', () => {
         expect(fetchDrawingData).not.toHaveBeenCalled();
     });
 
-    test('unstamped local sidebearing commits compile full and refresh layer data', async () => {
+    test('unstamped local sidebearing commits compile full and prefer exact model refresh', async () => {
         const originalFontManager = window.fontManager;
         const originalGlyphCanvas = window.glyphCanvas;
         const fetchDrawingData = jest.fn();
@@ -6349,8 +6350,8 @@ describe('committed undo/redo compile requests', () => {
             window.glyphCanvas = originalGlyphCanvas;
         }
 
-        expect(refreshSelectedDrawingFromModel).not.toHaveBeenCalled();
-        expect(fetchDrawingData).toHaveBeenCalledTimes(1);
+        expect(refreshSelectedDrawingFromModel).toHaveBeenCalledTimes(1);
+        expect(fetchDrawingData).not.toHaveBeenCalled();
         expect(refreshGlyphAdvancesLive).not.toHaveBeenCalled();
         expect(requestCompile).toHaveBeenCalledWith(
             'change-bridge-local',
@@ -6868,5 +6869,168 @@ describe('PM-37: syncedEntriesTouchGlyphTopology and Font.carryPureTopologyCache
         nextDiffHandle.carryPureTopologyCachesFrom(prev);
         expect(nextDiffHandle._reverseComponentIndex).toBeNull();
         expect(nextDiffHandle._glyphNamesByLengthDesc).toBeNull();
+    });
+
+    test('PM-38: rapid runBridgeUndoRedo calls queue instead of dropping and coalesce intermediate burst compiles', async () => {
+        const originalBridge = window.patchSyncEngine;
+        const originalFontManager = window.fontManager;
+        const originalGlyphCanvas = window.glyphCanvas;
+        const originalAutoCompileManager = window.autoCompileManager;
+        const awaitWorkerReadySpy = jest
+            .spyOn(fontCompilation, 'awaitWorkerDocumentReadyForCompile')
+            .mockResolvedValue(undefined);
+
+        let releaseFirstPrepare;
+        let prepareCalls = 0;
+        const undoOrder = [];
+        const checkAndSchedule = jest.fn();
+        const forceTrigger = jest.fn(async () => {
+            undoOrder.push('forceTrigger');
+        });
+        window.autoCompileManager = {
+            checkAndSchedule,
+            forceTrigger,
+            getStatus: () => ({ isEnabled: false })
+        };
+        window.glyphCanvas = {
+            outlineEditor: {
+                active: true,
+                selectedDrawingId: 'layer-1',
+                parseGlyphStack: jest.fn(() => [{ glyphName: 'a' }]),
+                prepareForHistoryUndoRedo: jest.fn(async () => {
+                    prepareCalls += 1;
+                    if (prepareCalls === 1) {
+                        await new Promise((resolve) => {
+                            releaseFirstPrepare = resolve;
+                        });
+                    }
+                }),
+                flushPendingKeyboardPreviewCommit: jest.fn(async () => {}),
+                reconcileSelectionAfterModelSync: jest.fn(async () => false),
+                fetchDrawingData: jest.fn(async () => {})
+            },
+            requestRepaintAfterCompile: jest.fn()
+        };
+        window.fontManager = {
+            awaitWorkerCacheUpdate: jest.fn(async () => {}),
+            currentFont: {
+                compileRequestVersion: 1,
+                requestRecompileWithoutDataChange: jest.fn(),
+                fontModel: { findGlyph: jest.fn(() => null) }
+            }
+        };
+        window.patchSyncEngine = {
+            undo: jest.fn((glyphName) => {
+                undoOrder.push(`undo:${glyphName}`);
+                return {
+                    historyItem: {
+                        entries: [
+                            {
+                                path: `glyphs.${glyphName}.layers.layer-1.width`,
+                                op: 'set',
+                                workerReplayTargets: [
+                                    { glyphName, layerId: 'layer-1' }
+                                ]
+                            }
+                        ]
+                    }
+                };
+            }),
+            redo: jest.fn((glyphName) => {
+                undoOrder.push(`redo:${glyphName}`);
+                return {
+                    historyItem: {
+                        entries: [
+                            {
+                                path: `glyphs.${glyphName}.layers.layer-1.width`,
+                                op: 'set',
+                                workerReplayTargets: [
+                                    { glyphName, layerId: 'layer-1' }
+                                ]
+                            }
+                        ]
+                    }
+                };
+            })
+        };
+
+        try {
+            const p1 = runBridgeUndoRedo('undo', 'a', 'a', 'layer-1');
+            const p2 = runBridgeUndoRedo('undo', 'b', 'b', 'layer-1');
+            const p3 = runBridgeUndoRedo('redo', 'c', 'c', 'layer-1');
+            expect(getUndoRedoLifecycleState().kind).toBe('running');
+
+            // Wait a microtask so step 1 reaches prepareForHistoryUndoRedo.
+            await Promise.resolve();
+            releaseFirstPrepare();
+            await Promise.all([p1, p2, p3]);
+
+            // All 3 steps replayed in order, and forceTrigger fired only once
+            // on the final step when the burst queue drained.
+            expect(undoOrder).toEqual([
+                'undo:a',
+                'undo:b',
+                'redo:c',
+                'forceTrigger'
+            ]);
+            expect(forceTrigger).toHaveBeenCalledTimes(1);
+            expect(checkAndSchedule).toHaveBeenCalledTimes(3);
+            expect(getUndoRedoLifecycleState().kind).toBe('idle');
+        } finally {
+            awaitWorkerReadySpy.mockRestore();
+            window.autoCompileManager = originalAutoCompileManager;
+            window.patchSyncEngine = originalBridge;
+            window.fontManager = originalFontManager;
+            window.glyphCanvas = originalGlyphCanvas;
+        }
+    });
+
+    test('PM-38: thrown undo error clears pending undo queue and resolves queued callers', async () => {
+        const originalBridge = window.patchSyncEngine;
+        const originalFontManager = window.fontManager;
+        const originalGlyphCanvas = window.glyphCanvas;
+
+        let releaseFirstPrepare;
+        window.glyphCanvas = {
+            outlineEditor: {
+                prepareForHistoryUndoRedo: jest.fn(async () => {
+                    await new Promise((resolve) => {
+                        releaseFirstPrepare = resolve;
+                    });
+                }),
+                flushPendingKeyboardPreviewCommit: jest.fn(async () => {})
+            }
+        };
+        window.fontManager = {
+            awaitWorkerCacheUpdate: jest.fn(async () => {})
+        };
+        const undoSpy = jest.fn(() => {
+            throw new Error('Refused by server');
+        });
+        window.patchSyncEngine = { undo: undoSpy, redo: jest.fn() };
+
+        try {
+            const p1 = runBridgeUndoRedo('undo', 'a', 'a', 'layer-1');
+            const p2 = runBridgeUndoRedo('undo', 'b', 'b', 'layer-1');
+            await Promise.resolve();
+            releaseFirstPrepare();
+            await Promise.all([p1, p2]);
+
+            expect(undoSpy).toHaveBeenCalledTimes(1);
+            expect(getUndoRedoLifecycleState().kind).toBe('idle');
+        } finally {
+            window.patchSyncEngine = originalBridge;
+            window.fontManager = originalFontManager;
+            window.glyphCanvas = originalGlyphCanvas;
+        }
+    });
+
+    test('PM-42: custom_ot_values is treated as overview-outline unaffected', () => {
+        expect(
+            isOverviewOutlineUnaffectedEntry({
+                path: 'custom_ot_values.0.value',
+                op: 'set'
+            })
+        ).toBe(true);
     });
 });

@@ -123,6 +123,7 @@ export class AxesManager {
     /** Drawing-location values disarmed for snap until the pointer leaves them. */
     private sliderSnapDisarmedValues: Map<string, number[]>;
     private globalMouseUpBound: boolean;
+    private lastRenderedAxesSignature: string | null;
 
     constructor() {
         this.variationSettings = {}; // Current variation settings
@@ -145,6 +146,7 @@ export class AxesManager {
         this.loopAnimationStates = new Map();
         this.sliderSnapDisarmedValues = new Map();
         this.globalMouseUpBound = false;
+        this.lastRenderedAxesSignature = null;
 
         this.fontBytes = null; // To be set externally
         this.callbacks = {}; // Array of callbacks for each event
@@ -229,6 +231,7 @@ export class AxesManager {
         const axesSection = document.createElement('div');
         axesSection.id = 'glyph-axes-section';
         this.axesSection = axesSection;
+        this.lastRenderedAxesSignature = null;
         return axesSection;
     }
 
@@ -529,10 +532,33 @@ export class AxesManager {
 
         if (axes.length === 0) {
             await this.call('updated');
-            requestAnimationFrame(() => {
-                this.axesSection!.innerHTML = '';
-            });
+            if (
+                this.lastRenderedAxesSignature !== '' ||
+                this.axesSection.childNodes.length > 0
+            ) {
+                requestAnimationFrame(() => {
+                    this.axesSection!.innerHTML = '';
+                    this.lastRenderedAxesSignature = '';
+                });
+            }
             return; // No variable axes
+        }
+
+        const axesSignature = axes
+            .map(
+                (axis) =>
+                    `${axis.tag}|${axis.name || axis.tag}|${Number(axis.min)}|${Number(axis.max)}|${Number(axis.default)}`
+            )
+            .join('\n');
+
+        if (
+            this.lastRenderedAxesSignature === axesSignature &&
+            this.axesSection.childNodes.length > 0
+        ) {
+            this.updateAxisSliders({ refreshMarks: true });
+            this.syncLoopButtonDom();
+            await this.call('updated');
+            return;
         }
 
         // Build content off-screen first, then swap in one operation
@@ -840,6 +866,7 @@ export class AxesManager {
         // Swap content in one frame to prevent flicker
         requestAnimationFrame(() => {
             this.axesSection!.replaceChildren(...tempContainer.childNodes);
+            this.lastRenderedAxesSignature = axesSignature;
         });
 
         console.log(`Created ${axes.length} variable axis sliders`);

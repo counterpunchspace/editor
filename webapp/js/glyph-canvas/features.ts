@@ -256,6 +256,7 @@ export class FeaturesManager {
     featureResetButton: HTMLButtonElement | null;
     callbacks: Record<string, Function[]>;
     private renderGeneration = 0;
+    private lastRenderedFeaturesSignature: string | null = null;
 
     constructor() {
         this.featureSettings = {}; // Store OpenType feature on/off states
@@ -286,11 +287,13 @@ export class FeaturesManager {
         const featuresSection = document.createElement('div');
         featuresSection.id = 'glyph-features-section';
         this.featuresSection = featuresSection;
+        this.lastRenderedFeaturesSignature = null;
         return featuresSection;
     }
 
     reset(): void {
         this.renderGeneration += 1;
+        this.lastRenderedFeaturesSignature = null;
         this.featureSettings = {};
         this.defaultFeatureSettings = {};
         this.featureAvailabilityInEditingSubset = {};
@@ -487,14 +490,53 @@ export class FeaturesManager {
                 'No discretionary features found in font'
             );
             this.featureAvailabilityInEditingSubset = {};
-            requestAnimationFrame(() => {
-                if (generation !== this.renderGeneration) {
-                    return;
-                }
-                this.featuresSection!.innerHTML = '';
-            });
+            if (
+                this.lastRenderedFeaturesSignature !== '' ||
+                this.featuresSection.childNodes.length > 0
+            ) {
+                requestAnimationFrame(() => {
+                    if (generation !== this.renderGeneration) {
+                        return;
+                    }
+                    this.featuresSection!.innerHTML = '';
+                    this.lastRenderedFeaturesSignature = '';
+                });
+            }
             this.call('updated');
             return; // No discretionary features
+        }
+
+        const featuresSignature = features
+            .map((feature: any) => {
+                const tables = feature.tables || [];
+                const gsub = tables.includes('GSUB') ? '1' : '0';
+                const gpos = tables.includes('GPOS') ? '1' : '0';
+                const isAvailable =
+                    feature.availableInEditingFont !== false ? '1' : '0';
+                const defaultOn = feature.defaultOn ? '1' : '0';
+                const customName = feature.hasCustomName ? '1' : '0';
+                const desc = String(feature.description ?? '').split(' - ')[0];
+                return `${feature.tag}|${isAvailable}|${defaultOn}|${gsub}${gpos}|${customName}|${desc}`;
+            })
+            .join('\n');
+
+        if (
+            this.lastRenderedFeaturesSignature === featuresSignature &&
+            this.featuresSection.childNodes.length > 0
+        ) {
+            this.featureAvailabilityInEditingSubset = {};
+            features.forEach((feature: any) => {
+                this.defaultFeatureSettings[feature.tag] = feature.defaultOn;
+                if (this.featureSettings[feature.tag] === undefined) {
+                    this.featureSettings[feature.tag] = feature.defaultOn;
+                }
+                this.featureAvailabilityInEditingSubset[feature.tag] =
+                    feature.availableInEditingFont !== false;
+            });
+            this.syncFeatureButtonEnabledClasses();
+            this.updateFeatureResetButton();
+            this.call('updated');
+            return;
         }
 
         // Build content off-screen first, then swap in one operation
@@ -578,6 +620,7 @@ export class FeaturesManager {
                 return;
             }
             this.featuresSection!.replaceChildren(...tempContainer.childNodes);
+            this.lastRenderedFeaturesSignature = featuresSignature;
         });
 
         this.updateFeatureResetButton();

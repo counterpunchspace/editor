@@ -99,6 +99,7 @@ import {
     createRustDocRootView,
     getRustDocBackend,
     getRustDocHandle,
+    getRustDocPath,
     hydrateLocalGlyphsBatchInRust,
     hydrateLocalGlyphsFromSharedWorkerInRust,
     openRustDoc
@@ -17162,6 +17163,7 @@ export class PatchSyncEngine {
         ) as Unsafe;
 
         if (
+            getRustDocHandle(drawings) === null &&
             drawings[drawingIdx] &&
             typeof drawings[drawingIdx] === 'object' &&
             !Array.isArray(drawings[drawingIdx]) &&
@@ -17589,30 +17591,45 @@ export class PatchSyncEngine {
             return;
         }
 
-        const glyphsByName =
-            scopeHints.length > 1
-                ? new Map<string, Unsafe>(
-                      glyphs
-                          .filter((glyph) => typeof glyph?.name === 'string')
-                          .map((glyph) => [glyph.name as string, glyph])
-                  )
-                : null;
+        const sharesBackingDrawing = (a: unknown, b: unknown): boolean => {
+            if (a === b) {
+                return true;
+            }
+            const handleA = getRustDocHandle(a);
+            if (handleA === null || handleA !== getRustDocHandle(b)) {
+                return false;
+            }
+            const pathA = getRustDocPath(a);
+            const pathB = getRustDocPath(b);
+            if (!pathA || !pathB || pathA.length !== pathB.length) {
+                return false;
+            }
+            for (let i = 0; i < pathA.length; i++) {
+                if (pathA[i] !== pathB[i]) {
+                    return false;
+                }
+            }
+            return true;
+        };
 
         withSuppressedModelRecording(() => {
             for (const scopeHint of scopeHints) {
                 const modelDrawing = fontModel
                     .findGlyph?.(scopeHint.glyphName)
                     ?.findDrawingById?.(scopeHint.layerId);
-                const storedGlyph = glyphsByName
-                    ? glyphsByName.get(scopeHint.glyphName)
-                    : this._findFontJsonGlyphByName(
-                          glyphs,
-                          scopeHint.glyphName
-                      );
+                const storedGlyph = this._findFontJsonGlyphByName(
+                    glyphs,
+                    scopeHint.glyphName
+                );
                 const storedDrawing = storedGlyph?.layers?.find(
                     (drawing: Unsafe) => drawing?.id === scopeHint.layerId
                 );
                 if (!modelDrawing || !storedDrawing) {
+                    continue;
+                }
+
+                if (sharesBackingDrawing(modelDrawing.data, storedDrawing)) {
+                    modelDrawing.invalidateContentCaches?.();
                     continue;
                 }
 
@@ -19604,18 +19621,58 @@ export class PatchSyncEngine {
         if (!touchesStationKerning && !touchesKerningGroups) {
             return [];
         }
-        if (touchesStationKerning) {
-            this._syncTopLevelFontKeyFromYDoc('masters');
-        }
-        if (touchesKerningGroups) {
-            this._syncTopLevelFontKeyFromYDoc('first_kern_groups');
-            this._syncTopLevelFontKeyFromYDoc('second_kern_groups');
-        }
         const ligatureSeeds = new Set<string>(
             listAutomaticLigatureGlyphNames(fontModel)
         );
         if (!ligatureSeeds.size) {
             return [];
+        }
+        if (touchesStationKerning) {
+            let allMastersEntriesAreKerningPairs = true;
+            const kerningPairTargets: Array<{
+                stationIndex: number;
+                kerningField: 'kerning' | 'kerning_rtl';
+                pair: string;
+            }> = [];
+            for (const entry of item.entries) {
+                const pathSegments = this._getPathSegments(
+                    String(entry.path || '')
+                );
+                if (pathSegments[0] !== 'masters') {
+                    continue;
+                }
+                const stationIndex = Number(pathSegments[1]);
+                const field = pathSegments[2];
+                if (
+                    pathSegments.length === 4 &&
+                    Number.isInteger(stationIndex) &&
+                    stationIndex >= 0 &&
+                    String(stationIndex) === String(pathSegments[1]) &&
+                    (field === 'kerning' || field === 'kerning_rtl') &&
+                    typeof pathSegments[3] === 'string' &&
+                    pathSegments[3].length > 0
+                ) {
+                    kerningPairTargets.push({
+                        stationIndex,
+                        kerningField: field,
+                        pair: pathSegments[3]
+                    });
+                } else {
+                    allMastersEntriesAreKerningPairs = false;
+                    break;
+                }
+            }
+            if (
+                !allMastersEntriesAreKerningPairs ||
+                kerningPairTargets.length === 0 ||
+                !this._patchKerningPairsFromYDoc(kerningPairTargets)
+            ) {
+                this._syncTopLevelFontKeyFromYDoc('masters');
+            }
+        }
+        if (touchesKerningGroups) {
+            this._syncTopLevelFontKeyFromYDoc('first_kern_groups');
+            this._syncTopLevelFontKeyFromYDoc('second_kern_groups');
         }
         const rebuiltGlyphNames: Set<string> = this.runWithoutRecording(
             () =>
