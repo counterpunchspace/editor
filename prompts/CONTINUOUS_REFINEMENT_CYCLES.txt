@@ -80,9 +80,9 @@ Every proposed change MUST pass one of three strict gates:
 ### Verification, Concurrency & Speed Rules
 
 - **Keep Counterpunch Dev Servers OFF** during fuzzing to preserve RAM and CPU.
-- **2-Wide Concurrency Threshold:** Before launching full seeds, check `memory_pressure` and `sysctl vm.swapusage`:
-  - If **`memory_pressure` free `≥ 35%`** AND **`vm.swapusage` used `< 7168 MB` (7 GB)**: run **2-wide** using CORS-allowed fuzz ports in `9100..9109` (e.g. `--port 9100` and `--port 9101`), waiting until slot 1’s local `:8787`/`:8788` stack is listening before starting slot 2 so both slots share the stack cleanly without colliding.
-  - Drop to **solo** (`1` seed at a time) only if `memory_pressure` free `< 35%` OR swap used `≥ 7168 MB`.
+- **2-Wide Concurrency Threshold:** Before launching full seeds, check `memory_pressure` and live swapout activity (`ΔSwapouts` from `vm_stat`, NOT sticky total `vm.swapusage` which stays elevated on macOS from historical cold pages):
+  - If **`memory_pressure` free `≥ 40%`** AND **no sustained swap thrashing** (zero or negligible `ΔSwapouts` over the last check): run **2-wide** using CORS-allowed fuzz ports in `9100..9109` (e.g. `--port 9100` and `--port 9101`), waiting until slot 1’s local `:8787`/`:8788` stack is listening before starting slot 2 so both slots share the stack cleanly without colliding.
+  - Drop to **solo** (`1` seed at a time) only if `memory_pressure` free `< 40%` OR active swap thrashing (`ΔSwapouts` climbing rapidly).
 - **Fast Rust Dev Builds & Verification Hygiene:**
   - **Use `[profile.dev-fast]` + `sccache` for all local dev/refinement Rust rebuilds** (`~/.cargo/config.toml` sets `rustc-wrapper = "/opt/homebrew/bin/sccache"` to cache compiled dependency artifacts across `debug`, `dev-fast`, `release`, and `wasm32`; `[profile.dev-fast]` keeps dependencies at `opt-level = 2` for fast fuzzing while compiling workspace crates incrementally with `opt-level = 1`, `lto = false`, `codegen-units = 16`; release builds stay on `[profile.release]` + `wasm-opt -Os`):
     - Browser/Node WASM: `./build-fontc-wasm.sh --dev` (add `--with-node` only when Jest needs Node WASM).
