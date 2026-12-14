@@ -12,7 +12,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
-use wasm_bindgen::prelude::*;
 
 fn location_has_unknown_axis(font: &babelfont::Font, location: &DesignLocation) -> bool {
     location
@@ -70,7 +69,8 @@ pub fn interpolate_glyph_layer(
         glyphs: babelfont::GlyphList(vec![glyph.clone()]),
         ..babelfont::Font::default()
     };
-    crate::sanitize_dangling_axis_references(&mut stub);
+    #[cfg(feature = "compiler")]
+    crate::compile::sanitize_dangling_axis_references(&mut stub);
     let cleaned_target = strip_unknown_axes_from_location(&stub, target_location);
     stub.interpolate_glyph_with_extrapolation(glyph_name, &cleaned_target, extrapolate)
         .map_err(|e| format!("{:?}", e))
@@ -79,7 +79,7 @@ pub fn interpolate_glyph_layer(
 /// Look up an interpolated glyph layer in `layer_cache`, or interpolate and
 /// cache it on a miss. Returns `(Arc<Layer>, was_cache_hit)` so callers reuse
 /// cached layers in O(1) without deep-cloning outlines or metadata.
-pub(crate) fn get_or_interpolate_cached_layer(
+pub fn get_or_interpolate_cached_layer(
     font: &babelfont::Font,
     glyph_name: &str,
     design_location: &DesignLocation,
@@ -109,13 +109,13 @@ fn normalize_vertical_metric_value(metric_name: &str, metric_value: f64) -> f64 
     }
 }
 
-pub(crate) fn parse_userspace_location(
+pub fn parse_userspace_location(
     font: &babelfont::Font,
     location_json: &str,
-) -> Result<(HashMap<String, f64>, DesignLocation), JsValue> {
+) -> Result<(HashMap<String, f64>, DesignLocation), String> {
     // Parse location from JSON (user space coordinates)
     let location_map: HashMap<String, f64> = serde_json::from_str(location_json)
-        .map_err(|e| JsValue::from_str(&format!("Location parse error: {}", e)))?;
+        .map_err(|e| format!("Location parse error: {}", e))?;
 
     // Convert user space to design space using axis mappings. Axes the font
     // does not define are skipped: normalize_location rejects them, and they
@@ -123,16 +123,13 @@ pub(crate) fn parse_userspace_location(
     let mut design_location = DesignLocation::new();
     for (tag_str, user_value) in &location_map {
         let tag = Tag::from_str(tag_str)
-            .map_err(|e| JsValue::from_str(&format!("Invalid tag '{}': {}", tag_str, e)))?;
+            .map_err(|e| format!("Invalid tag '{}': {}", tag_str, e))?;
         let Some(axis) = font.axes.iter().find(|a| a.tag == tag) else {
             continue;
         };
         let design_value = match axis.userspace_to_designspace(UserCoord::new(*user_value)) {
             Ok(design_coord) => design_coord,
-            Err(e) => {
-                web_sys::console::warn_1(&format!("[Rust] Warning: Could not convert user space value {} for axis {}: {:?}. Using value as-is.", user_value, tag_str, e).into());
-                DesignCoord::new(*user_value)
-            }
+            Err(_) => DesignCoord::new(*user_value),
         };
         design_location.insert(tag, design_value);
     }
@@ -181,7 +178,7 @@ fn metric_type_json_key(metric: &babelfont::MetricType) -> &str {
     }
 }
 
-pub(crate) fn interpolate_vertical_metrics(
+pub fn interpolate_vertical_metrics(
     font: &babelfont::Font,
     target_location: &DesignLocation,
     extrapolate: bool,

@@ -1,3 +1,22 @@
+use counterpunch_core::batch_ops::{
+    background_action, build_reinterpolated_layer_with_stub as core_build_reinterpolated_layer_with_stub,
+    collect_background_entries, collect_reinterpolation_targets, former_free_drawing,
+    interpolation_stub_font as core_interpolation_stub_font, layer_copy_edits,
+    layers_for_new_master_with_stub as core_layers_for_new_master_with_stub,
+    merge_reinterpolated_layer, parse_add_master_batch_payload, regenerate_reinterpolation_targets,
+    require_reinterpolation_target, resolve_background_entry_edit as core_resolve_background_entry_edit,
+    restore_free_drawing as core_restore_free_drawing,
+    write_moved_background as core_write_moved_background, AxisMasterCopyPlan, BackgroundAction,
+    ReinterpolationTarget,
+};
+#[cfg(test)]
+use counterpunch_core::batch_ops::{
+    clone_font_without_target_layer, find_reinterpolation_target, layer_id_for_batch,
+    layers_for_new_master as core_layers_for_new_master, moved_background, owners_link,
+    relinked_background, single_glyph_interpolation_font, target_location_for_layer,
+    unused_layer_id, variation_families, BackgroundEntry, LayerEdit, MasterCopy,
+    FORMER_FREE_DRAWING_KEY,
+};
 #[cfg(test)]
 use counterpunch_core::drawing_geometry::{
     DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
@@ -7,12 +26,11 @@ use counterpunch_core::ydoc_write::{
     array_edits, invalid_width_write, ArrayEdit, DRAWING_INDEXED_COLLECTIONS,
 };
 use counterpunch_core::ydoc_write::{self as core_ydoc_write, keyed_entry_id, KeptEntries};
-use crate::interpolation::interpolate_glyph_layer;
 use crate::update_integrity::apply_update_with_integrity;
 use crate::{
-    clone_master_without_kerning, decode_glyph_doc_from_bytes, get_or_rebuild_font_cache,
-    has_any_glyph_shards, ydoc_get_layer_json_from_core_txn, ydoc_get_top_level_json_with_txn,
-    DORMANT_GLYPH_STATES, FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
+    decode_glyph_doc_from_bytes, get_or_rebuild_font_cache, has_any_glyph_shards,
+    ydoc_get_layer_json_from_core_txn, ydoc_get_top_level_json_with_txn, DORMANT_GLYPH_STATES,
+    FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
 };
 use babelfont::{Layer, LayerType, Master};
 use js_sys::{Array as JsArray, Object, Reflect, Uint8Array};
@@ -23,7 +41,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use yrs::updates::encoder::Encode;
-use yrs::{Any, Array, ArrayPrelim, Doc, Map, MapPrelim, ReadTxn, StateVector, Transact};
+#[cfg(test)]
+use crate::interpolation::interpolate_glyph_layer;
+#[cfg(test)]
+use yrs::{Any, Array, ArrayPrelim, MapPrelim};
+use yrs::{Doc, Map, ReadTxn, StateVector, Transact};
 
 #[derive(Clone, Debug)]
 struct BatchLayerTarget {
@@ -62,31 +84,6 @@ struct BatchMetadata {
     masters_operation: Option<BatchValueOperation>,
     axes_operation: Option<BatchValueOperation>,
     instances_operation: Option<BatchValueOperation>,
-}
-
-#[derive(Clone, Debug)]
-struct ReinterpolationTarget {
-    glyph_index: usize,
-    glyph_name: String,
-    layer_id: String,
-    layer: Layer,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddMasterInterpolationLocation {
-    glyph_name: String,
-    design_location: fontdrasil::coords::DesignLocation,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddMasterBatchPayload {
-    master: Master,
-    #[serde(default)]
-    interpolation_locations: Vec<AddMasterInterpolationLocation>,
-    #[serde(default)]
-    axes: Option<JsonValue>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -290,26 +287,9 @@ fn glyph_root_maps(txn: &yrs::TransactionMut) -> Result<(yrs::MapRef, yrs::MapRe
     core_ydoc_write::glyph_root_maps(txn).map_err(to_js_err)
 }
 
-fn merge_json_map(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    object: &JsonMap<String, JsonValue>,
-) -> Result<(), JsValue> {
-    core_ydoc_write::merge_json_map(txn, map, object).map_err(to_js_err)
-}
-
 #[cfg(test)]
 fn json_values_equal(left: &JsonValue, right: &JsonValue) -> bool {
     core_ydoc_write::json_values_equal(left, right)
-}
-
-fn merge_json_map_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::merge_json_map_entry(txn, map, key, value).map_err(to_js_err)
 }
 
 fn sync_keyed_array_membership(
@@ -348,6 +328,7 @@ fn stored_collection_items<T: ReadTxn>(
     core_ydoc_write::stored_collection_items(txn, layer_map, collection, layer_id)
 }
 
+#[cfg(test)]
 fn write_drawing(
     txn: &mut yrs::TransactionMut,
     glyph_map: &yrs::MapRef,
@@ -359,6 +340,26 @@ fn write_drawing(
         .map_err(to_js_err)
 }
 
+#[cfg(test)]
+fn merge_json_map(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    object: &JsonMap<String, JsonValue>,
+) -> Result<(), JsValue> {
+    core_ydoc_write::merge_json_map(txn, map, object).map_err(to_js_err)
+}
+
+#[cfg(test)]
+fn merge_json_map_entry(
+    txn: &mut yrs::TransactionMut,
+    map: &yrs::MapRef,
+    key: &str,
+    value: &JsonValue,
+) -> Result<(), JsValue> {
+    core_ydoc_write::merge_json_map_entry(txn, map, key, value).map_err(to_js_err)
+}
+
+#[cfg(test)]
 fn replace_json_map_entry(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
@@ -512,275 +513,13 @@ fn remove_layer_json(
     core_ydoc_write::remove_layer_json(txn, font_map, glyph_name, layer_id).map_err(to_js_err)
 }
 
-/// The id a batch writes `layer` under. Every stored drawing has its own
-/// id; one without it is damaged and refused, never given its station's id,
-/// which would write it over the station's own drawing.
-fn layer_id_for_batch(glyph_name: &str, layer: &Layer) -> Result<String, String> {
-    layer.id.clone().ok_or_else(|| {
-        format!(
-            "Refusing to write glyph {}: one of its drawings has no id",
-            glyph_name
-        )
-    })
-}
-
-fn target_location_for_layer(
-    font: &babelfont::Font,
-    layer: &Layer,
-    forced_master: &LayerType,
-    forced_location: Option<&fontdrasil::coords::DesignLocation>,
-) -> Option<fontdrasil::coords::DesignLocation> {
-    match forced_master {
-        LayerType::AssociatedWithMaster(master_id) => {
-            if let Some(location) = forced_location.cloned().or_else(|| layer.location.clone()) {
-                return Some(location);
-            }
-
-            font.masters
-                .iter()
-                .find(|master| master.id == *master_id)
-                .map(|master| master.location.clone())
-        }
-        LayerType::DefaultForMaster(master_id) => font
-            .masters
-            .iter()
-            .find(|master| master.id == *master_id)
-            .map(|master| master.location.clone())
-            .or_else(|| forced_location.cloned().or_else(|| layer.location.clone())),
-        LayerType::FreeFloating => return None,
-    }
-}
-
-fn collect_reinterpolation_targets(
-    font: &babelfont::Font,
-    master_id: &str,
-) -> Result<Vec<ReinterpolationTarget>, String> {
-    let mut targets = Vec::new();
-
-    for (glyph_index, glyph) in font.glyphs.iter().enumerate() {
-        let glyph_name = glyph.name.to_string();
-        if glyph_name.is_empty() {
-            continue;
-        }
-
-        for layer in &glyph.layers {
-            let is_matching_master = match &layer.master {
-                LayerType::DefaultForMaster(candidate) => candidate == master_id,
-                LayerType::AssociatedWithMaster(candidate) => candidate == master_id,
-                LayerType::FreeFloating => false,
-            };
-
-            // A background is a reference drawing: nothing interpolates it.
-            if !is_matching_master || layer.is_background {
-                continue;
-            }
-
-            let layer_id = layer_id_for_batch(&glyph_name, layer)?;
-
-            targets.push(ReinterpolationTarget {
-                glyph_index,
-                glyph_name: glyph_name.clone(),
-                layer_id,
-                layer: layer.clone(),
-            });
-        }
-    }
-
-    Ok(targets)
-}
-
-fn find_reinterpolation_target(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    layer_id: &str,
-) -> Option<ReinterpolationTarget> {
-    let (glyph_index, glyph) = font
-        .glyphs
-        .iter()
-        .enumerate()
-        .find(|(_, glyph)| glyph.name == glyph_name)?;
-    let layer = glyph
-        .layers
-        .iter()
-        .find(|layer| layer.id.as_deref() == Some(layer_id))?;
-
-    Some(ReinterpolationTarget {
-        glyph_index,
-        glyph_name: glyph_name.to_string(),
-        layer_id: layer_id.to_string(),
-        layer: layer.clone(),
-    })
-}
-
-/// The drawing `reinterpolate_layer_yjs` was asked to rebuild. A drawing
-/// the font does not have is refused, never answered with an empty batch,
-/// so the caller learns that the edit was not applied.
-fn require_reinterpolation_target(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    layer_id: &str,
-) -> Result<ReinterpolationTarget, String> {
-    find_reinterpolation_target(font, glyph_name, layer_id).ok_or_else(|| {
-        format!(
-            "Refusing to reinterpolate drawing {}::{}: the font has no such drawing",
-            glyph_name, layer_id
-        )
-    })
-}
-
-/// Rebuild every target with `build`, in order. The first drawing that
-/// cannot be rebuilt refuses all of them, so a caller writes either every
-/// rebuilt drawing or none.
-fn regenerate_reinterpolation_targets<F>(
-    targets: Vec<ReinterpolationTarget>,
-    mut build: F,
-) -> Result<Vec<(ReinterpolationTarget, JsonValue)>, String>
-where
-    F: FnMut(&ReinterpolationTarget) -> Result<JsonValue, String>,
-{
-    let mut regenerated = Vec::with_capacity(targets.len());
-    for target in targets {
-        let value = build(&target).map_err(|error| {
-            format!(
-                "drawing {}::{} cannot be rebuilt, so no drawing was changed: {}",
-                target.glyph_name, target.layer_id, error
-            )
-        })?;
-        regenerated.push((target, value));
-    }
-    Ok(regenerated)
-}
-
-/// Minimal single-glyph font stub for `interpolate_glyph_with_extrapolation`,
-/// which reads only `axes`, `masters` (id + location), and the target glyph.
-/// Avoids O(N²) full-font deep clones during station reinterpolation and
-/// variation interpolation.
-/// Build one reusable kerning-free interpolation stub font (with optional
-/// extended `next_axes`) so whole-font station add/reinterpolate never clones
-/// the entire font or performs O(N) `font.glyphs.get(name)` lookups per glyph.
 fn interpolation_stub_font(
     font: &babelfont::Font,
     next_axes: Option<&JsonValue>,
 ) -> Result<babelfont::Font, JsValue> {
-    let mut stub = babelfont::Font::new();
-    stub.upm = font.upm;
-    stub.axes = match next_axes {
-        Some(axes_json) => serde::Deserialize::deserialize(axes_json).map_err(|error| {
-            JsValue::from_str(&format!(
-                "Failed to apply extended axes for add-master interpolation: {}",
-                error
-            ))
-        })?,
-        None => font.axes.clone(),
-    };
-    stub.masters = font
-        .masters
-        .iter()
-        .map(clone_master_without_kerning)
-        .collect();
-    Ok(stub)
+    core_interpolation_stub_font(font, next_axes).map_err(to_js_err)
 }
 
-#[cfg(test)]
-fn single_glyph_interpolation_font(
-    font: &babelfont::Font,
-    glyph: Option<babelfont::Glyph>,
-) -> babelfont::Font {
-    let mut stub = babelfont::Font::new();
-    stub.upm = font.upm;
-    stub.axes = font.axes.clone();
-    stub.masters = font
-        .masters
-        .iter()
-        .map(clone_master_without_kerning)
-        .collect();
-    if let Some(g) = glyph {
-        stub.glyphs.push(g);
-    }
-    stub
-}
-
-#[cfg(test)]
-fn clone_font_without_target_layer(
-    font: &babelfont::Font,
-    glyph_name: &str,
-    layer_id: &str,
-) -> babelfont::Font {
-    let glyph = font.glyphs.get(glyph_name).cloned().map(|mut g| {
-        g.layers
-            .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
-        g
-    });
-    single_glyph_interpolation_font(font, glyph)
-}
-
-/// A glyph's variations: its feature-variation layers (see
-/// `Layer::is_feature_variation`) grouped by their axis rules.
-fn variation_families(glyph: &babelfont::Glyph) -> Vec<Vec<&Layer>> {
-    let mut families: Vec<(&Vec<JsonValue>, Vec<&Layer>)> = Vec::new();
-    for layer in &glyph.layers {
-        let Some(rules) = layer.feature_variation_rules() else {
-            continue;
-        };
-        match families.iter_mut().find(|(known, _)| *known == rules) {
-            Some((_, layers)) => layers.push(layer),
-            None => families.push((rules, vec![layer])),
-        }
-    }
-    families.into_iter().map(|(_, layers)| layers).collect()
-}
-
-fn prepare_glyph_for_interpolation(
-    glyph: &babelfont::Glyph,
-    variation_rules: Option<&[JsonValue]>,
-    excluded_layer_id: Option<&str>,
-) -> babelfont::Glyph {
-    let mut prepared = glyph.clone();
-    if let Some(rules) = variation_rules {
-        prepared.layers = prepared
-            .layers
-            .into_iter()
-            .filter(|layer| layer.feature_variation_rules().map(Vec::as_slice) == Some(rules))
-            .filter(|layer| excluded_layer_id.is_none() || layer.id.as_deref() != excluded_layer_id)
-            .map(|mut layer| {
-                layer
-                    .format_specific
-                    .remove(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY);
-                if layer.location.is_none() {
-                    if let LayerType::AssociatedWithMaster(master_id) = &layer.master {
-                        layer.master = LayerType::DefaultForMaster(master_id.clone());
-                    }
-                }
-                layer
-            })
-            .collect();
-    } else if let Some(layer_id) = excluded_layer_id {
-        prepared
-            .layers
-            .retain(|candidate| candidate.id.as_deref() != Some(layer_id));
-    }
-    prepared
-}
-
-/// A new layer id for a glyph, from `base`, that none of its layers has.
-fn unused_layer_id(glyph: &babelfont::Glyph, base: &str) -> String {
-    let taken = |id: &str| {
-        glyph
-            .layers
-            .iter()
-            .any(|layer| layer.id.as_deref() == Some(id))
-    };
-    let mut candidate = base.to_string();
-    let mut suffix = 2;
-    while taken(&candidate) {
-        candidate = format!("{base}-{suffix}");
-        suffix += 1;
-    }
-    candidate
-}
-
-/// The layers a new master gives a glyph: its master layer, and one layer of
-/// each of its variations, each interpolated from its own layers.
 #[cfg(test)]
 fn layers_for_new_master(
     font: &babelfont::Font,
@@ -788,8 +527,7 @@ fn layers_for_new_master(
     new_master: &Master,
     forced_location: fontdrasil::coords::DesignLocation,
 ) -> Result<Vec<(String, JsonValue)>, JsValue> {
-    let mut stub = interpolation_stub_font(font, None)?;
-    layers_for_new_master_with_stub(&mut stub, glyph, new_master, forced_location)
+    core_layers_for_new_master(font, glyph, new_master, forced_location).map_err(to_js_err)
 }
 
 fn layers_for_new_master_with_stub(
@@ -798,53 +536,8 @@ fn layers_for_new_master_with_stub(
     new_master: &Master,
     forced_location: fontdrasil::coords::DesignLocation,
 ) -> Result<Vec<(String, JsonValue)>, JsValue> {
-    let glyph_name = glyph.name.to_string();
-    let layer_id = new_master.id.clone();
-    let prototype_layer = Layer {
-        id: Some(layer_id.clone()),
-        master: LayerType::DefaultForMaster(new_master.id.clone()),
-        location: Some(new_master.location.clone()),
-        ..Layer::new(0.0)
-    };
-    let mut layers = vec![(
-        layer_id.clone(),
-        build_reinterpolated_layer_with_stub(
-            stub,
-            glyph,
-            &glyph_name,
-            &prototype_layer,
-            &layer_id,
-            LayerType::DefaultForMaster(new_master.id.clone()),
-            Some(forced_location.clone()),
-            None,
-        )?,
-    )];
-    for (index, family) in variation_families(glyph).iter().enumerate() {
-        // Each master needs its layer of every variation, or the variation
-        // is left out of the compiled font.
-        let variation_id = unused_layer_id(glyph, &format!("{}.variation-{}", layer_id, index + 1));
-        let prototype = Layer {
-            id: Some(variation_id.clone()),
-            master: LayerType::AssociatedWithMaster(new_master.id.clone()),
-            location: None,
-            format_specific: family[0].format_specific.clone(),
-            ..Layer::new(0.0)
-        };
-        layers.push((
-            variation_id.clone(),
-            build_reinterpolated_layer_with_stub(
-                stub,
-                glyph,
-                &glyph_name,
-                &prototype,
-                &variation_id,
-                LayerType::AssociatedWithMaster(new_master.id.clone()),
-                Some(forced_location.clone()),
-                None,
-            )?,
-        ));
-    }
-    Ok(layers)
+    core_layers_for_new_master_with_stub(stub, glyph, new_master, forced_location)
+        .map_err(to_js_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -858,103 +551,17 @@ fn build_reinterpolated_layer_with_stub(
     forced_location: Option<fontdrasil::coords::DesignLocation>,
     excluded_layer_id: Option<&str>,
 ) -> Result<JsonValue, JsValue> {
-    let target_location =
-        target_location_for_layer(stub, source_layer, &forced_master, forced_location.as_ref())
-            .ok_or_else(|| {
-                JsValue::from_str(&format!(
-                    "No target design location for {}::{}",
-                    glyph_name, forced_layer_id
-                ))
-            })?;
-
-    // A variation layer interpolates from its variation's layers, never from
-    // the glyph's master layers.
-    let variation_rules = source_layer.feature_variation_rules().cloned();
-    let prepared_glyph =
-        prepare_glyph_for_interpolation(glyph, variation_rules.as_deref(), excluded_layer_id);
-    stub.glyphs.0.clear();
-    stub.glyphs.0.push(prepared_glyph);
-
-    let mut interpolated = interpolate_glyph_layer(stub, glyph_name, &target_location, true)
-        .map_err(|error| {
-            JsValue::from_str(&format!(
-                "Interpolate {}::{} failed: {}",
-                glyph_name, forced_layer_id, error
-            ))
-        })?;
-
-    interpolated.id = Some(forced_layer_id.to_string());
-    interpolated.master = forced_master;
-    interpolated.location = match &interpolated.master {
-        LayerType::AssociatedWithMaster(_) => forced_location,
-        LayerType::DefaultForMaster(_) | LayerType::FreeFloating => None,
-    };
-    if variation_rules.is_some() {
-        // Still a layer of the same variation, at its own location if it
-        // had one (a free layer of the variation), else at its master.
-        interpolated.location = source_layer.location.clone();
-        if let Some(attributes) = source_layer
-            .format_specific
-            .get(babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY)
-        {
-            interpolated.format_specific.insert(
-                babelfont::FEATURE_VARIATION_ATTRIBUTES_KEY.to_string(),
-                attributes.clone(),
-            );
-        }
-    }
-
-    let mut layer_json = serde_json::to_value(interpolated)
-        .map_err(|error| JsValue::from_str(&format!("Layer serialization failed: {}", error)))?;
-    // Babelfont leaves out a FreeFloating `master`; a drawing in the Y.Doc
-    // always names its station link.
-    if let Some(object) = layer_json.as_object_mut() {
-        object
-            .entry("master")
-            .or_insert_with(|| serde_json::json!({ "type": "FreeFloating" }));
-    }
-    Ok(layer_json)
-}
-
-fn merge_reinterpolated_layer(existing: &JsonValue, regenerated: JsonValue) -> JsonValue {
-    let JsonValue::Object(regenerated) = regenerated else {
-        return regenerated;
-    };
-    let JsonValue::Object(existing) = existing else {
-        return JsonValue::Object(regenerated);
-    };
-
-    let mut merged = existing.clone();
-    for (key, value) in regenerated {
-        if key != "guides" {
-            merged.insert(key, value);
-        }
-    }
-    JsonValue::Object(merged)
-}
-
-fn parse_add_master_batch_payload(
-    payload_json: &str,
-) -> Result<
-    (
-        Master,
-        HashMap<String, fontdrasil::coords::DesignLocation>,
-        Option<JsonValue>,
-    ),
-    String,
-> {
-    if let Ok(payload) = serde_json::from_str::<AddMasterBatchPayload>(payload_json) {
-        let locations = payload
-            .interpolation_locations
-            .into_iter()
-            .map(|location| (location.glyph_name, location.design_location))
-            .collect();
-        return Ok((payload.master, locations, payload.axes));
-    }
-
-    let master: Master = serde_json::from_str(payload_json)
-        .map_err(|error| format!("Master parse failed for Rust batch add-master: {}", error))?;
-    Ok((master, HashMap::new(), None))
+    core_build_reinterpolated_layer_with_stub(
+        stub,
+        glyph,
+        glyph_name,
+        source_layer,
+        forced_layer_id,
+        forced_master,
+        forced_location,
+        excluded_layer_id,
+    )
+    .map_err(to_js_err)
 }
 
 fn encode_result(update: Vec<u8>, metadata: &BatchMetadata) -> Result<JsValue, JsValue> {
@@ -1698,402 +1305,31 @@ pub fn refine_layer_snapshots_yjs(
     )
 }
 
-/// Marks a station drawing that was a free drawing until a station was added
-/// at its location. Shared with `FORMER_FREE_DRAWING_KEY` in the webapp.
-const FORMER_FREE_DRAWING_KEY: &str = "com.counterpunch.formerFreeDrawing";
-
-/// The free drawing a marked drawing goes back to when its station is
-/// removed: the stored location restored, a free station link, and the
-/// marker gone. `None` for a drawing without the marker; a marker without a
-/// location object is refused, never guessed.
-/// Errors are plain strings so the refusal can be tested natively; the
-/// callers turn them into `JsValue`s at the wasm border.
-fn former_free_drawing(
-    layer_id: &str,
-    drawing: Option<&JsonValue>,
-) -> Result<Option<JsonValue>, String> {
-    let Some(drawing) = drawing else {
-        return Ok(None);
-    };
-    let Some(marker) = drawing
-        .get("format_specific")
-        .and_then(|format_specific| format_specific.get(FORMER_FREE_DRAWING_KEY))
-    else {
-        return Ok(None);
-    };
-    let location = marker
-        .get("location")
-        .filter(|location| location.is_object())
-        .cloned()
-        .ok_or_else(|| {
-            format!(
-                "Refusing to restore drawing {}: “{}” has no location object",
-                layer_id, FORMER_FREE_DRAWING_KEY
-            )
-        })?;
-    let mut restored = drawing.clone();
-    let object = restored
-        .as_object_mut()
-        .ok_or_else(|| format!("drawing {} is not an object", layer_id))?;
-    object.insert(
-        "master".into(),
-        serde_json::json!({ "type": "FreeFloating" }),
-    );
-    object.insert("location".into(), location);
-    if let Some(format_specific) = object
-        .get_mut("format_specific")
-        .and_then(JsonValue::as_object_mut)
-    {
-        format_specific.remove(FORMER_FREE_DRAWING_KEY);
-    }
-    if restored.get("geometryError").is_some() {
-        return Err(format!(
-            "Refusing to write drawing {} with a geometry error",
-            layer_id
-        ));
-    }
-    crate::validate_drawing_identity(layer_id, &restored)
-        .map_err(|error| format!("Refusing to write {}", error))?;
-    Ok(Some(restored))
-}
-
-/// Turn the stored drawing back into the free drawing `restored`: replace
-/// its station link and location and remove the marker. Its id, width and
-/// outline stay as they are.
 fn restore_free_drawing(
     txn: &mut yrs::TransactionMut,
     layers_map: &yrs::MapRef,
     layer_id: &str,
     restored: &JsonValue,
 ) -> Result<(), JsValue> {
-    let Some(yrs::types::Value::YMap(layer_map)) = layers_map.get(txn, layer_id) else {
-        return Err(JsValue::from_str(&format!(
-            "Refusing to restore drawing {}: it is not stored as a map",
-            layer_id
-        )));
-    };
-    for key in ["master", "location"] {
-        set_json_map_entry(txn, &layer_map, key, &restored[key])?;
-    }
-    match layer_map.get(txn, "format_specific") {
-        Some(yrs::types::Value::YMap(format_specific)) => {
-            format_specific.remove(txn, FORMER_FREE_DRAWING_KEY);
-        }
-        // The marker was read from this drawing's `format_specific` map. A
-        // drawing without that map does not hold the marker this restores;
-        // a map made here would race a collaborator's own.
-        _ => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to restore drawing {}: its format_specific is not stored as a map",
-                layer_id
-            )))
-        }
-    }
-    Ok(())
+    core_restore_free_drawing(txn, layers_map, layer_id, restored).map_err(to_js_err)
 }
 
-/// A background drawing that removing stations changes. A background
-/// belongs to the foreground drawing whose `background_layer_id` names it;
-/// it follows that drawing: it is removed with it, and it moves with it when
-/// the foreground goes back to being a free drawing.
-#[derive(Clone, Debug, PartialEq)]
-struct BackgroundEntry {
-    glyph_name: String,
-    layer_id: String,
-    /// The removed stations' drawings that own this background. Empty for a
-    /// background no drawing owns that is linked to a removed station.
-    owners: Vec<String>,
-    /// The background's own station link names a removed station.
-    names_removed_station: bool,
-    /// Drawings outside the removed stations that own this background. Set
-    /// only when the background is linked to a removed station: it then
-    /// takes over their station link and location, since it belongs to them.
-    surviving_owners: Vec<String>,
-}
-
-/// What happens to a background drawing once its owners are handled.
-#[derive(Clone, Debug, PartialEq)]
-enum BackgroundAction {
-    Keep,
-    Remove,
-    /// Moves with its restored free drawing to this location.
-    MoveTo(JsonValue),
-    /// Takes the station link and location of the drawings that own it and
-    /// stay (they all share one), read from their stored drawings.
-    FollowOwners(Vec<String>),
-}
-
-fn layer_names_station(layer: &Layer, station_ids: &[String]) -> bool {
-    match &layer.master {
-        LayerType::DefaultForMaster(id) | LayerType::AssociatedWithMaster(id) => {
-            station_ids.iter().any(|station_id| station_id == id)
-        }
-        LayerType::FreeFloating => false,
-    }
-}
-
-/// The background drawings that removing `removed_station_ids` changes,
-/// given the station drawings it removes or restores (`targets`). A
-/// background linked to a removed station whose owner stays follows that
-/// owner. One without an id, or whose staying owner has no id, is refused:
-/// either would leave a drawing that names a station that no longer exists.
-fn collect_background_entries(
-    font: &babelfont::Font,
-    removed_station_ids: &[String],
-    targets: &[ReinterpolationTarget],
-) -> Result<Vec<BackgroundEntry>, String> {
-    let target_keys: HashSet<(&str, &str)> = targets
-        .iter()
-        .map(|target| (target.glyph_name.as_str(), target.layer_id.as_str()))
-        .collect();
-    let mut entries = Vec::new();
-    for glyph in font.glyphs.iter() {
-        let glyph_name = glyph.name.to_string();
-        for background in glyph.layers.iter().filter(|layer| layer.is_background) {
-            let names_removed_station = layer_names_station(background, removed_station_ids);
-            let Some(background_id) = background.id.as_deref().filter(|id| !id.is_empty()) else {
-                if names_removed_station {
-                    return Err(format!(
-                        "Refusing to remove the station: glyph {} has a background drawing without an id linked to it",
-                        glyph_name
-                    ));
-                }
-                continue;
-            };
-            let mut owners = Vec::new();
-            let mut surviving_owners = Vec::new();
-            for owner in glyph.layers.iter().filter(|layer| {
-                !layer.is_background && layer.background_layer_id.as_deref() == Some(background_id)
-            }) {
-                match owner.id.as_deref() {
-                    Some(owner_id) if target_keys.contains(&(glyph_name.as_str(), owner_id)) => {
-                        owners.push(owner_id.to_string())
-                    }
-                    Some(owner_id) if !owner_id.is_empty() => {
-                        surviving_owners.push(owner_id.to_string())
-                    }
-                    _ if names_removed_station => {
-                        return Err(format!(
-                            "Refusing to remove the station: background drawing {}::{} is linked to it, and a drawing without an id that stays owns it",
-                            glyph_name, background_id
-                        ));
-                    }
-                    _ => surviving_owners.push(String::new()),
-                }
-            }
-            // A background another drawing still owns stays with that one;
-            // when it is linked to a removed station, it follows that owner.
-            if !surviving_owners.is_empty() && !names_removed_station {
-                continue;
-            }
-            if owners.is_empty() && !names_removed_station {
-                continue;
-            }
-            entries.push(BackgroundEntry {
-                glyph_name: glyph_name.clone(),
-                layer_id: background_id.to_string(),
-                owners,
-                names_removed_station,
-                surviving_owners,
-            });
-        }
-    }
-    Ok(entries)
-}
-
-/// What happens to `entry` once its owners are handled. `restored` maps
-/// each handled `(glyph, drawing)` to the location it was restored at, or
-/// `None` when it was removed. A background no drawing owns is removed with
-/// its station. A background whose owners were all removed is removed too.
-/// One whose owner went back to being a free drawing moves with it when it
-/// was linked to a removed station, and otherwise stays as it is. One that
-/// a staying drawing owns follows that drawing.
-fn background_action(
-    entry: &BackgroundEntry,
-    restored: &HashMap<(String, String), Option<JsonValue>>,
-) -> Result<BackgroundAction, String> {
-    if !entry.surviving_owners.is_empty() {
-        return Ok(BackgroundAction::FollowOwners(
-            entry.surviving_owners.clone(),
-        ));
-    }
-    let mut locations = Vec::new();
-    for owner in &entry.owners {
-        let outcome = restored
-            .get(&(entry.glyph_name.clone(), owner.clone()))
-            .ok_or_else(|| {
-                format!(
-                    "background drawing {}::{}: its drawing {} was not handled",
-                    entry.glyph_name, entry.layer_id, owner
-                )
-            })?;
-        if let Some(location) = outcome {
-            locations.push(location);
-        }
-    }
-    let Some(first) = locations.first() else {
-        return Ok(BackgroundAction::Remove);
-    };
-    if !entry.names_removed_station {
-        return Ok(BackgroundAction::Keep);
-    }
-    if locations.iter().any(|location| location != first) {
-        return Err(format!(
-            "Refusing to restore background drawing {}::{}: its drawings go back to different locations",
-            entry.glyph_name, entry.layer_id
-        ));
-    }
-    Ok(BackgroundAction::MoveTo((*first).clone()))
-}
-
-/// The stored background `old` moved to the free location `location`:
-/// a free station link and that location; everything else stays.
-fn moved_background(
-    layer_id: &str,
-    old: Option<&JsonValue>,
-    location: &JsonValue,
-) -> Result<JsonValue, String> {
-    if !location.is_object() {
-        return Err(format!(
-            "Refusing to restore background drawing {}: the location is not an object",
-            layer_id
-        ));
-    }
-    relinked_background(
-        layer_id,
-        old,
-        &serde_json::json!({ "type": "FreeFloating" }),
-        Some(location),
-    )
-}
-
-/// The station link and location the staying drawings `owners` share, read
-/// from their stored drawings. An owner that is not stored, has no station
-/// link, or differs from the others is refused. A missing location is not a
-/// missing value: a drawing at a station stores none.
-fn owners_link(
-    glyph_name: &str,
-    background_id: &str,
-    owners: &[(String, Option<JsonValue>)],
-) -> Result<(JsonValue, Option<JsonValue>), String> {
-    let mut link: Option<(JsonValue, Option<JsonValue>)> = None;
-    for (owner_id, stored) in owners {
-        let stored = stored.as_ref().ok_or_else(|| {
-            format!(
-                "Refusing to relink background drawing {}::{}: its drawing {} is not stored",
-                glyph_name, background_id, owner_id
-            )
-        })?;
-        let master = crate::drawing_station_link(owner_id, stored).map_err(|error| {
-            format!(
-                "Refusing to relink background drawing {}::{}: {}",
-                glyph_name, background_id, error
-            )
-        })?;
-        let location = stored.get("location").cloned();
-        match &link {
-            None => link = Some((master, location)),
-            Some((first_master, first_location)) => {
-                if *first_master != master || *first_location != location {
-                    return Err(format!(
-                        "Refusing to relink background drawing {}::{}: the drawings that own it sit at different locations",
-                        glyph_name, background_id
-                    ));
-                }
-            }
-        }
-    }
-    link.ok_or_else(|| {
-        format!(
-            "Refusing to relink background drawing {}::{}: no drawing owns it",
-            glyph_name, background_id
-        )
-    })
-}
-
-/// The stored background `old` with the station link `master` and the
-/// location `location` (removed when `None`); everything else stays.
-fn relinked_background(
-    layer_id: &str,
-    old: Option<&JsonValue>,
-    master: &JsonValue,
-    location: Option<&JsonValue>,
-) -> Result<JsonValue, String> {
-    let old = old.ok_or_else(|| {
-        format!(
-            "Refusing to restore background drawing {}: it is not stored",
-            layer_id
-        )
-    })?;
-    let mut moved = old.clone();
-    let object = moved
-        .as_object_mut()
-        .ok_or_else(|| format!("drawing {} is not an object", layer_id))?;
-    object.insert("master".into(), master.clone());
-    match location {
-        Some(location) => {
-            object.insert("location".into(), location.clone());
-        }
-        None => {
-            object.remove("location");
-        }
-    }
-    if moved.get("geometryError").is_some() {
-        return Err(format!(
-            "Refusing to write drawing {} with a geometry error",
-            layer_id
-        ));
-    }
-    crate::validate_drawing_identity(layer_id, &moved)
-        .map_err(|error| format!("Refusing to write {}", error))?;
-    Ok(moved)
-}
-
-/// Write the station link and location of `moved` into the stored drawing,
-/// removing a stored location that `moved` does not have.
 fn write_moved_background(
     txn: &mut yrs::TransactionMut,
     layers_map: &yrs::MapRef,
     layer_id: &str,
     moved: &JsonValue,
 ) -> Result<(), JsValue> {
-    let Some(yrs::types::Value::YMap(layer_map)) = layers_map.get(txn, layer_id) else {
-        return Err(JsValue::from_str(&format!(
-            "Refusing to restore background drawing {}: it is not stored as a map",
-            layer_id
-        )));
-    };
-    set_json_map_entry(txn, &layer_map, "master", &moved["master"])?;
-    match moved.get("location") {
-        Some(location) => set_json_map_entry(txn, &layer_map, "location", location)?,
-        None => {
-            layer_map.remove(txn, "location");
-        }
-    }
-    Ok(())
+    core_write_moved_background(txn, layers_map, layer_id, moved).map_err(to_js_err)
 }
 
 fn resolve_background_entry_edit(
-    entry: &BackgroundEntry,
+    entry: &counterpunch_core::batch_ops::BackgroundEntry,
     action: BackgroundAction,
     old_value: Option<&JsonValue>,
     owners: &[(String, Option<JsonValue>)],
 ) -> Result<Option<JsonValue>, JsValue> {
-    match action {
-        BackgroundAction::Keep | BackgroundAction::Remove => Ok(None),
-        BackgroundAction::MoveTo(location) => {
-            moved_background(&entry.layer_id, old_value, &location)
-                .map(Some)
-                .map_err(|error| JsValue::from_str(&error))
-        }
-        BackgroundAction::FollowOwners(_) => {
-            let (master, location) = owners_link(&entry.glyph_name, &entry.layer_id, owners)
-                .map_err(|error| JsValue::from_str(&error))?;
-            relinked_background(&entry.layer_id, old_value, &master, location.as_ref())
-                .map(Some)
-                .map_err(|error| JsValue::from_str(&error))
-        }
-    }
+    core_resolve_background_entry_edit(entry, action, old_value, owners).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -2228,181 +1464,6 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         None,
         None,
     )
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MasterCopy {
-    source_master_id: String,
-    new_master_id: String,
-    /// Designspace position of the copy on the new axis.
-    value: f64,
-}
-
-/// A new axis plus copies of existing masters along it, written as one batch.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AxisMasterCopyPlan {
-    /// Full next axes list, including the new axis.
-    axes: JsonValue,
-    /// Full next masters list: existing masters with the new tag, then the copies.
-    masters: JsonValue,
-    /// Full next instances list, when instances change.
-    #[serde(default)]
-    instances: Option<JsonValue>,
-    axis_tag: String,
-    /// Designspace position of the existing masters on the new axis.
-    existing_value: f64,
-    #[serde(default)]
-    copies: Vec<MasterCopy>,
-    #[serde(default)]
-    copy_intermediate_layers: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct LayerEdit {
-    layer_id: String,
-    old_value: Option<JsonValue>,
-    new_value: JsonValue,
-}
-
-fn layer_master_link(layer: &JsonValue) -> Option<(&str, &str)> {
-    let master = layer.get("master")?;
-    Some((
-        master.get("type")?.as_str()?,
-        master.get("master")?.as_str()?,
-    ))
-}
-
-fn set_location_coordinate(layer: &mut JsonValue, tag: &str, value: f64) {
-    if let Some(location) = layer.get_mut("location").and_then(JsonValue::as_object_mut) {
-        location.insert(tag.to_string(), serde_json::json!(value));
-    }
-}
-
-/// Edits one glyph needs for an axis-with-master-copies plan.
-///
-/// Existing layers with an explicit location (intermediate layers) get the new
-/// axis coordinate of the existing masters, so they stay where they are even
-/// when a copy becomes the default master. Each copy duplicates the layers of
-/// its source master: the default layer becomes the copy's default layer (id =
-/// new master id), associated layers get derived ids, and background layers
-/// referenced by copied layers are copied too so no two layers share one.
-///
-/// Every source and copied drawing must be whole (`id`, `width`, `master`);
-/// an invalid one is refused, never copied.
-fn layer_copy_edits(
-    layers: &[(String, JsonValue)],
-    plan: &AxisMasterCopyPlan,
-) -> Result<Vec<LayerEdit>, String> {
-    for (layer_id, layer) in layers {
-        crate::validate_drawing_identity(layer_id, layer)?;
-    }
-    let mut edits = Vec::new();
-    for (layer_id, layer) in layers {
-        let has_location = layer.get("location").is_some_and(JsonValue::is_object);
-        if has_location && layer["location"].get(&plan.axis_tag).is_none() {
-            let mut next = layer.clone();
-            set_location_coordinate(&mut next, &plan.axis_tag, plan.existing_value);
-            edits.push(LayerEdit {
-                layer_id: layer_id.clone(),
-                old_value: Some(layer.clone()),
-                new_value: next,
-            });
-        }
-    }
-
-    let by_id: HashMap<&str, &JsonValue> = layers
-        .iter()
-        .map(|(id, layer)| (id.as_str(), layer))
-        .collect();
-    for copy in &plan.copies {
-        // Background layers are only copied with the layer that references them.
-        let mut selected: Vec<&str> = layers
-            .iter()
-            .filter(|(_, layer)| layer.get("is_background") != Some(&JsonValue::Bool(true)))
-            .filter(|(_, layer)| match layer_master_link(layer) {
-                Some(("DefaultForMaster", master)) => master == copy.source_master_id,
-                Some(("AssociatedWithMaster", master)) => {
-                    master == copy.source_master_id
-                        && (plan.copy_intermediate_layers || layer.get("location").is_none())
-                }
-                _ => false,
-            })
-            .map(|(id, _)| id.as_str())
-            .collect();
-        // Pull in background layers referenced by anything selected so far.
-        let mut index = 0;
-        while index < selected.len() {
-            let background = by_id[selected[index]]
-                .get("background_layer_id")
-                .and_then(JsonValue::as_str);
-            if let Some(background) = background {
-                if by_id.contains_key(background) && !selected.contains(&background) {
-                    selected.push(background);
-                }
-            }
-            index += 1;
-        }
-
-        let new_ids: HashMap<&str, String> = selected
-            .iter()
-            .map(|&old_id| {
-                let is_default = by_id[old_id].get("is_background") != Some(&JsonValue::Bool(true))
-                    && layer_master_link(by_id[old_id]).is_some_and(|(kind, master)| {
-                        kind == "DefaultForMaster" && master == copy.source_master_id
-                    });
-                let new_id = if is_default {
-                    copy.new_master_id.clone()
-                } else {
-                    format!("{}-{}", copy.new_master_id, old_id)
-                };
-                (old_id, new_id)
-            })
-            .collect();
-
-        for &old_id in &selected {
-            let mut next = by_id[old_id].clone();
-            let object = next
-                .as_object_mut()
-                .ok_or_else(|| format!("drawing {} is not an object", old_id))?;
-            object.insert("id".into(), JsonValue::String(new_ids[old_id].clone()));
-            if let Some(master) = object.get_mut("master").and_then(JsonValue::as_object_mut) {
-                if master.get("master").and_then(JsonValue::as_str) == Some(&copy.source_master_id)
-                {
-                    master.insert(
-                        "master".into(),
-                        JsonValue::String(copy.new_master_id.clone()),
-                    );
-                }
-            }
-            match object
-                .get("background_layer_id")
-                .and_then(JsonValue::as_str)
-            {
-                Some(background) => match new_ids.get(background) {
-                    Some(new_background) => {
-                        object.insert(
-                            "background_layer_id".into(),
-                            JsonValue::String(new_background.clone()),
-                        );
-                    }
-                    None => {
-                        object.remove("background_layer_id");
-                    }
-                },
-                None => {}
-            }
-            set_location_coordinate(&mut next, &plan.axis_tag, copy.value);
-            crate::validate_drawing_identity(&new_ids[old_id], &next)?;
-            edits.push(LayerEdit {
-                layer_id: new_ids[old_id].clone(),
-                old_value: None,
-                new_value: next,
-            });
-        }
-    }
-    Ok(edits)
 }
 
 /// Adds an axis and copies existing masters along it in one batch: one core

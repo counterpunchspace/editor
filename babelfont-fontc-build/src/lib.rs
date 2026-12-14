@@ -40,11 +40,11 @@ pub use font_reader::{
     get_glyph_order, get_stylistic_set_names,
 };
 
-mod font_introspection;
+pub use counterpunch_core::font_introspection;
 use font_introspection::{MAX_LIST_SIZE, MAX_QUERY_COUNT, MAX_REQUEST_BYTES};
 
-// Interpolation module
-mod interpolation;
+// Interpolation module (canonical implementation in counterpunch-core)
+pub use counterpunch_core::interpolation;
 
 // Rust-authored Yjs batch operations for master add / reinterpolation
 mod batch_yjs_ops;

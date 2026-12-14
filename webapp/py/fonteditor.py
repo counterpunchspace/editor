@@ -446,50 +446,9 @@ def _normalize_kerning_key(key):
     return str(key)
 
 
-class LiveDictProxy(MutableMapping):
-    def __init__(self, js_obj, normalize_key=None):
-        object.__setattr__(self, '_js_obj', js_obj)
-        object.__setattr__(self, '_normalize_key', normalize_key)
-
-    def _norm(self, key):
-        norm = object.__getattribute__(self, '_normalize_key')
-        return norm(key) if norm is not None else str(key)
-
+class _AttrMappingProxy(MutableMapping):
     def _is_attr_key(self, name):
         return isinstance(name, str) and name.isidentifier() and not iskeyword(name)
-
-    def __getitem__(self, key):
-        key_string = self._norm(key)
-        if not _js_has_property(self._js_obj, key_string):
-            raise KeyError(key)
-        return _wrap_js_value(_js_get(self._js_obj, key_string))
-
-    def __setitem__(self, key, value):
-        key_string = self._norm(key)
-
-        key_exists = bool(
-            js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)
-        )
-        if key_exists:
-            existing = _js_get(self._js_obj, key_string)
-            if _is_plain_js_object(existing) and not _is_mapping_assignment_value(value):
-                value_type = type(value).__name__
-                raise TypeError(
-                    f"Cannot overwrite dictionary entry '{key_string}' with non-dictionary value ({value_type}). "
-                    f"Use '{key_string}[\"dflt\"] = ...' for language values, or assign a full mapping like "
-                    f"{key_string} = {{\"dflt\": ...}}."
-                )
-
-        _js_set(self._js_obj, key_string, _unwrap_py_value(value))
-
-    def __delitem__(self, key):
-        key_string = self._norm(key)
-        if not bool(js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)):
-            raise KeyError(key)
-        js.Reflect.deleteProperty(self._js_obj, key_string)
-
-    def __contains__(self, key):
-        return _js_has_property(self._js_obj, self._norm(key))
 
     def __or__(self, other):
         if isinstance(other, (dict, MutableMapping)):
@@ -505,19 +464,6 @@ class LiveDictProxy(MutableMapping):
             return out
         return NotImplemented
 
-    def __iter__(self):
-        keys = js.Object.keys(self._js_obj).to_py()
-        return iter(keys)
-
-    def __len__(self):
-        return int(js.Object.keys(self._js_obj).length)
-
-    def to_py(self):
-        return {
-            key: _materialize_py_value(self[key])
-            for key in js.Object.keys(self._js_obj).to_py()
-        }
-
     def as_dict(self):
         return self.to_py()
 
@@ -536,13 +482,10 @@ class LiveDictProxy(MutableMapping):
         raise AttributeError(name)
 
     def __setattr__(self, name, value):
-        if name.startswith('_'):
+        if name.startswith('_') or not self._is_attr_key(name):
             object.__setattr__(self, name, value)
             return
-        if self._is_attr_key(name):
-            self[name] = value
-            return
-        object.__setattr__(self, name, value)
+        self[name] = value
 
     def __delattr__(self, name):
         if self._is_attr_key(name):
@@ -554,12 +497,59 @@ class LiveDictProxy(MutableMapping):
         object.__delattr__(self, name)
 
 
-class LiveMapProxy(MutableMapping):
+def _check_dict_overwrite(key_label, existing, value, allow_js_map=False):
+    is_dict_like = _is_plain_js_object(existing) or (allow_js_map and _is_js_map(existing))
+    if is_dict_like and not _is_mapping_assignment_value(value):
+        raise TypeError(
+            f"Cannot overwrite dictionary entry '{key_label}' with non-dictionary value ({type(value).__name__}). "
+            f"Use '{key_label}[\"dflt\"] = ...' for language values, or assign a full mapping like "
+            f"{key_label} = {{\"dflt\": ...}}."
+        )
+
+
+class LiveDictProxy(_AttrMappingProxy):
+    def __init__(self, js_obj, normalize_key=None):
+        object.__setattr__(self, '_js_obj', js_obj)
+        object.__setattr__(self, '_normalize_key', normalize_key)
+
+    def _norm(self, key):
+        norm = object.__getattribute__(self, '_normalize_key')
+        return norm(key) if norm is not None else str(key)
+
+    def __getitem__(self, key):
+        key_string = self._norm(key)
+        if not _js_has_property(self._js_obj, key_string):
+            raise KeyError(key)
+        return _wrap_js_value(_js_get(self._js_obj, key_string))
+
+    def __setitem__(self, key, value):
+        key_string = self._norm(key)
+        if bool(js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)):
+            _check_dict_overwrite(key_string, _js_get(self._js_obj, key_string), value)
+        _js_set(self._js_obj, key_string, _unwrap_py_value(value))
+
+    def __delitem__(self, key):
+        key_string = self._norm(key)
+        if not bool(js.Object.prototype.hasOwnProperty.call(self._js_obj, key_string)):
+            raise KeyError(key)
+        js.Reflect.deleteProperty(self._js_obj, key_string)
+
+    def __contains__(self, key):
+        return _js_has_property(self._js_obj, self._norm(key))
+
+    def __iter__(self):
+        return iter(js.Object.keys(self._js_obj).to_py())
+
+    def __len__(self):
+        return int(js.Object.keys(self._js_obj).length)
+
+    def to_py(self):
+        return {key: _materialize_py_value(self[key]) for key in js.Object.keys(self._js_obj).to_py()}
+
+
+class LiveMapProxy(_AttrMappingProxy):
     def __init__(self, js_map):
         object.__setattr__(self, '_js_map', js_map)
-
-    def _is_attr_key(self, name):
-        return isinstance(name, str) and name.isidentifier() and not iskeyword(name)
 
     def __getitem__(self, key):
         if not bool(self._js_map.has(key)):
@@ -567,17 +557,8 @@ class LiveMapProxy(MutableMapping):
         return _wrap_js_value(self._js_map.get(key))
 
     def __setitem__(self, key, value):
-        key_exists = bool(self._js_map.has(key))
-        if key_exists:
-            existing = self._js_map.get(key)
-            if (_is_plain_js_object(existing) or _is_js_map(existing)) and not _is_mapping_assignment_value(value):
-                value_type = type(value).__name__
-                raise TypeError(
-                    f"Cannot overwrite dictionary entry '{key}' with non-dictionary value ({value_type}). "
-                    f"Use '{key}[\"dflt\"] = ...' for language values, or assign a full mapping like "
-                    f"{key} = {{\"dflt\": ...}}."
-                )
-
+        if bool(self._js_map.has(key)):
+            _check_dict_overwrite(key, self._js_map.get(key), value, allow_js_map=True)
         self._js_map.set(key, _unwrap_py_value(value))
 
     def __delitem__(self, key):
@@ -585,49 +566,13 @@ class LiveMapProxy(MutableMapping):
             raise KeyError(key)
 
     def __iter__(self):
-        keys = getattr(js.Array, 'from')(self._js_map.keys()).to_py()
-        return iter(keys)
+        return iter(getattr(js.Array, 'from')(self._js_map.keys()).to_py())
 
     def __len__(self):
         return int(self._js_map.size)
 
     def to_py(self):
         return {key: _materialize_py_value(self[key]) for key in self}
-
-    def as_dict(self):
-        return self.to_py()
-
-    def __repr__(self):
-        return repr(self.to_py())
-
-    def __str__(self):
-        return self.__repr__()
-
-    def __getattr__(self, name):
-        if self._is_attr_key(name):
-            try:
-                return self[name]
-            except KeyError as error:
-                raise AttributeError(name) from error
-        raise AttributeError(name)
-
-    def __setattr__(self, name, value):
-        if name.startswith('_'):
-            object.__setattr__(self, name, value)
-            return
-        if self._is_attr_key(name):
-            self[name] = value
-            return
-        object.__setattr__(self, name, value)
-
-    def __delattr__(self, name):
-        if self._is_attr_key(name):
-            try:
-                del self[name]
-                return
-            except KeyError as error:
-                raise AttributeError(name) from error
-        object.__delattr__(self, name)
 
 
 class LiveListProxy(MutableSequence):

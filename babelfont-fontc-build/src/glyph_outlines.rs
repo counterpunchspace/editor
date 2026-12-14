@@ -497,8 +497,7 @@ fn interpolate_glyph_json_cached_for_domain_inner(
 ) -> Result<String, String> {
     let normalized_location = normalize_location_json(location_json);
     let cache_key = layer_cache_key(normalized_location, extrapolate, domain);
-    let (location_map, design_location) =
-        parse_userspace_location(font, normalized_location).map_err(|e| format!("{e:?}"))?;
+    let (location_map, design_location) = parse_userspace_location(font, normalized_location)?;
     let layer_cache_guard = LayerCacheGuard::take(&cache_key);
 
     let (layer, _) = get_or_interpolate_cached_layer(
@@ -660,7 +659,8 @@ where
     if !glyphs_to_process.is_empty() {
         let font_ref = load_font(&glyphs_to_process)?;
         let font: &babelfont::Font = &font_ref;
-        let (_, design_location) = parse_userspace_location(font, normalized_location)?;
+        let (_, design_location) =
+            parse_userspace_location(font, normalized_location).map_err(|e| JsValue::from_str(&e))?;
         // Wrap persistent layer cache in RAII guard so early `?` errors never drop it (CW-36).
         let layer_cache_guard = LayerCacheGuard::take(&current_layer_cache_key);
         let layer_cache = &layer_cache_guard.layers;

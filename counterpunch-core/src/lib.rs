@@ -7,8 +7,10 @@
 
 pub mod doc_store;
 pub mod error;
+pub mod font_introspection;
 pub mod font_reader;
 pub mod handles;
+pub mod interpolation;
 pub mod kerning;
 pub mod layer;
 pub mod locations;
@@ -24,6 +26,8 @@ pub mod sparse_save;
 pub mod compile;
 #[cfg(feature = "shaping")]
 pub mod shaping;
+#[cfg(feature = "ydoc")]
+pub mod batch_ops;
 #[cfg(feature = "ydoc")]
 pub mod drawing_geometry;
 #[cfg(feature = "ydoc")]
