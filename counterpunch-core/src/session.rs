@@ -1,9 +1,8 @@
 //! `SessionArena`: handle-based font session manager with O(1) CoW cloning,
-//! read-only guards, eager `automatics=True` cascading recomposition, and
-//! structured `ChangeOp` emission.
+//! read-only guards, and eager `automatics=True` cascading recomposition.
 
 use crate::error::{CoreError, CoreResult};
-use crate::handles::{generate_stable_id, ChangeOp, FontHandle, FontOpenOptions};
+use crate::handles::{generate_stable_id, FontHandle, FontOpenOptions};
 use crate::kerning::parse_pair_key;
 use crate::layer::{DirtyReport, FontLayer};
 use crate::metrics::{
@@ -35,10 +34,33 @@ use std::sync::Arc;
 struct FontSlot {
     layer: FontLayer,
     options: FontOpenOptions,
-    pending_changes: Vec<ChangeOp>,
     revision: u64,
     #[cfg(feature = "ydoc")]
     cloud_state: Option<crate::ydoc::CloudRoomState>,
+}
+
+#[cfg(feature = "ydoc")]
+fn dirty_report_cloud_inputs(report: &DirtyReport) -> (Vec<String>, Vec<String>, bool) {
+    let dirty_glyphs: Vec<String> = report
+        .modified_glyphs
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let removed_glyphs: Vec<String> = report
+        .deleted_glyphs
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let core_dirty = report.stations_dirty
+        || report.axes_dirty
+        || report.instances_dirty
+        || report.features_dirty
+        || report.names_dirty
+        || report.kerning_groups_dirty
+        || report.glyph_order_dirty
+        || report.format_specific_dirty
+        || report.font_info_dirty;
+    (dirty_glyphs, removed_glyphs, core_dirty)
 }
 
 /// Central handle-based arena owning all open fonts (live and speculative clones).
@@ -68,7 +90,6 @@ impl SessionArena {
         let slot = FontSlot {
             layer: FontLayer::from_base(Arc::new(font)),
             options,
-            pending_changes: Vec::new(),
             revision: 0,
             #[cfg(feature = "ydoc")]
             cloud_state: None,
@@ -128,7 +149,6 @@ impl SessionArena {
         let slot = FontSlot {
             layer: FontLayer::from_base(Arc::new(font)),
             options: FontOpenOptions::cloud(read_only),
-            pending_changes: Vec::new(),
             revision: 0,
             cloud_state: Some(cloud_state),
         };
@@ -229,25 +249,7 @@ impl SessionArena {
             let slot = self.slot_mut_unchecked(handle)?;
             let state = slot.cloud_state.as_mut().unwrap();
             if let Some(font) = &staged_font {
-                let dirty_glyphs: Vec<String> = dirty
-                    .modified_glyphs
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                let removed_glyphs: Vec<String> = dirty
-                    .deleted_glyphs
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                let core_dirty = dirty.stations_dirty
-                    || dirty.axes_dirty
-                    || dirty.instances_dirty
-                    || dirty.features_dirty
-                    || dirty.names_dirty
-                    || dirty.kerning_groups_dirty
-                    || dirty.glyph_order_dirty
-                    || dirty.format_specific_dirty
-                    || dirty.font_info_dirty;
+                let (dirty_glyphs, removed_glyphs, core_dirty) = dirty_report_cloud_inputs(&dirty);
                 state.stage_local_edits(font, &dirty_glyphs, &removed_glyphs, core_dirty)?;
             }
             state.apply_remote_updates(updates)?
@@ -295,25 +297,7 @@ impl SessionArena {
         };
         let _ = has_pending;
 
-        let dirty_glyphs: Vec<String> = report
-            .modified_glyphs
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let removed_glyphs: Vec<String> = report
-            .deleted_glyphs
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let core_dirty = report.stations_dirty
-            || report.axes_dirty
-            || report.instances_dirty
-            || report.features_dirty
-            || report.names_dirty
-            || report.kerning_groups_dirty
-            || report.glyph_order_dirty
-            || report.format_specific_dirty
-            || report.font_info_dirty;
+        let (dirty_glyphs, removed_glyphs, core_dirty) = dirty_report_cloud_inputs(&report);
 
         let slot = self.slot_mut_unchecked(handle)?;
         let state = slot.cloud_state.as_mut().unwrap();
@@ -327,7 +311,6 @@ impl SessionArena {
         let slot = self.slot_mut_unchecked(handle)?;
         let font = slot.layer.materialize_font(None);
         slot.layer = FontLayer::from_base(Arc::new(font));
-        slot.pending_changes.clear();
         if let Some(state) = slot.cloud_state.as_mut() {
             state.commit_push();
         }
@@ -390,8 +373,7 @@ impl SessionArena {
     /// O(1) copy-on-write clone (`font.copy()`).
     ///
     /// Isolates both the live font and the clone so future edits to either never
-    /// leak into the other. Always editable (`read_only = false`) and silent
-    /// (`track_changes = false`).
+    /// leak into the other. Always editable (`read_only = false`).
     pub fn copy_font(
         &mut self,
         handle: FontHandle,
@@ -409,7 +391,6 @@ impl SessionArena {
             FontSlot {
                 layer: live_cont,
                 options: slot.options,
-                pending_changes: slot.pending_changes,
                 revision: slot.revision,
                 #[cfg(feature = "ydoc")]
                 cloud_state: slot.cloud_state,
@@ -422,7 +403,6 @@ impl SessionArena {
             FontSlot {
                 layer: clone_layer,
                 options: FontOpenOptions::speculative_clone(automatics),
-                pending_changes: Vec::new(),
                 revision: 0,
                 #[cfg(feature = "ydoc")]
                 cloud_state: None,
@@ -466,37 +446,6 @@ impl SessionArena {
         }
         target.layer.apply_delta(&source_delta);
         target.revision = target.revision.wrapping_add(1);
-        if target.options.track_changes {
-            for gname in &report.modified_glyphs {
-                target.pending_changes.push(ChangeOp::GlyphChanged {
-                    glyph_name: gname.clone(),
-                    drawing_ids: Vec::new(),
-                });
-            }
-            for gname in &report.deleted_glyphs {
-                target.pending_changes.push(ChangeOp::GlyphDeleted {
-                    glyph_name: gname.clone(),
-                });
-            }
-            if report.stations_dirty {
-                target.pending_changes.push(ChangeOp::StationChanged {
-                    station_id: String::new(),
-                });
-            }
-            if report.features_dirty {
-                target.pending_changes.push(ChangeOp::FeaturesChanged);
-            }
-            if report.kerning_groups_dirty {
-                target.pending_changes.push(ChangeOp::KerningGroupsChanged);
-            }
-            if report.font_info_dirty
-                || report.names_dirty
-                || report.axes_dirty
-                || report.instances_dirty
-            {
-                target.pending_changes.push(ChangeOp::FontInfoChanged);
-            }
-        }
         Ok(report)
     }
 
@@ -510,12 +459,6 @@ impl SessionArena {
         Ok(self.slot(handle)?.layer.dirty_report())
     }
 
-    /// Drain emitted `ChangeOp` records for `handle`.
-    pub fn drain_changes(&mut self, handle: FontHandle) -> CoreResult<Vec<ChangeOp>> {
-        let slot = self.slot_mut_unchecked(handle)?;
-        Ok(std::mem::take(&mut slot.pending_changes))
-    }
-
     /// Monotonic per-handle mutation revision counter (used for cheap cache invalidation).
     pub fn font_revision(&self, handle: FontHandle) -> CoreResult<u64> {
         Ok(self.slot(handle)?.revision)
@@ -524,11 +467,6 @@ impl SessionArena {
     /// Read-only access to the underlying `FontLayer`.
     pub fn layer(&self, handle: FontHandle) -> CoreResult<&FontLayer> {
         Ok(&self.slot(handle)?.layer)
-    }
-
-    /// Whether `automatics` is enabled on `handle`.
-    pub fn automatics_enabled(&self, handle: FontHandle) -> CoreResult<bool> {
-        Ok(self.slot(handle)?.options.automatics)
     }
 
     /// Materialize a full or subsetted `babelfont::Font` snapshot.
@@ -570,18 +508,6 @@ impl SessionArena {
         Ok(slot)
     }
 
-    fn record_glyph_change(slot: &mut FontSlot, glyph_name: &str, drawing_id: Option<&str>) {
-        if !slot.options.track_changes {
-            return;
-        }
-        slot.pending_changes.push(ChangeOp::GlyphChanged {
-            glyph_name: SmolStr::new(glyph_name),
-            drawing_ids: drawing_id
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
-        });
-    }
-
     fn run_automatics_for_glyphs(
         slot: &mut FontSlot,
         seeds: &[SmolStr],
@@ -590,16 +516,7 @@ impl SessionArena {
         if !slot.options.automatics {
             return BTreeSet::new();
         }
-        let cascaded = recompose_cascade(&mut slot.layer, seeds, station_filter);
-        if slot.options.track_changes {
-            for g in &cascaded {
-                slot.pending_changes.push(ChangeOp::GlyphChanged {
-                    glyph_name: g.clone(),
-                    drawing_ids: Vec::new(),
-                });
-            }
-        }
-        cascaded
+        recompose_cascade(&mut slot.layer, seeds, station_filter)
     }
 
     // ── Glyph & Drawing Queries ──────────────────────────────────────────────
@@ -744,7 +661,6 @@ impl SessionArena {
             let out = f(drawing)?;
             (station_id, out)
         };
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
         if run_automatics {
             Self::run_automatics_for_glyphs(
                 slot,
@@ -1068,7 +984,6 @@ impl SessionArena {
                 .ok_or_else(|| CoreError::GlyphNotFound(glyph_name.to_string()))?;
             glyph.codepoints = codepoints;
         }
-        Self::record_glyph_change(slot, glyph_name, None);
         Ok(())
     }
 
@@ -1249,14 +1164,6 @@ impl SessionArena {
         let slot =
             self.slot_mut_writable(handle, "convert_matching_manual_components_to_automatic")?;
         let result = convert_matching_manual_components_to_automatic(&mut slot.layer);
-        if slot.options.track_changes {
-            for g in &result.convertible_glyph_names {
-                slot.pending_changes.push(ChangeOp::GlyphChanged {
-                    glyph_name: SmolStr::new(g),
-                    drawing_ids: Vec::new(),
-                });
-            }
-        }
         Ok(result)
     }
 
@@ -1275,11 +1182,6 @@ impl SessionArena {
             .find(|s| s.id == station_id)
             .ok_or_else(|| CoreError::StationNotFound(station_id.to_string()))?;
         f(station);
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::StationChanged {
-                station_id: station_id.to_string(),
-            });
-        }
         Ok(slot)
     }
 
@@ -1318,16 +1220,7 @@ impl SessionArena {
             );
         })?;
         if slot.options.automatics {
-            let cascaded =
-                recompose_for_kerning_pair(&mut slot.layer, &first, &second, Some(station_id));
-            if slot.options.track_changes {
-                for g in cascaded {
-                    slot.pending_changes.push(ChangeOp::GlyphChanged {
-                        glyph_name: g,
-                        drawing_ids: Vec::new(),
-                    });
-                }
-            }
+            let _ = recompose_for_kerning_pair(&mut slot.layer, &first, &second, Some(station_id));
         }
         Ok(())
     }
@@ -1365,20 +1258,9 @@ impl SessionArena {
             *slot.layer.second_kern_groups_mut() = groups;
         }
 
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::KerningGroupsChanged);
-        }
         if slot.options.automatics && !affected.is_empty() {
             let list: Vec<SmolStr> = affected.into_iter().collect();
-            let cascaded = recompose_for_kerning_group_membership(&mut slot.layer, &list);
-            if slot.options.track_changes {
-                for g in cascaded {
-                    slot.pending_changes.push(ChangeOp::GlyphChanged {
-                        glyph_name: g,
-                        drawing_ids: Vec::new(),
-                    });
-                }
-            }
+            let _ = recompose_for_kerning_group_membership(&mut slot.layer, &list);
         }
         Ok(())
     }
@@ -1418,7 +1300,6 @@ impl SessionArena {
             ..Default::default()
         };
         slot.layer.put_glyph(glyph, None);
-        Self::record_glyph_change(slot, name, None);
         Ok(())
     }
 
@@ -1450,7 +1331,6 @@ impl SessionArena {
             }
         }
         slot.layer.put_glyph(cloned, None);
-        Self::record_glyph_change(slot, new_name, None);
         Ok(())
     }
 
@@ -1460,16 +1340,7 @@ impl SessionArena {
         renames: &[(String, String)],
     ) -> CoreResult<Vec<(SmolStr, SmolStr)>> {
         let slot = self.slot_mut_writable(handle, "rename_glyphs")?;
-        let moved = rename_glyphs_in_layer(&mut slot.layer, renames)?;
-        if slot.options.track_changes {
-            for (old_name, new_name) in &moved {
-                slot.pending_changes.push(ChangeOp::GlyphRenamed {
-                    old_name: old_name.clone(),
-                    new_name: new_name.clone(),
-                });
-            }
-        }
-        Ok(moved)
+        rename_glyphs_in_layer(&mut slot.layer, renames)
     }
 
     pub fn delete_glyphs(&mut self, handle: FontHandle, names: &[String]) -> CoreResult<usize> {
@@ -1478,11 +1349,6 @@ impl SessionArena {
         for name in names {
             if slot.layer.remove_glyph(name) {
                 count += 1;
-                if slot.options.track_changes {
-                    slot.pending_changes.push(ChangeOp::GlyphDeleted {
-                        glyph_name: SmolStr::new(name),
-                    });
-                }
             }
         }
         Ok(count)
@@ -1532,7 +1398,6 @@ impl SessionArena {
                 format_specific: Default::default(),
             }));
         }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
         Ok(path_id)
     }
 
@@ -1576,7 +1441,6 @@ impl SessionArena {
                 ..Default::default()
             });
         }
-        Self::record_glyph_change(slot, glyph_name, Some(&drawing_id));
         Ok(drawing_id)
     }
 
@@ -1610,7 +1474,6 @@ impl SessionArena {
                 ..Default::default()
             });
         }
-        Self::record_glyph_change(slot, glyph_name, Some(&bg_id));
         Ok(bg_id)
     }
 
@@ -1638,7 +1501,6 @@ impl SessionArena {
                 }
             }
         }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
         Ok(())
     }
 
@@ -1670,7 +1532,6 @@ impl SessionArena {
                 .ok_or_else(|| CoreError::DrawingNotFound(drawing_id.to_string()))?;
             drawing.location = Some(design_loc);
         }
-        Self::record_glyph_change(slot, glyph_name, Some(drawing_id));
         Ok(())
     }
 
@@ -1709,7 +1570,6 @@ impl SessionArena {
                 });
             }
         }
-        Self::record_glyph_change(slot, glyph_name, None);
         Ok(family_id)
     }
 
@@ -1744,7 +1604,6 @@ impl SessionArena {
                 }
             }
         }
-        Self::record_glyph_change(slot, glyph_name, None);
         Ok(next_id)
     }
 
@@ -1768,7 +1627,6 @@ impl SessionArena {
                     != Some(family_id)
             });
         }
-        Self::record_glyph_change(slot, glyph_name, None);
         Ok(())
     }
 
@@ -1836,9 +1694,6 @@ impl SessionArena {
         } else {
             dict.0.insert(lang.to_string(), value);
         }
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::FontInfoChanged);
-        }
         Ok(())
     }
 
@@ -1885,14 +1740,11 @@ impl SessionArena {
             .as_object_mut()
             .unwrap()
             .insert(setting_id.to_string(), value);
-        if slot.options.track_changes {
-            slot.pending_changes.push(ChangeOp::FontInfoChanged);
-        }
         Ok(())
     }
 
-    /// Upsert a glyph from remote Y.Doc sync or sparse hydration without emitting
-    /// local `ChangeOp` records (does not trigger undo or outbound collab ops).
+    /// Upsert a glyph from remote Y.Doc sync or sparse hydration (does not
+    /// trigger undo or outbound collab ops).
     pub fn upsert_glyph_from_remote(
         &mut self,
         handle: FontHandle,

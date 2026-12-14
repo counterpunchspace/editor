@@ -24,14 +24,9 @@ pub mod shaping;
 pub mod ydoc;
 
 pub use error::{CoreError, CoreResult};
-pub use handles::{ChangeOp, FontHandle, FontOpenOptions};
+pub use handles::{FontHandle, FontOpenOptions};
 pub use layer::{DirtyReport, FontDelta, FontLayer, FontParent};
 pub use session::SessionArena;
-
-/// Returns the crate version string.
-pub fn core_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
 
 #[cfg(test)]
 mod tests {

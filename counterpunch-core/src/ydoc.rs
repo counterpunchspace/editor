@@ -828,13 +828,6 @@ pub fn encode_ydoc_state(doc: &Doc) -> Vec<u8> {
     txn.encode_state_as_update_v1(&yrs::StateVector::default())
 }
 
-/// Hydrate a `babelfont::Font` from a Counterpunch cloud room document set:
-/// slice of `(document_id, yjs_v1_update_bytes)` pairs.
-pub fn hydrate_font_from_document_set(documents: &[(&str, &[u8])]) -> CoreResult<Font> {
-    let (_state, font) = CloudRoomState::from_document_set(documents)?;
-    Ok(font)
-}
-
 // ── Y.Doc → JSON Reconstruction ─────────────────────────────────────────────
 
 #[derive(Deserialize, Serialize, Clone, PartialEq)]
@@ -2159,6 +2152,13 @@ fn set_if_changed_any(txn: &mut TransactionMut<'_>, map: &MapRef, key: &str, val
     map.insert(txn, key, value);
 }
 
+fn ymap_string_field<T: ReadTxn>(txn: &T, map: &MapRef, key: &str) -> Option<String> {
+    match map.get(txn, key) {
+        Some(Value::Any(Any::String(s))) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 /// Write `val` into `map[key]` using proper `Y.Map` / `Y.Array` containers for
 /// JSON objects/arrays and `yrs::Any` for primitives, skipping the write when
 /// the existing entry already has both the matching container type and value.
@@ -2174,6 +2174,50 @@ fn set_if_changed_ytype(
         if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
             reconcile_ymap_from_json_object(txn, child_map, obj, None);
             return;
+        }
+        // CT-37: Reconcile same-length Y.Array<Y.Map> containers (`masters`,
+        // `axes`, `instances`, `masters[i].guides`) in place when element
+        // identities (`id` / `tag`) align, so concurrent browser edits to
+        // sibling fields or stations merge cleanly instead of being clobbered.
+        if let (JsonValue::Array(arr), Value::YArray(child_arr)) = (val, &existing) {
+            if !arr.is_empty() && arr.len() == child_arr.len(txn) as usize {
+                let mut pairs: Vec<(&JsonMap<String, JsonValue>, MapRef)> =
+                    Vec::with_capacity(arr.len());
+                let mut can_reconcile = true;
+                for (i, item) in arr.iter().enumerate() {
+                    let (JsonValue::Object(obj), Some(Value::YMap(elem_map))) =
+                        (item, child_arr.get(txn, i as u32))
+                    else {
+                        can_reconcile = false;
+                        break;
+                    };
+                    let id_ok = match (
+                        obj.get("id").and_then(|v| v.as_str()),
+                        ymap_string_field(txn, &elem_map, "id"),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    };
+                    let tag_ok = match (
+                        obj.get("tag").and_then(|v| v.as_str()),
+                        ymap_string_field(txn, &elem_map, "tag"),
+                    ) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    };
+                    if !id_ok || !tag_ok {
+                        can_reconcile = false;
+                        break;
+                    }
+                    pairs.push((obj, elem_map));
+                }
+                if can_reconcile {
+                    for (obj, elem_map) in pairs {
+                        reconcile_ymap_from_json_object(txn, &elem_map, obj, None);
+                    }
+                    return;
+                }
+            }
         }
         let same_container = match (val, &existing) {
             (JsonValue::Array(_), Value::YArray(_)) => true,
@@ -3566,5 +3610,149 @@ mod stage4b_tests {
         assert_eq!(e3["exported"], false);
         assert_eq!(e3["deleted"], false);
         assert!(e3.get("productionName").is_none());
+    }
+
+    #[test]
+    fn ct37_masters_array_reconciles_sibling_edits_in_place() {
+        let initial_masters = serde_json::json!([
+            {
+                "id": "m-reg",
+                "name": {"dflt": "Regular"},
+                "location": {"wght": 400},
+                "metrics": {"Ascender": 800, "CapHeight": 700, "XHeight": 500, "Descender": -200},
+                "guides": [],
+                "format_specific": {}
+            },
+            {
+                "id": "m-bold",
+                "name": {"dflt": "Bold"},
+                "location": {"wght": 700},
+                "metrics": {"Ascender": 820, "CapHeight": 700, "XHeight": 520, "Descender": -200},
+                "guides": [],
+                "format_specific": {}
+            }
+        ]);
+
+        let seed_doc = Doc::with_options(yrs::Options::with_client_id(1));
+        {
+            let mut txn = seed_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(&mut txn, &font_map, "masters", &initial_masters);
+            font_map.insert(&mut txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+        }
+        let seed_bytes = encode_ydoc_state(&seed_doc);
+
+        // Client A: counterpunch-py CloudRoomState
+        let (mut py_state, mut py_font) =
+            CloudRoomState::from_document_set(&[("font-core", &seed_bytes)]).unwrap();
+
+        // Client B: concurrent browser Doc hydrated from the same seed
+        let browser_doc = Doc::with_options(yrs::Options::with_client_id(2));
+        {
+            let mut txn = browser_doc.transact_mut();
+            let u = Update::decode_v1(&seed_bytes).unwrap();
+            txn.apply_update(u);
+        }
+        let browser_sv_before = browser_doc.transact().state_vector();
+
+        // Client A edits m-reg XHeight (500 -> 535) and pushes core update
+        py_font.masters[0]
+            .metrics
+            .insert(babelfont::MetricType::XHeight, 535);
+        let py_updates = py_state
+            .encode_push_updates(&py_font, &[], &[], true)
+            .unwrap();
+        let (_, py_core_update) = py_updates
+            .iter()
+            .find(|(id, _)| id == "font-core")
+            .expect("font-core update must be emitted");
+
+        // Client B concurrently edits sibling metric Ascender on m-reg (800 -> 815)
+        // and CapHeight on sibling station m-bold (700 -> 725) in place.
+        {
+            let mut txn = browser_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Value::YArray(masters_arr) = font_map.get(&txn, "masters").unwrap() else {
+                panic!("masters must be Y.Array");
+            };
+            let Value::YMap(m0) = masters_arr.get(&txn, 0).unwrap() else {
+                panic!("masters[0] must be Y.Map");
+            };
+            let Value::YMap(m0_metrics) = m0.get(&txn, "metrics").unwrap() else {
+                panic!("masters[0].metrics must be Y.Map");
+            };
+            m0_metrics.insert(&mut txn, "Ascender", Any::Number(815.0));
+
+            let Value::YMap(m1) = masters_arr.get(&txn, 1).unwrap() else {
+                panic!("masters[1] must be Y.Map");
+            };
+            let Value::YMap(m1_metrics) = m1.get(&txn, "metrics").unwrap() else {
+                panic!("masters[1].metrics must be Y.Map");
+            };
+            m1_metrics.insert(&mut txn, "CapHeight", Any::Number(725.0));
+        }
+        let browser_diff = browser_doc
+            .transact()
+            .encode_state_as_update_v1(&browser_sv_before);
+
+        // Merge in both directions
+        {
+            let mut txn = browser_doc.transact_mut();
+            let u = Update::decode_v1(py_core_update).unwrap();
+            txn.apply_update(u);
+        }
+        let merged_py_font = py_state
+            .apply_remote_updates(&[("font-core", &browser_diff)])
+            .unwrap();
+
+        // Both merged views must preserve all three concurrent edits
+        assert_eq!(
+            merged_py_font.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::XHeight),
+            Some(&535)
+        );
+        assert_eq!(
+            merged_py_font.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::Ascender),
+            Some(&815)
+        );
+        assert_eq!(
+            merged_py_font.masters[1]
+                .metrics
+                .get(&babelfont::MetricType::CapHeight),
+            Some(&725)
+        );
+
+        let browser_merged_bytes = encode_ydoc_state(&browser_doc);
+        let (_, merged_browser_font) =
+            CloudRoomState::from_document_set(&[("font-core", &browser_merged_bytes)]).unwrap();
+        assert_eq!(
+            merged_browser_font.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::XHeight),
+            Some(&535)
+        );
+        assert_eq!(
+            merged_browser_font.masters[0]
+                .metrics
+                .get(&babelfont::MetricType::Ascender),
+            Some(&815)
+        );
+        assert_eq!(
+            merged_browser_font.masters[1]
+                .metrics
+                .get(&babelfont::MetricType::CapHeight),
+            Some(&725)
+        );
     }
 }

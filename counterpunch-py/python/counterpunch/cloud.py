@@ -283,6 +283,24 @@ class CloudSession:
                     continue
                 raise RuntimeError(f"{error_label} (network error): {exc}") from exc
 
+    def _build_request(
+        self,
+        url: str,
+        *,
+        method: str,
+        accept: str,
+        token: str,
+        body: bytes | None = None,
+    ) -> urllib.request.Request:
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": accept,
+            "User-Agent": "counterpunch-py/0.1.0",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        return urllib.request.Request(url, data=body, headers=headers, method=method)
+
     def acquire_room_token(self, *, expected_old_token: str | None = None) -> None:
         with self._token_lock:
             if expected_old_token is not None and self.room_token != expected_old_token:
@@ -292,16 +310,12 @@ class CloudSession:
             body = json.dumps({"roomLayout": 2, "readOnly": self.read_only}).encode("utf-8")
 
             def _make_req() -> urllib.request.Request:
-                return urllib.request.Request(
+                return self._build_request(
                     url,
-                    data=body,
-                    headers={
-                        "Authorization": f"Bearer {self.api_token}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "User-Agent": "counterpunch-py/0.1.0",
-                    },
                     method="POST",
+                    accept="application/json",
+                    token=self.api_token,
+                    body=body,
                 )
 
             res = self._request_with_retry(
@@ -340,17 +354,12 @@ class CloudSession:
             body = json.dumps({"ids": batch}).encode("utf-8")
 
             def _make_req(payload_bytes: bytes = body) -> urllib.request.Request:
-                url = f"{self.room_url}/pack"
-                return urllib.request.Request(
-                    url,
-                    data=payload_bytes,
-                    headers={
-                        "Authorization": f"Bearer {self.room_token}",
-                        "Content-Type": "application/json",
-                        "Accept": "application/vnd.counterpunch.shard-pack",
-                        "User-Agent": "counterpunch-py/0.1.0",
-                    },
+                return self._build_request(
+                    f"{self.room_url}/pack",
                     method="POST",
+                    accept="application/vnd.counterpunch.shard-pack",
+                    token=self.room_token,
+                    body=payload_bytes,
                 )
 
             res = self._request_with_retry(
@@ -379,18 +388,12 @@ class CloudSession:
         shard_path = shard_id.replace(":", "/")
 
         def _make_req() -> urllib.request.Request:
-            url = (
+            return self._build_request(
                 f"{self.room_url}/shards/{shard_path}/live"
-                f"?afterLogId={int(after_log_id)}&rebaseline=state"
-            )
-            return urllib.request.Request(
-                url,
-                headers={
-                    "Authorization": f"Bearer {self.room_token}",
-                    "Accept": "application/octet-stream, application/json",
-                    "User-Agent": "counterpunch-py/0.1.0",
-                },
+                f"?afterLogId={int(after_log_id)}&rebaseline=state",
                 method="GET",
+                accept="application/octet-stream, application/json",
+                token=self.room_token,
             )
 
         res = self._request_with_retry(
@@ -555,17 +558,12 @@ class CloudSession:
         ).encode("utf-8")
 
         def _make_req() -> urllib.request.Request:
-            url = f"{self.room_url}/shards/{shard_path}/live"
-            return urllib.request.Request(
-                url,
-                data=body,
-                headers={
-                    "Authorization": f"Bearer {self.room_token}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                    "User-Agent": "counterpunch-py/0.1.0",
-                },
+            return self._build_request(
+                f"{self.room_url}/shards/{shard_path}/live",
                 method="POST",
+                accept="application/json",
+                token=self.room_token,
+                body=body,
             )
 
         res = self._request_with_retry(

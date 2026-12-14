@@ -70,13 +70,27 @@ fn parse_nodetype(raw: &str) -> PyResult<NodeType> {
     }
 }
 
+macro_rules! arena_pyfn {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident(handle: u32 $(, $arg:ident : $ty:ty)* $(,)?) -> $ret:ty
+    ) => {
+        #[pyfunction]
+        $(#[$meta])*
+        fn $name(handle: u32 $(, $arg: $ty)*) -> PyResult<$ret> {
+            lock_arena()
+                .$name(FontHandle(handle) $(, $arg)*)
+                .map_err(map_err)
+        }
+    };
+}
+
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
 #[pyfunction]
 fn open_path(path: &str, automatics: bool, read_only: bool) -> PyResult<u32> {
     let mut opts = FontOpenOptions::live_editable(automatics);
     opts.read_only = read_only;
-    opts.track_changes = !read_only;
     let h = lock_arena()
         .open_path(&PathBuf::from(path), opts)
         .map_err(map_err)?;
@@ -87,7 +101,6 @@ fn open_path(path: &str, automatics: bool, read_only: bool) -> PyResult<u32> {
 fn open_json(json_str: &str, automatics: bool, read_only: bool) -> PyResult<u32> {
     let mut opts = FontOpenOptions::live_editable(automatics);
     opts.read_only = read_only;
-    opts.track_changes = !read_only;
     let h = lock_arena().open_json(json_str, opts).map_err(map_err)?;
     Ok(h.0)
 }
@@ -121,19 +134,8 @@ fn discover_cloud_catalog_glyphs(catalog_docs: Vec<(String, Vec<u8>)>) -> PyResu
     counterpunch_core::ydoc::discover_glyph_shards_from_catalogs(&refs).map_err(map_err)
 }
 
-#[pyfunction]
-fn cloud_shard_ids(handle: u32) -> PyResult<Vec<String>> {
-    lock_arena()
-        .cloud_shard_ids(FontHandle(handle))
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn cloud_dirty_shard_ids(handle: u32) -> PyResult<Vec<String>> {
-    lock_arena()
-        .cloud_dirty_shard_ids(FontHandle(handle))
-        .map_err(map_err)
-}
+arena_pyfn!(fn cloud_shard_ids(handle: u32) -> Vec<String>);
+arena_pyfn!(fn cloud_dirty_shard_ids(handle: u32) -> Vec<String>);
 
 #[pyfunction]
 fn apply_cloud_remote_updates(handle: u32, updates: Vec<(String, Vec<u8>)>) -> PyResult<()> {
@@ -146,19 +148,8 @@ fn apply_cloud_remote_updates(handle: u32, updates: Vec<(String, Vec<u8>)>) -> P
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn export_cloud_push_updates(handle: u32) -> PyResult<Vec<(String, Vec<u8>)>> {
-    lock_arena()
-        .export_cloud_push_updates(FontHandle(handle))
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn commit_cloud_push(handle: u32) -> PyResult<()> {
-    lock_arena()
-        .commit_cloud_push(FontHandle(handle))
-        .map_err(map_err)
-}
+arena_pyfn!(fn export_cloud_push_updates(handle: u32) -> Vec<(String, Vec<u8>)>);
+arena_pyfn!(fn commit_cloud_push(handle: u32) -> ());
 
 #[pyfunction]
 #[pyo3(signature = (handle, automatics_override=None))]
@@ -204,12 +195,7 @@ fn save_font(handle: u32, target_path: Option<&str>) -> PyResult<Option<String>>
     }
 }
 
-#[pyfunction]
-fn to_json_string(handle: u32) -> PyResult<String> {
-    lock_arena()
-        .to_json_string(FontHandle(handle))
-        .map_err(map_err)
-}
+arena_pyfn!(fn to_json_string(handle: u32) -> String);
 
 #[pyfunction]
 fn dirty_report_json(handle: u32) -> PyResult<String> {
@@ -278,12 +264,7 @@ fn shape_ttf(
 
 // ── Font-Level Queries & Mutations ───────────────────────────────────────────
 
-#[pyfunction]
-fn font_revision(handle: u32) -> PyResult<u64> {
-    lock_arena()
-        .font_revision(FontHandle(handle))
-        .map_err(map_err)
-}
+arena_pyfn!(fn font_revision(handle: u32) -> u64);
 
 #[pyfunction]
 fn font_summary_json(handle: u32) -> PyResult<String> {
@@ -305,12 +286,7 @@ fn font_summary_json(handle: u32) -> PyResult<String> {
     .to_string())
 }
 
-#[pyfunction]
-fn set_font_name(handle: u32, field: &str, lang: &str, value: String) -> PyResult<()> {
-    lock_arena()
-        .set_font_name(FontHandle(handle), field, lang, value)
-        .map_err(map_err)
-}
+arena_pyfn!(fn set_font_name(handle: u32, field: &str, lang: &str, value: String) -> ());
 
 #[pyfunction]
 fn get_plugin_setting(handle: u32, plugin_id: &str, setting_id: &str) -> PyResult<Option<String>> {
@@ -366,12 +342,7 @@ fn add_glyph(handle: u32, name: &str, category: &str, codepoints: Vec<u32>) -> P
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn duplicate_glyph(handle: u32, source_name: &str, new_name: &str) -> PyResult<()> {
-    lock_arena()
-        .duplicate_glyph(FontHandle(handle), source_name, new_name)
-        .map_err(map_err)
-}
+arena_pyfn!(fn duplicate_glyph(handle: u32, source_name: &str, new_name: &str) -> ());
 
 #[pyfunction]
 fn rename_glyphs(handle: u32, renames: Vec<(String, String)>) -> PyResult<()> {
@@ -433,26 +404,9 @@ fn analyze_opentype_code_py(code: &str) -> PyResult<String> {
 
 // ── Drawing, Node, Anchor, Component, Variation, Station Mutations ───────────
 
-#[pyfunction]
-fn drawing_lsb(handle: u32, glyph_name: &str, drawing_id: &str) -> PyResult<f64> {
-    lock_arena()
-        .drawing_lsb(FontHandle(handle), glyph_name, drawing_id)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn drawing_rsb(handle: u32, glyph_name: &str, drawing_id: &str) -> PyResult<f64> {
-    lock_arena()
-        .drawing_rsb(FontHandle(handle), glyph_name, drawing_id)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn is_automatic_aligned_drawing(handle: u32, glyph_name: &str, drawing_id: &str) -> PyResult<bool> {
-    lock_arena()
-        .is_automatic_aligned_drawing(FontHandle(handle), glyph_name, drawing_id)
-        .map_err(map_err)
-}
+arena_pyfn!(fn drawing_lsb(handle: u32, glyph_name: &str, drawing_id: &str) -> f64);
+arena_pyfn!(fn drawing_rsb(handle: u32, glyph_name: &str, drawing_id: &str) -> f64);
+arena_pyfn!(fn is_automatic_aligned_drawing(handle: u32, glyph_name: &str, drawing_id: &str) -> bool);
 
 #[pyfunction]
 fn to_compile_drawing_json(handle: u32, glyph_name: &str, drawing_id: &str) -> PyResult<String> {
@@ -462,26 +416,9 @@ fn to_compile_drawing_json(handle: u32, glyph_name: &str, drawing_id: &str) -> P
     serde_json::to_string(&d).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-#[pyfunction]
-fn set_drawing_width(handle: u32, glyph_name: &str, drawing_id: &str, width: f64) -> PyResult<()> {
-    lock_arena()
-        .set_drawing_width(FontHandle(handle), glyph_name, drawing_id, width)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_drawing_lsb(handle: u32, glyph_name: &str, drawing_id: &str, lsb: f64) -> PyResult<()> {
-    lock_arena()
-        .set_drawing_lsb(FontHandle(handle), glyph_name, drawing_id, lsb)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_drawing_rsb(handle: u32, glyph_name: &str, drawing_id: &str, rsb: f64) -> PyResult<()> {
-    lock_arena()
-        .set_drawing_rsb(FontHandle(handle), glyph_name, drawing_id, rsb)
-        .map_err(map_err)
-}
+arena_pyfn!(fn set_drawing_width(handle: u32, glyph_name: &str, drawing_id: &str, width: f64) -> ());
+arena_pyfn!(fn set_drawing_lsb(handle: u32, glyph_name: &str, drawing_id: &str, lsb: f64) -> ());
+arena_pyfn!(fn set_drawing_rsb(handle: u32, glyph_name: &str, drawing_id: &str, rsb: f64) -> ());
 
 #[pyfunction]
 #[pyo3(signature = (handle, glyph_name, width, master_type, master_id=None, requested_id=None))]
@@ -509,58 +446,10 @@ fn add_drawing(
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn add_background_drawing(
-    handle: u32,
-    glyph_name: &str,
-    foreground_drawing_id: &str,
-) -> PyResult<String> {
-    lock_arena()
-        .add_background_drawing(FontHandle(handle), glyph_name, foreground_drawing_id)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn remove_drawing_by_id(handle: u32, glyph_name: &str, drawing_id: &str) -> PyResult<()> {
-    lock_arena()
-        .remove_drawing_by_id(FontHandle(handle), glyph_name, drawing_id)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_drawing_location(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    location: Vec<(String, f64)>,
-) -> PyResult<()> {
-    lock_arena()
-        .set_drawing_location(FontHandle(handle), glyph_name, drawing_id, location)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_node_position(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    node_index: usize,
-    x: f64,
-    y: f64,
-) -> PyResult<()> {
-    lock_arena()
-        .set_node_position(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            node_index,
-            x,
-            y,
-        )
-        .map_err(map_err)
-}
+arena_pyfn!(fn add_background_drawing(handle: u32, glyph_name: &str, foreground_drawing_id: &str) -> String);
+arena_pyfn!(fn remove_drawing_by_id(handle: u32, glyph_name: &str, drawing_id: &str) -> ());
+arena_pyfn!(fn set_drawing_location(handle: u32, glyph_name: &str, drawing_id: &str, location: Vec<(String, f64)>) -> ());
+arena_pyfn!(fn set_node_position(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, node_index: usize, x: f64, y: f64) -> ());
 
 #[pyfunction]
 #[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, node_index, x, y, nodetype="Line", smooth=false))]
@@ -591,165 +480,22 @@ fn insert_node(
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn remove_node(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    node_index: usize,
-) -> PyResult<()> {
-    lock_arena()
-        .remove_node(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            node_index,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-#[pyo3(signature = (handle, glyph_name, drawing_id, anchor_index, x=None, y=None, name=None))]
-fn update_anchor(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    anchor_index: usize,
-    x: Option<f64>,
-    y: Option<f64>,
-    name: Option<String>,
-) -> PyResult<()> {
-    lock_arena()
-        .update_anchor(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            anchor_index,
-            x,
-            y,
-            name,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn add_anchor(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    x: f64,
-    y: f64,
-    name: String,
-) -> PyResult<String> {
-    lock_arena()
-        .add_anchor(FontHandle(handle), glyph_name, drawing_id, x, y, name)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn remove_anchor(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    anchor_index: usize,
-) -> PyResult<()> {
-    lock_arena()
-        .remove_anchor(FontHandle(handle), glyph_name, drawing_id, anchor_index)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_glyph_codepoints(handle: u32, glyph_name: &str, codepoints: Vec<u32>) -> PyResult<()> {
-    lock_arena()
-        .set_glyph_codepoints(FontHandle(handle), glyph_name, codepoints)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_path_is_subtraction(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    is_subtraction: bool,
-) -> PyResult<()> {
-    lock_arena()
-        .set_path_is_subtraction(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            is_subtraction,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-#[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, translation=None, scale=None, rotation=None, skew=None))]
-#[allow(clippy::too_many_arguments)]
-fn set_component_transform(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    translation: Option<(f64, f64)>,
-    scale: Option<(f64, f64)>,
-    rotation: Option<f64>,
-    skew: Option<(f64, f64)>,
-) -> PyResult<()> {
-    lock_arena()
-        .set_component_transform(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            translation,
-            scale,
-            rotation,
-            skew,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_component_reference(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    reference: &str,
-) -> PyResult<()> {
-    lock_arena()
-        .set_component_reference(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            reference,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn set_component_automatic_alignment(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-    automatic: bool,
-) -> PyResult<()> {
-    lock_arena()
-        .set_component_automatic_alignment(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            shape_index,
-            automatic,
-        )
-        .map_err(map_err)
-}
+arena_pyfn!(fn remove_node(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, node_index: usize) -> ());
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, anchor_index, x=None, y=None, name=None))]
+    fn update_anchor(handle: u32, glyph_name: &str, drawing_id: &str, anchor_index: usize, x: Option<f64>, y: Option<f64>, name: Option<String>) -> ()
+);
+arena_pyfn!(fn add_anchor(handle: u32, glyph_name: &str, drawing_id: &str, x: f64, y: f64, name: String) -> String);
+arena_pyfn!(fn remove_anchor(handle: u32, glyph_name: &str, drawing_id: &str, anchor_index: usize) -> ());
+arena_pyfn!(fn set_glyph_codepoints(handle: u32, glyph_name: &str, codepoints: Vec<u32>) -> ());
+arena_pyfn!(fn set_path_is_subtraction(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, is_subtraction: bool) -> ());
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, shape_index, translation=None, scale=None, rotation=None, skew=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn set_component_transform(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, translation: Option<(f64, f64)>, scale: Option<(f64, f64)>, rotation: Option<f64>, skew: Option<(f64, f64)>) -> ()
+);
+arena_pyfn!(fn set_component_reference(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, reference: &str) -> ());
+arena_pyfn!(fn set_component_automatic_alignment(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize, automatic: bool) -> ());
 
 #[pyfunction]
 fn get_component_automatic_alignment(
@@ -778,44 +524,12 @@ fn get_component_automatic_alignment(
     Ok(is_component_automatic(comp))
 }
 
-#[pyfunction]
-#[pyo3(signature = (handle, glyph_name, drawing_id, reference, automatic=false))]
-fn add_component(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    reference: &str,
-    automatic: bool,
-) -> PyResult<String> {
-    lock_arena()
-        .add_component(
-            FontHandle(handle),
-            glyph_name,
-            drawing_id,
-            reference,
-            automatic,
-        )
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn remove_shape(
-    handle: u32,
-    glyph_name: &str,
-    drawing_id: &str,
-    shape_index: usize,
-) -> PyResult<()> {
-    lock_arena()
-        .remove_shape(FontHandle(handle), glyph_name, drawing_id, shape_index)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-fn add_path(handle: u32, glyph_name: &str, drawing_id: &str, closed: bool) -> PyResult<String> {
-    lock_arena()
-        .add_path(FontHandle(handle), glyph_name, drawing_id, closed)
-        .map_err(map_err)
-}
+arena_pyfn!(
+    #[pyo3(signature = (handle, glyph_name, drawing_id, reference, automatic=false))]
+    fn add_component(handle: u32, glyph_name: &str, drawing_id: &str, reference: &str, automatic: bool) -> String
+);
+arena_pyfn!(fn remove_shape(handle: u32, glyph_name: &str, drawing_id: &str, shape_index: usize) -> ());
+arena_pyfn!(fn add_path(handle: u32, glyph_name: &str, drawing_id: &str, closed: bool) -> String);
 
 #[pyfunction]
 fn preflight_manual_component_conversion(handle: u32) -> PyResult<String> {
@@ -841,31 +555,14 @@ fn convert_matching_manual_components_to_automatic(handle: u32) -> PyResult<Stri
     .to_string())
 }
 
-#[pyfunction]
-#[pyo3(signature = (handle, station_id, pair_key, value=None))]
-fn set_kerning_pair(
-    handle: u32,
-    station_id: &str,
-    pair_key: &str,
-    value: Option<i16>,
-) -> PyResult<()> {
-    lock_arena()
-        .set_kerning_pair(FontHandle(handle), station_id, pair_key, value)
-        .map_err(map_err)
-}
-
-#[pyfunction]
-#[pyo3(signature = (handle, station_id, pair_key, value=None))]
-fn set_kerning_rtl_pair(
-    handle: u32,
-    station_id: &str,
-    pair_key: &str,
-    value: Option<i16>,
-) -> PyResult<()> {
-    lock_arena()
-        .set_kerning_rtl_pair(FontHandle(handle), station_id, pair_key, value)
-        .map_err(map_err)
-}
+arena_pyfn!(
+    #[pyo3(signature = (handle, station_id, pair_key, value=None))]
+    fn set_kerning_pair(handle: u32, station_id: &str, pair_key: &str, value: Option<i16>) -> ()
+);
+arena_pyfn!(
+    #[pyo3(signature = (handle, station_id, pair_key, value=None))]
+    fn set_kerning_rtl_pair(handle: u32, station_id: &str, pair_key: &str, value: Option<i16>) -> ()
+);
 
 #[pyfunction]
 fn set_kern_groups(handle: u32, is_first: bool, groups_json: &str) -> PyResult<()> {
@@ -876,17 +573,7 @@ fn set_kern_groups(handle: u32, is_first: bool, groups_json: &str) -> PyResult<(
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn set_station_metric(
-    handle: u32,
-    station_id: &str,
-    metric_name: &str,
-    value: i32,
-) -> PyResult<()> {
-    lock_arena()
-        .set_station_metric(FontHandle(handle), station_id, metric_name, value)
-        .map_err(map_err)
-}
+arena_pyfn!(fn set_station_metric(handle: u32, station_id: &str, metric_name: &str, value: i32) -> ());
 
 #[pyfunction]
 fn add_feature_variation(handle: u32, glyph_name: &str, axis_rules_json: &str) -> PyResult<String> {
@@ -911,12 +598,7 @@ fn set_feature_variation_axis_rules(
         .map_err(map_err)
 }
 
-#[pyfunction]
-fn remove_feature_variation(handle: u32, glyph_name: &str, family_id: &str) -> PyResult<()> {
-    lock_arena()
-        .remove_feature_variation(FontHandle(handle), glyph_name, family_id)
-        .map_err(map_err)
-}
+arena_pyfn!(fn remove_feature_variation(handle: u32, glyph_name: &str, family_id: &str) -> ());
 
 #[pyfunction]
 fn rebuild_automatic_composites_for_glyphs(

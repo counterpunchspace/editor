@@ -2475,21 +2475,6 @@ pub fn sync_shared_font_on_worker(
     }
 
     let shared = shared_guard.as_deref().unwrap();
-    let collect_component_refs = |glyph: &babelfont::Glyph| -> Vec<SmolStr> {
-        let mut refs: Vec<SmolStr> = glyph
-            .layers
-            .iter()
-            .filter(|layer| !layer.is_background)
-            .flat_map(|layer| layer.shapes.iter())
-            .filter_map(|shape| match shape {
-                babelfont::Shape::Component(comp) => Some(comp.reference.clone()),
-                _ => None,
-            })
-            .collect();
-        refs.sort();
-        refs.dedup();
-        refs
-    };
 
     let deleted_glyph = changed_glyphs
         .iter()
@@ -3243,6 +3228,56 @@ pub(crate) fn clone_master_without_kerning(m: &babelfont::Master) -> babelfont::
     }
 }
 
+fn collect_component_refs(glyph: &babelfont::Glyph) -> Vec<SmolStr> {
+    let mut refs: Vec<SmolStr> = glyph
+        .layers
+        .iter()
+        .filter(|layer| !layer.is_background)
+        .flat_map(|layer| layer.shapes.iter())
+        .filter_map(|shape| match shape {
+            babelfont::Shape::Component(comp) => Some(comp.reference.clone()),
+            _ => None,
+        })
+        .collect();
+    refs.sort();
+    refs.dedup();
+    refs
+}
+
+fn build_generation_font<'a, W>(
+    header: &babelfont::Font,
+    glyphs: impl IntoIterator<Item = &'a babelfont::Glyph>,
+    wanted: &HashSet<W>,
+) -> babelfont::Font
+where
+    W: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    let mut copy = babelfont::Font::new();
+    copy.upm = header.upm;
+    copy.version = header.version;
+    copy.axes = header.axes.clone();
+    copy.cross_axis_mappings = header.cross_axis_mappings.clone();
+    copy.format_specific = header.format_specific.clone();
+    copy.source = header.source.clone();
+    copy.masters = header
+        .masters
+        .iter()
+        .map(clone_master_without_kerning)
+        .collect();
+    copy.glyphs = babelfont::GlyphList(
+        glyphs
+            .into_iter()
+            .filter(|glyph| wanted.contains(glyph.name.as_str()))
+            .map(|glyph| {
+                let mut glyph = glyph.clone();
+                glyph.layers.retain(|layer| !layer.is_background);
+                glyph
+            })
+            .collect(),
+    );
+    copy
+}
+
 /// The cached font reduced to `roots` and every glyph their components use,
 /// without background layers, kerning tables, features, kern groups, instances,
 /// or names. Interpolating and drawing a glyph reads only `upm`, `axes`,
@@ -3252,61 +3287,16 @@ fn generation_font_for_glyphs<S: AsRef<str>>(roots: &[S]) -> Result<babelfont::F
     if let Some(shared) = crate::model_bridge::SHARED_ACTIVE_FONT.load().as_deref() {
         if lock_unpoisoned(&FONT_CACHE).is_none() {
             let wanted = shared.collect_component_closure(roots, false);
-            let cached = shared.header.as_ref();
-            let mut copy = babelfont::Font::new();
-            copy.upm = cached.upm;
-            copy.version = cached.version;
-            copy.axes = cached.axes.clone();
-            copy.cross_axis_mappings = cached.cross_axis_mappings.clone();
-            copy.format_specific = cached.format_specific.clone();
-            copy.source = cached.source.clone();
-            copy.masters = cached
-                .masters
-                .iter()
-                .map(clone_master_without_kerning)
-                .collect();
-            copy.glyphs = babelfont::GlyphList(
-                shared
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| wanted.contains(glyph.name.as_str()))
-                    .map(|glyph| {
-                        let mut glyph = (**glyph).clone();
-                        glyph.layers.retain(|layer| !layer.is_background);
-                        glyph
-                    })
-                    .collect(),
-            );
-            return Ok(copy);
+            return Ok(build_generation_font(
+                shared.header.as_ref(),
+                shared.glyphs.iter().map(Arc::as_ref),
+                &wanted,
+            ));
         }
     }
     let cached = get_or_rebuild_font_cache()?;
     let wanted = collect_component_closure(&cached.glyphs, roots, false);
-    let mut copy = babelfont::Font::new();
-    copy.upm = cached.upm;
-    copy.version = cached.version;
-    copy.axes = cached.axes.clone();
-    copy.cross_axis_mappings = cached.cross_axis_mappings.clone();
-    copy.format_specific = cached.format_specific.clone();
-    copy.source = cached.source.clone();
-    copy.masters = cached
-        .masters
-        .iter()
-        .map(clone_master_without_kerning)
-        .collect();
-    copy.glyphs = babelfont::GlyphList(
-        cached
-            .glyphs
-            .iter()
-            .filter(|glyph| wanted.contains(glyph.name.as_str()))
-            .map(|glyph| {
-                let mut glyph = glyph.clone();
-                glyph.layers.retain(|layer| !layer.is_background);
-                glyph
-            })
-            .collect(),
-    );
-    Ok(copy)
+    Ok(build_generation_font(&cached, cached.glyphs.iter(), &wanted))
 }
 
 fn clone_layer_without_non_subtraction_paths(layer: &babelfont::Layer) -> babelfont::Layer {
@@ -8214,21 +8204,6 @@ pub fn patch_seeded_glyph_shards_into_font_cache(glyph_ids_json: &str) -> Result
         let mut added_new_glyph = false;
         let mut components_changed = false;
         let mut exported_changed = false;
-        let collect_component_refs = |glyph: &babelfont::Glyph| -> Vec<SmolStr> {
-            let mut refs: Vec<SmolStr> = glyph
-                .layers
-                .iter()
-                .filter(|layer| !layer.is_background)
-                .flat_map(|layer| layer.shapes.iter())
-                .filter_map(|shape| match shape {
-                    babelfont::Shape::Component(comp) => Some(comp.reference.clone()),
-                    _ => None,
-                })
-                .collect();
-            refs.sort();
-            refs.dedup();
-            refs
-        };
         let will_clear_subset_upfront = !names_to_remove.is_empty() || subset_lacks_patched_station;
         for (_, maybe_glyph) in decoded_shards {
             if let Some(glyph) = maybe_glyph {
