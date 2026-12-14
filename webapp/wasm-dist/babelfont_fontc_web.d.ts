@@ -99,10 +99,34 @@ export function compile_debug_cached_font_from_last_layout_closure(options: any)
  */
 export function compile_preview_cached_font_from_last_layout_closure(options: any): Uint8Array;
 
+export function core_analyze_opentype_code(code: string): string;
+
+export function core_collect_feature_lines_referencing_deleted_glyphs(code: string, deleted_json: string): string;
+
+export function core_comment_out_feature_lines_referencing_deleted_glyphs(code: string, deleted_json: string): string;
+
+export function core_compute_drawing_fingerprint(drawing_json: string): string | undefined;
+
+export function core_count_deleted_glyph_tokens_in_feature_code(code: string, deleted_json: string): number;
+
+export function core_extend_axes_for_designspace_location(axes_json: string, design_loc_json: string): string;
+
+export function core_feature_code_references_deleted_glyph(code: string, deleted_json: string): boolean;
+
+export function core_intersect_paths_with_line(paths_json: string, x1: number, y1: number, x2: number, y2: number): string;
+
+export function core_join_cubics(a_json: string, b_json: string, tolerance: number): string;
+
 /**
  * Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
  */
 export function core_parse_metrics_key(raw_key: string, glyph_names_json: string): string;
+
+export function core_paths_bounds(paths_json: string): string;
+
+export function core_strip_deleted_glyph_tokens_from_class_code(code: string, deleted_json: string): string;
+
+export function core_svg_path_bounds(svg_d: string): string;
 
 /**
  * [`ufo_glyph_files_for_paths`] for a designspace project: the glyphs that
@@ -736,11 +760,15 @@ export function validate_feature_source_with_full_filter_pipeline(options: any):
  */
 export function version(): string;
 
+export function ydoc_build_drawing_diff_delta(drawing_json: string, base_json: string | null | undefined, drawing_id: string, preserve_omitted: boolean, include_old: boolean): string | undefined;
+
 /**
  * Decode a compact `GeometryTopology` string back to JSON using
  * `counterpunch_core::drawing_geometry`.
  */
 export function ydoc_decode_geometry_topology(raw: string): string;
+
+export function ydoc_drawing_to_prelim_json(drawing_json: string): string;
 
 /**
  * Encode a `GeometryTopology` JSON string into its canonical compact string
@@ -777,6 +805,8 @@ export function ydoc_reconstruct_shapes_from_geometry(topology_json: string, pos
  * using `counterpunch_core::drawing_geometry::split_shapes_for_ydoc`.
  */
 export function ydoc_split_shapes_for_ydoc(shapes_json: string): string;
+
+export function ydoc_value_to_prelim_json(value_json: string): string;
 
 export function yjs_assert_complete_glyph_state(update: Uint8Array, document_id: string): void;
 
@@ -817,6 +847,11 @@ export function yrs_array_delete(handle: number, arr_id: number, index: number, 
  */
 export function yrs_array_diff_json(handle: number, array_id: number, items_json: string): void;
 
+/**
+ * Read a `YrsArray` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_yval`).
+ */
+export function yrs_array_from_ytype(handle: number, array_id: number): string;
+
 export function yrs_array_get(handle: number, arr_id: number, index: number): any;
 
 export function yrs_array_insert_new_array(handle: number, arr_id: number, index: number): number;
@@ -843,10 +878,6 @@ export function yrs_doc_client_id(handle: number): number;
 
 export function yrs_doc_create(client_id: number | null | undefined, skip_gc: boolean): number;
 
-export function yrs_doc_delete_map_entry(handle: number, root_map_name: string, key: string): Uint8Array;
-
-export function yrs_doc_delete_path(handle: number, root_map_name: string, path_json: string): boolean;
-
 export function yrs_doc_destroy(handle: number): boolean;
 
 export function yrs_doc_encode_diff_v1(handle: number, state_vector: Uint8Array): Uint8Array;
@@ -861,17 +892,9 @@ export function yrs_doc_end_txn(handle: number): Uint8Array;
 
 export function yrs_doc_get_array_ref(handle: number, name: string): number;
 
-export function yrs_doc_get_map_entry_json(handle: number, root_map_name: string, key: string): any;
-
-export function yrs_doc_get_map_json(handle: number, root_map_name: string): string;
-
 export function yrs_doc_get_map_ref(handle: number, name: string): number;
 
-export function yrs_doc_get_path_json(handle: number, root_map_name: string, path_json: string): any;
-
 export function yrs_doc_get_state_clock(handle: number, client_id: number): number;
-
-export function yrs_doc_get_text(handle: number, root_text_name: string): string;
 
 export function yrs_doc_get_text_ref(handle: number, name: string): number;
 
@@ -887,27 +910,20 @@ export function yrs_doc_is_update_noop(handle: number, update: Uint8Array): bool
 
 export function yrs_doc_keys_changed_since_snapshot_json(handle: number, root_map_name: string, snapshot: Uint8Array): string;
 
-export function yrs_doc_path_keys_json(handle: number, root_map_name: string, path_json: string): string;
-
-export function yrs_doc_path_kind(handle: number, root_map_name: string, path_json: string): number;
-
-export function yrs_doc_read_glyph_json(handle: number): string;
-
-export function yrs_doc_set_map_entry_json(handle: number, root_map_name: string, key: string, value_json: string): Uint8Array;
-
-export function yrs_doc_set_path_json(handle: number, root_map_name: string, path_json: string, value_json: string): void;
-
-export function yrs_doc_set_text(handle: number, root_text_name: string, content: string): Uint8Array;
-
 export function yrs_doc_struct_count(handle: number): number;
-
-export function yrs_doc_sync_features_json(handle: number, features_json: string): void;
-
-export function yrs_doc_sync_glyph_json(handle: number, glyph_json: string): void;
 
 export function yrs_doc_take_last_sync_revisions_json(handle: number): string;
 
 export function yrs_doc_unsent_row_is_integrated(handle: number, update: Uint8Array): boolean;
+
+/**
+ * Read a `font` root `YrsMap` back into full Babelfont Font JSON (`yDocToJson`).
+ */
+export function yrs_font_map_to_json(handle: number, font_map_id: number): string;
+
+export function yrs_map_apply_drawing_delta(handle: number, map_id: number, glyph_name: string, drawing_id: string, data_json: string): string;
+
+export function yrs_map_apply_indexed_array(handle: number, map_id: number, array_key: string, items_json: string): string;
 
 /**
  * Assert normalized drawing geometry completeness directly on a `YrsMap` inside `YRS_DOC_ARENA`.
@@ -918,13 +934,44 @@ export function yrs_map_clear(handle: number, map_id: number): void;
 
 export function yrs_map_delete(handle: number, map_id: number, key: string): void;
 
+export function yrs_map_delete_path(handle: number, map_id: number, path_json: string): void;
+
+/**
+ * Populate a glyph `YrsMap` from Babelfont glyph JSON (`fillGlyphYMap`).
+ */
+export function yrs_map_fill_glyph(handle: number, map_id: number, glyph_json: string): void;
+
+/**
+ * Read a drawing `YrsMap` back into flat Babelfont drawing JSON (`fromYDrawing`).
+ */
+export function yrs_map_from_ydrawing(handle: number, map_id: number, glyph_name?: string | null): string;
+
+/**
+ * Read a `YrsMap` using canonical `fromYType` semantics (`counterpunch_core::ydoc_read::from_ymap`).
+ */
+export function yrs_map_from_ytype(handle: number, map_id: number, parent_sub: string | null | undefined, is_drawing: boolean, glyph_name?: string | null): string;
+
 export function yrs_map_get(handle: number, map_id: number, key: string): any;
+
+export function yrs_map_get_path(handle: number, map_id: number, path_json: string): string;
 
 export function yrs_map_has(handle: number, map_id: number, key: string): boolean;
 
 export function yrs_map_item_id_json(handle: number, map_id: number, key: string): string | undefined;
 
+/**
+ * Populate a font-core `YrsMap` from Babelfont Font JSON (`jsonToCoreFontMap`).
+ */
+export function yrs_map_json_to_core_font(handle: number, map_id: number, font_json: string): void;
+
+/**
+ * Populate a full `font` `YrsMap` from Babelfont Font JSON (`jsonToYDoc`).
+ */
+export function yrs_map_json_to_ydoc(handle: number, map_id: number, font_json: string): void;
+
 export function yrs_map_keys(handle: number, map_id: number): Array<any>;
+
+export function yrs_map_merge_drawing_delta(handle: number, map_id: number, delta_json: string): string;
 
 /**
  * Read normalized drawing geometry directly from a `YrsMap` inside `YRS_DOC_ARENA`.
@@ -932,11 +979,7 @@ export function yrs_map_keys(handle: number, map_id: number): Array<any>;
  */
 export function yrs_map_read_drawing_geometry(handle: number, map_id: number): string | undefined;
 
-export function yrs_map_read_drawing_json(handle: number, map_id: number): string;
-
-export function yrs_map_read_glyph_json(handle: number, map_id: number): string;
-
-export function yrs_map_replace_from_json(handle: number, map_id: number, obj_json: string): void;
+export function yrs_map_replace_contents(handle: number, map_id: number, record_json: string): void;
 
 /**
  * Write a `YrsMap` entry by diffing/replacing JSON in place using `counterpunch_core::ydoc_write`.
@@ -951,18 +994,29 @@ export function yrs_map_set_new_map(handle: number, map_id: number, key: string)
 
 export function yrs_map_set_new_text(handle: number, map_id: number, key: string, initial: string): number;
 
+export function yrs_map_set_path(handle: number, map_id: number, path_json: string, value_json: string, has_value: boolean, insert: boolean): string;
+
 export function yrs_map_set_primitive(handle: number, map_id: number, key: string, value: any): void;
 
 export function yrs_map_size(handle: number, map_id: number): number;
 
-export function yrs_map_sync_drawing_json(handle: number, map_id: number, drawing_id: string, drawing_json: string): void;
+export function yrs_map_stabilize_indexed_path(handle: number, map_id: number, path_json: string): string;
 
-export function yrs_map_sync_glyph_json(handle: number, map_id: number, glyph_json: string): void;
+export function yrs_map_to_prelim_json(handle: number, map_id: number): string;
+
+export function yrs_map_write_drawing_format_specific(handle: number, map_id: number, value_json: string): boolean;
 
 /**
  * Write normalized drawing geometry directly into a `YrsMap` inside `YRS_DOC_ARENA`.
  */
 export function yrs_map_write_drawing_geometry(handle: number, map_id: number, shapes_json: string): void;
+
+export function yrs_read_indexed_pair_ids(handle: number, by_id_ref: number, order_ref: number, array_key: string): string;
+
+/**
+ * Read live deduplicated IDs of a keyed pair (`*ById` + `*Order`).
+ */
+export function yrs_read_live_indexed_pair_ids(handle: number, by_id_map_id: number, order_array_id: number, array_key: string): string;
 
 export function yrs_ref_array_to_json(handle: number, arr_id: number): string;
 
@@ -1040,12 +1094,19 @@ export interface InitOutput {
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
-    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
-    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
+    readonly core_analyze_opentype_code: (a: number, b: number) => [number, number, number, number];
+    readonly core_collect_feature_lines_referencing_deleted_glyphs: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly core_comment_out_feature_lines_referencing_deleted_glyphs: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly core_compute_drawing_fingerprint: (a: number, b: number) => [number, number, number, number];
+    readonly core_count_deleted_glyph_tokens_in_feature_code: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly core_extend_axes_for_designspace_location: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly core_feature_code_references_deleted_glyph: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly core_intersect_paths_with_line: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly core_join_cubics: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly core_parse_metrics_key: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly core_paths_bounds: (a: number, b: number) => [number, number, number, number];
+    readonly core_strip_deleted_glyph_tokens_from_class_code: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly core_svg_path_bounds: (a: number, b: number) => [number, number, number, number];
     readonly doc_anchor_get_x: (a: number, b: number, c: number, d: number) => number;
     readonly doc_anchor_get_y: (a: number, b: number, c: number, d: number) => number;
     readonly doc_anchor_set_xy: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
@@ -1114,6 +1175,11 @@ export interface InitOutput {
     readonly doc_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly doc_to_json: (a: number) => [number, number, number, number];
     readonly doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
+    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
+    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly harfrust_create_font: (a: number, b: number) => [number, number, number];
     readonly harfrust_destroy_font: (a: number) => void;
     readonly harfrust_glyph_h_advance: (a: number, b: number) => number;
@@ -1123,12 +1189,15 @@ export interface InitOutput {
     readonly harfrust_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly is_shared_memory_unified_mode: () => number;
     readonly set_shared_memory_unified_mode: (a: number) => void;
+    readonly ydoc_build_drawing_diff_delta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly ydoc_decode_geometry_topology: (a: number, b: number) => [number, number, number, number];
+    readonly ydoc_drawing_to_prelim_json: (a: number, b: number) => [number, number, number, number];
     readonly ydoc_encode_geometry_topology: (a: number, b: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_batch: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_from_shared_worker: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ydoc_reconstruct_shapes_from_geometry: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly ydoc_split_shapes_for_ydoc: (a: number, b: number) => [number, number, number, number];
+    readonly ydoc_value_to_prelim_json: (a: number, b: number) => [number, number, number, number];
     readonly yjs_assert_complete_glyph_state: (a: number, b: number, c: number, d: number) => [number, number];
     readonly yjs_assert_encodable_state: (a: number, b: number, c: number, d: number) => [number, number];
     readonly yjs_clear_all_broken_documents: () => void;
@@ -1147,6 +1216,7 @@ export interface InitOutput {
     readonly yjs_split_update: (a: number, b: number, c: number, d: number) => any;
     readonly yrs_array_delete: (a: number, b: number, c: number, d: number) => [number, number];
     readonly yrs_array_diff_json: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_array_from_ytype: (a: number, b: number) => [number, number, number, number];
     readonly yrs_array_get: (a: number, b: number, c: number) => [number, number, number];
     readonly yrs_array_insert_new_array: (a: number, b: number, c: number) => [number, number, number];
     readonly yrs_array_insert_new_map: (a: number, b: number, c: number) => [number, number, number];
@@ -1160,8 +1230,6 @@ export interface InitOutput {
     readonly yrs_doc_classify_unsent_row_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly yrs_doc_client_id: (a: number) => [number, number, number];
     readonly yrs_doc_create: (a: number, b: number, c: number) => number;
-    readonly yrs_doc_delete_map_entry: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly yrs_doc_delete_path: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly yrs_doc_destroy: (a: number) => number;
     readonly yrs_doc_encode_diff_v1: (a: number, b: number, c: number) => [number, number, number, number];
     readonly yrs_doc_encode_snapshot_v1: (a: number) => [number, number, number, number];
@@ -1169,12 +1237,8 @@ export interface InitOutput {
     readonly yrs_doc_encode_state_vector_v1: (a: number) => [number, number, number, number];
     readonly yrs_doc_end_txn: (a: number) => [number, number, number, number];
     readonly yrs_doc_get_array_ref: (a: number, b: number, c: number) => [number, number, number];
-    readonly yrs_doc_get_map_entry_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-    readonly yrs_doc_get_map_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly yrs_doc_get_map_ref: (a: number, b: number, c: number) => [number, number, number];
-    readonly yrs_doc_get_path_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly yrs_doc_get_state_clock: (a: number, b: number) => [number, number, number];
-    readonly yrs_doc_get_text: (a: number, b: number, c: number) => [number, number, number, number];
     readonly yrs_doc_get_text_ref: (a: number, b: number, c: number) => [number, number, number];
     readonly yrs_doc_has_deleted_map_key: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
     readonly yrs_doc_has_deletions: (a: number) => [number, number, number];
@@ -1182,38 +1246,43 @@ export interface InitOutput {
     readonly yrs_doc_is_untouched_seed_entry: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
     readonly yrs_doc_is_update_noop: (a: number, b: number, c: number) => [number, number, number];
     readonly yrs_doc_keys_changed_since_snapshot_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly yrs_doc_path_keys_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
-    readonly yrs_doc_path_kind: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
-    readonly yrs_doc_read_glyph_json: (a: number) => [number, number, number, number];
-    readonly yrs_doc_set_map_entry_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-    readonly yrs_doc_set_path_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
-    readonly yrs_doc_set_text: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly yrs_doc_struct_count: (a: number) => [number, number, number];
-    readonly yrs_doc_sync_features_json: (a: number, b: number, c: number) => [number, number];
-    readonly yrs_doc_sync_glyph_json: (a: number, b: number, c: number) => [number, number];
     readonly yrs_doc_take_last_sync_revisions_json: (a: number) => [number, number, number, number];
     readonly yrs_doc_unsent_row_is_integrated: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_font_map_to_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_map_apply_drawing_delta: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
+    readonly yrs_map_apply_indexed_array: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
     readonly yrs_map_assert_drawing_geometry_complete: (a: number, b: number) => [number, number];
     readonly yrs_map_clear: (a: number, b: number) => [number, number];
     readonly yrs_map_delete: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_delete_path: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_fill_glyph: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_from_ydrawing: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly yrs_map_from_ytype: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly yrs_map_get: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly yrs_map_get_path: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly yrs_map_has: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly yrs_map_item_id_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly yrs_map_json_to_core_font: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_json_to_ydoc: (a: number, b: number, c: number, d: number) => [number, number];
     readonly yrs_map_keys: (a: number, b: number) => [number, number, number];
+    readonly yrs_map_merge_drawing_delta: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly yrs_map_read_drawing_geometry: (a: number, b: number) => [number, number, number, number];
-    readonly yrs_map_read_drawing_json: (a: number, b: number) => [number, number, number, number];
-    readonly yrs_map_read_glyph_json: (a: number, b: number) => [number, number, number, number];
-    readonly yrs_map_replace_from_json: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_replace_contents: (a: number, b: number, c: number, d: number) => [number, number];
     readonly yrs_map_replace_json_entry: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly yrs_map_set_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly yrs_map_set_new_array: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly yrs_map_set_new_map: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly yrs_map_set_new_text: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly yrs_map_set_path: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly yrs_map_set_primitive: (a: number, b: number, c: number, d: number, e: any) => [number, number];
     readonly yrs_map_size: (a: number, b: number) => [number, number, number];
-    readonly yrs_map_sync_drawing_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
-    readonly yrs_map_sync_glyph_json: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_stabilize_indexed_path: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly yrs_map_to_prelim_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_map_write_drawing_format_specific: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly yrs_map_write_drawing_geometry: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_read_indexed_pair_ids: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_read_live_indexed_pair_ids: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly yrs_ref_array_to_json: (a: number, b: number) => [number, number, number, number];
     readonly yrs_ref_map_to_json: (a: number, b: number) => [number, number, number, number];
     readonly yrs_text_delete: (a: number, b: number, c: number, d: number) => [number, number];
