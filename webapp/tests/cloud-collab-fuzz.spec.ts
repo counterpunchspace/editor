@@ -32516,7 +32516,16 @@ test.describe('cloud collaboration fuzz', () => {
                                         const w = window as any;
                                         const oe = w.glyphCanvas?.outlineEditor;
                                         const hovered = oe?.hoveredPointIndex;
-                                        if (!hovered) return null;
+                                        const hasHigherPriorityHover =
+                                            oe?.hoveredAnchorIndex != null ||
+                                            oe?.hoveredTransientAnchor !=
+                                                null ||
+                                            oe?.hoveredSidebearingHandle !=
+                                                null ||
+                                            oe?.hoveredResizeHandle != null ||
+                                            oe?.hoveredGuideHandle != null;
+                                        if (!hovered || hasHigherPriorityHover)
+                                            return null;
                                         const modelNode = w.currentFontModel
                                             ?.findGlyph?.(name)
                                             ?.findDrawingById?.('M1')
