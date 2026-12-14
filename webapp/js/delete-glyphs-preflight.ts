@@ -7,6 +7,8 @@
  * `feature tag { ... }` wrappers intact (unlike `;`-statement deletion).
  */
 
+import { getRustDocBackend } from './rust-doc-store';
+
 export type GlyphDeleteFeatureLine = {
     lineNumber: number;
     text: string;
@@ -60,9 +62,6 @@ export type GlyphDeletePreflight = {
     /** Unique RTL kerning pairs that will be removed. */
     kerningRtlHits: GlyphDeleteKernPair[];
 };
-
-const FEA_TOKEN_RE = /#[^\n]*|@[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+/g;
-const DELETED_GLYPH_COMMENT_MARKER = '[deleted glyph]';
 
 function normalizeKernGroupName(groupName: string): string {
     return groupName.startsWith('@') ? groupName.slice(1) : groupName;
@@ -207,109 +206,16 @@ export function filterKerningMap(
     return next;
 }
 
-/**
- * Strip # comments and "..." / '...' strings so brace/`featureNames`
- * detection is not confused by descriptive text.
- */
-function stripFeaCommentsAndStrings(line: string): string {
-    let result = '';
-    let index = 0;
-    while (index < line.length) {
-        const char = line[index];
-        if (char === '#') {
-            break;
-        }
-        if (char === '"' || char === "'") {
-            const quote = char;
-            index += 1;
-            while (index < line.length && line[index] !== quote) {
-                if (line[index] === '\\') {
-                    index += 2;
-                    continue;
-                }
-                index += 1;
-            }
-            index += 1;
-            result += ' ';
-            continue;
-        }
-        result += char;
-        index += 1;
-    }
-    return result;
+function deletedNamesJson(deletedNames: ReadonlySet<string>): string {
+    return JSON.stringify(Array.from(deletedNames));
 }
 
-type FeatureNamesScanState = {
-    depth: number;
-    pending: boolean;
-};
-
-function createFeatureNamesScanState(): FeatureNamesScanState {
-    return { depth: 0, pending: false };
-}
-
-/**
- * Advance featureNames-section tracking for one source line.
- * Returns whether this line is inside (or entering) a featureNames block.
- */
-function consumeFeatureNamesLine(
-    line: string,
-    state: FeatureNamesScanState
-): boolean {
-    const stripped = stripFeaCommentsAndStrings(line);
-    const wasInside = state.depth > 0 || state.pending;
-
-    if (!wasInside && /\bfeatureNames\b/.test(stripped)) {
-        state.pending = true;
+function requirePreflightWasm() {
+    const wasm = getRustDocBackend();
+    if (!wasm?.core_count_deleted_glyph_tokens_in_feature_code) {
+        throw new Error('Rust WASM preflight helpers are not loaded.');
     }
-
-    const inside = state.depth > 0 || state.pending;
-    if (!inside) {
-        return false;
-    }
-
-    for (const char of stripped) {
-        if (char === '{') {
-            state.depth += 1;
-            state.pending = false;
-        } else if (char === '}') {
-            state.depth = Math.max(0, state.depth - 1);
-        }
-    }
-
-    return wasInside || inside;
-}
-
-function forEachDeletedGlyphToken(
-    code: string,
-    deletedNames: ReadonlySet<string>,
-    onMatch: () => void
-): void {
-    code.replace(FEA_TOKEN_RE, (token) => {
-        if (
-            !token.startsWith('#') &&
-            !token.startsWith('@') &&
-            deletedNames.has(token)
-        ) {
-            onMatch();
-        }
-        return token;
-    });
-}
-
-/**
- * Walk feature/prefix code line-by-line, skipping featureNames { } sections
- * (name/description blocks, not glyph rules).
- */
-function forEachFeatureCodeLineOutsideFeatureNames(
-    code: string,
-    onLine: (line: string, insideFeatureNames: boolean) => void
-): void {
-    const state = createFeatureNamesScanState();
-    for (const line of code.split('\n')) {
-        const insideFeatureNames = consumeFeatureNamesLine(line, state);
-        onLine(line, insideFeatureNames);
-    }
+    return wasm;
 }
 
 /** Count glyph-name tokens (not comments or @classes) that match deleted names. */
@@ -317,19 +223,12 @@ export function countDeletedGlyphTokensInFeatureCode(
     code: string,
     deletedNames: ReadonlySet<string>
 ): number {
-    let count = 0;
-    forEachFeatureCodeLineOutsideFeatureNames(
+    if (!code || deletedNames.size === 0) return 0;
+    return requirePreflightWasm()
+        .core_count_deleted_glyph_tokens_in_feature_code!(
         code,
-        (line, insideFeatureNames) => {
-            if (insideFeatureNames) {
-                return;
-            }
-            forEachDeletedGlyphToken(line, deletedNames, () => {
-                count += 1;
-            });
-        }
+        deletedNamesJson(deletedNames)
     );
-    return count;
 }
 
 /**
@@ -340,36 +239,25 @@ export function collectFeatureLinesReferencingDeletedGlyphs(
     code: string,
     deletedNames: ReadonlySet<string>
 ): GlyphDeleteFeatureLine[] {
-    const lines: GlyphDeleteFeatureLine[] = [];
-    let lineNumber = 0;
-    forEachFeatureCodeLineOutsideFeatureNames(
-        code,
-        (line, insideFeatureNames) => {
-            lineNumber += 1;
-            if (insideFeatureNames) {
-                return;
-            }
-            const body = line.trim();
-            if (!body || body.startsWith('#')) {
-                return;
-            }
-            if (featureCodeReferencesDeletedGlyph(line, deletedNames)) {
-                lines.push({ lineNumber, text: line });
-            }
-        }
-    );
-    return lines;
+    if (!code || deletedNames.size === 0) return [];
+    return JSON.parse(
+        requirePreflightWasm()
+            .core_collect_feature_lines_referencing_deleted_glyphs!(
+            code,
+            deletedNamesJson(deletedNames)
+        )
+    ) as GlyphDeleteFeatureLine[];
 }
 
 export function featureCodeReferencesDeletedGlyph(
     code: string,
     deletedNames: ReadonlySet<string>
 ): boolean {
-    let found = false;
-    forEachDeletedGlyphToken(code, deletedNames, () => {
-        found = true;
-    });
-    return found;
+    if (!code || deletedNames.size === 0) return false;
+    return requirePreflightWasm().core_feature_code_references_deleted_glyph!(
+        code,
+        deletedNamesJson(deletedNames)
+    );
 }
 
 /**
@@ -380,25 +268,11 @@ export function stripDeletedGlyphTokensFromClassCode(
     code: string,
     deletedNames: ReadonlySet<string>
 ): string {
-    const stripped = code.replace(FEA_TOKEN_RE, (token) => {
-        if (
-            !token.startsWith('#') &&
-            !token.startsWith('@') &&
-            deletedNames.has(token)
-        ) {
-            return '';
-        }
-        return token;
-    });
-    return stripped
-        .split('\n')
-        .map((line) =>
-            line
-                .replace(/[ \t]{2,}/g, ' ')
-                .replace(/^[ \t]+/, '')
-                .replace(/[ \t]+$/g, '')
-        )
-        .join('\n');
+    return requirePreflightWasm()
+        .core_strip_deleted_glyph_tokens_from_class_code!(
+        code,
+        deletedNamesJson(deletedNames)
+    );
 }
 
 /**
@@ -410,35 +284,10 @@ export function commentOutFeatureLinesReferencingDeletedGlyphs(
     code: string,
     deletedNames: ReadonlySet<string>
 ): string {
-    if (!code || deletedNames.size === 0) {
-        return code;
-    }
-
-    const lines: string[] = [];
-    forEachFeatureCodeLineOutsideFeatureNames(
+    if (!code || deletedNames.size === 0) return code;
+    return requirePreflightWasm()
+        .core_comment_out_feature_lines_referencing_deleted_glyphs!(
         code,
-        (line, insideFeatureNames) => {
-            if (insideFeatureNames) {
-                lines.push(line);
-                return;
-            }
-
-            const leading = line.match(/^\s*/)?.[0] ?? '';
-            const body = line.slice(leading.length);
-            if (!body || body.startsWith('#')) {
-                lines.push(line);
-                return;
-            }
-            if (!featureCodeReferencesDeletedGlyph(body, deletedNames)) {
-                lines.push(line);
-                return;
-            }
-            if (body.includes(DELETED_GLYPH_COMMENT_MARKER)) {
-                lines.push(line);
-                return;
-            }
-            lines.push(`${leading}# ${DELETED_GLYPH_COMMENT_MARKER} ${body}`);
-        }
+        deletedNamesJson(deletedNames)
     );
-    return lines.join('\n');
 }

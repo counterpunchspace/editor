@@ -250,6 +250,41 @@ export interface RustDocBackend {
     ): boolean;
     ydoc_encode_geometry_topology?(topologyJson: string): string;
     core_parse_metrics_key?(rawKey: string, glyphNamesJson: string): string;
+    core_extend_axes_for_designspace_location?(
+        axesJson: string,
+        designLocJson: string
+    ): string;
+    core_analyze_opentype_code?(code: string): string;
+    core_count_deleted_glyph_tokens_in_feature_code?(
+        code: string,
+        deletedJson: string
+    ): number;
+    core_collect_feature_lines_referencing_deleted_glyphs?(
+        code: string,
+        deletedJson: string
+    ): string;
+    core_feature_code_references_deleted_glyph?(
+        code: string,
+        deletedJson: string
+    ): boolean;
+    core_strip_deleted_glyph_tokens_from_class_code?(
+        code: string,
+        deletedJson: string
+    ): string;
+    core_comment_out_feature_lines_referencing_deleted_glyphs?(
+        code: string,
+        deletedJson: string
+    ): string;
+    core_svg_path_bounds?(svgD: string): string;
+    core_paths_bounds?(pathsJson: string): string;
+    core_intersect_paths_with_line?(
+        pathsJson: string,
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number
+    ): string;
+    core_join_cubics?(aJson: string, bJson: string, tolerance: number): string;
     ydoc_decode_geometry_topology?(raw: string): string;
     ydoc_split_shapes_for_ydoc?(shapesJson: string): string;
     ydoc_reconstruct_shapes_from_geometry?(

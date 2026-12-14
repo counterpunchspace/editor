@@ -11,6 +11,7 @@ pub mod font_reader;
 pub mod handles;
 pub mod kerning;
 pub mod layer;
+pub mod locations;
 pub mod metrics;
 pub mod path_boolean;
 pub mod path_ops;

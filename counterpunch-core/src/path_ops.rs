@@ -202,6 +202,189 @@ pub fn collapse_segment_to_line(path: &mut Path, segment_idx: usize) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct GlyphBoundsJson {
+    #[serde(rename = "xMin")]
+    pub x_min: f64,
+    #[serde(rename = "yMin")]
+    pub y_min: f64,
+    #[serde(rename = "xMax")]
+    pub x_max: f64,
+    #[serde(rename = "yMax")]
+    pub y_max: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl GlyphBoundsJson {
+    fn from_rect(rect: kurbo::Rect) -> Option<Self> {
+        if !rect.x0.is_finite()
+            || !rect.y0.is_finite()
+            || !rect.x1.is_finite()
+            || !rect.y1.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            x_min: rect.x0,
+            y_min: rect.y0,
+            x_max: rect.x1,
+            y_max: rect.y1,
+            width: rect.x1 - rect.x0,
+            height: rect.y1 - rect.y0,
+        })
+    }
+}
+
+/// Compute tight curve bounding box of an SVG path string using `kurbo::BezPath`.
+pub fn svg_path_bounds(svg_d: &str) -> Option<GlyphBoundsJson> {
+    use kurbo::Shape;
+    let trimmed = svg_d.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bez = kurbo::BezPath::from_svg(trimmed).ok()?;
+    if bez.elements().is_empty() {
+        return None;
+    }
+    let mut union: Option<kurbo::Rect> = None;
+    for seg in bez.segments() {
+        let bb = seg.bounding_box();
+        union = Some(match union {
+            Some(acc) => acc.union(bb),
+            None => bb,
+        });
+    }
+    if union.is_none() {
+        // Fallback for point-only MoveTo paths
+        let bb = bez.bounding_box();
+        if bb.x0 <= bb.x1 && bb.y0 <= bb.y1 {
+            union = Some(bb);
+        }
+    }
+    union.and_then(GlyphBoundsJson::from_rect)
+}
+
+/// Convert a `babelfont::Path` into a `kurbo::BezPath` (handling both cubic
+/// and TrueType quadratic implied on-curve runs).
+pub fn path_to_kurbo(path: &Path) -> Option<kurbo::BezPath> {
+    path.to_kurbo().ok()
+}
+
+/// Compute tight bounding box across a slice of Babelfont paths.
+pub fn paths_bounds(paths: &[Path]) -> Option<GlyphBoundsJson> {
+    use kurbo::Shape;
+    let mut union: Option<kurbo::Rect> = None;
+    for path in paths {
+        if let Some(bez) = path_to_kurbo(path) {
+            for seg in bez.segments() {
+                let bb = seg.bounding_box();
+                union = Some(match union {
+                    Some(acc) => acc.union(bb),
+                    None => bb,
+                });
+            }
+        } else {
+            for node in &path.nodes {
+                let bb = kurbo::Rect::new(node.x, node.y, node.x, node.y);
+                union = Some(match union {
+                    Some(acc) => acc.union(bb),
+                    None => bb,
+                });
+            }
+        }
+    }
+    union.and_then(GlyphBoundsJson::from_rect)
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct LineIntersectionJson {
+    pub x: f64,
+    pub y: f64,
+    pub t: f64,
+}
+
+/// Intersect a list of Babelfont paths with the line segment `(p1, p2)`,
+/// returning intersections sorted by parameter `t ∈ [0, 1]` along the line
+/// with near-duplicates deduplicated (matching `Drawing.intersectPathsWithLine`).
+pub fn intersect_paths_with_line(
+    paths: &[Path],
+    p1: Point,
+    p2: Point,
+) -> Vec<LineIntersectionJson> {
+    let line = kurbo::Line::new(p1, p2);
+    let mut raw: Vec<LineIntersectionJson> = Vec::new();
+
+    for path in paths {
+        let Some(bez) = path_to_kurbo(path) else {
+            continue;
+        };
+        for seg in bez.segments() {
+            for hit in seg.intersect_line(line) {
+                if hit.line_t >= -1e-6 && hit.line_t <= 1.0 + 1e-6 {
+                    let t = hit.line_t.clamp(0.0, 1.0);
+                    let pt = line.eval(t);
+                    raw.push(LineIntersectionJson {
+                        x: pt.x,
+                        y: pt.y,
+                        t,
+                    });
+                }
+            }
+        }
+    }
+
+    raw.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let mut deduped: Vec<LineIntersectionJson> = Vec::with_capacity(raw.len());
+    for pt in raw {
+        let is_dup = deduped.last().is_some_and(|prev| {
+            (prev.x - pt.x).hypot(prev.y - pt.y) < 0.5
+        });
+        if !is_dup {
+            deduped.push(pt);
+        }
+    }
+    deduped
+}
+
+/// Join two connected cubic Bezier segments via `babelfont::Path::delete_keeping_shape`.
+pub fn join_cubics_with_tolerance(
+    a: [Point; 4],
+    b: [Point; 4],
+    tolerance: Option<f64>,
+) -> Option<[Point; 4]> {
+    let mut path = Path {
+        closed: false,
+        nodes: vec![
+            make_node(a[0], NodeType::Move, false),
+            make_node(a[1], NodeType::OffCurve, false),
+            make_node(a[2], NodeType::OffCurve, false),
+            make_node(a[3], NodeType::Curve, true),
+            make_node(b[1], NodeType::OffCurve, false),
+            make_node(b[2], NodeType::OffCurve, false),
+            make_node(b[3], NodeType::Curve, false),
+        ],
+        id: None,
+        format_specific: Default::default(),
+    };
+    let tol = tolerance.unwrap_or(1000.0);
+    path.delete_keeping_shape(&[3], tol).ok()?;
+    if path.nodes.len() == 4
+        && path.nodes[1].nodetype == NodeType::OffCurve
+        && path.nodes[2].nodetype == NodeType::OffCurve
+        && path.nodes[3].nodetype == NodeType::Curve
+    {
+        Some([
+            Point::new(path.nodes[0].x, path.nodes[0].y),
+            Point::new(path.nodes[1].x, path.nodes[1].y),
+            Point::new(path.nodes[2].x, path.nodes[2].y),
+            Point::new(path.nodes[3].x, path.nodes[3].y),
+        ])
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

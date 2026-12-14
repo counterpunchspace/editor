@@ -2027,157 +2027,21 @@ function evaluateCubicBezier(points: SegmentPoint[], t: number): SegmentPoint {
 /** Default join tolerance matching babelfont Path.delete_keeping_shape. */
 const DELETE_KEEPING_SHAPE_TOLERANCE = 1000;
 
-const JOIN_BEZ_GAUSS_4: Array<[number, number]> = [
-    [0.6521451548625461, -0.3399810435848563],
-    [0.6521451548625461, 0.3399810435848563],
-    [0.34785484513745385, -0.8611363115940526],
-    [0.34785484513745385, 0.8611363115940526]
-];
-
-function joinBezBernstein(t: number): [number, number, number, number] {
-    const mt = 1 - t;
-    return [mt * mt * mt, 3 * t * mt * mt, 3 * t * t * mt, t * t * t];
-}
-
-const JOIN_BEZ_M = (() => {
-    let m11 = 0;
-    let m22 = 0;
-    let m12 = 0;
-    for (const [weight, x] of JOIN_BEZ_GAUSS_4) {
-        const t = 0.5 * (x + 1);
-        const w = 0.5 * weight;
-        const b = joinBezBernstein(t);
-        m11 += w * b[1] * b[1];
-        m22 += w * b[2] * b[2];
-        m12 += w * b[1] * b[2];
-    }
-    return { m11, m22, m12 };
-})();
-
-function cubicArclen(points: SegmentPoint[]): number {
-    let length = 0;
-    let previous = evaluateCubicBezier(points, 0);
-    for (let index = 1; index <= 16; index++) {
-        const point = evaluateCubicBezier(points, index / 16);
-        length += Math.hypot(point.x - previous.x, point.y - previous.y);
-        previous = point;
-    }
-    return length;
-}
-
-function evalJoinedCubics(
-    leftPoints: SegmentPoint[],
-    rightPoints: SegmentPoint[],
-    r: number,
-    t: number
-): SegmentPoint {
-    if (t < r) {
-        return evaluateCubicBezier(leftPoints, t / r);
-    }
-    return evaluateCubicBezier(rightPoints, (t - r) / (1 - r));
-}
-
-function recommendedJoinTolerance(
-    leftPoints: SegmentPoint[],
-    rightPoints: SegmentPoint[]
-): number {
-    const lenA = Math.max(1e-6, cubicArclen(leftPoints));
-    const lenB = Math.max(1e-6, cubicArclen(rightPoints));
-    const total = lenA + lenB;
-    const uneven = Math.abs(lenA / total - 0.5);
-    let tolerance = Math.max(64, 0.2 * total);
-    if (uneven > 0.12) {
-        tolerance = Math.max(tolerance, 128);
-    }
-    if (uneven > 0.25) {
-        tolerance = Math.max(tolerance, 256);
-    }
-    return Math.min(tolerance, 4000);
-}
-
-function joinBezFit(
-    leftPoints: SegmentPoint[],
-    rightPoints: SegmentPoint[]
-): SegmentPoint[] {
-    const start = leftPoints[0];
-    const end = rightPoints[3];
-    const d1 = subtractPoints(leftPoints[1], start);
-    const d2 = subtractPoints(end, rightPoints[2]);
-    const lenA = cubicArclen(leftPoints);
-    const lenB = cubicArclen(rightPoints);
-    const r = Math.min(1 - 1e-3, Math.max(1e-3, lenA / (lenA + lenB)));
-    let r1x = 0;
-    let r1y = 0;
-    let r2x = 0;
-    let r2y = 0;
-
-    for (const [weight, x] of JOIN_BEZ_GAUSS_4) {
-        const t = 0.5 * (x + 1);
-        const w = 0.5 * weight;
-        const bt = joinBezBernstein(t);
-        const sample = evalJoinedCubics(leftPoints, rightPoints, r, t);
-        const fixedX = (bt[0] + bt[1]) * start.x + (bt[2] + bt[3]) * end.x;
-        const fixedY = (bt[0] + bt[1]) * start.y + (bt[2] + bt[3]) * end.y;
-        const residX = sample.x - fixedX;
-        const residY = sample.y - fixedY;
-        r1x += w * bt[1] * residX;
-        r1y += w * bt[1] * residY;
-        r2x += w * bt[2] * residX;
-        r2y += w * bt[2] * residY;
-    }
-
-    const mat11 = (d1.x * d1.x + d1.y * d1.y) * JOIN_BEZ_M.m11;
-    const mat22 = (d2.x * d2.x + d2.y * d2.y) * JOIN_BEZ_M.m22;
-    const mat12 = -(d1.x * d2.x + d1.y * d2.y) * JOIN_BEZ_M.m12;
-    const rhs1 = d1.x * r1x + d1.y * r1y;
-    const rhs2 = -(d2.x * r2x + d2.y * r2y);
-    const det = mat11 * mat22 - mat12 * mat12;
-    let t1 = 0;
-    let t2 = 0;
-    if (Math.abs(det) > 1e-12) {
-        t1 = (rhs1 * mat22 - mat12 * rhs2) / det;
-        t2 = (mat11 * rhs2 - mat12 * rhs1) / det;
-    }
-
-    return [
-        start,
-        { x: start.x + t1 * d1.x, y: start.y + t1 * d1.y },
-        { x: end.x - t2 * d2.x, y: end.y - t2 * d2.y },
-        end
-    ];
-}
-
-function joinBezMaxError(
-    leftPoints: SegmentPoint[],
-    rightPoints: SegmentPoint[],
-    fitted: SegmentPoint[]
-): number {
-    const lenA = cubicArclen(leftPoints);
-    const lenB = cubicArclen(rightPoints);
-    const r = Math.min(1 - 1e-3, Math.max(1e-3, lenA / (lenA + lenB)));
-    let maxErr = 0;
-    for (let i = 0; i <= 64; i++) {
-        const t = i / 64;
-        const sample = evalJoinedCubics(leftPoints, rightPoints, r, t);
-        const fittedPoint = evaluateCubicBezier(fitted, t);
-        maxErr = Math.max(
-            maxErr,
-            Math.hypot(sample.x - fittedPoint.x, sample.y - fittedPoint.y)
-        );
-    }
-    return maxErr;
-}
-
 function joinBez(
     leftPoints: SegmentPoint[],
     rightPoints: SegmentPoint[],
     tolerance: number
 ): SegmentPoint[] | null {
-    const fitted = joinBezFit(leftPoints, rightPoints);
-    if (joinBezMaxError(leftPoints, rightPoints, fitted) < tolerance) {
-        return fitted;
+    const wasm = getRustDocBackend();
+    if (!wasm?.core_join_cubics) {
+        return null;
     }
-    return null;
+    const raw = wasm.core_join_cubics(
+        JSON.stringify(leftPoints),
+        JSON.stringify(rightPoints),
+        tolerance
+    );
+    return JSON.parse(raw) as SegmentPoint[] | null;
 }
 
 function fitCubicCurveToConnectedCubicsFallback(
@@ -2272,11 +2136,11 @@ function fitCubicCurveToConnectedCubics(
         return exactInverse.points;
     }
 
-    const joinTolerance = Math.max(
-        DELETE_KEEPING_SHAPE_TOLERANCE,
-        recommendedJoinTolerance(leftPoints, rightPoints)
+    const joined = joinBez(
+        leftPoints,
+        rightPoints,
+        DELETE_KEEPING_SHAPE_TOLERANCE
     );
-    const joined = joinBez(leftPoints, rightPoints, joinTolerance);
     if (joined) {
         return joined;
     }
@@ -11349,107 +11213,28 @@ export class Drawing extends ArrayElementBase {
     }
 
     static calculateSvgPathBounds(pathData: string): GlyphBounds | null {
-        if (!pathData) {
-            return null;
+        if (!pathData) return null;
+        const wasm = getRustDocBackend();
+        if (!wasm?.core_svg_path_bounds) {
+            throw new Error('Rust WASM core_svg_path_bounds is not loaded.');
         }
-
-        const tokens = pathData.match(/[MLCQZ]|-?\d*\.?\d+(?:e[-+]?\d+)?/gi);
-        if (!tokens) {
-            return null;
-        }
-
-        const isCommand = (token: string): boolean => /^[MLCQZ]$/i.test(token);
-        const readNumber = (index: number): number | null => {
-            if (index >= tokens.length || isCommand(tokens[index])) {
-                return null;
-            }
-            const value = Number.parseFloat(tokens[index]);
-            return Number.isFinite(value) ? value : null;
+        const raw = JSON.parse(wasm.core_svg_path_bounds(pathData)) as {
+            xMin: number;
+            yMin: number;
+            xMax: number;
+            yMax: number;
+            width: number;
+            height: number;
+        } | null;
+        if (!raw) return null;
+        return {
+            minX: raw.xMin,
+            minY: raw.yMin,
+            maxX: raw.xMax,
+            maxY: raw.yMax,
+            width: raw.width,
+            height: raw.height
         };
-
-        const segments: Array<{
-            points: Array<{ x: number; y: number }>;
-            type: 'line' | 'quadratic' | 'cubic';
-        }> = [];
-        let currentPoint: { x: number; y: number } | null = null;
-        let subpathStart: { x: number; y: number } | null = null;
-
-        let index = 0;
-        const readSegments = (
-            type: 'line' | 'quadratic' | 'cubic',
-            pointCount: number
-        ): void => {
-            while (index < tokens.length && !isCommand(tokens[index])) {
-                if (currentPoint === null) {
-                    break;
-                }
-                const points: Array<{ x: number; y: number }> = [currentPoint];
-                let valid = true;
-                for (let p = 0; p < pointCount; p++) {
-                    const px = readNumber(index + p * 2);
-                    const py = readNumber(index + p * 2 + 1);
-                    if (px === null || py === null) {
-                        valid = false;
-                        break;
-                    }
-                    points.push({ x: px, y: py });
-                }
-                if (!valid) {
-                    break;
-                }
-                segments.push({ type, points });
-                currentPoint = points[points.length - 1];
-                index += pointCount * 2;
-            }
-        };
-
-        while (index < tokens.length) {
-            const command = tokens[index++].toUpperCase();
-
-            if (command === 'M') {
-                const x = readNumber(index);
-                const y = readNumber(index + 1);
-                if (x === null || y === null) {
-                    break;
-                }
-                currentPoint = { x, y };
-                subpathStart = { x, y };
-                index += 2;
-                readSegments('line', 1);
-                continue;
-            }
-
-            if (command === 'L') {
-                readSegments('line', 1);
-                continue;
-            }
-
-            if (command === 'Q') {
-                readSegments('quadratic', 2);
-                continue;
-            }
-
-            if (command === 'C') {
-                readSegments('cubic', 3);
-                continue;
-            }
-
-            if (
-                command === 'Z' &&
-                currentPoint &&
-                subpathStart &&
-                (currentPoint.x !== subpathStart.x ||
-                    currentPoint.y !== subpathStart.y)
-            ) {
-                segments.push({
-                    type: 'line',
-                    points: [currentPoint, subpathStart]
-                });
-                currentPoint = subpathStart;
-            }
-        }
-
-        return Drawing.boundsFromSegments(segments);
     }
 
     /**
@@ -11695,187 +11480,28 @@ export class Drawing extends ArrayElementBase {
         p1: { x: number; y: number },
         p2: { x: number; y: number }
     ): Array<{ x: number; y: number; t: number }> {
-        const intersections: Array<{ x: number; y: number; t: number }> = [];
-        const line = {
-            p1: { x: p1.x, y: p1.y },
-            p2: { x: p2.x, y: p2.y }
-        };
-
-        // Process each path
-        for (const path of paths) {
-            if (!path.nodes || !Array.isArray(path.nodes)) continue;
-
-            // Use the reusable segment processor
-            const segments = Drawing.processPathSegments({
-                nodes: path.nodes,
-                closed: path.closed
-            });
-
-            // Process each segment
-            for (const segment of segments) {
-                // Validate segment points before creating Bezier
-                if (
-                    !segment ||
-                    !segment.points ||
-                    !Array.isArray(segment.points) ||
-                    segment.points.length < 2
-                ) {
-                    continue;
-                }
-
-                // Check all points are valid
-                let allPointsValid = true;
-                for (const pt of segment.points) {
-                    if (
-                        !pt ||
-                        typeof pt.x !== 'number' ||
-                        typeof pt.y !== 'number'
-                    ) {
-                        allPointsValid = false;
-                        break;
-                    }
-                }
-
-                if (!allPointsValid) {
-                    continue;
-                }
-
-                try {
-                    // Handle line-line intersection manually (bezier-js doesn't detect these reliably)
-                    if (
-                        segment.type === 'line' &&
-                        segment.points.length === 2
-                    ) {
-                        const s1 = segment.points[0];
-                        const s2 = segment.points[1];
-
-                        // Line-line intersection formula
-                        // Line 1 (segment): s1 to s2
-                        // Line 2 (test line): p1 to p2
-                        const denom =
-                            (p2.y - p1.y) * (s2.x - s1.x) -
-                            (p2.x - p1.x) * (s2.y - s1.y);
-
-                        // Check if lines are parallel (or coincident)
-                        if (Math.abs(denom) > 1e-10) {
-                            const ua =
-                                ((p2.x - p1.x) * (s1.y - p1.y) -
-                                    (p2.y - p1.y) * (s1.x - p1.x)) /
-                                denom;
-                            const ub =
-                                ((s2.x - s1.x) * (s1.y - p1.y) -
-                                    (s2.y - s1.y) * (s1.x - p1.x)) /
-                                denom;
-
-                            // Check if intersection is within both line segments (0 <= t <= 1)
-                            if (ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1) {
-                                const point = {
-                                    x: s1.x + ua * (s2.x - s1.x),
-                                    y: s1.y + ua * (s2.y - s1.y)
-                                };
-
-                                intersections.push({
-                                    x: point.x,
-                                    y: point.y,
-                                    t: ub // t on the test line
-                                });
-                            }
-                        }
-
-                        // Skip bezier-js for line segments
-                        continue;
-                    }
-
-                    // Create Bezier curve from segment points
-                    const curve = new Bezier(segment.points);
-
-                    // Find intersections between this curve segment and the line
-                    const curveIntersections = curve.intersects(line as Unsafe);
-
-                    if (Array.isArray(curveIntersections)) {
-                        for (const result of curveIntersections) {
-                            let point: { x: number; y: number };
-                            let tOnLine: number;
-
-                            if (typeof result === 'string') {
-                                // Format: "t1/t2" where t1 is t on curve, t2 is t on line
-                                const parts = result.split('/');
-                                tOnLine = parseFloat(parts[1]);
-                                point = {
-                                    x: p1.x + tOnLine * (p2.x - p1.x),
-                                    y: p1.y + tOnLine * (p2.y - p1.y)
-                                };
-                            } else {
-                                // Single number
-                                // For line-line intersections, this is t on the line being tested
-                                // For curve-line intersections, this is t on the curve
-                                if (segment.type === 'line') {
-                                    // Line-line intersection: result is t on the line being tested
-                                    tOnLine = result;
-                                    point = {
-                                        x: p1.x + tOnLine * (p2.x - p1.x),
-                                        y: p1.y + tOnLine * (p2.y - p1.y)
-                                    };
-                                } else {
-                                    // Curve-line intersection: result is t on the curve
-                                    // Get the point on the curve at this t value
-                                    const curvePoint = curve.get(result);
-                                    point = {
-                                        x: curvePoint.x,
-                                        y: curvePoint.y
-                                    };
-
-                                    // Calculate t on the line
-                                    // For horizontal line: t = (x - x1) / (x2 - x1)
-                                    // For vertical line: t = (y - y1) / (y2 - y1)
-                                    if (
-                                        Math.abs(p2.x - p1.x) >
-                                        Math.abs(p2.y - p1.y)
-                                    ) {
-                                        // More horizontal than vertical
-                                        tOnLine =
-                                            (point.x - p1.x) / (p2.x - p1.x);
-                                    } else {
-                                        // More vertical than horizontal
-                                        tOnLine =
-                                            (point.y - p1.y) / (p2.y - p1.y);
-                                    }
-                                }
-                            }
-
-                            intersections.push({
-                                x: point.x,
-                                y: point.y,
-                                t: tOnLine
-                            });
-                        }
-                    }
-                } catch (e) {
-                    // Skip segments that cause errors
-                    continue;
-                }
-            }
-        }
-
-        // Remove duplicate intersections (can occur when paths share exact endpoints)
-        const uniqueIntersections: Array<{ x: number; y: number; t: number }> =
-            [];
-        for (const intersection of intersections) {
-            const isDuplicate = uniqueIntersections.some(
-                (existing) =>
-                    Math.abs(existing.x - intersection.x) < 0.001 &&
-                    Math.abs(existing.y - intersection.y) < 0.001 &&
-                    Math.abs(existing.t - intersection.t) < 0.001
+        const wasm = getRustDocBackend();
+        if (!wasm?.core_intersect_paths_with_line) {
+            throw new Error(
+                'Rust WASM core_intersect_paths_with_line is not loaded.'
             );
-            if (!isDuplicate) {
-                uniqueIntersections.push(intersection);
-            }
         }
-
-        // Sort intersections by t parameter (distance along line from p1)
-        uniqueIntersections.sort((a, b) => a.t - b.t);
-
-        return uniqueIntersections;
+        const normalized = paths
+            .filter((p) => Array.isArray(p?.nodes) && p.nodes.length > 0)
+            .map((p) => ({
+                nodes: p.nodes,
+                closed: Boolean(p.closed)
+            }));
+        if (normalized.length === 0) return [];
+        return JSON.parse(
+            wasm.core_intersect_paths_with_line(
+                JSON.stringify(normalized),
+                p1.x,
+                p1.y,
+                p2.x,
+                p2.y
+            )
+        ) as Array<{ x: number; y: number; t: number }>;
     }
 
     /**

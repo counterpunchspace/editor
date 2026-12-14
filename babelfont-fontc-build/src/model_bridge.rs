@@ -4171,3 +4171,148 @@ pub fn yrs_map_replace_from_json(handle: u32, map_id: u32, obj_json: &str) -> Re
         Ok(())
     })
 }
+
+// ── Track 3 Pure-Model Rust Helpers (locations, preflight, path geometry) ────
+
+#[wasm_bindgen]
+pub fn core_extend_axes_for_designspace_location(
+    axes_json: &str,
+    design_loc_json: &str,
+) -> Result<String, JsValue> {
+    let axes: Vec<serde_json::Value> = serde_json::from_str(axes_json).map_err(err_to_js)?;
+    let design_val: serde_json::Value =
+        serde_json::from_str(design_loc_json).map_err(err_to_js)?;
+    let out = counterpunch_core::locations::extend_axes_for_designspace_location(
+        &axes,
+        design_val.as_object(),
+    );
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_analyze_opentype_code(code: &str) -> Result<String, JsValue> {
+    let res = counterpunch_core::preflight::analyze_opentype_code(code);
+    serde_json::to_string(&res).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_count_deleted_glyph_tokens_in_feature_code(
+    code: &str,
+    deleted_json: &str,
+) -> Result<usize, JsValue> {
+    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
+    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(counterpunch_core::preflight::count_deleted_glyph_tokens_in_feature_code(code, &set))
+}
+
+#[wasm_bindgen]
+pub fn core_collect_feature_lines_referencing_deleted_glyphs(
+    code: &str,
+    deleted_json: &str,
+) -> Result<String, JsValue> {
+    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
+    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    let lines = counterpunch_core::preflight::collect_feature_lines_referencing_deleted_glyphs(
+        code, &set,
+    );
+    serde_json::to_string(&lines).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_feature_code_references_deleted_glyph(
+    code: &str,
+    deleted_json: &str,
+) -> Result<bool, JsValue> {
+    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
+    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(counterpunch_core::preflight::feature_code_references_deleted_glyph(code, &set))
+}
+
+#[wasm_bindgen]
+pub fn core_strip_deleted_glyph_tokens_from_class_code(
+    code: &str,
+    deleted_json: &str,
+) -> Result<String, JsValue> {
+    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
+    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(counterpunch_core::preflight::strip_deleted_glyph_tokens_from_class_code(code, &set))
+}
+
+#[wasm_bindgen]
+pub fn core_comment_out_feature_lines_referencing_deleted_glyphs(
+    code: &str,
+    deleted_json: &str,
+) -> Result<String, JsValue> {
+    let names: Vec<String> = serde_json::from_str(deleted_json).map_err(err_to_js)?;
+    let set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    Ok(
+        counterpunch_core::preflight::comment_out_feature_lines_referencing_deleted_glyphs(
+            code, &set,
+        ),
+    )
+}
+
+#[wasm_bindgen]
+pub fn core_svg_path_bounds(svg_d: &str) -> Result<String, JsValue> {
+    let res = counterpunch_core::path_ops::svg_path_bounds(svg_d);
+    serde_json::to_string(&res).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_paths_bounds(paths_json: &str) -> Result<String, JsValue> {
+    let paths: Vec<babelfont::Path> = serde_json::from_str(paths_json).map_err(err_to_js)?;
+    let res = counterpunch_core::path_ops::paths_bounds(&paths);
+    serde_json::to_string(&res).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_intersect_paths_with_line(
+    paths_json: &str,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+) -> Result<String, JsValue> {
+    let paths: Vec<babelfont::Path> = serde_json::from_str(paths_json).map_err(err_to_js)?;
+    let res = counterpunch_core::path_ops::intersect_paths_with_line(
+        &paths,
+        kurbo::Point::new(x1, y1),
+        kurbo::Point::new(x2, y2),
+    );
+    serde_json::to_string(&res).map_err(err_to_js)
+}
+
+#[wasm_bindgen]
+pub fn core_join_cubics(
+    a_json: &str,
+    b_json: &str,
+    tolerance: f64,
+) -> Result<String, JsValue> {
+    #[derive(serde::Deserialize)]
+    struct Pt {
+        x: f64,
+        y: f64,
+    }
+    let a: [Pt; 4] = serde_json::from_str(a_json).map_err(err_to_js)?;
+    let b: [Pt; 4] = serde_json::from_str(b_json).map_err(err_to_js)?;
+    let to_pts = |arr: [Pt; 4]| {
+        [
+            kurbo::Point::new(arr[0].x, arr[0].y),
+            kurbo::Point::new(arr[1].x, arr[1].y),
+            kurbo::Point::new(arr[2].x, arr[2].y),
+            kurbo::Point::new(arr[3].x, arr[3].y),
+        ]
+    };
+    let tol = if tolerance.is_finite() && tolerance > 0.0 {
+        Some(tolerance)
+    } else {
+        None
+    };
+    let joined = counterpunch_core::path_ops::join_cubics_with_tolerance(to_pts(a), to_pts(b), tol)
+        .map(|pts| {
+            pts.iter()
+                .map(|p| serde_json::json!({ "x": p.x, "y": p.y }))
+                .collect::<Vec<_>>()
+        });
+    serde_json::to_string(&joined).map_err(err_to_js)
+}

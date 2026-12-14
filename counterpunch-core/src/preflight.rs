@@ -337,6 +337,282 @@ pub fn rename_glyphs_in_layer(
     Ok(moved.into_iter().map(|(o, n, _)| (o, n)).collect())
 }
 
+// ── Feature-Code Delete-Glyph Helpers (shared by delete-glyphs-preflight.ts) ─
+
+const DELETED_GLYPH_COMMENT_MARKER: &str = "[deleted glyph]";
+
+fn is_fea_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn strip_fea_comments_and_strings(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Safe to copy UTF-8 char
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_word_feature_names(s: &str) -> bool {
+    let needle = "featureNames";
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = s[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let before_ok = abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after_ok = end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+#[derive(Default)]
+struct FeatureNamesScanState {
+    depth: usize,
+    pending: bool,
+}
+
+impl FeatureNamesScanState {
+    fn consume_line(&mut self, line: &str) -> bool {
+        let stripped = strip_fea_comments_and_strings(line);
+        let was_inside = self.depth > 0 || self.pending;
+        if !was_inside && contains_word_feature_names(&stripped) {
+            self.pending = true;
+        }
+        let inside = self.depth > 0 || self.pending;
+        if !inside {
+            return false;
+        }
+        for ch in stripped.chars() {
+            if ch == '{' {
+                self.depth += 1;
+                self.pending = false;
+            } else if ch == '}' {
+                self.depth = self.depth.saturating_sub(1);
+            }
+        }
+        was_inside || inside
+    }
+}
+
+/// Iterate non-comment, non-@class glyph-name tokens in a FEA snippet.
+fn visit_fea_glyph_tokens<'a>(code: &'a str, mut f: impl FnMut(&'a str)) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'@' && i + 1 < bytes.len() && is_fea_ident_char(bytes[i + 1]) {
+            i += 1;
+            while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if is_fea_ident_char(b) {
+            let start = i;
+            while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                i += 1;
+            }
+            f(&code[start..i]);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlyphDeleteFeatureLine {
+    #[serde(rename = "lineNumber")]
+    pub line_number: usize,
+    pub text: String,
+}
+
+pub fn feature_code_references_deleted_glyph(code: &str, deleted: &HashSet<&str>) -> bool {
+    if deleted.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    visit_fea_glyph_tokens(code, |tok| {
+        if deleted.contains(tok) {
+            found = true;
+        }
+    });
+    found
+}
+
+pub fn count_deleted_glyph_tokens_in_feature_code(code: &str, deleted: &HashSet<&str>) -> usize {
+    if deleted.is_empty() {
+        return 0;
+    }
+    let mut state = FeatureNamesScanState::default();
+    let mut count = 0usize;
+    for line in code.split('\n') {
+        if state.consume_line(line) {
+            continue;
+        }
+        visit_fea_glyph_tokens(line, |tok| {
+            if deleted.contains(tok) {
+                count += 1;
+            }
+        });
+    }
+    count
+}
+
+pub fn collect_feature_lines_referencing_deleted_glyphs(
+    code: &str,
+    deleted: &HashSet<&str>,
+) -> Vec<GlyphDeleteFeatureLine> {
+    let mut out = Vec::new();
+    if deleted.is_empty() {
+        return out;
+    }
+    let mut state = FeatureNamesScanState::default();
+    for (idx, line) in code.split('\n').enumerate() {
+        if state.consume_line(line) {
+            continue;
+        }
+        let body = line.trim();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        if feature_code_references_deleted_glyph(line, deleted) {
+            out.push(GlyphDeleteFeatureLine {
+                line_number: idx + 1,
+                text: line.to_string(),
+            });
+        }
+    }
+    out
+}
+
+pub fn strip_deleted_glyph_tokens_from_class_code(code: &str, deleted: &HashSet<&str>) -> String {
+    let bytes = code.as_bytes();
+    let mut stripped = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            stripped.push_str(&code[start..i]);
+            continue;
+        }
+        if b == b'@' && i + 1 < bytes.len() && is_fea_ident_char(bytes[i + 1]) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                i += 1;
+            }
+            stripped.push_str(&code[start..i]);
+            continue;
+        }
+        if is_fea_ident_char(b) {
+            let start = i;
+            while i < bytes.len() && is_fea_ident_char(bytes[i]) {
+                i += 1;
+            }
+            let tok = &code[start..i];
+            if !deleted.contains(tok) {
+                stripped.push_str(tok);
+            }
+            continue;
+        }
+        let ch = code[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+    stripped
+        .split('\n')
+        .map(|line| {
+            let mut collapsed = String::with_capacity(line.len());
+            let mut prev_ws = false;
+            for ch in line.trim_matches(|c| c == ' ' || c == '\t').chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !prev_ws {
+                        collapsed.push(' ');
+                        prev_ws = true;
+                    }
+                } else {
+                    collapsed.push(ch);
+                    prev_ws = false;
+                }
+            }
+            collapsed
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn comment_out_feature_lines_referencing_deleted_glyphs(
+    code: &str,
+    deleted: &HashSet<&str>,
+) -> String {
+    if code.is_empty() || deleted.is_empty() {
+        return code.to_string();
+    }
+    let mut state = FeatureNamesScanState::default();
+    let mut out = Vec::new();
+    for line in code.split('\n') {
+        if state.consume_line(line) {
+            out.push(line.to_string());
+            continue;
+        }
+        let body_start = line
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(line.len());
+        let leading = &line[..body_start];
+        let body = &line[body_start..];
+        if body.is_empty()
+            || body.starts_with('#')
+            || !feature_code_references_deleted_glyph(body, deleted)
+            || body.contains(DELETED_GLYPH_COMMENT_MARKER)
+        {
+            out.push(line.to_string());
+        } else {
+            out.push(format!("{leading}# {DELETED_GLYPH_COMMENT_MARKER} {body}"));
+        }
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

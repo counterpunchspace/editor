@@ -688,12 +688,10 @@ pub fn canonical_component_transform(transform: Option<&JsonValue>) -> JsonValue
             })();
             if let Some(coeffs) = nums {
                 if coeffs.iter().all(|v| v.is_finite()) {
-                    if let Ok(decomposed) =
-                        babelfont::DecomposedAffine::try_from(kurbo::Affine::new(coeffs))
-                    {
-                        if let Ok(val) = serde_json::to_value(&decomposed) {
-                            return canonical_component_transform(Some(&val));
-                        }
+                    let Ok(decomposed) =
+                        babelfont::DecomposedAffine::try_from(kurbo::Affine::new(coeffs));
+                    if let Ok(val) = serde_json::to_value(&decomposed) {
+                        return canonical_component_transform(Some(&val));
                     }
                 }
             }
