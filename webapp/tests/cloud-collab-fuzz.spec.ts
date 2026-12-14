@@ -24813,38 +24813,38 @@ test.describe('cloud collaboration fuzz', () => {
                 // keyboard-sidebearing refusal, PM-391) catch
                 // ReadOnlyFontError cleanly without throwing, aborting the
                 // remote rebuild, or leaking preview state.
-                const [l2Armed, iArmedKind] = await Promise.all([
-                    l2Page.evaluate(() => {
-                        const w = window as any;
-                        const oe = w.glyphCanvas?.outlineEditor;
-                        const canvas = w.glyphCanvas?.canvas;
-                        const drawing = w.currentFontModel
-                            ?.findGlyph?.('beh-ar')
-                            ?.findDrawingById?.('M1');
-                        const node0 =
-                            drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
-                        const x0 = node0?.x == null ? null : Number(node0.x);
-                        oe.selectedAnchors = [];
-                        oe.selectedComponents = [];
-                        oe.selectedGuideHandle = null;
-                        oe.selectedSidebearingHandle = null;
-                        oe.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
-                        canvas.dispatchEvent(
-                            new KeyboardEvent('keydown', {
-                                key: 'ArrowRight',
-                                code: 'ArrowRight',
-                                shiftKey: true,
-                                bubbles: true,
-                                cancelable: true
-                            })
-                        );
-                        return {
-                            x0,
-                            previewKind:
-                                oe?.keyboardPreviewCommitState?.kind ?? null
-                        };
-                    }),
-                    iPage.evaluate(() => {
+                const l2Armed = await l2Page.evaluate(() => {
+                    const w = window as any;
+                    const oe = w.glyphCanvas?.outlineEditor;
+                    const canvas = w.glyphCanvas?.canvas;
+                    const drawing = w.currentFontModel
+                        ?.findGlyph?.('beh-ar')
+                        ?.findDrawingById?.('M1');
+                    const node0 = drawing?.shapes?.[0]?.asPath?.()?.nodes?.[0];
+                    const x0 = node0?.x == null ? null : Number(node0.x);
+                    oe.selectedAnchors = [];
+                    oe.selectedComponents = [];
+                    oe.selectedGuideHandle = null;
+                    oe.selectedSidebearingHandle = null;
+                    oe.selectedPoints = [{ contourIndex: 0, nodeIndex: 0 }];
+                    canvas.dispatchEvent(
+                        new KeyboardEvent('keydown', {
+                            key: 'ArrowRight',
+                            code: 'ArrowRight',
+                            shiftKey: true,
+                            bubbles: true,
+                            cancelable: true
+                        })
+                    );
+                    return {
+                        x0,
+                        previewKind:
+                            oe?.keyboardPreviewCommitState?.kind ?? null
+                    };
+                });
+                let iArmedKind: string | null = null;
+                try {
+                    iArmedKind = await iPage.evaluate(() => {
                         const w = window as any;
                         const oe = w.glyphCanvas?.outlineEditor;
                         const canvas = w.glyphCanvas?.canvas;
@@ -24865,35 +24865,35 @@ test.describe('cloud collaboration fuzz', () => {
                                 cancelable: true
                             })
                         );
-                        return oe?.keyboardPreviewCommitState?.kind ?? null;
-                    })
-                ]);
-                expect(
-                    l2Armed.x0,
-                    'offline pause (FH-213b / PM-392): captured beh-ar/M1 point 0:0 initial x0 on L2'
-                ).not.toBeNull();
-                expect(
-                    l2Armed.previewKind,
-                    'offline pause (FH-213b / PM-392): L2 Shift+ArrowRight on point 0:0 armed pending keyboard preview'
-                ).toBe('pending');
-                expect(
-                    iArmedKind,
-                    'offline pause (FH-213b / PM-391): I Shift+ArrowRight on right sidebearing armed pending keyboard preview'
-                ).toBe('pending');
-                try {
-                    await iPage.evaluate(() => {
-                        const plugin = (window as any).cloudPlugin;
+                        const armed =
+                            oe?.keyboardPreviewCommitState?.kind ?? null;
+                        // Pause immediately in the same synchronous tick so
+                        // neither I's nor L2's debounced keyboard preview timer
+                        // can fire before read-only pause arrives.
+                        const plugin = w.cloudPlugin;
                         if (!plugin?._offlineEditLimit) {
                             throw new Error(
                                 'cloudPlugin._offlineEditLimit missing'
                             );
                         }
-                        (window as any).__fuzzOrigReloadWindow =
-                            plugin._reloadWindow;
+                        w.__fuzzOrigReloadWindow = plugin._reloadWindow;
                         plugin._reloadWindow = () => {};
                         plugin._offlineEditLimit.noteStatus('disconnected');
                         plugin._offlineEditLimit._pause();
+                        return armed;
                     });
+                    expect(
+                        l2Armed.x0,
+                        'offline pause (FH-213b / PM-392): captured beh-ar/M1 point 0:0 initial x0 on L2'
+                    ).not.toBeNull();
+                    expect(
+                        l2Armed.previewKind,
+                        'offline pause (FH-213b / PM-392): L2 Shift+ArrowRight on point 0:0 armed pending keyboard preview'
+                    ).toBe('pending');
+                    expect(
+                        iArmedKind,
+                        'offline pause (FH-213b / PM-391): I Shift+ArrowRight on right sidebearing armed pending keyboard preview'
+                    ).toBe('pending');
                     await expect
                         .poll(
                             async () => {
