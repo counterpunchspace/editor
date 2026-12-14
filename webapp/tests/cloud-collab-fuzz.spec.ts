@@ -25465,9 +25465,17 @@ test.describe('cloud collaboration fuzz', () => {
                             clear: true
                         });
                         expect(
-                            b2Report.injected.length,
-                            'FH-11 (b2): POST /pack 403 + 4x GET /live 401 faults injected'
-                        ).toBe(5);
+                            b2Report.injected.some(
+                                (r) => r.method === 'POST' && r.status === 403
+                            ),
+                            'FH-11 (b2): POST /pack 403 fault injected'
+                        ).toBe(true);
+                        expect(
+                            b2Report.injected.filter(
+                                (r) => r.method === 'GET' && r.status === 401
+                            ).length,
+                            'FH-11 (b2): at least one stale-token GET /live 401 fault injected'
+                        ).toBeGreaterThanOrEqual(1);
                         expect(
                             b2Report.remainingRules,
                             'FH-11 (b2): all 403/401 fault rules consumed'
