@@ -30977,6 +30977,11 @@ test.describe('cloud collaboration fuzz', () => {
                 // drag so `syncBrowserWindowActiveState` sees `hasFocus() === true`.
                 await mainPage.bringToFront();
 
+                // FH-41: let FH-214b's O2 +5 width cascade on a/M1 settle on M
+                // before FH-208b projects & clicks a/M1's node, so a mid-click
+                // catch-up/compile cannot shift a/M1's screen coordinates.
+                await waitForCloudLiveIdle(mainPage, 30000);
+
                 const preDrag = await mainPage.evaluate(async (name) => {
                     const w = window as any;
                     const gc = w.glyphCanvas;
@@ -32385,6 +32390,11 @@ test.describe('cloud collaboration fuzz', () => {
                         }
                     }
                 }
+
+                // FH-41: let FH-214b's O2 +5 width cascade on a/M1 settle on M
+                // before FH-208b projects & clicks a/M1's node, so a mid-click
+                // catch-up/compile cannot shift a/M1's screen coordinates.
+                await waitForCloudLiveIdle(mainPage, 30000);
 
                 const preDrag = await mainPage.evaluate(async (name) => {
                     const w = window as any;
