@@ -12,8 +12,9 @@
 use crate::kerning::{expand_kerning_operand, resolve_ltr_kerning, KerningSide};
 use crate::layer::FontLayer;
 use crate::metrics::{
-    apply_direct_lsb, apply_direct_rsb, drawing_lsb, drawing_rsb, drawing_station_id,
-    effective_metrics_key, find_station_drawing, parse_metrics_key, round_metric, ParsedMetricsKey,
+    apply_direct_lsb_at_y, apply_direct_rsb_at_y, drawing_horizontal_slice_bounds, drawing_lsb,
+    drawing_rsb, drawing_station_id, effective_metrics_key, find_station_drawing,
+    parse_metrics_key, parse_metrics_key_with_glyphs, round_metric, ParsedMetricsKey,
     SidebearingSide, COMPONENT_ALIGNMENT_KEY,
 };
 use babelfont::{Component, Glyph, GlyphCategory, Layer, Shape};
@@ -340,10 +341,16 @@ fn build_reverse_component_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolSt
 fn build_reverse_metrics_key_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolStr>> {
     build_reverse_glyph_ref_map(layer, |glyph, d, refs| {
         for side in [SidebearingSide::Left, SidebearingSide::Right] {
-            if let Some(ParsedMetricsKey::GlyphRef { glyph_name, .. }) =
-                effective_metrics_key(glyph, d, side).and_then(|k| parse_metrics_key(&k))
+            let parsed = effective_metrics_key(glyph, d, side).and_then(|k| {
+                parse_metrics_key_with_glyphs(&k, |name| layer.get_glyph(name).is_some())
+                    .or_else(|| parse_metrics_key(&k))
+            });
+            if let Some(ParsedMetricsKey::GlyphRef {
+                glyph_name: Some(ref_name),
+                ..
+            }) = parsed
             {
-                refs.insert(SmolStr::new(glyph_name));
+                refs.insert(SmolStr::new(ref_name));
             }
         }
     })
@@ -491,6 +498,14 @@ pub fn recompose_cascade_with_options(
                     })
                 });
                 if !is_auto {
+                    let metrics_changed =
+                        recompute_single_glyph_metrics_keys(layer, dep, station_filter);
+                    if metrics_changed {
+                        mutated.insert(dep.clone());
+                        if queued.insert(dep.clone()) {
+                            queue.push_back(dep.clone());
+                        }
+                    }
                     continue;
                 }
                 let changed = recompute_single_glyph_automatic_drawings(layer, dep, station_filter);
@@ -601,7 +616,8 @@ fn recompute_single_glyph_metrics_keys(
         return false;
     };
 
-    let mut target_updates: Vec<(usize, Option<f64>, Option<f64>)> = Vec::new();
+    let mut target_updates: Vec<(usize, Option<(f64, Option<f64>)>, Option<(f64, Option<f64>)>)> =
+        Vec::new();
     for (idx, drawing) in glyph_snapshot.layers.iter().enumerate() {
         if drawing.is_background || is_automatic_aligned_drawing(drawing) {
             continue;
@@ -632,13 +648,13 @@ fn recompute_single_glyph_metrics_keys(
     if let Some(glyph_mut) = layer.get_glyph_mut(glyph_name) {
         for (idx, target_lsb, target_rsb) in target_updates {
             if let Some(drawing) = glyph_mut.layers.get_mut(idx) {
-                if let Some(lsb) = target_lsb {
-                    if apply_direct_lsb(&read_layer, drawing, lsb) {
+                if let Some((lsb, offset_y)) = target_lsb {
+                    if apply_direct_lsb_at_y(&read_layer, drawing, lsb, offset_y) {
                         any_changed = true;
                     }
                 }
-                if let Some(rsb) = target_rsb {
-                    if apply_direct_rsb(&read_layer, drawing, rsb) {
+                if let Some((rsb, offset_y)) = target_rsb {
+                    if apply_direct_rsb_at_y(&read_layer, drawing, rsb, offset_y) {
                         any_changed = true;
                     }
                 }
@@ -649,27 +665,68 @@ fn recompute_single_glyph_metrics_keys(
     any_changed
 }
 
+fn find_matching_ref_drawing<'a>(
+    layer: &FontLayer,
+    ref_glyph: &'a Glyph,
+    drawing: &Layer,
+    station_id: Option<&str>,
+) -> Option<&'a Layer> {
+    // For free/brace drawings with a custom location, match a drawing on
+    // `ref_glyph` with the exact same location, else fall back to the first
+    // station drawing (`font.masters[0]`, matching `targetGlyph.drawings[0]`).
+    if let Some(ref loc) = drawing.location {
+        if loc.iter().next().is_some() {
+            return ref_glyph
+                .layers
+                .iter()
+                .find(|d| !d.is_background && d.location.as_ref().is_some_and(|dl| dl == loc))
+                .or_else(|| {
+                    layer
+                        .stations()
+                        .first()
+                        .and_then(|m| find_station_drawing(ref_glyph, &m.id))
+                })
+                .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background));
+        }
+    }
+    station_id
+        .and_then(|sid| find_station_drawing(ref_glyph, sid))
+        .or_else(|| {
+            layer
+                .stations()
+                .first()
+                .and_then(|m| find_station_drawing(ref_glyph, &m.id))
+        })
+        .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))
+}
+
 fn resolve_metrics_key_value(
     layer: &FontLayer,
     glyph: &Glyph,
     drawing: &Layer,
     station_id: Option<&str>,
     side: SidebearingSide,
-) -> Option<f64> {
+) -> Option<(f64, Option<f64>)> {
     let raw = effective_metrics_key(glyph, drawing, side)?;
-    match parse_metrics_key(&raw)? {
-        ParsedMetricsKey::Absolute(v) => Some(v),
+    let parsed = parse_metrics_key_with_glyphs(&raw, |name| layer.get_glyph(name).is_some())
+        .or_else(|| parse_metrics_key(&raw))?;
+    match parsed {
+        ParsedMetricsKey::Absolute(v) => Some((v, None)),
         // On non-automatic drawings, `=-20` / `==-20` / `=+20` is a constant sidebearing value.
-        ParsedMetricsKey::RelativeOffset(v) => Some(v),
+        ParsedMetricsKey::RelativeOffset(v) => Some((v, None)),
         ParsedMetricsKey::GlyphRef {
             glyph_name,
-            delta,
+            offset_y,
+            op,
             opposite_side,
         } => {
-            let ref_glyph = layer.get_glyph(&glyph_name)?;
-            let ref_drawing = station_id
-                .and_then(|sid| find_station_drawing(ref_glyph, sid))
-                .or_else(|| ref_glyph.layers.iter().find(|d| !d.is_background))?;
+            let ref_drawing = match glyph_name.as_deref() {
+                Some(name) => {
+                    let ref_glyph = layer.get_glyph(name)?;
+                    find_matching_ref_drawing(layer, ref_glyph, drawing, station_id)?
+                }
+                None => drawing,
+            };
             let read_side = match (side, opposite_side) {
                 (SidebearingSide::Left, false) | (SidebearingSide::Right, true) => {
                     SidebearingSide::Left
@@ -678,11 +735,23 @@ fn resolve_metrics_key_value(
                     SidebearingSide::Right
                 }
             };
-            let base_val = match read_side {
-                SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
-                SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
+            let base_val = if let Some(y) = offset_y {
+                let (min_x, max_x) = drawing_horizontal_slice_bounds(layer, ref_drawing, y)?;
+                match read_side {
+                    SidebearingSide::Left => min_x,
+                    SidebearingSide::Right => ref_drawing.width as f64 - max_x,
+                }
+            } else {
+                match read_side {
+                    SidebearingSide::Left => drawing_lsb(layer, ref_drawing),
+                    SidebearingSide::Right => drawing_rsb(layer, ref_drawing),
+                }
             };
-            Some(base_val + delta)
+            let resolved = match op {
+                Some((metrics_op, operand)) => metrics_op.apply(base_val, operand)?,
+                None => base_val,
+            };
+            Some((resolved, offset_y))
         }
     }
 }

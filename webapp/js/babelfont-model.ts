@@ -10445,14 +10445,7 @@ export class Drawing extends ArrayElementBase {
         assertFiniteDrawingMetric(side, value);
         const ownerFont = this.getFont();
         const ownerGlyphName = (this.parent() as Glyph)?.name;
-        if (
-            canUseDirectRustCascade(this) &&
-            (!ownerFont ||
-                !ownerGlyphName ||
-                !ownerFont._hasAdvancedMetricsKeyOrBraceFallback([
-                    ownerGlyphName
-                ]))
-        ) {
+        if (canUseDirectRustCascade(this)) {
             const addr = this._getRustDocAddress();
             if (addr) {
                 const mutated =
@@ -15221,41 +15214,6 @@ export class Font extends ModelBase {
         return this._glyphsReadOnly;
     }
 
-    private _advancedMetricsKeyCacheRev = -1;
-    private _advancedMetricsKeyCacheVal = false;
-
-    _hasAdvancedMetricsKeyOrBraceFallback(seeds: string[]): boolean {
-        if (this._advancedMetricsKeyCacheRev === this._topologyVersion) {
-            return this._advancedMetricsKeyCacheVal && seeds.length > 0;
-        }
-        const lookup = this._getFullMetricsKeyDependencyLookup();
-        let found = false;
-        for (const entries of lookup.keyedEntriesByGlyph.values()) {
-            for (const entry of entries) {
-                if (
-                    entry.parsed.kind === 'reference' &&
-                    entry.parsed.offsetY !== null
-                ) {
-                    found = true;
-                    break;
-                }
-                const rawDrawing = entry.drawing?.toJSON();
-                if (
-                    rawDrawing &&
-                    (isAssociatedFreeDrawing(rawDrawing) ||
-                        hasDrawingLocation(rawDrawing))
-                ) {
-                    found = true;
-                    break;
-                }
-            }
-            if (found) break;
-        }
-        this._advancedMetricsKeyCacheRev = this._topologyVersion;
-        this._advancedMetricsKeyCacheVal = found;
-        return found && seeds.length > 0;
-    }
-
     private _tryRunRustRecomposeCascade(
         seedGlyphNames: Iterable<string>,
         stationId?: string,
@@ -15278,19 +15236,9 @@ export class Font extends ModelBase {
             return new Set();
         }
         const needsBridgeRecord = !canUseDirectRustCascade(this);
-        // Check if any glyph in this font uses `@y` baseline-offset metrics keys
-        // or free-drawing (brace-layer) metrics keys not yet in metrics.rs; if so,
-        // let the caller fall back to TS for that rare case.
-        if (this._hasAdvancedMetricsKeyOrBraceFallback(seeds)) {
-            return null;
-        }
         try {
             let mutated: string[] | null;
             if (needsBridgeRecord) {
-                const bridge = getPatchSyncEngine() as {
-                    getGlyphDocByIndex?: (glyphIdx: number) => unknown;
-                    _glyphDocs?: Map<string, unknown>;
-                } | null;
                 const res = runRustRecomposeCascadeWithDiff(
                     this._docHandle,
                     seeds,
@@ -15304,28 +15252,9 @@ export class Font extends ModelBase {
                 mutated = res.mutated;
                 const recordableDiffs = res.diffs
                     .map((diff) => {
-                        const gName =
-                            (diff as { glyphName?: string }).glyphName ??
-                            getRustDocBackend().doc_get_str(
-                                this._docHandle,
-                                JSON.stringify([
-                                    'glyphs',
-                                    diff.glyphIdx,
-                                    'name'
-                                ])
-                            );
-                        const dId =
-                            (diff as { layerId?: string }).layerId ??
-                            getRustDocBackend().doc_get_str(
-                                this._docHandle,
-                                JSON.stringify([
-                                    'glyphs',
-                                    diff.glyphIdx,
-                                    'layers',
-                                    diff.layerIdx,
-                                    'id'
-                                ])
-                            );
+                        const gName = (diff as { glyphName?: string })
+                            .glyphName;
+                        const dId = (diff as { layerId?: string }).layerId;
                         return gName && dId ? { diff, gName, dId } : null;
                     })
                     .filter(

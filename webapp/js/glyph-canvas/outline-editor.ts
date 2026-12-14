@@ -6873,19 +6873,23 @@ export class OutlineEditor {
         // font-manager subset snapshot. Prefer this.glyphCanvas over
         // window.glyphCanvas so tests and linked contexts still expand
         // metrics-key dependents that appear in the text run.
+        const parsedStack = this.parseGlyphStack();
         const visibleGlyphNames =
             options.scope === 'visible'
                 ? new Set([
                       ...(fontManager.getLiveVisibleGlyphNames?.() || []),
                       ...(this.glyphCanvas?.textRunEditor?.glyphNameBuffer ||
                           []),
+                      ...parsedStack
+                          .map((entry) => entry.glyphName)
+                          .filter((name): name is string => !!name),
                       ...(this.getCurrentGlyphModel()?.name
                           ? [this.getCurrentGlyphModel()!.name]
                           : [])
                   ])
                 : undefined;
 
-        return computeDrawingRecompositionClosure({
+        const closure = computeDrawingRecompositionClosure({
             sourceTargets: options.sourceTargets,
             editKinds: options.editKinds,
             scope: options.scope,
@@ -6895,6 +6899,77 @@ export class OutlineEditor {
             suppressor: window.patchSyncEngine ?? undefined,
             visibleGlyphNames
         });
+
+        // Keep ancestor component transforms and widths in `this.drawingData`
+        // live-synced while editing a nested component (e.g. `odieresis > o`),
+        // without clobbering the leaf `layerData` object currently being dragged.
+        if (
+            parsedStack.length > 1 &&
+            this.drawingData &&
+            closure.recomposeGlyphNames.size > 0
+        ) {
+            let levelDrawingData: any = this.drawingData;
+            for (let i = 0; i < parsedStack.length - 1; i++) {
+                if (!levelDrawingData) break;
+                const entry = parsedStack[i];
+                if (closure.recomposeGlyphNames.has(entry.glyphName)) {
+                    const modelDrawing = fontModel
+                        .findGlyph(entry.glyphName)
+                        ?.findDrawingById(
+                            this.denormalizeGlyphStackDrawingId(
+                                entry.layerId
+                            ) ||
+                                effectiveDrawingId ||
+                                ''
+                        );
+                    const rawDrawing = modelDrawing?.toJSON?.() as
+                        | {
+                              width?: number;
+                              shapes?: Array<{
+                                  reference?: string;
+                                  transform?: any;
+                              }>;
+                          }
+                        | undefined;
+                    if (rawDrawing) {
+                        if (typeof rawDrawing.width === 'number') {
+                            levelDrawingData.width = rawDrawing.width;
+                        }
+                        if (
+                            Array.isArray(rawDrawing.shapes) &&
+                            Array.isArray(levelDrawingData.shapes)
+                        ) {
+                            const count = Math.min(
+                                rawDrawing.shapes.length,
+                                levelDrawingData.shapes.length
+                            );
+                            for (let s = 0; s < count; s++) {
+                                const modelShape = rawDrawing.shapes[s];
+                                const localShape = levelDrawingData.shapes[s];
+                                if (
+                                    modelShape &&
+                                    localShape &&
+                                    'reference' in modelShape &&
+                                    'reference' in localShape &&
+                                    modelShape.transform !== undefined
+                                ) {
+                                    localShape.transform = JSON.parse(
+                                        JSON.stringify(modelShape.transform)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                const nextCompIdx = parsedStack[i + 1]?.componentIndex;
+                levelDrawingData =
+                    typeof nextCompIdx === 'number'
+                        ? levelDrawingData.shapes?.[nextCompIdx]?.layerData
+                        : null;
+            }
+        }
+
+        return closure;
     }
 
     /**

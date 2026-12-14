@@ -1458,11 +1458,18 @@ pub fn doc_set_width_and_cascade(
                         d.width = width as f32;
                     }
                 }
-                counterpunch_core::recomposition::recompose_cascade_with_maps(
+                let mut preserve = HashSet::with_capacity(1);
+                preserve.insert(glyph_name.clone());
+                let opts = counterpunch_core::recomposition::RecomposeOptions {
+                    preserve_glyphs: Some(&preserve),
+                    ..Default::default()
+                };
+                counterpunch_core::recomposition::recompose_cascade_with_options(
                     layer,
                     &[glyph_name.clone()],
                     station_id.as_deref(),
                     &maps,
+                    &opts,
                 )
             })
             .map_err(err_to_js)?;
@@ -1547,16 +1554,57 @@ pub fn doc_parse_metrics_key(raw: &str) -> Result<String, JsValue> {
         }
         Some(counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
             glyph_name,
-            delta,
+            offset_y,
+            op,
             opposite_side,
-        }) => serde_json::to_string(&serde_json::json!({
-            "kind": "glyphRef",
-            "glyphName": glyph_name,
-            "delta": delta,
-            "oppositeSide": opposite_side,
-        }))
-        .map_err(err_to_js),
+        }) => {
+            let delta = match op {
+                Some((counterpunch_core::metrics::MetricsOp::Add, v)) => v,
+                Some((counterpunch_core::metrics::MetricsOp::Sub, v)) => -v,
+                _ => 0.0,
+            };
+            serde_json::to_string(&serde_json::json!({
+                "kind": "glyphRef",
+                "glyphName": glyph_name,
+                "offsetY": offset_y,
+                "op": op.map(|(o, v)| serde_json::json!({ "operator": o.as_str(), "value": v })),
+                "delta": delta,
+                "oppositeSide": opposite_side,
+            }))
+            .map_err(err_to_js)
+        }
     }
+}
+
+/// Compute drawing horizontal slice bounds `[min_x, max_x]` at `y` directly in Rust.
+#[wasm_bindgen]
+pub fn doc_drawing_horizontal_slice_bounds(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    y: f64,
+) -> Result<String, JsValue> {
+    DOC_STORE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        let Some(doc) = store.get_mut(handle) else {
+            return Ok("null".to_string());
+        };
+        let Some(name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new) else {
+            return Ok("null".to_string());
+        };
+        let bounds = doc
+            .with_layer(|layer| {
+                let g = layer.get_glyph(name.as_str())?;
+                let d = g.layers.get(layer_idx)?;
+                counterpunch_core::metrics::drawing_horizontal_slice_bounds(layer, d, y)
+            })
+            .ok()
+            .flatten();
+        match bounds {
+            Some((min_x, max_x)) => Ok(format!("[{min_x},{max_x}]")),
+            None => Ok("null".to_string()),
+        }
+    })
 }
 
 /// Compute drawing LSB directly in Rust (`counterpunch_core::metrics::drawing_lsb`).
@@ -1920,6 +1968,8 @@ pub fn doc_recompose_cascade_with_diff(
                         diffs.push(serde_json::json!({
                             "glyphIdx": glyph_idx,
                             "layerIdx": layer_idx,
+                            "glyphName": name.as_str(),
+                            "layerId": al.id.as_deref(),
                             "oldWidth": if width_changed { Some(bl.width) } else { None },
                             "newWidth": if width_changed { Some(al.width) } else { None },
                             "compDiffs": comp_diffs,
