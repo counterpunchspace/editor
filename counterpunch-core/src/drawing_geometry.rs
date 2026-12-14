@@ -109,12 +109,36 @@ fn js_number_to_string(value: f64) -> Result<String, String> {
 }
 
 /// `encodePackedXY`: a node position as `"x y"`.
-fn encode_packed_xy(x: f64, y: f64) -> Result<String, String> {
+pub fn encode_packed_xy(x: f64, y: f64) -> Result<String, String> {
     Ok(format!(
         "{} {}",
         js_number_to_string(x)?,
         js_number_to_string(y)?
     ))
+}
+
+/// `decodePackedXY`: parse a packed `"x y"` node position.
+pub fn decode_packed_xy(packed: &str) -> Result<(f64, f64), String> {
+    let mut parts = packed.split(' ');
+    let Some(x_raw) = parts.next() else {
+        return Err("Packed node position must be \"x y\".".to_string());
+    };
+    let Some(y_raw) = parts.next() else {
+        return Err("Packed node position must be \"x y\".".to_string());
+    };
+    if parts.next().is_some() {
+        return Err("Packed node position must be \"x y\".".to_string());
+    }
+    let x: f64 = x_raw
+        .parse()
+        .map_err(|_| "Packed node position must be finite.".to_string())?;
+    let y: f64 = y_raw
+        .parse()
+        .map_err(|_| "Packed node position must be finite.".to_string())?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Packed node position must be finite.".to_string());
+    }
+    Ok((x, y))
 }
 
 fn is_node_type(value: &str) -> bool {
@@ -317,11 +341,13 @@ pub fn split_shapes_for_ydoc(
                     )
                     .unwrap_or_else(|| new_id()),
                 };
-                let node_type = node
-                    .get("nodetype")
-                    .and_then(JsonValue::as_str)
-                    .filter(|node_type| !node_type.is_empty())
-                    .ok_or_else(|| format!("Node {node_id} of path {id} has no node type."))?;
+                let node_type = match node.get("nodetype") {
+                    Some(JsonValue::String(nt)) if is_node_type(nt) => nt.as_str(),
+                    None => return Err(format!("Node {node_id} has no nodetype.")),
+                    Some(other) => {
+                        return Err(format!("Node {node_id} has an invalid nodetype {other}."));
+                    }
+                };
                 let coordinate = |axis: &str| {
                     node.get(axis)
                         .and_then(JsonValue::as_f64)
@@ -348,7 +374,11 @@ pub fn split_shapes_for_ydoc(
             rest.remove("nodes");
             rest.remove("closed");
             shape_data.push((id, rest));
-        } else if shape.get("reference").is_some_and(JsonValue::is_string) {
+        } else if shape
+            .get("reference")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|r| !r.is_empty())
+        {
             let stored_id = match stored_shape {
                 Some(TopologyShape::Component { id, .. }) => Some(id.as_str()),
                 _ => None,
@@ -385,6 +415,115 @@ pub fn next_generation(stored: Option<&GeometryTopology>, shapes: &[TopologyShap
         Some(stored) => stored.g + 1,
         None => 1,
     }
+}
+
+/// Error kind distinguishing geometry integrity failures from type/schema errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeometryReadError {
+    Integrity(String),
+    Type(String),
+}
+
+impl GeometryReadError {
+    pub fn message(&self) -> &str {
+        match self {
+            GeometryReadError::Integrity(msg) | GeometryReadError::Type(msg) => msg,
+        }
+    }
+
+    pub fn is_integrity(&self) -> bool {
+        matches!(self, GeometryReadError::Integrity(_))
+    }
+}
+
+impl std::fmt::Display for GeometryReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// `reconstructShapesFromGeometry`: rebuild flat Babelfont `shapes` JSON array
+/// from a validated `GeometryTopology`, `nodePositionsById`, and `shapeDataById`.
+pub fn reconstruct_shapes_from_geometry(
+    topology: &GeometryTopology,
+    positions: &JsonMap<String, JsonValue>,
+    shape_data: &JsonMap<String, JsonValue>,
+    validate_topology: bool,
+) -> Result<Vec<JsonValue>, GeometryReadError> {
+    if validate_topology {
+        if topology.v != GEOMETRY_TOPOLOGY_VERSION {
+            return Err(GeometryReadError::Type(format!(
+                "Unknown geometry topology version {}.",
+                topology.v
+            )));
+        }
+        assert_valid_topology(topology).map_err(GeometryReadError::Type)?;
+    }
+    let mut shapes = Vec::with_capacity(topology.shapes.len());
+    for entry in &topology.shapes {
+        let entry_id = entry.id();
+        let kind_label = match entry {
+            TopologyShape::Path { .. } => "path",
+            TopologyShape::Component { .. } => "component",
+        };
+        let stored_data = match shape_data.get(entry_id) {
+            Some(JsonValue::Object(map)) => map,
+            None => {
+                return Err(GeometryReadError::Integrity(format!(
+                    "Missing data for {kind_label} {entry_id}."
+                )));
+            }
+            Some(_) => {
+                return Err(GeometryReadError::Integrity(format!(
+                    "The data of shape {entry_id} is not a map."
+                )));
+            }
+        };
+        let mut obj = stored_data.clone();
+        match entry {
+            TopologyShape::Path { id, c, n, t, s, .. } => {
+                let mut nodes = Vec::with_capacity(n.len());
+                for (index, node_id) in n.iter().enumerate() {
+                    let Some(packed_val) = positions.get(node_id) else {
+                        return Err(GeometryReadError::Integrity(format!(
+                            "Missing position for node {node_id}."
+                        )));
+                    };
+                    let Some(packed) = packed_val.as_str() else {
+                        return Err(GeometryReadError::Type(
+                            "Packed node position must be a string.".to_string(),
+                        ));
+                    };
+                    let (x, y) = decode_packed_xy(packed).map_err(GeometryReadError::Type)?;
+                    let mut node_obj = JsonMap::new();
+                    node_obj.insert("id".to_string(), JsonValue::String(node_id.clone()));
+                    node_obj.insert("x".to_string(), serde_json::json!(x));
+                    node_obj.insert("y".to_string(), serde_json::json!(y));
+                    node_obj.insert("nodetype".to_string(), JsonValue::String(t[index].clone()));
+                    node_obj.insert("smooth".to_string(), JsonValue::Bool(s[index]));
+                    nodes.push(JsonValue::Object(node_obj));
+                }
+                obj.insert("id".to_string(), JsonValue::String(id.clone()));
+                obj.insert("closed".to_string(), JsonValue::Bool(*c));
+                obj.insert("nodes".to_string(), JsonValue::Array(nodes));
+                shapes.push(JsonValue::Object(obj));
+            }
+            TopologyShape::Component { id, .. } => {
+                let valid_ref = obj
+                    .get("reference")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|r| !r.is_empty());
+                if !valid_ref {
+                    return Err(GeometryReadError::Integrity(format!(
+                        "Component {id} is missing a valid reference."
+                    )));
+                }
+                obj.insert("id".to_string(), JsonValue::String(id.clone()));
+                shapes.push(JsonValue::Object(obj));
+            }
+        }
+    }
+    Ok(shapes)
 }
 
 #[cfg(test)]

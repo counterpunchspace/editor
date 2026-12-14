@@ -7,8 +7,13 @@ use babelfont::{
     },
     BabelfontError, Font, Glyph, LayerType, NodeType,
 };
+#[cfg(test)]
+use counterpunch_core::compile::parse_automatic_sidebearing_delta;
 pub(crate) use counterpunch_core::compile::{
-    can_compile_already_filtered, sanitize_dangling_axis_references,
+    bake_automatic_sidebearing_offset_on_layer,
+    bake_automatic_sidebearing_offsets_in_font as core_bake_automatic_sidebearing_offsets,
+    can_compile_already_filtered, font_has_fip001_boolean, format_specific_string,
+    layer_is_automatic_aligned, sanitize_dangling_axis_references, shape_has_fip001_boolean,
 };
 use counterpunch_core::doc_store::normalize_babelfont_feature_code;
 use fea_rs::{
@@ -41,9 +46,6 @@ use font_introspection::{MAX_LIST_SIZE, MAX_QUERY_COUNT, MAX_REQUEST_BYTES};
 // Interpolation module
 mod interpolation;
 
-// A drawing's outline as the Y.Doc stores it (port of drawing-geometry-ydoc.ts)
-use counterpunch_core::drawing_geometry;
-
 // Rust-authored Yjs batch operations for master add / reinterpolation
 mod batch_yjs_ops;
 
@@ -55,7 +57,7 @@ pub use batch_yjs_ops::{
 // Glyph outlines module
 mod glyph_outlines;
 
-mod path_boolean;
+use counterpunch_core::path_boolean;
 
 mod cache_memory;
 
@@ -513,102 +515,6 @@ const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.alignmen
 const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.metricLeft";
 const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "metric_left";
 
-fn format_specific_string(
-    format_specific: &babelfont::FormatSpecific,
-    key: &str,
-) -> Option<String> {
-    format_specific.get(key).and_then(|value| match value {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Number(number) => Some(number.to_string()),
-        _ => None,
-    })
-}
-
-fn parse_automatic_sidebearing_delta(raw_key: &str) -> Option<f64> {
-    let input = raw_key.trim();
-    if input.is_empty() {
-        return None;
-    }
-    // Mirror JS parseMetricsKey: "==+N" normalizes to "=+N" by dropping one '='.
-    let stripped = input
-        .strip_prefix("==")
-        .or_else(|| input.strip_prefix('='))?;
-    if stripped.starts_with('+') || stripped.starts_with('-') {
-        return stripped.parse::<f64>().ok().filter(|v| v.is_finite());
-    }
-    None
-}
-
-fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
-    match component
-        .format_specific
-        .get(GLYPHS_COMPONENT_ALIGNMENT_KEY)
-    {
-        Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
-        Some(serde_json::Value::String(text)) => text.trim() == "1",
-        _ => false,
-    }
-}
-
-fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
-    if layer.shapes.is_empty() {
-        return false;
-    }
-    let mut saw_component = false;
-    for shape in &layer.shapes {
-        match shape {
-            babelfont::Shape::Component(component) => {
-                saw_component = true;
-                if !component_has_explicit_automatic_alignment(component) {
-                    return false;
-                }
-            }
-            babelfont::Shape::Path(_) => return false,
-            // Opaque format-specific data is not an outline; it doesn't affect alignment.
-            babelfont::Shape::FormatSpecific(_) => {}
-        }
-    }
-    saw_component
-}
-
-fn automatic_left_sidebearing_delta(
-    layer: &babelfont::Layer,
-    glyph_left_key: &Option<String>,
-) -> f64 {
-    format_specific_string(&layer.format_specific, GLYPHS_LAYER_METRIC_LEFT_KEY)
-        .or_else(|| glyph_left_key.clone())
-        .as_deref()
-        .and_then(parse_automatic_sidebearing_delta)
-        .unwrap_or(0.0)
-}
-
-fn bake_automatic_sidebearing_offset_on_layer(
-    layer: &mut babelfont::Layer,
-    glyph_left_key: &Option<String>,
-) {
-    if !layer_is_automatic_aligned(layer) {
-        return;
-    }
-
-    let left_delta = automatic_left_sidebearing_delta(layer, glyph_left_key);
-    if left_delta.abs() <= f64::EPSILON {
-        return;
-    }
-
-    for shape in &mut layer.shapes {
-        if let babelfont::Shape::Component(component) = shape {
-            component.transform.translation.0 += left_delta;
-        }
-    }
-}
-
-/// Local-only compile-read bake of logical automatic `=+/-=` layers.
-///
-/// Resting Y.Doc / canonical caches keep unoffset component translates. Fontc
-/// needs the physical view: shift every automatic component translation X by
-/// the left `=+/-=` delta. Width already includes both adjustments in the
-/// logical resting model, so it is left untouched. Overlay layers are already
-/// physical (`Layer.toCompileJSON`) and must be skipped.
 fn bake_automatic_sidebearing_offsets_in_font(
     font: &mut babelfont::Font,
     skip_layers: &HashSet<LayerTarget>,
@@ -617,26 +523,7 @@ fn bake_automatic_sidebearing_offsets_in_font(
         .iter()
         .map(|target| (target.glyph_name.as_str(), target.layer_id.as_str()))
         .collect();
-    let has_skips = !skip_set.is_empty();
-    for glyph in font.glyphs.iter_mut() {
-        let mut glyph_left_key: Option<Option<String>> = None;
-        for layer in &mut glyph.layers {
-            if !layer_is_automatic_aligned(layer) {
-                continue;
-            }
-            if has_skips {
-                if let Some(layer_id) = layer.id.as_deref() {
-                    if skip_set.contains(&(glyph.name.as_str(), layer_id)) {
-                        continue;
-                    }
-                }
-            }
-            let left_key = glyph_left_key.get_or_insert_with(|| {
-                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY)
-            });
-            bake_automatic_sidebearing_offset_on_layer(layer, left_key);
-        }
-    }
+    core_bake_automatic_sidebearing_offsets(font, &skip_set);
 }
 
 /// Merge already-physical preview overlay layers, then bake remaining logical
@@ -658,25 +545,6 @@ fn prepare_compile_facing_font(
     }
     bake_automatic_sidebearing_offsets_in_font(&mut font, &skip_layers);
     Ok(font)
-}
-
-fn shape_has_fip001_boolean(shape: &babelfont::Shape) -> bool {
-    match shape {
-        babelfont::Shape::Path(path) => {
-            path_is_subtraction(path) || path.format_specific.contains_key("fip001-boolean")
-        }
-        babelfont::Shape::Component(comp) => comp.format_specific.contains_key("fip001-boolean"),
-        babelfont::Shape::FormatSpecific(fs) => fs.contains_key("fip001-boolean"),
-    }
-}
-
-fn font_has_fip001_boolean(font: &babelfont::Font) -> bool {
-    font.glyphs.iter().any(|glyph| {
-        glyph
-            .layers
-            .iter()
-            .any(|layer| layer.shapes.iter().any(shape_has_fip001_boolean))
-    })
 }
 
 /// Borrow `SUBSET_FONT_CACHE` only when it is strictly fresh against both
@@ -1154,106 +1022,13 @@ fn store_subset_font_cache(
 /// a drawing), so it reads as FreeFloating; a `master` that is present but
 /// malformed is refused. Whether the drawing is a background is read from
 /// its own `is_background`.
-fn validate_drawing_identity(layer_id: &str, layer_json: &serde_json::Value) -> Result<(), String> {
-    let is_background = layer_json
-        .get("is_background")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    validate_drawing_identity_as(layer_id, layer_json, is_background)
-}
-
-/// The identity check of `validate_drawing_identity`, with the background
-/// flag given. It matches `describeDrawingStationViolation` in the webapp
-/// exactly: a FreeFloating link is valid; a DefaultForMaster or
-/// AssociatedWithMaster link must name a station as a string, which may be
-/// empty only for a background drawing (Babelfont writes a background's link
-/// with an empty station id; it belongs to its foreground drawing through
-/// `background_layer_id`); any other link is refused.
-fn validate_drawing_identity_as(
-    layer_id: &str,
-    layer_json: &serde_json::Value,
-    is_background: bool,
-) -> Result<(), String> {
-    let Some(fields) = layer_json.as_object() else {
-        return Err(format!("drawing {layer_id} is not an object"));
-    };
-    match fields.get("id") {
-        Some(serde_json::Value::String(id)) if id == layer_id => {}
-        Some(serde_json::Value::String(id)) if !id.is_empty() => {
-            return Err(format!(
-                "drawing {layer_id} carries the id {id:?} of another drawing"
-            ));
-        }
-        Some(_) => return Err(format!("drawing {layer_id} has an invalid id")),
-        None => return Err(format!("drawing {layer_id} is missing its id")),
-    }
-    match fields.get("width") {
-        Some(width) if width.as_f64().is_some_and(f64::is_finite) => {}
-        Some(width) => {
-            return Err(format!(
-                "drawing {layer_id} has a width that is not a finite number: {width}"
-            ));
-        }
-        None => return Err(format!("drawing {layer_id} is missing its width")),
-    }
-    match fields.get("master") {
-        // Babelfont writes a FreeFloating link by leaving `master` out.
-        None => Ok(()),
-        Some(master) => validate_station_link(layer_id, master, is_background),
-    }
-}
-
-/// The station link a drawing stores, reading an absent `master` as the
-/// FreeFloating link Babelfont encodes that way. A `master` that is present
-/// but not an object is refused, never replaced.
-pub(crate) fn drawing_station_link(
-    layer_id: &str,
-    layer_json: &serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    match layer_json.get("master") {
-        None => Ok(serde_json::json!({ "type": "FreeFloating" })),
-        Some(master) if master.is_object() => Ok(master.clone()),
-        Some(_) => Err(format!("drawing {layer_id} master is not a station link")),
-    }
-}
-
-/// Err unless `master` is a valid station link, by the rule of
-/// `describeDrawingStationViolation` in the webapp (see
-/// `validate_drawing_identity_as`).
-fn validate_station_link(
-    layer_id: &str,
-    master: &serde_json::Value,
-    is_background: bool,
-) -> Result<(), String> {
-    let Some(master) = master.as_object() else {
-        return Err(format!("drawing {layer_id} master is not a station link"));
-    };
-    match master.get("type").and_then(serde_json::Value::as_str) {
-        Some("FreeFloating") => Ok(()),
-        Some("DefaultForMaster") | Some("AssociatedWithMaster") => {
-            match master.get("master").and_then(serde_json::Value::as_str) {
-                Some(station) if !station.is_empty() || is_background => Ok(()),
-                _ => Err(format!("drawing {layer_id} master names no station")),
-            }
-        }
-        _ => Err(format!("drawing {layer_id} master has no known type")),
-    }
-}
+pub(crate) use counterpunch_core::ydoc_write::{
+    drawing_station_link, ids_in_order, items_in_order, validate_drawing_identity,
+    validate_drawing_identity_as, validate_station_link,
+};
 
 fn parse_packed_node_position(packed: &str) -> Option<(f64, f64)> {
-    let mut parts = packed.split(' ');
-    let x = parts
-        .next()
-        .and_then(|part| part.parse::<f64>().ok())
-        .filter(|value| value.is_finite())?;
-    let y = parts
-        .next()
-        .and_then(|part| part.parse::<f64>().ok())
-        .filter(|value| value.is_finite())?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((x, y))
+    counterpunch_core::drawing_geometry::decode_packed_xy(packed).ok()
 }
 
 fn apply_node_positions_by_id_to_layer_shapes(
@@ -6376,31 +6151,7 @@ fn reconstruct_normalized_layer_geometry(
         .get("geometryTopology")
         .and_then(|value| value.as_str())
         .ok_or_else(|| "geometryTopology must be a JSON string".to_string())?;
-    let topology: serde_json::Value = serde_json::from_str(topology_raw)
-        .map_err(|err| format!("geometryTopology is not valid JSON: {err}"))?;
-    let version = topology
-        .get("v")
-        .and_then(|value| value.as_u64())
-        .ok_or_else(|| "geometryTopology is missing version".to_string())?;
-    if version != 1 {
-        return Err(format!("Unknown geometry topology version {version}"));
-    }
-    let generation = topology
-        .get("g")
-        .and_then(|value| value.as_u64())
-        .ok_or_else(|| "geometryTopology is missing generation".to_string())?;
-    if generation > 9_007_199_254_740_991 {
-        return Err("geometryTopology generation is out of range".to_string());
-    }
-    let topology_shapes = topology
-        .get("shapes")
-        .and_then(|value| value_as_array(value))
-        .ok_or_else(|| "geometryTopology.shapes must be an array".to_string())?;
-
-    // Read the id maps in place; the layer is only changed once every shape
-    // reconstructs. Every writer creates both maps together with the first
-    // `geometryTopology`, even for a drawing without shapes, so a topology
-    // without either map lost it: it is never read as empty.
+    let topology = counterpunch_core::drawing_geometry::decode_geometry_topology(topology_raw)?;
     let positions = match layer_obj.get("nodePositionsById") {
         Some(serde_json::Value::Object(map)) => map,
         Some(_) => return Err("nodePositionsById must be an object".to_string()),
@@ -6411,141 +6162,15 @@ fn reconstruct_normalized_layer_geometry(
         Some(_) => return Err("shapeDataById must be an object".to_string()),
         None => return Err("geometryTopology is stored without shapeDataById".to_string()),
     };
-
-    let mut shapes = Vec::with_capacity(topology_shapes.len());
-    let mut seen_shape_ids = std::collections::HashSet::new();
-    let mut seen_node_ids = std::collections::HashSet::new();
-    for entry in topology_shapes {
-        let serde_json::Value::Object(shape_topo) = entry else {
-            return Err("geometry shape entries must be objects".to_string());
-        };
-        let id = shape_topo
-            .get("id")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| "geometry shape is missing id".to_string())?;
-        if !seen_shape_ids.insert(id.to_string()) {
-            return Err(format!("Duplicate shape id {id}"));
-        }
-        let kind = shape_topo
-            .get("k")
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| format!("geometry shape {id} is missing its kind"))?;
-        // Every writer stores a data entry for each shape, an empty one for
-        // a path without extra fields. A missing entry is lost data, never an
-        // empty shape.
-        let mut shape = match shape_data.get(id) {
-            Some(serde_json::Value::Object(data)) => data.clone(),
-            Some(_) => return Err(format!("shapeDataById.{id} must be an object")),
-            None => return Err(format!("Missing data for shape {id}")),
-        };
-        shape.insert("id".to_string(), serde_json::Value::String(id.to_string()));
-        if kind == "P" {
-            let closed = shape_topo
-                .get("c")
-                .and_then(|value| value.as_bool())
-                .ok_or_else(|| format!("Path {id} closed flag must be a boolean"))?;
-            let node_ids = shape_topo
-                .get("n")
-                .and_then(|value| value_as_array(value))
-                .ok_or_else(|| format!("Path {id} is missing node order"))?;
-            let types = shape_topo
-                .get("t")
-                .and_then(|value| value_as_array(value))
-                .ok_or_else(|| format!("Path {id} is missing node types"))?;
-            if node_ids.len() != types.len() {
-                return Err(format!("Path {id} node/type length mismatch"));
-            }
-            // `splitShapesForYDoc` has always written one smooth flag per
-            // node, `false` included, so a path without them lost them.
-            let smooth = shape_topo
-                .get("s")
-                .and_then(|value| value_as_array(value))
-                .ok_or_else(|| format!("Path {id} is missing smooth flags"))?;
-            if smooth.len() != node_ids.len() {
-                return Err(format!("Path {id} smooth-flag length mismatch"));
-            }
-            if smooth.iter().any(|flag| !flag.is_boolean()) {
-                return Err(format!("Path {id} smooth flags must be booleans"));
-            }
-            let mut nodes = Vec::with_capacity(node_ids.len());
-            for (index, node_id_value) in node_ids.iter().enumerate() {
-                let node_id = node_id_value
-                    .as_str()
-                    .ok_or_else(|| "Node ids must be strings".to_string())?;
-                if !seen_node_ids.insert(node_id.to_string()) {
-                    return Err(format!("Duplicate node id {node_id}"));
-                }
-                let packed = positions
-                    .get(node_id)
-                    .and_then(|value| value.as_str())
-                    .ok_or_else(|| format!("Missing position for node {node_id}"))?;
-                let mut packed_parts = packed.split(' ');
-                let x = packed_parts
-                    .next()
-                    .and_then(|part| part.parse::<f64>().ok())
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| format!("Invalid packed position for {node_id}"))?;
-                let y = packed_parts
-                    .next()
-                    .and_then(|part| part.parse::<f64>().ok())
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| format!("Invalid packed position for {node_id}"))?;
-                if packed_parts.next().is_some() {
-                    return Err(format!("Invalid packed position for {node_id}"));
-                }
-                let nodetype = types
-                    .get(index)
-                    .and_then(|value| value.as_str())
-                    .filter(|value| {
-                        matches!(
-                            value.to_ascii_lowercase().as_str(),
-                            "move" | "line" | "curve" | "qcurve" | "offcurve"
-                        )
-                    })
-                    .ok_or_else(|| format!("Invalid node type for {node_id}"))?;
-                let is_smooth = smooth
-                    .get(index)
-                    .and_then(|value| value.as_bool())
-                    .ok_or_else(|| format!("Invalid smooth flag for {node_id}"))?;
-                let mut node = serde_json::Map::new();
-                node.insert(
-                    "id".to_string(),
-                    serde_json::Value::String(node_id.to_string()),
-                );
-                node.insert("x".to_string(), serde_json::json!(x));
-                node.insert("y".to_string(), serde_json::json!(y));
-                node.insert(
-                    "nodetype".to_string(),
-                    serde_json::Value::String(nodetype.to_string()),
-                );
-                node.insert("smooth".to_string(), serde_json::Value::Bool(is_smooth));
-                nodes.push(serde_json::Value::Object(node));
-            }
-            shape.insert("nodes".to_string(), serde_json::Value::Array(nodes));
-            shape.insert("closed".to_string(), serde_json::Value::Bool(closed));
-        } else if kind == "C" {
-            if !shape
-                .get("reference")
-                .and_then(|value| value.as_str())
-                .is_some_and(|value| !value.is_empty())
-            {
-                return Err(format!("Component {id} is missing a valid reference"));
-            }
-        } else {
-            return Err(format!("Unknown geometry shape kind {kind}"));
-        }
-        shapes.push(serde_json::Value::Object(shape));
-    }
-
+    let shapes = counterpunch_core::drawing_geometry::reconstruct_shapes_from_geometry(
+        &topology, positions, shape_data, false,
+    )
+    .map_err(|err| err.message().to_string())?;
     layer_obj.insert("shapes".to_string(), serde_json::Value::Array(shapes));
     layer_obj.remove("geometryTopology");
     layer_obj.remove("nodePositionsById");
     layer_obj.remove("shapeDataById");
     Ok(())
-}
-
-fn value_as_array(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
-    value.as_array()
 }
 
 /// Reconstruct a flat JSON array from an indexed-map structure
@@ -6589,44 +6214,7 @@ fn reconstruct_indexed_map_array(
 /// no interleaving produces: writers add an item only with a fresh id and
 /// its order entry in one transaction, and edit an existing item field by
 /// field, never by a new map. Those are damage and an error.
-pub(crate) fn ids_in_order<'a>(
-    by_id: &serde_json::Map<String, serde_json::Value>,
-    order: &'a [serde_json::Value],
-    by_id_key: &str,
-    order_key: &str,
-) -> Result<Vec<&'a str>, String> {
-    let mut listed: HashSet<&str> = HashSet::with_capacity(order.len());
-    let mut ids: Vec<&str> = Vec::with_capacity(order.len());
-    for id_val in order {
-        let id = id_val
-            .as_str()
-            .ok_or_else(|| format!("{order_key} holds an id that is not a string: {id_val}"))?;
-        if !listed.insert(id) || !by_id.contains_key(id) {
-            continue;
-        }
-        ids.push(id);
-    }
-    if let Some(unlisted) = by_id.keys().find(|id| !listed.contains(id.as_str())) {
-        return Err(format!(
-            "{by_id_key} holds {unlisted}, which {order_key} does not list"
-        ));
-    }
-    Ok(ids)
-}
-
-/// The items of `by_id` in the sequence `order` lists them, by the rule of
-/// `ids_in_order`.
-fn items_in_order(
-    by_id: &serde_json::Map<String, serde_json::Value>,
-    order: &[serde_json::Value],
-    by_id_key: &str,
-    order_key: &str,
-) -> Result<Vec<serde_json::Value>, String> {
-    Ok(ids_in_order(by_id, order, by_id_key, order_key)?
-        .into_iter()
-        .filter_map(|id| by_id.get(id).cloned())
-        .collect())
-}
+// `ids_in_order` and `items_in_order` live in `counterpunch_core::ydoc_write`.
 
 /// Every writer stores an anchor's id inside the anchor, under the key it
 /// is stored by (`applyIndexedMapArray`, `drawingToYMap`, and

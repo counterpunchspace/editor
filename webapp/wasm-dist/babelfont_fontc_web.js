@@ -339,6 +339,35 @@ export function compile_preview_cached_font_from_last_layout_closure(options) {
 }
 
 /**
+ * Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
+ * @param {string} raw_key
+ * @param {string} glyph_names_json
+ * @returns {string}
+ */
+export function core_parse_metrics_key(raw_key, glyph_names_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(raw_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(glyph_names_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.core_parse_metrics_key(ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
  * [`ufo_glyph_files_for_paths`] for a designspace project: the glyphs that
  * changed `.glif` files belong to, with each glyph's files in every UFO.
  * @param {string} document
@@ -1931,21 +1960,6 @@ export function get_debug_cached_font_bytes(font_hash) {
 }
 
 /**
- * Get variation axes from compiled font bytes
- *
- * Returns a JSON array of axis objects:
- * ```json
- * [
- *   { "tag": "wght", "name": "Weight", "min": 100, "max": 900, "default": 400 },
- *   { "tag": "wdth", "name": "Width", "min": 75, "max": 125, "default": 100 }
- * ]
- * ```
- *
- * # Arguments
- * * `font_bytes` - Compiled TTF/OTF font bytes
- *
- * # Returns
- * * `String` - JSON array of axis objects
  * @param {Uint8Array} font_bytes
  * @returns {string}
  */
@@ -1996,14 +2010,6 @@ export function get_font_features_with_tables(font_bytes) {
 }
 
 /**
- * Get glyph name by ID from compiled font bytes
- *
- * # Arguments
- * * `font_bytes` - Compiled TTF/OTF font bytes
- * * `glyph_id` - The glyph ID to look up
- *
- * # Returns
- * * `String` - The glyph name, or ".notdef" if not found
  * @param {Uint8Array} font_bytes
  * @param {number} glyph_id
  * @returns {string}
@@ -2030,13 +2036,6 @@ export function get_glyph_name(font_bytes, glyph_id) {
 }
 
 /**
- * Get glyph order (array of all glyph names) from compiled font bytes
- *
- * # Arguments
- * * `font_bytes` - Compiled TTF/OTF font bytes
- *
- * # Returns
- * * `Vec<String>` - Array of glyph names in glyph order
  * @param {Uint8Array} font_bytes
  * @returns {string[]}
  */
@@ -3246,6 +3245,65 @@ export function ydoc_hydrate_local_glyphs_from_shared_worker(handle, pairs_json,
 }
 
 /**
+ * Reconstruct flat Babelfont `shapes` JSON from `(topology, positions, shapeData)`.
+ * @param {string} topology_json
+ * @param {string} positions_json
+ * @param {string} shape_data_json
+ * @returns {string}
+ */
+export function ydoc_reconstruct_shapes_from_geometry(topology_json, positions_json, shape_data_json) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passStringToWasm0(topology_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(positions_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(shape_data_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.ydoc_reconstruct_shapes_from_geometry(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * Split flat Babelfont `shapes` JSON into `{ topology, positions, shapeData }`
+ * using `counterpunch_core::drawing_geometry::split_shapes_for_ydoc`.
+ * @param {string} shapes_json
+ * @returns {string}
+ */
+export function ydoc_split_shapes_for_ydoc(shapes_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(shapes_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.ydoc_split_shapes_for_ydoc(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
  * @param {Uint8Array} update
  * @param {string} document_id
  */
@@ -3509,6 +3567,21 @@ export function yjs_split_update(update, target_bytes, max_bytes) {
  */
 export function yrs_array_delete(handle, arr_id, index, len) {
     const ret = wasm.yrs_array_delete(handle, arr_id, index, len);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Diff a `YrsArray` in place against a JSON array using LCS (`counterpunch_core::ydoc_write::diff_json_array`).
+ * @param {number} handle
+ * @param {number} array_id
+ * @param {string} items_json
+ */
+export function yrs_array_diff_json(handle, array_id, items_json) {
+    const ptr0 = passStringToWasm0(items_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_array_diff_json(handle, array_id, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -4283,6 +4356,18 @@ export function yrs_doc_unsent_row_is_integrated(handle, update) {
 }
 
 /**
+ * Assert normalized drawing geometry completeness directly on a `YrsMap` inside `YRS_DOC_ARENA`.
+ * @param {number} handle
+ * @param {number} map_id
+ */
+export function yrs_map_assert_drawing_geometry_complete(handle, map_id) {
+    const ret = wasm.yrs_map_assert_drawing_geometry_complete(handle, map_id);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
  * @param {number} handle
  * @param {number} map_id
  */
@@ -4374,6 +4459,26 @@ export function yrs_map_keys(handle, map_id) {
 }
 
 /**
+ * Read normalized drawing geometry directly from a `YrsMap` inside `YRS_DOC_ARENA`.
+ * Returns `None` if the map has no `geometryTopology`.
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {string | undefined}
+ */
+export function yrs_map_read_drawing_geometry(handle, map_id) {
+    const ret = wasm.yrs_map_read_drawing_geometry(handle, map_id);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    let v1;
+    if (ret[0] !== 0) {
+        v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    }
+    return v1;
+}
+
+/**
  * @param {number} handle
  * @param {number} map_id
  * @returns {string}
@@ -4430,6 +4535,24 @@ export function yrs_map_replace_from_json(handle, map_id, obj_json) {
     const ptr0 = passStringToWasm0(obj_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.yrs_map_replace_from_json(handle, map_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Write a `YrsMap` entry by diffing/replacing JSON in place using `counterpunch_core::ydoc_write`.
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @param {string} value_json
+ */
+export function yrs_map_replace_json_entry(handle, map_id, key, value_json) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_replace_json_entry(handle, map_id, ptr0, len0, ptr1, len1);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
@@ -4557,6 +4680,21 @@ export function yrs_map_sync_glyph_json(handle, map_id, glyph_json) {
     const ptr0 = passStringToWasm0(glyph_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.yrs_map_sync_glyph_json(handle, map_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * Write normalized drawing geometry directly into a `YrsMap` inside `YRS_DOC_ARENA`.
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} shapes_json
+ */
+export function yrs_map_write_drawing_geometry(handle, map_id, shapes_json) {
+    const ptr0 = passStringToWasm0(shapes_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_write_drawing_geometry(handle, map_id, ptr0, len0);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }

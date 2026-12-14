@@ -7,10 +7,12 @@
 
 pub mod doc_store;
 pub mod error;
+pub mod font_reader;
 pub mod handles;
 pub mod kerning;
 pub mod layer;
 pub mod metrics;
+pub mod path_boolean;
 pub mod path_ops;
 pub mod preflight;
 pub mod recomposition;
@@ -31,6 +33,8 @@ pub mod update_integrity;
 pub mod update_split;
 #[cfg(feature = "ydoc")]
 pub mod ydoc;
+#[cfg(feature = "ydoc")]
+pub mod ydoc_write;
 #[cfg(feature = "ydoc")]
 pub mod yjs_utils;
 

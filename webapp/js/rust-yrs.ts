@@ -482,6 +482,10 @@ function isBatchablePrelim(val: unknown): boolean {
 export abstract class YrsAbstractType {
     protected _doc: RustYrsDoc | null = null;
     protected _refId = 0;
+
+    get rustRefId(): number {
+        return this._refId;
+    }
     /** Parent container (if known from traversal/insertion). */
     parent: YrsAbstractType | null = null;
     /** @internal Key under which this container sits in its parent map. */
@@ -938,10 +942,27 @@ export class YrsArray<T = unknown> extends YrsAbstractType {
 
     /** @internal */
     _attachOnly(doc: RustYrsDoc, refId: number): void {
+        const pending = this._prelim;
         this._doc = doc;
         this._refId = refId;
         this._prelim = null;
         doc._registerArray(refId, this);
+        if (pending && pending.length > 0) {
+            for (let i = 0; i < pending.length; i += 1) {
+                const item = pending[i];
+                if (item instanceof YrsMap && !item.doc) {
+                    const raw = backend().yrs_array_get(doc.handle, refId, i);
+                    if (isYrsRefTag(raw) && raw.__yrsRef === 'map') {
+                        item._attachOnly(doc, raw.id);
+                    }
+                } else if (item instanceof YrsArray && !item.doc) {
+                    const raw = backend().yrs_array_get(doc.handle, refId, i);
+                    if (isYrsRefTag(raw) && raw.__yrsRef === 'array') {
+                        item._attachOnly(doc, raw.id);
+                    }
+                }
+            }
+        }
     }
 
     /** @internal */

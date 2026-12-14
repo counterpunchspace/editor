@@ -1,7 +1,12 @@
-use crate::drawing_geometry::{
-    decode_geometry_topology, encode_geometry_topology, next_generation, split_shapes_for_ydoc,
-    DRAWING_GEOMETRY_TOPOLOGY_KEY, DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+#[cfg(test)]
+use counterpunch_core::drawing_geometry::{
+    DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
 };
+#[cfg(test)]
+use counterpunch_core::ydoc_write::{
+    array_edits, invalid_width_write, ArrayEdit, DRAWING_INDEXED_COLLECTIONS,
+};
+use counterpunch_core::ydoc_write::{self as core_ydoc_write, keyed_entry_id, KeptEntries};
 use crate::interpolation::interpolate_glyph_layer;
 use crate::update_integrity::apply_update_with_integrity;
 use crate::{
@@ -276,17 +281,13 @@ fn layer_json_from_core<T: ReadTxn>(
         .map_err(|error| JsValue::from_str(&error))
 }
 
+#[inline]
+fn to_js_err(error: String) -> JsValue {
+    JsValue::from_str(&error)
+}
+
 fn glyph_root_maps(txn: &yrs::TransactionMut) -> Result<(yrs::MapRef, yrs::MapRef), JsValue> {
-    let glyph_map = txn
-        .get_map("glyph")
-        .ok_or_else(|| JsValue::from_str("Missing glyph map in glyph Y.Doc"))?;
-    let layers_value = glyph_map
-        .get(txn, "layers")
-        .ok_or_else(|| JsValue::from_str("Glyph has no layers map"))?;
-    let yrs::types::Value::YMap(layers_map) = layers_value else {
-        return Err(JsValue::from_str("Glyph layers entry is not a Y.Map"));
-    };
-    Ok((glyph_map, layers_map))
+    core_ydoc_write::glyph_root_maps(txn).map_err(to_js_err)
 }
 
 fn merge_json_map(
@@ -294,87 +295,12 @@ fn merge_json_map(
     map: &yrs::MapRef,
     object: &JsonMap<String, JsonValue>,
 ) -> Result<(), JsValue> {
-    for (key, value) in object {
-        merge_json_map_entry(txn, map, key, value)?;
-    }
-    Ok(())
+    core_ydoc_write::merge_json_map(txn, map, object).map_err(to_js_err)
 }
 
-/// JSON equality that treats `434` and `434.0` as the same number, the way
-/// a Yjs round trip does.
+#[cfg(test)]
 fn json_values_equal(left: &JsonValue, right: &JsonValue) -> bool {
-    match (left, right) {
-        (JsonValue::Number(left), JsonValue::Number(right)) => left.as_f64() == right.as_f64(),
-        (JsonValue::Array(left), JsonValue::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| json_values_equal(left, right))
-        }
-        (JsonValue::Object(left), JsonValue::Object(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(key, value)| {
-                    right
-                        .get(key)
-                        .is_some_and(|other| json_values_equal(value, other))
-                })
-        }
-        _ => left == right,
-    }
-}
-
-/// Whether `map[key]` already holds `value`. Writing an equal value again
-/// would make a new item and delete the old one for nothing.
-fn map_entry_equals<T: ReadTxn>(
-    txn: &T,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<bool, JsValue> {
-    match map.get(txn, key) {
-        None => Ok(false),
-        Some(existing) => crate::yrs_value_to_json(existing, txn)
-            .map(|existing| json_values_equal(&existing, value))
-            .map_err(|error| JsValue::from_str(&format!("Refusing to write {}: {}", key, error))),
-    }
-}
-
-/// A drawing's `width` is only ever written as a finite number.
-fn invalid_width_write(key: &str, value: &JsonValue) -> Option<String> {
-    (key == "width" && !value.as_f64().is_some_and(f64::is_finite)).then(|| {
-        format!(
-            "Refusing to write a width that is not a finite number: {}",
-            value
-        )
-    })
-}
-
-fn write_non_object_json_map_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    match value {
-        JsonValue::Array(items) => {
-            write_json_array_entry(txn, map, key, items)?;
-        }
-        JsonValue::String(text) => {
-            map.insert(txn, key, text.clone());
-        }
-        JsonValue::Number(number) => {
-            map.insert(txn, key, json_number_to_any(number)?);
-        }
-        JsonValue::Bool(flag) => {
-            map.insert(txn, key, *flag);
-        }
-        JsonValue::Null => {
-            map.insert(txn, key, Any::Null);
-        }
-        JsonValue::Object(_) => unreachable!("objects handled by caller"),
-    }
-    Ok(())
+    core_ydoc_write::json_values_equal(left, right)
 }
 
 fn merge_json_map_entry(
@@ -383,604 +309,45 @@ fn merge_json_map_entry(
     key: &str,
     value: &JsonValue,
 ) -> Result<(), JsValue> {
-    if let Some(error) = invalid_width_write(key, value) {
-        return Err(JsValue::from_str(&error));
-    }
-    if !value.is_object() && map_entry_equals(txn, map, key, value)? {
-        return Ok(());
-    }
-    if let JsonValue::Object(object) = value {
-        if let Some(yrs::types::Value::YMap(existing)) = map.get(txn, key) {
-            merge_json_map(txn, &existing, object)?;
-        } else {
-            set_json_map_entry(txn, map, key, value)?;
-        }
-        return Ok(());
-    }
-    write_non_object_json_map_entry(txn, map, key, value)
+    core_ydoc_write::merge_json_map_entry(txn, map, key, value).map_err(to_js_err)
 }
 
-/// Fixed-arity / positional Babelfont arrays (`(f64, f64)` / `(u16, u16)` /
-/// `[u8; 10]` / `Axis.map` / positional `axisRules`).
-/// Mutating these in place via `diff_json_array` merges concurrent inserts into
-/// over-length `Y.Array`s, which breaks tuple/fixed-array deserialization,
-/// `PiecewiseLinearMap` (`DuplicateMapInput`), or positional `axisRules`
-/// alignment. Replacing the `Y.Map` key atomically uses LWW so concurrent
-/// updates always converge to a single valid `Y.Array` (matching
-/// `ATOMIC_TUPLE_ARRAY_KEYS` in `webapp/js/change-bridge-ydoc.ts`).
-const ATOMIC_TUPLE_ARRAY_KEYS: &[&str] = &[
-    "translation",
-    "scale",
-    "skew",
-    "version",
-    "os2_panose",
-    "map",
-    "axisRules",
-];
-
-/// Write `items` as `map[key]`. A stored Y.Array is edited in place, never
-/// replaced: a collaborator may be appending to it at the same time (an
-/// anchor added to `anchorOrder`), and a replacement would drop their entry
-/// while their item stays in the matching `*ById` map. Fixed-arity tuple
-/// arrays (`ATOMIC_TUPLE_ARRAY_KEYS`) are the exception and are replaced
-/// atomically so concurrent writes never duplicate elements.
-fn write_json_array_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    items: &[JsonValue],
-) -> Result<(), JsValue> {
-    if ATOMIC_TUPLE_ARRAY_KEYS.contains(&key) {
-        if map.get(txn, key).is_some()
-            && map_entry_equals(txn, map, key, &JsonValue::Array(items.to_vec()))?
-        {
-            return Ok(());
-        }
-        let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
-        return fill_json_array(txn, &child, items);
-    }
-    if let Some(yrs::types::Value::YArray(existing)) = map.get(txn, key) {
-        return diff_json_array(txn, &existing, items);
-    }
-    let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
-    fill_json_array(txn, &child, items)
-}
-
-/// One step that turns a stored array into the written one.
-#[derive(Debug, PartialEq)]
-enum ArrayEdit {
-    Keep,
-    Delete,
-    Insert(usize),
-}
-
-/// The steps from `current` to `next` along their longest common
-/// subsequence, in array order: the same edit `diffYArrayOrder` and
-/// `diffYArray` make in `change-bridge-ydoc.ts`. Only entries the write
-/// moves or drops are deleted, so an entry a collaborator inserts
-/// concurrently stays where they put it.
-fn array_edits(current: &[JsonValue], next: &[JsonValue]) -> Vec<ArrayEdit> {
-    let (m, n) = (current.len(), next.len());
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in 1..=m {
-        for j in 1..=n {
-            dp[i][j] = if json_values_equal(&current[i - 1], &next[j - 1]) {
-                dp[i - 1][j - 1] + 1
-            } else {
-                dp[i - 1][j].max(dp[i][j - 1])
-            };
-        }
-    }
-    let mut edits = Vec::with_capacity(m.max(n));
-    let (mut i, mut j) = (m, n);
-    while i > 0 || j > 0 {
-        if i > 0 && j > 0 && json_values_equal(&current[i - 1], &next[j - 1]) {
-            edits.push(ArrayEdit::Keep);
-            i -= 1;
-            j -= 1;
-        } else if j > 0 && (i == 0 || dp[i][j - 1] >= dp[i - 1][j]) {
-            edits.push(ArrayEdit::Insert(j - 1));
-            j -= 1;
-        } else {
-            edits.push(ArrayEdit::Delete);
-            i -= 1;
-        }
-    }
-    edits.reverse();
-    edits
-}
-
-/// Edit the stored Y.Array `array` in place until it holds `next`.
-fn diff_json_array(
-    txn: &mut yrs::TransactionMut,
-    array: &yrs::ArrayRef,
-    next: &[JsonValue],
-) -> Result<(), JsValue> {
-    let current = array
-        .iter(txn)
-        .map(|value| crate::yrs_value_to_json(value, txn))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| JsValue::from_str(&error))?;
-    let mut cursor: u32 = 0;
-    for edit in array_edits(&current, next) {
-        match edit {
-            ArrayEdit::Keep => cursor += 1,
-            ArrayEdit::Delete => array.remove(txn, cursor),
-            ArrayEdit::Insert(index) => {
-                insert_json_array_value(txn, array, cursor, &next[index])?;
-                cursor += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The key of a keyed entry (a station's or instance's `id`, an axis's
-/// `tag`), `None` for any other value.
-fn keyed_entry_id<'a>(value: &'a JsonValue, key_field: &str) -> Option<&'a str> {
-    value.get(key_field).and_then(JsonValue::as_str)
-}
-
-/// What a keyed list write does to the entries it keeps.
-#[derive(Clone, Copy)]
-enum KeptEntries<'a> {
-    /// Leave them as stored (the worker's copy of them may be stale).
-    Untouched,
-    /// Merge only these fields into each stored entry, in place.
-    Fields(&'a [&'a str]),
-    /// Merge every field of the written entry into the stored one, in place.
-    Merged,
-}
-
-/// Add and remove entries of a stored list of keyed maps (`font.masters`,
-/// `font.instances`, `font.axes`) so it lists the keys of `next` in their
-/// order, and edit the entries it keeps in place as `kept` says. A kept
-/// entry is never deleted and inserted again: a collaborator may be editing
-/// a station's kerning or metrics at the same time, and a replacement would
-/// drop their edit. An entry without its key is refused.
-fn sync_keyed_array(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    next: &[JsonValue],
-    key_field: &str,
-    kept: KeptEntries,
-) -> Result<(), JsValue> {
-    let array = match map.get(txn, key) {
-        Some(yrs::types::Value::YArray(array)) => array,
-        None => {
-            let child: yrs::ArrayRef = map.insert(txn, key, ArrayPrelim::from(Vec::<Any>::new()));
-            return fill_json_array(txn, &child, next);
-        }
-        Some(_) => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write {}: the stored entry is not a Y.Array",
-                key
-            )))
-        }
-    };
-    let id_of = |value: &JsonValue, which: &str| {
-        keyed_entry_id(value, key_field)
-            .map(|id| JsonValue::String(id.to_string()))
-            .ok_or_else(|| {
-                JsValue::from_str(&format!(
-                    "Refusing to write {}: a {} entry has no {}",
-                    key, which, key_field
-                ))
-            })
-    };
-    let current_ids = array
-        .iter(txn)
-        .map(|value| {
-            crate::yrs_value_to_json(value, txn)
-                .map_err(|error| JsValue::from_str(&error))
-                .and_then(|value| id_of(&value, "stored"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let next_ids = next
-        .iter()
-        .map(|value| id_of(value, "written"))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut cursor: u32 = 0;
-    let mut kept_entries: Vec<(u32, usize)> = Vec::new();
-    let mut next_index = 0usize;
-    for edit in array_edits(&current_ids, &next_ids) {
-        match edit {
-            ArrayEdit::Keep => {
-                kept_entries.push((cursor, next_index));
-                next_index += 1;
-                cursor += 1;
-            }
-            ArrayEdit::Delete => array.remove(txn, cursor),
-            ArrayEdit::Insert(index) => {
-                insert_json_array_value(txn, &array, cursor, &next[index])?;
-                next_index = index + 1;
-                cursor += 1;
-            }
-        }
-    }
-    if matches!(kept, KeptEntries::Untouched) {
-        return Ok(());
-    }
-    for (position, index) in kept_entries {
-        let Some(yrs::types::Value::YMap(entry)) = array.get(txn, position) else {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write {}: the stored entry {} is not a Y.Map",
-                key, next_ids[index]
-            )));
-        };
-        let JsonValue::Object(written) = &next[index] else {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write {}: the written entry {} is not an object",
-                key, next_ids[index]
-            )));
-        };
-        match kept {
-            KeptEntries::Untouched => {}
-            KeptEntries::Merged => merge_json_map(txn, &entry, written)?,
-            KeptEntries::Fields(fields) => {
-                for field in fields {
-                    if let Some(value) = written.get(*field) {
-                        merge_json_map_entry(txn, &entry, field, value)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Add and remove stations by id, leaving every station it keeps untouched.
 fn sync_keyed_array_membership(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     key: &str,
     next: &[JsonValue],
 ) -> Result<(), JsValue> {
-    sync_keyed_array(txn, map, key, next, "id", KeptEntries::Untouched)
+    core_ydoc_write::sync_keyed_array_membership(txn, map, key, next).map_err(to_js_err)
 }
 
-/// Write `value`, which must be a list, as the keyed list `map[key]`.
 fn write_keyed_list_value(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     key: &str,
     value: &JsonValue,
     key_field: &str,
-    kept: KeptEntries,
+    kept: KeptEntries<'_>,
 ) -> Result<(), JsValue> {
-    let JsonValue::Array(items) = value else {
-        return Err(JsValue::from_str(&format!(
-            "Refusing to write {}: it is not a list",
-            key
-        )));
-    };
-    sync_keyed_array(txn, map, key, items, key_field, kept)
+    core_ydoc_write::write_keyed_list_value(txn, map, key, value, key_field, kept)
+        .map_err(to_js_err)
 }
 
-fn nonzero_number_or(value: Option<&JsonValue>, fallback: i64) -> JsonValue {
-    match value {
-        Some(JsonValue::Number(number)) if number.as_f64().is_some_and(|n| n != 0.0) => {
-            JsonValue::Number(number.clone())
-        }
-        _ => JsonValue::from(fallback),
-    }
-}
-
-fn number_pair_or(value: Option<&JsonValue>, fallback: i64) -> JsonValue {
-    let items = value.and_then(JsonValue::as_array);
-    JsonValue::Array(vec![
-        nonzero_number_or(items.and_then(|items| items.first()), fallback),
-        nonzero_number_or(items.and_then(|items| items.get(1)), fallback),
-    ])
-}
-
-/// Mirrors `normalizeCloudComponentTransform`: cloud open rejects component
-/// transforms that omit any of the five fields serde skips at their defaults.
-fn canonical_component_transform(transform: Option<&JsonValue>) -> JsonValue {
-    let record = transform.and_then(JsonValue::as_object);
-    let skew = match record.and_then(|record| record.get("skew")) {
-        Some(skew @ JsonValue::Array(_)) => number_pair_or(Some(skew), 0),
-        other => JsonValue::Array(vec![nonzero_number_or(other, 0), JsonValue::from(0)]),
-    };
-    let order = match record.and_then(|record| record.get("order")) {
-        Some(JsonValue::String(order)) if order == "Glyphs" || order == "RestOfTheWorld" => {
-            order.clone()
-        }
-        _ => "RestOfTheWorld".to_string(),
-    };
-    let mut canonical = JsonMap::new();
-    canonical.insert(
-        "translation".into(),
-        number_pair_or(record.and_then(|record| record.get("translation")), 0),
-    );
-    canonical.insert(
-        "rotation".into(),
-        nonzero_number_or(record.and_then(|record| record.get("rotation")), 0),
-    );
-    canonical.insert(
-        "scale".into(),
-        number_pair_or(record.and_then(|record| record.get("scale")), 1),
-    );
-    canonical.insert("skew".into(), skew);
-    canonical.insert("order".into(), JsonValue::String(order));
-    JsonValue::Object(canonical)
-}
-
+#[cfg(test)]
 fn with_canonical_component_transforms(layer_json: &JsonValue) -> JsonValue {
-    let mut layer = layer_json.clone();
-    if let Some(shapes) = layer.get_mut("shapes").and_then(JsonValue::as_array_mut) {
-        for shape in shapes.iter_mut() {
-            let Some(shape) = shape.as_object_mut() else {
-                continue;
-            };
-            if !shape.get("reference").is_some_and(JsonValue::is_string) {
-                continue;
-            }
-            let transform = canonical_component_transform(shape.get("transform"));
-            shape.insert("transform".into(), transform);
-        }
-    }
-    layer
+    core_ydoc_write::with_canonical_component_transforms(layer_json)
 }
 
-/// A drawing written by a batch must be whole: `id`, a finite `width` and a
-/// valid station link in `master` (absent is Babelfont's FreeFloating), and
-/// never a failed geometry reconstruction.
-fn validate_drawing_for_write(layer_id: &str, layer_json: &JsonValue) -> Result<(), JsValue> {
-    if layer_json.get("geometryError").is_some() {
-        return Err(JsValue::from_str(&format!(
-            "Refusing to write drawing {} with a geometry error",
-            layer_id
-        )));
-    }
-    crate::validate_drawing_identity(layer_id, layer_json)
-        .map_err(|error| JsValue::from_str(&format!("Refusing to write {}", error)))
-}
-
-/// The flat drawing list and the indexed-map pair the Y.Doc stores it as,
-/// the same keys `drawingToYMap` writes in JS.
-struct IndexedCollection {
-    array_key: &'static str,
-    by_id_key: &'static str,
-    order_key: &'static str,
-}
-
-const DRAWING_INDEXED_COLLECTIONS: [IndexedCollection; 2] = [
-    IndexedCollection {
-        array_key: "anchors",
-        by_id_key: "anchorsById",
-        order_key: "anchorOrder",
-    },
-    IndexedCollection {
-        array_key: "guides",
-        by_id_key: "guidesById",
-        order_key: "guideOrder",
-    },
-];
-
-static GENERATED_ITEM_ID_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// A new id for an anchor or guide this batch adds. The writing document's
-/// client id keeps it apart from every other client's ids.
-fn generated_item_id(client_id: u64, layer_id: &str) -> String {
-    let counter = GENERATED_ITEM_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{layer_id}-{client_id}-{counter}")
-}
-
-/// `(id, name)` of each item the stored drawing lists in `collection`, in
-/// order, from the indexed pair or a flat list written before it. The order
-/// is read by the rule of `crate::ids_in_order` (an id whose item a
-/// collaborator deleted is skipped, an id listed twice is read once). A
-/// keyed item is read with the id it stores, which every writer keeps equal
-/// to its key; one without it, an item the order does not list, or one half
-/// of the pair without the other is damaged and refused, never filled in
-/// from the key or skipped. A flat item without an id has none to reuse.
+#[cfg(test)]
 fn stored_collection_items<T: ReadTxn>(
     txn: &T,
     layer_map: &yrs::MapRef,
-    collection: &IndexedCollection,
+    collection: &core_ydoc_write::IndexedCollection,
     layer_id: &str,
 ) -> Result<Vec<(String, Option<String>)>, String> {
-    let item_name = |item: &JsonValue| {
-        item.get("name")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string)
-    };
-    let damaged = |detail: String| {
-        format!(
-            "Refusing to write drawing {}: its stored {} are damaged: {}",
-            layer_id, collection.array_key, detail
-        )
-    };
-    let mut items = Vec::new();
-    match (
-        layer_map.get(txn, collection.by_id_key),
-        layer_map.get(txn, collection.order_key),
-    ) {
-        (None, None) => {}
-        (Some(by_id), Some(order)) => {
-            let JsonValue::Object(by_id) =
-                crate::yrs_value_to_json(by_id, txn).map_err(&damaged)?
-            else {
-                return Err(damaged(format!("{} is not a map", collection.by_id_key)));
-            };
-            let JsonValue::Array(order) = crate::yrs_value_to_json(order, txn).map_err(&damaged)?
-            else {
-                return Err(damaged(format!("{} is not a list", collection.order_key)));
-            };
-            let ids =
-                crate::ids_in_order(&by_id, &order, collection.by_id_key, collection.order_key)
-                    .map_err(&damaged)?;
-            for id in ids {
-                let item = &by_id[id];
-                if item.get("id").and_then(JsonValue::as_str) != Some(id) {
-                    return Err(damaged(format!(
-                        "{}.{} does not store its id",
-                        collection.by_id_key, id
-                    )));
-                }
-                items.push((id.to_string(), item_name(item)));
-            }
-        }
-        (Some(_), None) => {
-            return Err(damaged(format!(
-                "{} is stored without {}",
-                collection.by_id_key, collection.order_key
-            )))
-        }
-        (None, Some(_)) => {
-            return Err(damaged(format!(
-                "{} is stored without {}",
-                collection.order_key, collection.by_id_key
-            )))
-        }
-    }
-    if let Some(flat) = layer_map.get(txn, collection.array_key) {
-        let JsonValue::Array(flat) = crate::yrs_value_to_json(flat, txn).map_err(&damaged)? else {
-            return Err(damaged(format!(
-                "the flat {} entry is not a list",
-                collection.array_key
-            )));
-        };
-        items.extend(flat.iter().filter_map(|item| {
-            let id = item.get("id").and_then(JsonValue::as_str)?;
-            Some((id.to_string(), item_name(item)))
-        }));
-    }
-    Ok(items)
+    core_ydoc_write::stored_collection_items(txn, layer_map, collection, layer_id)
 }
 
-/// Before a write of `collection`, drop from its stored order every id
-/// whose item is gone and every repeated id (keeping its first place), as
-/// `tidyKeyedPairOrder` does in the webapp, so the order lists each stored
-/// item once and nothing else. The longest-common-subsequence diff that
-/// writes the order then never keeps a leftover place for an item this
-/// write adds again (a collaborator dropping that place at the same time
-/// would unlist it), and for a repeated id it drops the same places every
-/// client drops, never the first place the readers use. Run after
-/// `stored_collection_items`, which refuses a damaged pair; changes nothing
-/// when the order is already clean.
-fn tidy_stored_collection_order(
-    txn: &mut yrs::TransactionMut,
-    layer_map: &yrs::MapRef,
-    collection: &IndexedCollection,
-) {
-    let (Some(yrs::types::Value::YMap(by_id)), Some(yrs::types::Value::YArray(order))) = (
-        layer_map.get(txn, collection.by_id_key),
-        layer_map.get(txn, collection.order_key),
-    ) else {
-        return;
-    };
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut drop: Vec<u32> = Vec::new();
-    for (index, value) in order.iter(txn).enumerate() {
-        let yrs::types::Value::Any(Any::String(id)) = value else {
-            continue;
-        };
-        let id = id.to_string();
-        if !by_id.contains_key(txn, &id) || !seen.insert(id) {
-            drop.push(index as u32);
-        }
-    }
-    for index in drop.into_iter().rev() {
-        order.remove(txn, index);
-    }
-}
-
-/// Replace `collection`'s flat list in a drawing being written by its
-/// indexed pair. An item without an id takes the id of a stored item with
-/// the same name that nothing else in the write claims, so rewriting a
-/// drawing does not re-create its anchors; otherwise it gets a new id. With
-/// `always`, a drawing without the list gets an empty pair, so the pair is
-/// created together with the drawing and never later by two clients at once.
-fn write_collection_as_indexed_map(
-    object: &mut JsonMap<String, JsonValue>,
-    collection: &IndexedCollection,
-    stored: &[(String, Option<String>)],
-    client_id: u64,
-    layer_id: &str,
-    always: bool,
-) -> Result<(), JsValue> {
-    let items = match object.remove(collection.array_key) {
-        Some(JsonValue::Array(items)) => items,
-        Some(_) => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: {} is not a list",
-                layer_id, collection.array_key
-            )))
-        }
-        None if always => Vec::new(),
-        None => return Ok(()),
-    };
-    let mut claimed: HashSet<String> = items
-        .iter()
-        .filter_map(|item| item.get("id").and_then(JsonValue::as_str))
-        .map(str::to_string)
-        .collect();
-    let mut by_id = JsonMap::new();
-    let mut order = Vec::with_capacity(items.len());
-    for item in items {
-        let JsonValue::Object(mut item) = item else {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: an item of {} is not an object",
-                layer_id, collection.array_key
-            )));
-        };
-        let id = match item.get("id") {
-            Some(JsonValue::String(id)) if !id.is_empty() => id.clone(),
-            None => {
-                let name = item.get("name").and_then(JsonValue::as_str);
-                let reused = stored.iter().find(|(id, stored_name)| {
-                    name.is_some() && stored_name.as_deref() == name && !claimed.contains(id)
-                });
-                let id = match reused {
-                    Some((id, _)) => id.clone(),
-                    None => generated_item_id(client_id, layer_id),
-                };
-                claimed.insert(id.clone());
-                id
-            }
-            Some(other) => {
-                return Err(JsValue::from_str(&format!(
-                    "Refusing to write drawing {}: an item of {} has an invalid id {}",
-                    layer_id, collection.array_key, other
-                )))
-            }
-        };
-        item.insert("id".into(), JsonValue::String(id.clone()));
-        // Readers list an id once, so a list naming one twice holds two
-        // items for one key: one of them would be lost. `applyIndexedMapArray`
-        // in the webapp refuses it the same way.
-        if by_id.contains_key(&id) {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: {} entry {} appears twice in the written list",
-                layer_id, collection.array_key, id
-            )));
-        }
-        by_id.insert(id.clone(), JsonValue::Object(item));
-        order.push(JsonValue::String(id));
-    }
-    object.insert(collection.by_id_key.into(), JsonValue::Object(by_id));
-    object.insert(collection.order_key.into(), JsonValue::Array(order));
-    Ok(())
-}
-
-/// The drawing key holding format-specific data, a keyed child map
-/// (`DRAWING_FORMAT_SPECIFIC_KEY` in the webapp).
-const DRAWING_FORMAT_SPECIFIC_KEY: &str = "format_specific";
-
-/// Write a whole drawing into a glyph's `layers` map: create it, with its
-/// anchor, guide, format-specific and geometry maps, or rewrite the stored
-/// one in place until it holds exactly the written drawing.
-///
-/// The outline is stored the way `drawingToYMap` and `writeDrawingGeometry`
-/// store it in JS (`geometryTopology`, `nodePositionsById`,
-/// `shapeDataById`), never as a flat `shapes` list: readers take the maps
-/// when they exist and would ignore a flat list. A drawing without
-/// `shapes`, `anchors`, `guides` or `format_specific` has none (Babelfont
-/// leaves empty ones out), so their stored maps are emptied in place.
 fn write_drawing(
     txn: &mut yrs::TransactionMut,
     glyph_map: &yrs::MapRef,
@@ -988,206 +355,20 @@ fn write_drawing(
     layer_id: &str,
     layer_json: &JsonValue,
 ) -> Result<(), JsValue> {
-    validate_drawing_for_write(layer_id, layer_json)?;
-    let JsonValue::Object(mut object) = with_canonical_component_transforms(layer_json) else {
-        return Err(JsValue::from_str(&format!(
-            "Refusing to write drawing {}: it is not an object",
-            layer_id
-        )));
-    };
-    let shapes = match object.remove("shapes") {
-        Some(JsonValue::Array(shapes)) => shapes,
-        None | Some(JsonValue::Null) => Vec::new(),
-        Some(_) => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: shapes is not a list",
-                layer_id
-            )))
-        }
-    };
-    for key in DRAWING_GEOMETRY_KEYS {
-        if object.contains_key(key) {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: it carries the stored geometry key {}",
-                layer_id, key
-            )));
-        }
-    }
-    // `format_specific` is a keyed child map created with the drawing, empty
-    // when it has none, as `drawingToYMap` does: a map created later by the
-    // first entry would race a collaborator's first entry, and every entry
-    // in the map that loses would disappear.
-    match object.get(DRAWING_FORMAT_SPECIFIC_KEY) {
-        Some(JsonValue::Object(_)) => {}
-        None | Some(JsonValue::Null) => {
-            object.insert(
-                DRAWING_FORMAT_SPECIFIC_KEY.into(),
-                JsonValue::Object(JsonMap::new()),
-            );
-        }
-        Some(_) => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: format_specific is not an object",
-                layer_id
-            )))
-        }
-    }
-    // Babelfont writes a FreeFloating link by leaving `master` out; the
-    // Y.Doc stores it by name, as `build_reinterpolated_layer` does.
-    object
-        .entry("master")
-        .or_insert_with(|| serde_json::json!({ "type": "FreeFloating" }));
-    let client_id = txn.doc().client_id();
-    let layer_map = match layers_map.get(txn, layer_id) {
-        Some(yrs::types::Value::YMap(layer_map)) => {
-            for collection in &DRAWING_INDEXED_COLLECTIONS {
-                let stored = stored_collection_items(txn, &layer_map, collection, layer_id)
-                    .map_err(|error| JsValue::from_str(&error))?;
-                tidy_stored_collection_order(txn, &layer_map, collection);
-                write_collection_as_indexed_map(
-                    &mut object,
-                    collection,
-                    &stored,
-                    client_id,
-                    layer_id,
-                    true,
-                )?;
-                // Readers take the indexed pair; a flat list beside it
-                // would only go stale.
-                if layer_map.get(txn, collection.array_key).is_some() {
-                    layer_map.remove(txn, collection.array_key);
-                }
-            }
-            replace_drawing_map_contents(txn, &layer_map, &object)?;
-            layer_map
-        }
-        Some(_) => {
-            return Err(JsValue::from_str(&format!(
-                "Refusing to write drawing {}: the stored drawing is not a map",
-                layer_id
-            )))
-        }
-        None => {
-            for collection in &DRAWING_INDEXED_COLLECTIONS {
-                write_collection_as_indexed_map(
-                    &mut object,
-                    collection,
-                    &[],
-                    client_id,
-                    layer_id,
-                    true,
-                )?;
-            }
-            let layer_map: yrs::MapRef = layers_map.insert(txn, layer_id, MapPrelim::<Any>::new());
-            fill_json_map(txn, &layer_map, &object)?;
-            layer_map
-        }
-    };
-    write_drawing_geometry(txn, &layer_map, layer_id, &shapes, client_id)?;
-    ensure_layer_order_contains(txn, glyph_map, layer_id)
+    core_ydoc_write::write_drawing(txn, glyph_map, layers_map, layer_id, layer_json)
+        .map_err(to_js_err)
 }
 
-/// The drawing keys that hold its outline (`drawing-geometry-ydoc.ts`).
-const DRAWING_GEOMETRY_KEYS: [&str; 3] = [
-    DRAWING_GEOMETRY_TOPOLOGY_KEY,
-    DRAWING_NODE_POSITIONS_KEY,
-    DRAWING_SHAPE_DATA_KEY,
-];
-
-/// Make the stored drawing `layer_map` hold exactly `object`: every key is
-/// written in place (nested maps key by key, arrays by their longest common
-/// subsequence, equal values not at all) and every stored key `object` lacks
-/// is removed, so a rewritten drawing keeps no `location` it no longer has.
-/// (`write_drawing` always names the station link, so `master` stays.) The
-/// geometry maps are left to `write_drawing_geometry`, and a stored
-/// internal `*ById` / `*Order` pair the drawing does not name stays.
-fn replace_drawing_map_contents(
-    txn: &mut yrs::TransactionMut,
-    layer_map: &yrs::MapRef,
-    object: &JsonMap<String, JsonValue>,
-) -> Result<(), JsValue> {
-    for (key, value) in object {
-        replace_json_map_entry(txn, layer_map, key, value)?;
-    }
-    let stale: Vec<String> = layer_map
-        .keys(txn)
-        .filter(|key| {
-            !object.contains_key(*key)
-                && !DRAWING_GEOMETRY_KEYS.contains(key)
-                && !key.ends_with("ById")
-                && !key.ends_with("Order")
-        })
-        .map(str::to_string)
-        .collect();
-    for key in stale {
-        layer_map.remove(txn, &key);
-    }
-    Ok(())
-}
-
-/// Write `value` as `map[key]` so it holds exactly `value`. A stored Y.Map
-/// is edited in place and loses the keys `value` lacks; it is never
-/// replaced, since a collaborator may be writing into it.
 fn replace_json_map_entry(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     key: &str,
     value: &JsonValue,
 ) -> Result<(), JsValue> {
-    let JsonValue::Object(object) = value else {
-        return merge_json_map_entry(txn, map, key, value);
-    };
-    let Some(yrs::types::Value::YMap(existing)) = map.get(txn, key) else {
-        return set_json_map_entry(txn, map, key, value);
-    };
-    for (child_key, child_value) in object {
-        replace_json_map_entry(txn, &existing, child_key, child_value)?;
-    }
-    let stale: Vec<String> = existing
-        .keys(txn)
-        .filter(|child_key| !object.contains_key(*child_key))
-        .map(str::to_string)
-        .collect();
-    for child_key in stale {
-        existing.remove(txn, &child_key);
-    }
-    Ok(())
+    core_ydoc_write::replace_json_map_entry(txn, map, key, value).map_err(to_js_err)
 }
 
-/// A geometry child map of a drawing. It is created only together with the
-/// drawing's first topology (`may_create`); afterwards a missing one was
-/// lost, and creating a second one next to a collaborator's would hide
-/// every entry in theirs (`ensureChildMap`).
-fn geometry_child_map(
-    txn: &mut yrs::TransactionMut,
-    layer_map: &yrs::MapRef,
-    layer_id: &str,
-    key: &str,
-    may_create: bool,
-) -> Result<yrs::MapRef, JsValue> {
-    match layer_map.get(txn, key) {
-        Some(yrs::types::Value::YMap(existing)) => Ok(existing),
-        Some(_) => Err(JsValue::from_str(&format!(
-            "Refusing to write drawing {}: its {} is not a map",
-            layer_id, key
-        ))),
-        None if may_create => Ok(layer_map.insert(txn, key, MapPrelim::<Any>::new())),
-        None => Err(JsValue::from_str(&format!(
-            "Refusing to write drawing {}: the drawing’s geometry has no {} map",
-            layer_id, key
-        ))),
-    }
-}
-
-static GENERATED_GEOMETRY_ID_COUNTER: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Write a drawing's outline the way `writeDrawingGeometry` does in JS:
-/// split `shapes` into topology, node positions and shape data; remove a
-/// flat `shapes` key; write the topology string only when it changed; and
-/// write only positions and shape data that differ. Positions of nodes the
-/// outline no longer has are never deleted: a concurrent topology may still
-/// name them.
+#[cfg(test)]
 fn write_drawing_geometry(
     txn: &mut yrs::TransactionMut,
     layer_map: &yrs::MapRef,
@@ -1195,63 +376,8 @@ fn write_drawing_geometry(
     shapes: &[JsonValue],
     client_id: u64,
 ) -> Result<(), JsValue> {
-    let refuse = |error: String| {
-        JsValue::from_str(&format!(
-            "Refusing to write drawing {}: {}",
-            layer_id, error
-        ))
-    };
-    let stored = match layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
-        None => None,
-        Some(yrs::types::Value::Any(Any::String(raw))) => {
-            Some(decode_geometry_topology(&raw).map_err(refuse)?)
-        }
-        Some(_) => return Err(refuse("geometryTopology must be a JSON string".to_string())),
-    };
-    let mut new_id = || {
-        let counter =
-            GENERATED_GEOMETRY_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        format!("{layer_id}-g{client_id}-{counter}")
-    };
-    let mut split = split_shapes_for_ydoc(shapes, stored.as_ref(), &mut new_id).map_err(refuse)?;
-    split.topology.g = next_generation(stored.as_ref(), &split.topology.shapes);
-    let encoded = encode_geometry_topology(&split.topology).map_err(refuse)?;
-    if layer_map.get(txn, "shapes").is_some() {
-        layer_map.remove(txn, "shapes");
-    }
-    let stored_encoded = match layer_map.get(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY) {
-        Some(yrs::types::Value::Any(Any::String(raw))) => Some(raw.to_string()),
-        _ => None,
-    };
-    if stored_encoded.as_deref() != Some(encoded.as_str()) {
-        layer_map.insert(txn, DRAWING_GEOMETRY_TOPOLOGY_KEY, encoded);
-    }
-    let may_create = stored.is_none();
-    let positions = geometry_child_map(
-        txn,
-        layer_map,
-        layer_id,
-        DRAWING_NODE_POSITIONS_KEY,
-        may_create,
-    )?;
-    for (node_id, packed) in split.positions {
-        // An equal position is not written again: each rewrite deletes the
-        // stored item, and a receiver that misses this packet would lose
-        // the coordinate to that deletion.
-        let unchanged = matches!(
-            positions.get(txn, &node_id),
-            Some(yrs::types::Value::Any(Any::String(current))) if current.as_ref() == packed
-        );
-        if !unchanged {
-            positions.insert(txn, node_id, packed);
-        }
-    }
-    let shape_data =
-        geometry_child_map(txn, layer_map, layer_id, DRAWING_SHAPE_DATA_KEY, may_create)?;
-    for (shape_id, data) in split.shape_data {
-        replace_json_map_entry(txn, &shape_data, &shape_id, &JsonValue::Object(data))?;
-    }
-    Ok(())
+    core_ydoc_write::write_drawing_geometry(txn, layer_map, layer_id, shapes, client_id)
+        .map_err(to_js_err)
 }
 
 fn upsert_layer_on_glyph_root(
@@ -1259,18 +385,14 @@ fn upsert_layer_on_glyph_root(
     layer_id: &str,
     layer_json: &JsonValue,
 ) -> Result<(), JsValue> {
-    let (glyph_map, layers_map) = glyph_root_maps(txn)?;
-    write_drawing(txn, &glyph_map, &layers_map, layer_id, layer_json)
+    core_ydoc_write::upsert_layer_on_glyph_root(txn, layer_id, layer_json).map_err(to_js_err)
 }
 
 fn remove_layer_on_glyph_root(
     txn: &mut yrs::TransactionMut,
     layer_id: &str,
 ) -> Result<(), JsValue> {
-    let (glyph_map, layers_map) = glyph_root_maps(txn)?;
-    layers_map.remove(txn, layer_id);
-    remove_layer_id_from_order(txn, &glyph_map, layer_id);
-    Ok(())
+    core_ydoc_write::remove_layer_on_glyph_root(txn, layer_id).map_err(to_js_err)
 }
 
 fn layer_json_from_glyph_root<T: ReadTxn>(
@@ -1335,183 +457,39 @@ fn base_glyph_packets(value: &JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue
         .collect()
 }
 
-fn json_number_to_any(number: &serde_json::Number) -> Result<Any, JsValue> {
-    number
-        .as_f64()
-        .filter(|value| value.is_finite())
-        .map(Any::Number)
-        .ok_or_else(|| {
-            JsValue::from_str(&format!(
-                "Refusing to write a number that is not a finite f64: {}",
-                number
-            ))
-        })
-}
-
 fn set_json_map_entry(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     key: &str,
     value: &JsonValue,
 ) -> Result<(), JsValue> {
-    if map_entry_equals(txn, map, key, value)? {
-        return Ok(());
-    }
-    if let JsonValue::Object(object) = value {
-        map.remove(txn, key);
-        let child: yrs::MapRef = map.insert(txn, key, MapPrelim::<Any>::new());
-        fill_json_map(txn, &child, object)?;
-        return Ok(());
-    }
-    write_non_object_json_map_entry(txn, map, key, value)
+    core_ydoc_write::set_json_map_entry(txn, map, key, value).map_err(to_js_err)
 }
 
+#[cfg(test)]
 fn fill_json_map(
     txn: &mut yrs::TransactionMut,
     map: &yrs::MapRef,
     object: &JsonMap<String, JsonValue>,
 ) -> Result<(), JsValue> {
-    for (key, value) in object {
-        set_json_map_entry(txn, map, key, value)?;
-    }
-    Ok(())
+    core_ydoc_write::fill_json_map(txn, map, object).map_err(to_js_err)
 }
 
-fn push_json_array_value(
-    txn: &mut yrs::TransactionMut,
-    array: &yrs::ArrayRef,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    insert_json_array_value(txn, array, array.len(txn), value)
-}
-
-fn insert_json_array_value(
-    txn: &mut yrs::TransactionMut,
-    array: &yrs::ArrayRef,
-    index: u32,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    match value {
-        JsonValue::Object(object) => {
-            let child: yrs::MapRef = array.insert(txn, index, MapPrelim::<Any>::new());
-            fill_json_map(txn, &child, object)?;
-        }
-        JsonValue::Array(items) => {
-            let child: yrs::ArrayRef =
-                array.insert(txn, index, ArrayPrelim::from(Vec::<Any>::new()));
-            fill_json_array(txn, &child, items)?;
-        }
-        JsonValue::String(text) => {
-            array.insert(txn, index, text.clone());
-        }
-        JsonValue::Number(number) => {
-            array.insert(txn, index, json_number_to_any(number)?);
-        }
-        JsonValue::Bool(flag) => {
-            array.insert(txn, index, *flag);
-        }
-        JsonValue::Null => {
-            array.insert(txn, index, Any::Null);
-        }
-    }
-    Ok(())
-}
-
+#[cfg(test)]
 fn fill_json_array(
     txn: &mut yrs::TransactionMut,
     array: &yrs::ArrayRef,
     items: &[JsonValue],
 ) -> Result<(), JsValue> {
-    for item in items {
-        push_json_array_value(txn, array, item)?;
-    }
-    Ok(())
+    core_ydoc_write::fill_json_array(txn, array, items).map_err(to_js_err)
 }
 
-fn glyph_maps_for_layer_edit<'a, T: ReadTxn>(
-    txn: &'a T,
+fn glyph_maps_for_layer_edit<T: ReadTxn>(
+    txn: &T,
     font_map: &yrs::MapRef,
     glyph_name: &str,
 ) -> Result<(yrs::MapRef, yrs::MapRef), JsValue> {
-    let glyphs_value = font_map
-        .get(txn, "glyphs")
-        .ok_or_else(|| JsValue::from_str("Missing glyphs map in Y.Doc"))?;
-    let yrs::types::Value::YMap(glyphs_map) = glyphs_value else {
-        return Err(JsValue::from_str("glyphs entry is not a Y.Map"));
-    };
-
-    let glyph_value = glyphs_map
-        .get(txn, glyph_name)
-        .ok_or_else(|| JsValue::from_str(&format!("Glyph {} not found in Y.Doc", glyph_name)))?;
-    let yrs::types::Value::YMap(glyph_map) = glyph_value else {
-        return Err(JsValue::from_str(&format!(
-            "Glyph {} is not stored as a Y.Map",
-            glyph_name
-        )));
-    };
-
-    let layers_value = glyph_map
-        .get(txn, "layers")
-        .ok_or_else(|| JsValue::from_str(&format!("Glyph {} has no layers map", glyph_name)))?;
-    let yrs::types::Value::YMap(layers_map) = layers_value else {
-        return Err(JsValue::from_str(&format!(
-            "Glyph {} layers entry is not a Y.Map",
-            glyph_name
-        )));
-    };
-
-    Ok((glyph_map, layers_map))
-}
-
-fn ensure_layer_order_contains(
-    txn: &mut yrs::TransactionMut,
-    glyph_map: &yrs::MapRef,
-    layer_id: &str,
-) -> Result<(), JsValue> {
-    match glyph_map.get(txn, "layerOrder") {
-        Some(yrs::types::Value::YArray(order)) => {
-            let already_present = (0..order.len(txn)).any(|index| {
-                matches!(
-                    order.get(txn, index),
-                    Some(yrs::types::Value::Any(Any::String(value))) if value.as_ref() == layer_id
-                )
-            });
-            if !already_present {
-                order.push_back(txn, layer_id.to_string());
-            }
-        }
-        Some(_) => {
-            return Err(JsValue::from_str("layerOrder entry is not a Y.Array"));
-        }
-        None => {
-            let order: yrs::ArrayRef =
-                glyph_map.insert(txn, "layerOrder", ArrayPrelim::from(Vec::<Any>::new()));
-            order.push_back(txn, layer_id.to_string());
-        }
-    }
-    Ok(())
-}
-
-fn remove_layer_id_from_order(
-    txn: &mut yrs::TransactionMut,
-    glyph_map: &yrs::MapRef,
-    layer_id: &str,
-) {
-    let Some(yrs::types::Value::YArray(order)) = glyph_map.get(txn, "layerOrder") else {
-        return;
-    };
-    let mut index = 0;
-    while index < order.len(txn) {
-        let matches_layer = matches!(
-            order.get(txn, index),
-            Some(yrs::types::Value::Any(Any::String(value))) if value.as_ref() == layer_id
-        );
-        if matches_layer {
-            order.remove(txn, index);
-            continue;
-        }
-        index += 1;
-    }
+    core_ydoc_write::glyph_maps_for_layer_edit(txn, font_map, glyph_name).map_err(to_js_err)
 }
 
 fn upsert_layer_json(
@@ -1521,8 +499,8 @@ fn upsert_layer_json(
     layer_id: &str,
     layer_json: &JsonValue,
 ) -> Result<(), JsValue> {
-    let (glyph_map, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
-    write_drawing(txn, &glyph_map, &layers_map, layer_id, layer_json)
+    core_ydoc_write::upsert_layer_json(txn, font_map, glyph_name, layer_id, layer_json)
+        .map_err(to_js_err)
 }
 
 fn remove_layer_json(
@@ -1531,10 +509,7 @@ fn remove_layer_json(
     glyph_name: &str,
     layer_id: &str,
 ) -> Result<(), JsValue> {
-    let (glyph_map, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
-    layers_map.remove(txn, layer_id);
-    remove_layer_id_from_order(txn, &glyph_map, layer_id);
-    Ok(())
+    core_ydoc_write::remove_layer_json(txn, font_map, glyph_name, layer_id).map_err(to_js_err)
 }
 
 /// The id a batch writes `layer` under. Every stored drawing has its own

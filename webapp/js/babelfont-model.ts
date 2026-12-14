@@ -599,26 +599,6 @@ function parseAutomaticCompositionAffine(transformRaw: Unsafe): {
     return { affine, usesArrayTransform };
 }
 
-function getAutomaticAnchorFamily(
-    anchorName: string | undefined
-): string | null {
-    if (!anchorName) {
-        return null;
-    }
-
-    const normalizedName = anchorName.startsWith('_')
-        ? anchorName.slice(1)
-        : anchorName;
-    if (!normalizedName) {
-        return null;
-    }
-
-    const separatorIndex = normalizedName.indexOf('_');
-    return separatorIndex >= 0
-        ? normalizedName.slice(0, separatorIndex)
-        : normalizedName;
-}
-
 function isAutomaticAttachmentAnchor(anchorName: string | undefined): boolean {
     return Boolean(anchorName && anchorName.startsWith('_'));
 }
@@ -636,10 +616,6 @@ function isAutomaticStandaloneComponentCategory(
         generalCategory.length > 0 &&
         !generalCategory.startsWith('M')
     );
-}
-
-function isChainedBaseEntryAnchor(anchorName: string | undefined): boolean {
-    return anchorName === CHAINED_BASE_ENTRY_ANCHOR;
 }
 
 function getAutomaticComponentTransform(

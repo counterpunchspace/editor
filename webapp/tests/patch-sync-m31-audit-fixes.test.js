@@ -388,35 +388,24 @@ describe('Mega-Round 31 sync/model audit fixes', () => {
             writeDrawingGeometry(prelimDrawing, [comp], toY, prelimUpdateSpy);
             expect(prelimUpdateSpy).not.toHaveBeenCalled();
 
-            // 2. Attached Y.Map
+            // 2. Attached Y.Map (delegated directly to Rust ydoc_write)
             const doc = new Y.Doc();
             const attachedDrawing = doc.getMap('drawing');
             writeDrawingGeometry(attachedDrawing, [comp], toY);
-            const attachedUpdateSpy = jest.fn((existing, next) => {
-                for (const [k, val] of Object.entries(next)) {
-                    existing.set(k, toY(val));
-                }
+            let updateCount = 0;
+            doc.on('update', () => {
+                updateCount += 1;
             });
-            writeDrawingGeometry(
-                attachedDrawing,
-                [comp],
-                toY,
-                attachedUpdateSpy
-            );
-            expect(attachedUpdateSpy).not.toHaveBeenCalled();
+            writeDrawingGeometry(attachedDrawing, [comp], toY);
+            expect(updateCount).toBe(0);
 
-            // Mutating a nested field must trigger updateYMap.
+            // Mutating a nested field must emit an update and update in place.
             const movedComp = {
                 ...comp,
                 transform: { ...comp.transform, translation: [30, 20] }
             };
-            writeDrawingGeometry(
-                attachedDrawing,
-                [movedComp],
-                toY,
-                attachedUpdateSpy
-            );
-            expect(attachedUpdateSpy).toHaveBeenCalledTimes(1);
+            writeDrawingGeometry(attachedDrawing, [movedComp], toY);
+            expect(updateCount).toBe(1);
             const shapeDataMap = yMapGet(
                 attachedDrawing,
                 DRAWING_SHAPE_DATA_KEY

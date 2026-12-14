@@ -7,6 +7,7 @@
  */
 
 import * as Y from './rust-yrs';
+import { getRustDocBackend } from './rust-doc-store';
 import { ensureCoreHasGlyphsMapV1 } from './rust-yrs';
 import { generateStableId, isDeepEqual } from './babelfont-model';
 import {
@@ -2181,187 +2182,6 @@ const ORDER_KEYS: Record<string, string> = {
 
 const COLLECTION_ORDER_KEYS = new Set(['glyphOrder', 'layerOrder']);
 
-const MAX_LCS_DP_CELLS = 4_000_000;
-
-/**
- * Shared LCS-based diff on a `Y.Array`. Compares elements by `getKey`,
- * keeping matching entries in place and inserting new ones via `toInserted`.
- *
- * Strips common prefix/suffix in O(min(m, n)) first so single-element edits
- * on large arrays (e.g. CJK `glyphOrder`) allocate zero DP cells, uses
- * `Uint32Array` to avoid 16-bit overflow above 65,535 elements, and coalesces
- * contiguous deletes/inserts into batched Y.Array operations.
- */
-function diffYArrayWith<T>(
-    arr: Y.Array<unknown>,
-    nextValues: T[],
-    getCurrentKey: (value: unknown) => string,
-    getNextKey: (value: T) => string,
-    toInserted: (value: T) => unknown
-): void {
-    const current = yArrayToArray(arr);
-    const currentKeys = current.map(getCurrentKey);
-    const nextKeys = nextValues.map(getNextKey);
-
-    const minLen = Math.min(currentKeys.length, nextKeys.length);
-    let prefix = 0;
-    while (prefix < minLen && currentKeys[prefix] === nextKeys[prefix]) {
-        prefix++;
-    }
-
-    // Fast path: identical
-    if (prefix === currentKeys.length && prefix === nextKeys.length) {
-        return;
-    }
-
-    let suffix = 0;
-    while (
-        suffix < minLen - prefix &&
-        currentKeys[currentKeys.length - 1 - suffix] ===
-            nextKeys[nextKeys.length - 1 - suffix]
-    ) {
-        suffix++;
-    }
-
-    const m = currentKeys.length - prefix - suffix;
-    const n = nextKeys.length - prefix - suffix;
-
-    // Fast path: pure insert in the middle
-    if (m === 0) {
-        if (n > 0) {
-            arr.insert(
-                prefix,
-                nextValues.slice(prefix, prefix + n).map(toInserted)
-            );
-        }
-        return;
-    }
-
-    // Fast path: pure delete in the middle
-    if (n === 0) {
-        arr.delete(prefix, m);
-        return;
-    }
-
-    // Guard against OOM / main-thread stalls on huge completely-diverged slices
-    if (m * n > MAX_LCS_DP_CELLS) {
-        arr.delete(prefix, m);
-        arr.insert(
-            prefix,
-            nextValues.slice(prefix, prefix + n).map(toInserted)
-        );
-        return;
-    }
-
-    // Compute LCS DP table on the trimmed middle slice
-    const dp: Uint32Array[] = Array.from(
-        { length: m + 1 },
-        () => new Uint32Array(n + 1)
-    );
-    for (let i = 1; i <= m; i++) {
-        const curKey = currentKeys[prefix + i - 1];
-        const row = dp[i];
-        const prevRow = dp[i - 1];
-        for (let j = 1; j <= n; j++) {
-            if (curKey === nextKeys[prefix + j - 1]) {
-                row[j] = prevRow[j - 1] + 1;
-            } else {
-                row[j] = prevRow[j] >= row[j - 1] ? prevRow[j] : row[j - 1];
-            }
-        }
-    }
-
-    // Backtrack: collect edit operations in forward order
-    type EditOp =
-        { type: 'keep' } | { type: 'delete' } | { type: 'insert'; value: T };
-    const ops: EditOp[] = [];
-    let i = m;
-    let j = n;
-    while (i > 0 || j > 0) {
-        if (
-            i > 0 &&
-            j > 0 &&
-            currentKeys[prefix + i - 1] === nextKeys[prefix + j - 1]
-        ) {
-            ops.push({ type: 'keep' });
-            i--;
-            j--;
-        } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-            ops.push({ type: 'insert', value: nextValues[prefix + j - 1] });
-            j--;
-        } else {
-            ops.push({ type: 'delete' });
-            i--;
-        }
-    }
-    ops.reverse();
-
-    // Apply operations using a cursor into the Y.Array, coalescing contiguous
-    // deletes and inserts into single Yjs calls.
-    let cursor = prefix;
-    let idx = 0;
-    while (idx < ops.length) {
-        const op = ops[idx];
-        if (op.type === 'keep') {
-            cursor++;
-            idx++;
-        } else if (op.type === 'delete') {
-            let count = 0;
-            while (idx < ops.length && ops[idx].type === 'delete') {
-                count++;
-                idx++;
-            }
-            arr.delete(cursor, count);
-        } else {
-            const batch: unknown[] = [];
-            while (idx < ops.length && ops[idx].type === 'insert') {
-                batch.push(
-                    toInserted((ops[idx] as { type: 'insert'; value: T }).value)
-                );
-                idx++;
-            }
-            arr.insert(cursor, batch);
-            cursor += batch.length;
-        }
-    }
-}
-
-/**
- * Apply a minimal diff to a `Y.Array<string>` order array.
- *
- * Computes the longest common subsequence (LCS) between the current
- * and next order, then applies only the necessary delete+insert
- * operations. This keeps Yjs deltas small for reorder operations
- * (set start point, reverse direction) where only the id sequence
- * changes — zero node-data writes.
- *
- * For a 20-node contour rotation, the delta is ~N id references
- * instead of a whole-glyph snapshot.
- */
-function diffYArrayOrder(
-    orderArr: Y.Array<unknown>,
-    nextOrder: string[]
-): void {
-    diffYArrayWith(
-        orderArr,
-        nextOrder,
-        (value) => String(value),
-        (id) => id,
-        (id) => id
-    );
-}
-
-/**
- * Apply a minimal LCS-based diff to a generic `Y.Array`.
- *
- * Unlike `diffYArrayOrder` (which compares string ids), this function
- * compares elements by JSON serialization, making it suitable for
- * arrays of objects (e.g. `features.features` [tag, code] pairs) and
- * arrays of primitives (e.g. `codepoints` numbers, kern-group names).
- *
- * Used by `_replaceYArrayContents` to avoid full teardown+rebuild
- * when the array length changes.
- */
 function canonicalDiffKey(value: unknown): string {
     if (value === null) return 'null';
     if (value === undefined) return 'u';
@@ -2385,39 +2205,53 @@ function canonicalSerializeForDiff(value: unknown): string {
     }
     if (type === 'boolean') return (value as boolean) ? 'true' : 'false';
     if (Array.isArray(value)) {
-        let out = '[';
-        for (let i = 0; i < value.length; i += 1) {
-            if (i > 0) out += ',';
-            out += canonicalSerializeForDiff(value[i]);
-        }
-        return `${out}]`;
+        return `[${value.map(canonicalSerializeForDiff).join(',')}]`;
     }
     if (type === 'object') {
         const record = value as Record<string, unknown>;
-        const keys = Object.keys(record).sort();
-        let out = '{';
-        let written = 0;
-        for (let i = 0; i < keys.length; i += 1) {
-            const key = keys[i];
-            const entry = record[key];
-            if (entry === undefined) continue;
-            if (written > 0) out += ',';
-            out += `${JSON.stringify(key)}:${canonicalSerializeForDiff(entry)}`;
-            written += 1;
-        }
-        return `${out}}`;
+        const entries = Object.keys(record)
+            .sort()
+            .filter((k) => record[k] !== undefined)
+            .map(
+                (k) =>
+                    `${JSON.stringify(k)}:${canonicalSerializeForDiff(record[k])}`
+            );
+        return `{${entries.join(',')}}`;
     }
     return JSON.stringify(value) ?? 'null';
 }
 
+/**
+ * Apply a minimal LCS-based diff to a `Y.Array` via `counterpunch-core::ydoc_write::diff_json_array`.
+ */
+function diffYArrayOrder(
+    orderArr: Y.Array<unknown>,
+    nextOrder: string[]
+): void {
+    diffYArray(orderArr, nextOrder);
+}
+
 export function diffYArray(arr: Y.Array<unknown>, nextValues: unknown[]): void {
-    diffYArrayWith(
-        arr,
-        nextValues,
-        canonicalDiffKey,
-        canonicalDiffKey,
-        (value) => toYType(value)
-    );
+    const doc = arr.doc;
+    if (doc && arr.rustRefId > 0) {
+        doc.transact(() => {
+            getRustDocBackend().yrs_array_diff_json!(
+                doc.handle,
+                arr.rustRefId,
+                JSON.stringify(nextValues)
+            );
+        });
+        return;
+    }
+    if (arr.length > 0) {
+        arr.delete(0, arr.length);
+    }
+    if (nextValues.length > 0) {
+        arr.insert(
+            0,
+            nextValues.map((value) => toYType(value))
+        );
+    }
 }
 
 /**

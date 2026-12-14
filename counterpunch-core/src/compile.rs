@@ -343,6 +343,8 @@ pub fn compile_materialized_font(
             .map_err(|e| CoreError::Compile(format!("RewriteSmartAxes failed: {e:?}")))?;
     }
 
+    bake_automatic_sidebearing_offsets_in_font(&mut font, &HashSet::new());
+
     if subset_keep.is_some() || font.glyphs.iter().any(|g| !g.exported) {
         let keep: Vec<String> = font
             .glyphs
@@ -395,6 +397,139 @@ pub fn compile_materialized_font(
         BabelfontIrSource::compile(font, opts)
             .map_err(|e| CoreError::Compile(format!("fontc compilation failed: {e:?}")))
     }
+}
+
+const GLYPHS_COMPONENT_ALIGNMENT_KEY: &str = "com.schriftgestalt.Glyphs.component.alignment";
+const GLYPHS_GLYPH_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.glyph.leftMetricsKey";
+const GLYPHS_LAYER_METRIC_LEFT_KEY: &str = "com.schriftgestalt.Glyphs.layer.leftMetricsKey";
+
+pub fn format_specific_string(
+    format_specific: &babelfont::FormatSpecific,
+    key: &str,
+) -> Option<String> {
+    format_specific.get(key).and_then(|value| match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    })
+}
+
+pub fn parse_automatic_sidebearing_delta(raw_key: &str) -> Option<f64> {
+    let input = raw_key.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let stripped = input
+        .strip_prefix("==")
+        .or_else(|| input.strip_prefix('='))?;
+    if stripped.starts_with('+') || stripped.starts_with('-') {
+        return stripped.parse::<f64>().ok().filter(|v| v.is_finite());
+    }
+    None
+}
+
+fn component_has_explicit_automatic_alignment(component: &babelfont::Component) -> bool {
+    match component.format_specific.get(GLYPHS_COMPONENT_ALIGNMENT_KEY) {
+        Some(serde_json::Value::Number(number)) => number.as_i64() == Some(1),
+        Some(serde_json::Value::String(text)) => text.trim() == "1",
+        _ => false,
+    }
+}
+
+pub fn layer_is_automatic_aligned(layer: &babelfont::Layer) -> bool {
+    if layer.shapes.is_empty() {
+        return false;
+    }
+    let mut saw_component = false;
+    for shape in &layer.shapes {
+        match shape {
+            babelfont::Shape::Component(component) => {
+                saw_component = true;
+                if !component_has_explicit_automatic_alignment(component) {
+                    return false;
+                }
+            }
+            babelfont::Shape::Path(_) => return false,
+            babelfont::Shape::FormatSpecific(_) => {}
+        }
+    }
+    saw_component
+}
+
+pub fn automatic_left_sidebearing_delta(
+    layer: &babelfont::Layer,
+    glyph_left_key: &Option<String>,
+) -> f64 {
+    format_specific_string(&layer.format_specific, GLYPHS_LAYER_METRIC_LEFT_KEY)
+        .or_else(|| glyph_left_key.clone())
+        .as_deref()
+        .and_then(parse_automatic_sidebearing_delta)
+        .unwrap_or(0.0)
+}
+
+pub fn bake_automatic_sidebearing_offset_on_layer(
+    layer: &mut babelfont::Layer,
+    glyph_left_key: &Option<String>,
+) {
+    if !layer_is_automatic_aligned(layer) {
+        return;
+    }
+    let left_delta = automatic_left_sidebearing_delta(layer, glyph_left_key);
+    if left_delta.abs() <= f64::EPSILON {
+        return;
+    }
+    for shape in &mut layer.shapes {
+        if let babelfont::Shape::Component(component) = shape {
+            component.transform.translation.0 += left_delta;
+        }
+    }
+}
+
+/// Local-only compile-read bake of logical automatic `=+/-=` layers.
+pub fn bake_automatic_sidebearing_offsets_in_font(
+    font: &mut babelfont::Font,
+    skip_layers: &HashSet<(&str, &str)>,
+) {
+    let has_skips = !skip_layers.is_empty();
+    for glyph in font.glyphs.iter_mut() {
+        let mut glyph_left_key: Option<Option<String>> = None;
+        for layer in &mut glyph.layers {
+            if !layer_is_automatic_aligned(layer) {
+                continue;
+            }
+            if has_skips {
+                if let Some(layer_id) = layer.id.as_deref() {
+                    if skip_layers.contains(&(glyph.name.as_str(), layer_id)) {
+                        continue;
+                    }
+                }
+            }
+            let left_key = glyph_left_key.get_or_insert_with(|| {
+                format_specific_string(&glyph.format_specific, GLYPHS_GLYPH_METRIC_LEFT_KEY)
+            });
+            bake_automatic_sidebearing_offset_on_layer(layer, left_key);
+        }
+    }
+}
+
+pub fn shape_has_fip001_boolean(shape: &babelfont::Shape) -> bool {
+    match shape {
+        babelfont::Shape::Path(path) => {
+            babelfont::filters::path_is_subtraction(path)
+                || path.format_specific.contains_key("fip001-boolean")
+        }
+        babelfont::Shape::Component(comp) => comp.format_specific.contains_key("fip001-boolean"),
+        babelfont::Shape::FormatSpecific(fs) => fs.contains_key("fip001-boolean"),
+    }
+}
+
+pub fn font_has_fip001_boolean(font: &babelfont::Font) -> bool {
+    font.glyphs.iter().any(|glyph| {
+        glyph
+            .layers
+            .iter()
+            .any(|layer| layer.shapes.iter().any(shape_has_fip001_boolean))
+    })
 }
 
 #[cfg(test)]

@@ -1,32 +1,17 @@
 /**
  * Normalized drawing outline storage for Y.Doc.
  *
- * Coordinates live in `nodePositionsById` as one packed scalar per node.
- * Path grammar lives in one atomic `geometryTopology` string. Nested
- * `shapes[i].nodes` writes are forbidden — they duplicated parent shapes
- * in Rust/Yrs.
+ * Thin TypeScript wrapper over `counterpunch-core::drawing_geometry` and
+ * `counterpunch-core::ydoc_write`. Coordinates live in `nodePositionsById` as
+ * one packed scalar per node; path grammar lives in one atomic
+ * `geometryTopology` string.
  */
 
 import * as Y from './rust-yrs';
 import { recordCollabTrace } from './collab-trace';
 import { getRustDocBackend } from './rust-doc-store';
-import {
-    isPlainObject,
-    isYArray,
-    isYMap,
-    yArrayToArray,
-    yMapForEach,
-    yMapGet,
-    yMapHas,
-    yMapSize
-} from './yjs-prelim';
+import { isPlainObject, isYMap, yMapGet, yMapHas } from './yjs-prelim';
 
-/**
- * Whether a shared type is new: not yet in a document, or inserted by the
- * transaction that is running now. A child map created next to a new
- * drawing travels in the drawing's own packet, so no collaborator can
- * create a competing one.
- */
 export function isYTypeNewInCurrentTransaction(
     type: Y.Map<unknown> | Y.Array<unknown>
 ): boolean {
@@ -37,15 +22,6 @@ export function isYTypeNewInCurrentTransaction(
     return doc._currentTxnId > 0 && type._createdInTxnId === doc._currentTxnId;
 }
 
-/**
- * Permanent collab trace event `drawing-child-map-created-late`: a keyed
- * child map (anchors, guides, node positions, shape data, or any other map)
- * was created inside a drawing that already existed in the document. Two
- * collaborators doing this at once create competing maps, and every entry
- * in the losing one disappears. Drawings created since every child map is
- * made together with the drawing never record it; older drawings and
- * drawings written by the font worker can.
- */
 export function recordLateDrawingChildMap(
     drawingMap: Y.Map<unknown>,
     key: string
@@ -85,22 +61,6 @@ export const DRAWING_SHAPE_DATA_KEY = 'shapeDataById';
 
 const PATH_KIND = 'P';
 const COMPONENT_KIND = 'C';
-const NODE_TYPES = new Set(['move', 'line', 'curve', 'qcurve', 'offcurve']);
-
-/**
- * A node's stored type. A node always carries its own `nodetype`: one
- * without it is refused, never written as a line.
- */
-function requireStoredNodeType(value: unknown, nodeId: string): string {
-    if (typeof value !== 'string' || !NODE_TYPES.has(value.toLowerCase())) {
-        throw new TypeError(
-            value === undefined
-                ? `Node ${nodeId} has no nodetype.`
-                : `Node ${nodeId} has an invalid nodetype ${JSON.stringify(value)}.`
-        );
-    }
-    return value;
-}
 
 export type GeometryTopology = {
     v: number;
@@ -108,11 +68,6 @@ export type GeometryTopology = {
     shapes: GeometryShape[];
 };
 
-/**
- * A path's closed flag, node ids, node types and smooth flags are all
- * written with it (`splitShapesForYDoc`, the only topology writer), so a
- * stored path without any of them was damaged and is refused on read.
- */
 export type PathGeometryShape = {
     id: string;
     k: typeof PATH_KIND;
@@ -131,24 +86,22 @@ export type GeometryShape = PathGeometryShape | ComponentGeometryShape;
 
 type Unsafe = Record<string, unknown>;
 
-function innerShape(shape: unknown): Unsafe | null {
-    if (!isPlainObject(shape)) {
-        return null;
+export class DrawingGeometryIntegrityError extends TypeError {
+    constructor(message: string) {
+        super(message);
+        this.name = 'DrawingGeometryIntegrityError';
     }
-    if ('Path' in shape || 'Component' in shape) {
-        throw new TypeError(
-            'Wrapped shapes are not allowed in drawing geometry.'
-        );
-    }
-    return shape;
 }
 
-function isPathShape(shape: Unsafe): boolean {
-    return Array.isArray(shape.nodes);
-}
-
-function isComponentShape(shape: Unsafe): boolean {
-    return typeof shape.reference === 'string' && shape.reference.length > 0;
+function rethrowRustGeometryError(err: unknown): never {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('INTEGRITY:')) {
+        throw new DrawingGeometryIntegrityError(msg.slice('INTEGRITY:'.length));
+    }
+    if (msg.startsWith('TYPE:')) {
+        throw new TypeError(msg.slice('TYPE:'.length));
+    }
+    throw new TypeError(msg);
 }
 
 export function encodePackedXY(x: unknown, y: unknown): string {
@@ -199,141 +152,45 @@ export function decodeGeometryTopology(raw: unknown): GeometryTopology {
     }
 }
 
+function ensureInputShapeAndNodeIds(shapes: unknown[]): void {
+    for (const raw of shapes) {
+        if (!isPlainObject(raw)) {
+            continue;
+        }
+        if (typeof raw.id !== 'string' || !raw.id) {
+            raw.id = generateStableId();
+        }
+        if (Array.isArray(raw.nodes)) {
+            for (const node of raw.nodes) {
+                if (
+                    isPlainObject(node) &&
+                    (typeof node.id !== 'string' || !node.id)
+                ) {
+                    node.id = generateStableId();
+                }
+            }
+        }
+    }
+}
+
 export function splitShapesForYDoc(shapes: unknown[]): {
     topology: GeometryTopology;
     positions: Record<string, string>;
     shapeData: Record<string, Unsafe>;
 } {
-    const topology: GeometryTopology = {
-        v: GEOMETRY_TOPOLOGY_VERSION,
-        g: 0,
-        shapes: []
-    };
-    const positions: Record<string, string> = {};
-    const shapeData: Record<string, Unsafe> = {};
-
-    for (const rawShape of shapes) {
-        const shape = innerShape(rawShape);
-        if (!shape) {
-            throw new TypeError('Drawing shapes must be objects.');
-        }
-        const id =
-            typeof shape.id === 'string' && shape.id
-                ? shape.id
-                : generateStableId();
-        shape.id = id;
-
-        if (isPathShape(shape)) {
-            // A path without a boolean closed flag is refused, never read
-            // as closed or open (as the font worker refuses it too).
-            if (typeof shape.closed !== 'boolean') {
-                throw new TypeError(`Path ${id} has no closed flag.`);
-            }
-            const closed = shape.closed;
-            const nodes = shape.nodes as Unsafe[];
-            const nodeIds: string[] = [];
-            const types: string[] = [];
-            const smooth: boolean[] = [];
-            for (const node of nodes) {
-                if (!isPlainObject(node)) {
-                    throw new TypeError('Path nodes must be objects.');
-                }
-                const nodeId =
-                    typeof node.id === 'string' && node.id
-                        ? node.id
-                        : generateStableId();
-                node.id = nodeId;
-                nodeIds.push(nodeId);
-                types.push(requireStoredNodeType(node.nodetype, nodeId));
-                smooth.push(node.smooth === true);
-                positions[nodeId] = encodePackedXY(node.x, node.y);
-            }
-            topology.shapes.push({
-                id,
-                k: PATH_KIND,
-                c: closed,
-                n: nodeIds,
-                t: types,
-                s: smooth
-            });
-            const { id: _id, nodes: _nodes, closed: _closed, ...rest } = shape;
-            shapeData[id] = rest;
-        } else if (isComponentShape(shape)) {
-            topology.shapes.push({ id, k: COMPONENT_KIND });
-            const { id: _id, ...rest } = shape;
-            shapeData[id] = rest;
-        } else {
-            throw new TypeError(
-                'Shape must be a path with nodes or a component with reference.'
-            );
-        }
+    ensureInputShapeAndNodeIds(shapes);
+    const backend = getRustDocBackend();
+    try {
+        return JSON.parse(
+            backend.ydoc_split_shapes_for_ydoc!(JSON.stringify(shapes))
+        ) as {
+            topology: GeometryTopology;
+            positions: Record<string, string>;
+            shapeData: Record<string, Unsafe>;
+        };
+    } catch (err) {
+        rethrowRustGeometryError(err);
     }
-
-    return { topology, positions, shapeData };
-}
-
-function reconstructShapesFromGeometryWithLookup(
-    topology: GeometryTopology,
-    getPosition: (nodeId: string) => unknown,
-    getShapeData: (shapeId: string) => unknown,
-    skipValidate = false
-): Unsafe[] {
-    if (!skipValidate) {
-        decodeGeometryTopology(JSON.stringify(topology));
-    }
-    const shapes: Unsafe[] = [];
-    for (const entry of topology.shapes) {
-        // Every writer stores each shape's data, a path's too (an empty
-        // map when it has nothing besides its nodes). A missing entry was
-        // lost and is never read as empty.
-        const storedData = getShapeData(entry.id);
-        if (!isPlainObject(storedData)) {
-            throw new DrawingGeometryIntegrityError(
-                storedData === undefined
-                    ? `Missing data for ${entry.k === PATH_KIND ? 'path' : 'component'} ${entry.id}.`
-                    : `The data of shape ${entry.id} is not a map.`
-            );
-        }
-        const data: Unsafe = { ...storedData };
-        if (entry.k === PATH_KIND) {
-            // `assertValidTopology` refused a path without a type and a
-            // smooth flag for every node, or without a closed flag: these
-            // are read as stored, never filled in.
-            const nodes = entry.n.map((nodeId, index) => {
-                const packed = getPosition(nodeId);
-                if (packed === undefined) {
-                    throw new DrawingGeometryIntegrityError(
-                        `Missing position for node ${nodeId}.`
-                    );
-                }
-                const { x, y } = decodePackedXY(packed);
-                return {
-                    id: nodeId,
-                    x,
-                    y,
-                    nodetype: entry.t[index],
-                    smooth: entry.s[index]
-                };
-            });
-            shapes.push({
-                ...data,
-                id: entry.id,
-                closed: entry.c,
-                nodes
-            });
-        } else {
-            if (typeof data.reference !== 'string' || !data.reference) {
-                throw new DrawingGeometryIntegrityError(
-                    `Component ${entry.id} is missing a valid reference.`
-                );
-            }
-            shapes.push({
-                ...data,
-                id: entry.id
-            });
-        }
-    }
-    return shapes;
 }
 
 export function reconstructShapesFromGeometry(
@@ -341,162 +198,20 @@ export function reconstructShapesFromGeometry(
     positions: Record<string, unknown>,
     shapeData: Record<string, unknown>
 ): Unsafe[] {
-    return reconstructShapesFromGeometryWithLookup(
-        topology,
-        (nodeId) => positions[nodeId],
-        (shapeId) => shapeData[shapeId]
-    );
-}
-
-/**
- * Zero-allocation, prelim-safe equality between a Yjs value (`Y.Map`,
- * `Y.Array`, or plain primitive/object) and a plain JSON value. Uses
- * `yjs-prelim` helpers so unintegrated/prelim Y.Maps and Y.Arrays compare
- * identically to attached ones.
- */
-function isYValueDeepEqual(yVal: unknown, plainVal: unknown): boolean {
-    if (isYMap(yVal)) {
-        if (!isPlainObject(plainVal)) {
-            return false;
-        }
-        let plainDefinedCount = 0;
-        for (const key of Object.keys(plainVal)) {
-            const pVal = plainVal[key];
-            if (pVal === undefined) {
-                continue;
-            }
-            plainDefinedCount += 1;
-            if (!yMapHas(yVal, key)) {
-                return false;
-            }
-            if (!isYValueDeepEqual(yMapGet(yVal, key), pVal)) {
-                return false;
-            }
-        }
-        return yMapSize(yVal) === plainDefinedCount;
-    }
-    if (isYArray(yVal)) {
-        if (!Array.isArray(plainVal)) {
-            return false;
-        }
-        const yItems = yArrayToArray(yVal);
-        if (yItems.length !== plainVal.length) {
-            return false;
-        }
-        for (let i = 0; i < yItems.length; i += 1) {
-            if (!isYValueDeepEqual(yItems[i], plainVal[i])) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (yVal === plainVal) {
-        return true;
-    }
-    if (
-        yVal === null ||
-        plainVal === null ||
-        typeof yVal !== typeof plainVal ||
-        typeof yVal !== 'object'
-    ) {
-        return false;
-    }
-    if (Array.isArray(yVal)) {
-        if (!Array.isArray(plainVal) || yVal.length !== plainVal.length) {
-            return false;
-        }
-        for (let i = 0; i < yVal.length; i += 1) {
-            if (!isYValueDeepEqual(yVal[i], plainVal[i])) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (Array.isArray(plainVal)) {
-        return false;
-    }
-    const yRec = yVal as Record<string, unknown>;
-    const pRec = plainVal as Record<string, unknown>;
-    let yDefinedCount = 0;
-    for (const key of Object.keys(yRec)) {
-        const val = yRec[key];
-        if (val === undefined) {
-            continue;
-        }
-        yDefinedCount += 1;
-        if (!isYValueDeepEqual(val, pRec[key])) {
-            return false;
-        }
-    }
-    let pDefinedCount = 0;
-    for (const key of Object.keys(pRec)) {
-        if (pRec[key] !== undefined) {
-            pDefinedCount += 1;
-        }
-    }
-    return yDefinedCount === pDefinedCount;
-}
-
-function yValueToJson(value: unknown): unknown {
-    if (value instanceof Y.Map) {
-        const obj: Record<string, unknown> = {};
-        yMapForEach(value, (entry, key) => {
-            obj[key] = yValueToJson(entry);
-        });
-        return obj;
-    }
-    if (value instanceof Y.Array) {
-        return yArrayToArray(value).map(yValueToJson);
-    }
-    return value;
-}
-
-/**
- * Return a geometry child map. It is created only together with the
- * drawing's first geometry (`mayCreate`); afterwards a missing one is an
- * error, because a second map created next to a collaborator's would hide
- * every position in theirs.
- */
-function ensureChildMap(
-    drawingMap: Y.Map<unknown>,
-    key: string,
-    mayCreate: boolean
-): Y.Map<unknown> {
-    const existing = yMapGet(drawingMap, key);
-    if (isYMap(existing)) {
-        return existing;
-    }
-    if (!mayCreate) {
-        throw new DrawingGeometryIntegrityError(
-            `The drawing’s geometry has no ${key} map.`
-        );
-    }
-    // A drawing gets its geometry maps when it is created. Only a drawing
-    // stored before that, or written by the font worker without them,
-    // gets them here, and that is recorded.
-    recordLateDrawingChildMap(drawingMap, key);
-    const created = new Y.Map<unknown>();
-    drawingMap.set(key, created);
-    return created;
-}
-
-/**
- * Thrown when a drawing’s normalized geometry is incomplete: a node without
- * a position, a component without its data, or a missing geometry map.
- * Nothing is repaired or deleted.
- */
-export class DrawingGeometryIntegrityError extends TypeError {
-    constructor(message: string) {
-        super(message);
-        this.name = 'DrawingGeometryIntegrityError';
+    const backend = getRustDocBackend();
+    try {
+        return JSON.parse(
+            backend.ydoc_reconstruct_shapes_from_geometry!(
+                JSON.stringify(topology),
+                JSON.stringify(positions ?? {}),
+                JSON.stringify(shapeData ?? {})
+            )
+        ) as Unsafe[];
+    } catch (err) {
+        rethrowRustGeometryError(err);
     }
 }
 
-/**
- * A geometry child map of a drawing that has a topology. Both maps are
- * created with the drawing's first topology, even one without shapes, so
- * a missing one was lost; it is never read as empty.
- */
 function requireGeometryChildMap(
     drawingMap: Y.Map<unknown>,
     key: string
@@ -516,147 +231,109 @@ export function writeDrawingGeometry(
     drawingMap: Y.Map<unknown>,
     shapes: unknown[],
     toYType: (value: unknown) => unknown = (value) => value,
-    updateYMap?: (
+    _updateYMap?: (
         existing: Y.Map<unknown>,
         next: Record<string, unknown>
     ) => void
 ): void {
-    // Public callers (external imports, Python, tests) do not necessarily
-    // hold a transaction. Nested transactions join an existing one in Yjs.
-    if (drawingMap.doc) {
-        drawingMap.doc.transact(() => {
-            writeDrawingGeometryInTransaction(
+    ensureInputShapeAndNodeIds(shapes);
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        doc.transact(() => {
+            const hadTopology = yMapHas(
                 drawingMap,
-                shapes,
-                toYType,
-                updateYMap
+                DRAWING_GEOMETRY_TOPOLOGY_KEY
             );
+            if (!hadTopology) {
+                if (!isYMap(yMapGet(drawingMap, DRAWING_NODE_POSITIONS_KEY))) {
+                    recordLateDrawingChildMap(
+                        drawingMap,
+                        DRAWING_NODE_POSITIONS_KEY
+                    );
+                }
+                if (!isYMap(yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY))) {
+                    recordLateDrawingChildMap(
+                        drawingMap,
+                        DRAWING_SHAPE_DATA_KEY
+                    );
+                }
+            }
+            const backend = getRustDocBackend();
+            try {
+                backend.yrs_map_write_drawing_geometry!(
+                    doc.handle,
+                    drawingMap.rustRefId,
+                    JSON.stringify(shapes)
+                );
+            } catch (err) {
+                rethrowRustGeometryError(err);
+            }
         });
         return;
     }
-    writeDrawingGeometryInTransaction(drawingMap, shapes, toYType, updateYMap);
-}
 
-function geometryShapesEqual(a: GeometryShape[], b: GeometryShape[]): boolean {
-    if (a.length !== b.length) {
-        return false;
-    }
-    for (let i = 0; i < a.length; i += 1) {
-        const left = a[i];
-        const right = b[i];
-        if (left.id !== right.id || left.k !== right.k) {
-            return false;
-        }
-        if (left.k === PATH_KIND && right.k === PATH_KIND) {
-            if (
-                left.c !== right.c ||
-                left.n.length !== right.n.length ||
-                left.t.length !== right.t.length ||
-                left.s.length !== right.s.length
-            ) {
-                return false;
-            }
-            for (let j = 0; j < left.n.length; j += 1) {
-                if (
-                    left.n[j] !== right.n[j] ||
-                    left.t[j] !== right.t[j] ||
-                    left.s[j] !== right.s[j]
-                ) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-function writeDrawingGeometryInTransaction(
-    drawingMap: Y.Map<unknown>,
-    shapes: unknown[],
-    toYType: (value: unknown) => unknown,
-    updateYMap?: (
-        existing: Y.Map<unknown>,
-        next: Record<string, unknown>
-    ) => void
-): void {
+    // Detached/prelim Y.Map path (not yet attached to a RustYrsDoc)
     const { topology, positions, shapeData } = splitShapesForYDoc(shapes);
-    const previousTopologyRaw = yMapGet(
-        drawingMap,
-        DRAWING_GEOMETRY_TOPOLOGY_KEY
+    const previousRaw = yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY);
+    const previous =
+        previousRaw !== undefined ? decodeGeometryTopology(previousRaw) : null;
+    topology.g = (previous?.g ?? 0) + 1;
+    drawingMap.set(
+        DRAWING_GEOMETRY_TOPOLOGY_KEY,
+        encodeGeometryTopology(topology)
     );
-    let previousTopology: GeometryTopology | null = null;
-    if (previousTopologyRaw !== undefined) {
-        previousTopology = decodeGeometryTopology(previousTopologyRaw);
+    let posMapRaw = yMapGet(drawingMap, DRAWING_NODE_POSITIONS_KEY);
+    let posMap: Y.Map<unknown>;
+    if (!isYMap(posMapRaw)) {
+        if (previous) {
+            throw new DrawingGeometryIntegrityError(
+                `The drawing’s geometry has no ${DRAWING_NODE_POSITIONS_KEY} map.`
+            );
+        }
+        posMap = new Y.Map<unknown>();
+        drawingMap.set(DRAWING_NODE_POSITIONS_KEY, posMap);
+    } else {
+        posMap = posMapRaw;
     }
-    const topologyChanged =
-        !previousTopology ||
-        !geometryShapesEqual(previousTopology.shapes, topology.shapes);
-    if (drawingMap.doc && yMapHas(drawingMap, 'shapes')) {
-        drawingMap.delete('shapes');
-    }
-    if (topologyChanged) {
-        topology.g = (previousTopology?.g ?? 0) + 1;
-        const encodedTopology = encodeGeometryTopology(topology);
-        drawingMap.set(DRAWING_GEOMETRY_TOPOLOGY_KEY, encodedTopology);
-    }
-
-    const positionMap = ensureChildMap(
-        drawingMap,
-        DRAWING_NODE_POSITIONS_KEY,
-        !previousTopology
-    );
-    for (const [key, value] of Object.entries(positions)) {
-        // An equal position is not written again: each rewrite deletes the
-        // stored item, and a receiver that misses this packet would lose
-        // the coordinate to that deletion. Positions are never deleted, so
-        // a node that comes back still has its own.
-        if (yMapGet(positionMap, key) !== value) {
-            positionMap.set(key, value);
+    for (const [k, v] of Object.entries(positions)) {
+        if (yMapGet(posMap, k) !== v) {
+            posMap.set(k, v);
         }
     }
-
-    const shapeDataMap = ensureChildMap(
-        drawingMap,
-        DRAWING_SHAPE_DATA_KEY,
-        !previousTopology
-    );
-    for (const [key, value] of Object.entries(shapeData)) {
-        const current = yMapGet(shapeDataMap, key);
-        if (
-            isYMap(current) &&
-            yMapSize(current) === 0 &&
-            Object.keys(value).length === 0
-        ) {
-            continue;
+    let sdMapRaw = yMapGet(drawingMap, DRAWING_SHAPE_DATA_KEY);
+    let sdMap: Y.Map<unknown>;
+    if (!isYMap(sdMapRaw)) {
+        if (previous) {
+            throw new DrawingGeometryIntegrityError(
+                `The drawing’s geometry has no ${DRAWING_SHAPE_DATA_KEY} map.`
+            );
         }
-        if (current !== undefined && isYValueDeepEqual(current, value)) {
-            continue;
-        }
-        if (isYMap(current) && updateYMap) {
-            // Mutate existing shapeData Y.Map entries field-by-field instead
-            // of replacing the whole map so concurrent edits to disjoint
-            // component fields (e.g. transform vs format_specific) merge.
-            updateYMap(current, value);
-        } else {
-            shapeDataMap.set(key, toYType(value));
-        }
+        sdMap = new Y.Map<unknown>();
+        drawingMap.set(DRAWING_SHAPE_DATA_KEY, sdMap);
+    } else {
+        sdMap = sdMapRaw;
     }
-
-    // Positions of removed nodes are never deleted: a concurrent topology
-    // may still reference them, and deleting one loses a collaborator's
-    // coordinate.
+    for (const [k, v] of Object.entries(shapeData)) {
+        sdMap.set(k, toYType(v));
+    }
 }
 
-/**
- * Assert that a drawing's normalized geometry is complete: every node the
- * topology references has a position, and every component has its data.
- * Positions no longer referenced are left alone; they are not an error and
- * deleting them would lose a collaborator's coordinate. Throws
- * `DrawingGeometryIntegrityError`; nothing is repaired.
- */
 export function assertDrawingGeometryComplete(
     drawingMap: Y.Map<unknown>
 ): void {
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        const backend = getRustDocBackend();
+        try {
+            backend.yrs_map_assert_drawing_geometry_complete!(
+                doc.handle,
+                drawingMap.rustRefId
+            );
+        } catch (err) {
+            rethrowRustGeometryError(err);
+        }
+        return;
+    }
     if (!yMapHas(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY)) {
         return;
     }
@@ -671,29 +348,31 @@ export function assertDrawingGeometryComplete(
         drawingMap,
         DRAWING_SHAPE_DATA_KEY
     );
-    const positions = positionMap.toJSON();
-    const shapeData = shapeDataMap.toJSON();
-    for (const shape of topology.shapes) {
-        if (shapeData[shape.id] === undefined) {
-            throw new DrawingGeometryIntegrityError(
-                `Missing data for ${shape.k === PATH_KIND ? 'path' : 'component'} ${shape.id}.`
-            );
-        }
-        if (shape.k === PATH_KIND) {
-            for (const nodeId of shape.n) {
-                if (positions[nodeId] === undefined) {
-                    throw new DrawingGeometryIntegrityError(
-                        `Missing position for node ${nodeId}.`
-                    );
-                }
-            }
-        }
-    }
+    reconstructShapesFromGeometry(
+        topology,
+        positionMap.toJSON(),
+        shapeDataMap.toJSON()
+    );
 }
 
 export function readDrawingGeometry(
     drawingMap: Y.Map<unknown>
 ): Unsafe[] | null {
+    const doc = drawingMap.doc;
+    if (doc && drawingMap.rustRefId > 0) {
+        const backend = getRustDocBackend();
+        try {
+            const raw = backend.yrs_map_read_drawing_geometry!(
+                doc.handle,
+                drawingMap.rustRefId
+            );
+            return raw === undefined || raw === null
+                ? null
+                : (JSON.parse(raw) as Unsafe[]);
+        } catch (err) {
+            rethrowRustGeometryError(err);
+        }
+    }
     const rawTopology = yMapGet(drawingMap, DRAWING_GEOMETRY_TOPOLOGY_KEY);
     if (rawTopology === undefined) {
         return null;
@@ -707,13 +386,10 @@ export function readDrawingGeometry(
         drawingMap,
         DRAWING_SHAPE_DATA_KEY
     );
-    const positions = positionsMap.toJSON();
-    const shapeData = shapeDataMap.toJSON();
-    return reconstructShapesFromGeometryWithLookup(
+    return reconstructShapesFromGeometry(
         topology,
-        (nodeId) => positions[nodeId],
-        (shapeId) => shapeData[shapeId],
-        true
+        positionsMap.toJSON(),
+        shapeDataMap.toJSON()
     );
 }
 
@@ -723,10 +399,9 @@ export function writeNodePosition(
     x: number,
     y: number
 ): void {
-    const positionMap = ensureChildMap(
+    const positionMap = requireGeometryChildMap(
         drawingMap,
-        DRAWING_NODE_POSITIONS_KEY,
-        false
+        DRAWING_NODE_POSITIONS_KEY
     );
     const packed = encodePackedXY(x, y);
     if (yMapGet(positionMap, nodeId) === packed) {
@@ -764,8 +439,6 @@ export function topologyEqualsForNodes(
         }
         return (
             previous.id === next.id &&
-            // A node without its type is never compared as a line: the
-            // write then goes through the topology, which refuses it.
             typeof next.nodetype === 'string' &&
             previous.nodetype === next.nodetype &&
             (previous.smooth === true) === (next.smooth === true)

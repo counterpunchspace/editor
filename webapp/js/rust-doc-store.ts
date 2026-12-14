@@ -249,7 +249,38 @@ export interface RustDocBackend {
         shapeIdx: number
     ): boolean;
     ydoc_encode_geometry_topology?(topologyJson: string): string;
+    core_parse_metrics_key?(rawKey: string, glyphNamesJson: string): string;
     ydoc_decode_geometry_topology?(raw: string): string;
+    ydoc_split_shapes_for_ydoc?(shapesJson: string): string;
+    ydoc_reconstruct_shapes_from_geometry?(
+        topologyJson: string,
+        positionsJson: string,
+        shapeDataJson: string
+    ): string;
+    yrs_map_write_drawing_geometry?(
+        handle: number,
+        mapId: number,
+        shapesJson: string
+    ): void;
+    yrs_map_read_drawing_geometry?(
+        handle: number,
+        mapId: number
+    ): string | undefined;
+    yrs_map_assert_drawing_geometry_complete?(
+        handle: number,
+        mapId: number
+    ): void;
+    yrs_map_replace_json_entry?(
+        handle: number,
+        mapId: number,
+        key: string,
+        valueJson: string
+    ): void;
+    yrs_array_diff_json?(
+        handle: number,
+        arrayId: number,
+        itemsJson: string
+    ): void;
     doc_recompose_for_kerning_pair?(
         handle: number,
         firstKey: string,

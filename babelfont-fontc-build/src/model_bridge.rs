@@ -2358,6 +2358,55 @@ pub fn doc_path_collapse_segment(
     })
 }
 
+/// Parse a Glyphs/Counterpunch metrics key using `counterpunch_core::metrics::parse_metrics_key_with_glyphs`.
+#[wasm_bindgen]
+pub fn core_parse_metrics_key(raw_key: &str, glyph_names_json: &str) -> Result<String, JsValue> {
+    let glyph_names: HashSet<String> = serde_json::from_str(glyph_names_json).map_err(err_to_js)?;
+    let parsed = counterpunch_core::metrics::parse_metrics_key_with_glyphs(raw_key, |name| {
+        glyph_names.contains(name)
+    });
+    let out = match parsed {
+        Some(counterpunch_core::metrics::ParsedMetricsKey::Absolute(value)) => serde_json::json!({
+            "kind": "constant",
+            "value": value,
+            "referencedGlyphNames": []
+        }),
+        Some(counterpunch_core::metrics::ParsedMetricsKey::RelativeOffset(delta)) => {
+            serde_json::json!({
+                "kind": "automatic-offset",
+                "delta": delta,
+                "referencedGlyphNames": []
+            })
+        }
+        Some(counterpunch_core::metrics::ParsedMetricsKey::GlyphRef {
+            glyph_name,
+            offset_y,
+            op,
+            opposite_side,
+        }) => {
+            let referenced: Vec<&str> = glyph_name.as_deref().into_iter().collect();
+            let operation = op.map(|(operator, value)| {
+                serde_json::json!({
+                    "operator": operator.as_str(),
+                    "value": value
+                })
+            });
+            serde_json::json!({
+                "kind": "reference",
+                "glyphName": glyph_name,
+                "mirror": opposite_side,
+                "offsetY": offset_y,
+                "operation": operation,
+                "referencedGlyphNames": referenced
+            })
+        }
+        None => serde_json::json!({
+            "error": format!("Invalid metrics key: {raw_key}")
+        }),
+    };
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
 /// Encode a `GeometryTopology` JSON string into its canonical compact string
 /// representation using `counterpunch_core::drawing_geometry`.
 #[wasm_bindgen]
@@ -2374,6 +2423,168 @@ pub fn ydoc_decode_geometry_topology(raw: &str) -> Result<String, JsValue> {
     let topology =
         counterpunch_core::drawing_geometry::decode_geometry_topology(raw).map_err(err_to_js)?;
     serde_json::to_string(&topology).map_err(err_to_js)
+}
+
+/// Split flat Babelfont `shapes` JSON into `{ topology, positions, shapeData }`
+/// using `counterpunch_core::drawing_geometry::split_shapes_for_ydoc`.
+#[wasm_bindgen]
+pub fn ydoc_split_shapes_for_ydoc(shapes_json: &str) -> Result<String, JsValue> {
+    let shapes: Vec<serde_json::Value> = serde_json::from_str(shapes_json).map_err(err_to_js)?;
+    static SPLIT_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut new_id = || {
+        let n = SPLIT_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("g-{n}")
+    };
+    let split = counterpunch_core::drawing_geometry::split_shapes_for_ydoc(&shapes, None, &mut new_id)
+        .map_err(err_to_js)?;
+    let positions: serde_json::Map<String, serde_json::Value> = split
+        .positions
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
+    let shape_data: serde_json::Map<String, serde_json::Value> = split
+        .shape_data
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::Object(v)))
+        .collect();
+    let out = serde_json::json!({
+        "topology": split.topology,
+        "positions": positions,
+        "shapeData": shape_data,
+    });
+    serde_json::to_string(&out).map_err(err_to_js)
+}
+
+/// Reconstruct flat Babelfont `shapes` JSON from `(topology, positions, shapeData)`.
+#[wasm_bindgen]
+pub fn ydoc_reconstruct_shapes_from_geometry(
+    topology_json: &str,
+    positions_json: &str,
+    shape_data_json: &str,
+) -> Result<String, JsValue> {
+    let topology = counterpunch_core::drawing_geometry::decode_geometry_topology(topology_json)
+        .map_err(|e| JsValue::from_str(&format!("TYPE:{e}")))?;
+    let positions: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(positions_json).map_err(|e| JsValue::from_str(&format!("TYPE:{e}")))?;
+    let shape_data: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(shape_data_json).map_err(|e| JsValue::from_str(&format!("TYPE:{e}")))?;
+    let shapes = counterpunch_core::drawing_geometry::reconstruct_shapes_from_geometry(
+        &topology,
+        &positions,
+        &shape_data,
+        false,
+    )
+    .map_err(|err| {
+        let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
+        JsValue::from_str(&format!("{prefix}{}", err.message()))
+    })?;
+    serde_json::to_string(&shapes).map_err(err_to_js)
+}
+
+/// Write normalized drawing geometry directly into a `YrsMap` inside `YRS_DOC_ARENA`.
+#[wasm_bindgen]
+pub fn yrs_map_write_drawing_geometry(
+    handle: u32,
+    map_id: u32,
+    shapes_json: &str,
+) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let shapes: Vec<serde_json::Value> = serde_json::from_str(shapes_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let client_id = entry.doc.client_id();
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::write_drawing_geometry(&mut txn, m, "", &shapes, client_id)
+            .map_err(|e| {
+                if e.contains("has no ") || e.contains("is not a map") {
+                    JsValue::from_str(&format!("INTEGRITY:{e}"))
+                } else {
+                    JsValue::from_str(&format!("TYPE:{e}"))
+                }
+            })
+    })
+}
+
+/// Read normalized drawing geometry directly from a `YrsMap` inside `YRS_DOC_ARENA`.
+/// Returns `None` if the map has no `geometryTopology`.
+#[wasm_bindgen]
+pub fn yrs_map_read_drawing_geometry(handle: u32, map_id: u32) -> Result<Option<String>, JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        match counterpunch_core::ydoc_write::read_drawing_geometry(&txn, m) {
+            Ok(Some(shapes)) => Ok(Some(serde_json::to_string(&shapes).map_err(err_to_js)?)),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
+                Err(JsValue::from_str(&format!("{prefix}{}", err.message())))
+            }
+        }
+    })
+}
+
+/// Assert normalized drawing geometry completeness directly on a `YrsMap` inside `YRS_DOC_ARENA`.
+#[wasm_bindgen]
+pub fn yrs_map_assert_drawing_geometry_complete(handle: u32, map_id: u32) -> Result<(), JsValue> {
+    use yrs::Transact;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let txn = entry.doc.transact();
+        counterpunch_core::ydoc_write::assert_drawing_geometry_complete(&txn, m).map_err(|err| {
+            let prefix = if err.is_integrity() { "INTEGRITY:" } else { "TYPE:" };
+            JsValue::from_str(&format!("{prefix}{}", err.message()))
+        })
+    })
+}
+
+/// Write a `YrsMap` entry by diffing/replacing JSON in place using `counterpunch_core::ydoc_write`.
+#[wasm_bindgen]
+pub fn yrs_map_replace_json_entry(
+    handle: u32,
+    map_id: u32,
+    key: &str,
+    value_json: &str,
+) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let val: serde_json::Value = serde_json::from_str(value_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let m = entry
+            .maps
+            .get(&map_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs MapRef id: {map_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::replace_json_map_entry(&mut txn, m, key, &val)
+            .map_err(err_to_js)
+    })
+}
+
+/// Diff a `YrsArray` in place against a JSON array using LCS (`counterpunch_core::ydoc_write::diff_json_array`).
+#[wasm_bindgen]
+pub fn yrs_array_diff_json(
+    handle: u32,
+    array_id: u32,
+    items_json: &str,
+) -> Result<(), JsValue> {
+    use yrs::Transact;
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).map_err(err_to_js)?;
+    with_yrs_entry(handle, |entry| {
+        let a = entry
+            .arrays
+            .get(&array_id)
+            .ok_or_else(|| JsValue::from_str(&format!("Invalid yrs ArrayRef id: {array_id}")))?;
+        let mut txn = entry.doc.transact_mut();
+        counterpunch_core::ydoc_write::diff_json_array(&mut txn, a, &items).map_err(err_to_js)
+    })
 }
 
 // ---------------------------------------------------------------------------
