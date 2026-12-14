@@ -11742,126 +11742,47 @@ pub fn get_cache_memory_stats() -> Result<String, JsValue> {
     let (outline_bytes, outline_entries, layer_bytes, layer_entries) =
         glyph_outlines::outline_cache_memory_stats();
 
-    let items: Vec<serde_json::Value> = [
-        (
-            "canonicalJson",
-            "Canonical JSON cache",
-            canonical_bytes,
-            "exact",
-            canonical_bytes == 0,
-            "owned JSON payload",
-        ),
-        (
-            "subsetJson",
-            "Subset JSON cache",
-            subset_bytes,
-            "exact",
-            subset_bytes == 0,
-            "owned JSON payload",
-        ),
-        (
-            "nativeFont",
-            "Native babelfont::Font",
-            native_font_bytes,
-            "exact",
-            native_font_bytes == 0,
-            "walked Font",
-        ),
-        (
-            "subsetNativeFont",
-            "Subset babelfont::Font",
-            subset_native_bytes,
-            "exact",
-            subset_native_bytes == 0,
-            "walked Font",
-        ),
-        (
-            "filteredNativeFont",
-            "Filtered babelfont::Font",
-            filtered_native_bytes,
-            "exact",
-            filtered_native_bytes == 0,
-            "walked Font",
-        ),
-        (
-            "yrsDoc",
-            "Yrs Y.Doc",
-            ydoc_bytes,
-            "exact",
-            ydoc_bytes == 0,
-            "live Yrs values",
-        ),
-        ("featureFea", "Feature FEA string", 0, "exact", true, ""),
-        ("featureFile", "Parsed FeatureFile AST", 0, "est.", true, ""),
-        (
-            "previewOverlay",
-            "Live-drag preview overlay",
-            preview_bytes,
-            "exact",
-            preview_bytes == 0,
-            "overrides + preview fonts",
-        ),
-        (
-            "outlineCache",
-            "Overview outline cache",
-            outline_bytes,
-            "exact",
-            outline_entries == 0,
-            "owned outline JSON",
-        ),
-        (
-            "layerCache",
-            "Interpolated layer cache",
-            layer_bytes,
-            "exact",
-            layer_entries == 0,
-            "walked Layer copies",
-        ),
-        (
-            "layoutClosure",
-            "Layout closure cache",
-            layout_closure_bytes,
-            "exact",
-            layout_closure_bytes == 0,
-            "",
-        ),
-        (
-            "debugFontBytes",
-            "Debug compiled-font cache",
-            debug_font_bytes,
-            "exact",
-            debug_font_bytes == 0,
-            "",
-        ),
-        (
-            "compiledTtf",
-            "Last compiled TTF cache",
-            compiled_ttf_bytes,
-            "exact",
-            compiled_ttf_bytes == 0,
-            "cached editing TTF",
-        ),
-        (
-            "glyphIndexes",
-            "Glyph index maps",
-            glyph_index_bytes,
-            "exact",
-            glyph_index_bytes == 0,
-            "",
-        ),
-    ]
-    .into_iter()
-    .map(|(id, label, bytes, method, is_empty, non_empty_note)| {
+    let exact_stat = |id, label, bytes, note| {
         memory_stat_item(
             id,
             label,
             bytes,
-            method,
+            "exact",
             true,
-            if is_empty { "empty" } else { non_empty_note },
+            if bytes == 0 { "empty" } else { note },
         )
-    })
-    .collect();
+    };
+    let items = vec![
+        exact_stat("canonicalJson", "Canonical JSON cache", canonical_bytes, "owned JSON payload"),
+        exact_stat("subsetJson", "Subset JSON cache", subset_bytes, "owned JSON payload"),
+        exact_stat("nativeFont", "Native babelfont::Font", native_font_bytes, "walked Font"),
+        exact_stat("subsetNativeFont", "Subset babelfont::Font", subset_native_bytes, "walked Font"),
+        exact_stat("filteredNativeFont", "Filtered babelfont::Font", filtered_native_bytes, "walked Font"),
+        exact_stat("yrsDoc", "Yrs Y.Doc", ydoc_bytes, "live Yrs values"),
+        exact_stat("featureFea", "Feature FEA string", 0, ""),
+        memory_stat_item("featureFile", "Parsed FeatureFile AST", 0, "est.", true, "empty"),
+        exact_stat("previewOverlay", "Live-drag preview overlay", preview_bytes, "overrides + preview fonts"),
+        memory_stat_item(
+            "outlineCache",
+            "Overview outline cache",
+            outline_bytes,
+            "exact",
+            true,
+            if outline_entries == 0 { "empty" } else { "owned outline JSON" },
+        ),
+        memory_stat_item(
+            "layerCache",
+            "Interpolated layer cache",
+            layer_bytes,
+            "exact",
+            true,
+            if layer_entries == 0 { "empty" } else { "walked Layer copies" },
+        ),
+        exact_stat("layoutClosure", "Layout closure cache", layout_closure_bytes, ""),
+        exact_stat("debugFontBytes", "Debug compiled-font cache", debug_font_bytes, ""),
+        exact_stat("compiledTtf", "Last compiled TTF cache", compiled_ttf_bytes, "cached editing TTF"),
+        exact_stat("glyphIndexes", "Glyph index maps", glyph_index_bytes, ""),
+    ];
     let response = serde_json::json!({
         "linearMemoryBytes": wasm_linear_memory_bytes(),
         "items": items,
@@ -12708,6 +12629,44 @@ fn strip_gsub_only_features_for_gpos(font: &mut babelfont::Font) {
         .retain(|(tag, code)| feature_may_affect_gpos(tag, &code.code));
 }
 
+fn compile_and_splice_gpos_font(
+    base_filtered: &babelfont::Font,
+    keep_anchors: bool,
+    kerning_overlay_entries: &[PreviewKerningOverlayEntry],
+    compilation_options: &CompilationOptions,
+    base_ttf: &[u8],
+    base_glyph_order: &[SmolStr],
+    mutate_font: impl FnOnce(&mut babelfont::Font) -> Option<()>,
+) -> Option<Vec<u8>> {
+    if !can_compile_already_filtered(base_filtered, compilation_options) {
+        return None;
+    }
+    let mut gpos_opts = compilation_options.clone();
+    gpos_opts.skip_outlines = !keep_anchors;
+    gpos_opts.produce_varc_table = false;
+    let mut gpos_font = if keep_anchors {
+        clone_font_without_paths(base_filtered)
+    } else {
+        clone_font_without_shapes(base_filtered)
+    };
+    strip_gsub_only_features_for_gpos(&mut gpos_font);
+    mutate_font(&mut gpos_font)?;
+    if !kerning_overlay_entries.is_empty() {
+        apply_kerning_overlay_entries_to_filtered_subset_font(
+            &mut gpos_font,
+            kerning_overlay_entries,
+        );
+    }
+    // `can_compile_already_filtered` was verified above, and `splice_gpos_into_ttf`
+    // discards `gpos_ttf`'s `head` table (copying `head` from `base_ttf` with
+    // zeroed timestamps), so invoke `fontc::generate_font` directly without a
+    // redundant `zero_head_timestamps` checksum pass or error-context formatting.
+    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
+    let source = BabelfontIrSource::new(gpos_font, gpos_opts);
+    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
+    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
+}
+
 fn try_fast_patch_anchor_gpos(
     base_filtered: &babelfont::Font,
     overlay_layers: &[(LayerTarget, serde_json::Value)],
@@ -12719,49 +12678,42 @@ fn try_fast_patch_anchor_gpos(
     if compilation_options.skip_features {
         return Some(base_ttf.to_vec());
     }
-    if !can_compile_already_filtered(base_filtered, compilation_options) {
-        return None;
-    }
-    let mut gpos_opts = compilation_options.clone();
-    gpos_opts.skip_outlines = false;
-    gpos_opts.produce_varc_table = false;
-    let mut gpos_font = clone_font_without_paths(base_filtered);
-    strip_gsub_only_features_for_gpos(&mut gpos_font);
-    for (target, layer_json) in overlay_layers {
-        // Update ONLY anchors (and width) on the already-filtered `gpos_font`
-        // layer — never replace `layer.shapes`, which would undo mixed-glyph
-        // decomposition from `base_filtered` and panic in `fontir`.
-        // CW-31: absent `"anchors"` means empty (omitted by serde), while malformed
-        // `"anchors"` JSON fails fast (`?`) so we fall back to full `fontc`.
-        let parsed_anchors: Vec<babelfont::Anchor> = match layer_json.get("anchors") {
-            Some(v) => serde_json::from_value(v.clone()).ok()?,
-            None => Vec::new(),
-        };
-        let parsed_width: Option<f32> = layer_json
-            .get("width")
-            .and_then(|v| v.as_f64())
-            .map(|w| w as f32);
-        if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
-            for layer in &mut glyph.layers {
-                if layer.id.as_deref() == Some(target.layer_id.as_str()) {
-                    layer.anchors = parsed_anchors.clone();
-                    if let Some(w) = parsed_width {
-                        layer.width = w;
+    compile_and_splice_gpos_font(
+        base_filtered,
+        true,
+        kerning_overlay_entries,
+        compilation_options,
+        base_ttf,
+        base_glyph_order,
+        |gpos_font| {
+            for (target, layer_json) in overlay_layers {
+                // Update ONLY anchors (and width) on the already-filtered `gpos_font`
+                // layer — never replace `layer.shapes`, which would undo mixed-glyph
+                // decomposition from `base_filtered` and panic in `fontir`.
+                // CW-31: absent `"anchors"` means empty (omitted by serde), while malformed
+                // `"anchors"` JSON fails fast (`?`) so we fall back to full `fontc`.
+                let parsed_anchors: Vec<babelfont::Anchor> = match layer_json.get("anchors") {
+                    Some(v) => serde_json::from_value(v.clone()).ok()?,
+                    None => Vec::new(),
+                };
+                let parsed_width: Option<f32> = layer_json
+                    .get("width")
+                    .and_then(|v| v.as_f64())
+                    .map(|w| w as f32);
+                if let Some(glyph) = gpos_font.glyphs.get_mut(&target.glyph_name) {
+                    for layer in &mut glyph.layers {
+                        if layer.id.as_deref() == Some(target.layer_id.as_str()) {
+                            layer.anchors = parsed_anchors.clone();
+                            if let Some(w) = parsed_width {
+                                layer.width = w;
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-    if !kerning_overlay_entries.is_empty() {
-        apply_kerning_overlay_entries_to_filtered_subset_font(
-            &mut gpos_font,
-            kerning_overlay_entries,
-        );
-    }
-    prepare_features_for_compile(&mut gpos_font, &gpos_opts);
-    let source = BabelfontIrSource::new(gpos_font, gpos_opts);
-    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
-    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
+            Some(())
+        },
+    )
 }
 
 fn try_fast_patch_kerning_gpos(
@@ -12774,37 +12726,21 @@ fn try_fast_patch_kerning_gpos(
     if compilation_options.skip_kerning || compilation_options.skip_features {
         return None;
     }
-    if !can_compile_already_filtered(base_filtered, compilation_options) {
-        return None;
-    }
     // `babelfont-rs`'s `fontir/glyphs.rs` skips all anchors and all non-default
     // master layers when `skip_outlines == true`. Keep `skip_outlines = false`
     // (with path contours stripped via `clone_font_without_paths`) whenever any
     // exported glyph defines anchors so `mark`, `mkmk`, `curs`, and
     // `GDEF.LigatureCaretList` remain 100% point-identical to full `fontc`
     // during live kerning drags/bursts (CM-1).
-    let has_anchors = font_has_exported_anchors(base_filtered);
-    let mut gpos_opts = compilation_options.clone();
-    gpos_opts.skip_outlines = !has_anchors;
-    gpos_opts.produce_varc_table = false;
-    let mut kerning_font = if has_anchors {
-        clone_font_without_paths(base_filtered)
-    } else {
-        clone_font_without_shapes(base_filtered)
-    };
-    strip_gsub_only_features_for_gpos(&mut kerning_font);
-    apply_kerning_overlay_entries_to_filtered_subset_font(
-        &mut kerning_font,
+    compile_and_splice_gpos_font(
+        base_filtered,
+        font_has_exported_anchors(base_filtered),
         kerning_overlay_entries,
-    );
-    // `can_compile_already_filtered` was verified above, and `splice_gpos_into_ttf`
-    // discards `gpos_ttf`'s `head` table (copying `head` from `base_ttf` with
-    // zeroed timestamps), so invoke `fontc::generate_font` directly without a
-    // redundant `zero_head_timestamps` checksum pass or error-context formatting.
-    prepare_features_for_compile(&mut kerning_font, &gpos_opts);
-    let source = BabelfontIrSource::new(kerning_font, gpos_opts);
-    let gpos_ttf = fontc::generate_font(Box::new(source), fontc::Options::default()).ok()?;
-    fast_ttf_patch::splice_gpos_into_ttf(base_ttf, base_glyph_order, &gpos_ttf)
+        compilation_options,
+        base_ttf,
+        base_glyph_order,
+        |_| Some(()),
+    )
 }
 
 fn drop_preview_kerning_ttf_cache() {
@@ -13321,6 +13257,13 @@ fn compile_cached_font_inner(
     Ok(compiled_font)
 }
 
+fn font_to_glyphs_string(font: &babelfont::Font) -> Result<String, JsValue> {
+    font.as_glyphslib()
+        .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
+        .to_string()
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
+}
+
 /// Serialize a babelfont JSON string as a Glyphs 3 source file.
 ///
 /// Input: a babelfont JSON string (as produced by `open_font_file`).
@@ -13329,11 +13272,7 @@ fn compile_cached_font_inner(
 pub fn save_font_as_glyphs(babelfont_json: &str) -> Result<String, JsValue> {
     let font: babelfont::Font = serde_json::from_str(babelfont_json)
         .map_err(|e| JsValue::from_str(&format!("Failed to parse babelfont JSON: {}", e)))?;
-
-    font.as_glyphslib()
-        .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
-        .to_string()
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
+    font_to_glyphs_string(&font)
 }
 
 const GLYPHS_SAVE_FORMAT_VERSION_KEY: &str = "com.schriftgestalt.Glyphs.saveFormatVersion";
@@ -13360,10 +13299,7 @@ fn font_with_glyphs_save_version<'a>(
 #[wasm_bindgen]
 pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    font.as_glyphslib()
-        .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
-        .to_string()
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
+    font_to_glyphs_string(&font)
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` as a Glyphs source file
@@ -13372,11 +13308,7 @@ pub fn save_cached_font_as_glyphs() -> Result<String, JsValue> {
 pub fn save_cached_font_as_glyphs_with_version(version: u8) -> Result<String, JsValue> {
     let font = get_or_rebuild_font_cache()?;
     let versioned = font_with_glyphs_save_version(&font, Some(version));
-    versioned
-        .as_glyphslib()
-        .map_err(|e| JsValue::from_str(&format!("Failed to convert font to Glyphs: {:?}", e)))?
-        .to_string()
-        .map_err(|e| JsValue::from_str(&format!("Failed to serialize Glyphs file: {}", e)))
+    font_to_glyphs_string(&versioned)
 }
 
 /// Serialize the worker's complete cached `FONT_CACHE` directly as `.babelfont` JSON.

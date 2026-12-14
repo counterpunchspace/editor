@@ -305,7 +305,10 @@ pub fn collect_component_dependent_glyphs(
     result
 }
 
-fn build_reverse_component_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolStr>> {
+fn build_reverse_glyph_ref_map(
+    layer: &FontLayer,
+    mut collect_refs: impl FnMut(&Glyph, &Layer, &mut HashSet<SmolStr>),
+) -> HashMap<SmolStr, Vec<SmolStr>> {
     let mut reverse: HashMap<SmolStr, Vec<SmolStr>> = HashMap::new();
     for gname in layer.glyph_order() {
         if let Some(glyph) = layer.get_glyph(&gname) {
@@ -314,11 +317,7 @@ fn build_reverse_component_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolSt
                 if d.is_background {
                     continue;
                 }
-                for s in &d.shapes {
-                    if let Shape::Component(c) = s {
-                        refs.insert(c.reference.clone());
-                    }
-                }
+                collect_refs(glyph, d, &mut refs);
             }
             for r in refs {
                 reverse.entry(r).or_default().push(gname.clone());
@@ -328,29 +327,26 @@ fn build_reverse_component_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolSt
     reverse
 }
 
-fn build_reverse_metrics_key_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolStr>> {
-    let mut reverse: HashMap<SmolStr, Vec<SmolStr>> = HashMap::new();
-    for gname in layer.glyph_order() {
-        if let Some(glyph) = layer.get_glyph(&gname) {
-            let mut refs = HashSet::new();
-            for d in &glyph.layers {
-                if d.is_background {
-                    continue;
-                }
-                for side in [SidebearingSide::Left, SidebearingSide::Right] {
-                    if let Some(ParsedMetricsKey::GlyphRef { glyph_name, .. }) =
-                        effective_metrics_key(glyph, d, side).and_then(|k| parse_metrics_key(&k))
-                    {
-                        refs.insert(SmolStr::new(glyph_name));
-                    }
-                }
-            }
-            for r in refs {
-                reverse.entry(r).or_default().push(gname.clone());
+fn build_reverse_component_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolStr>> {
+    build_reverse_glyph_ref_map(layer, |_, d, refs| {
+        for s in &d.shapes {
+            if let Shape::Component(c) = s {
+                refs.insert(c.reference.clone());
             }
         }
-    }
-    reverse
+    })
+}
+
+fn build_reverse_metrics_key_map(layer: &FontLayer) -> HashMap<SmolStr, Vec<SmolStr>> {
+    build_reverse_glyph_ref_map(layer, |glyph, d, refs| {
+        for side in [SidebearingSide::Left, SidebearingSide::Right] {
+            if let Some(ParsedMetricsKey::GlyphRef { glyph_name, .. }) =
+                effective_metrics_key(glyph, d, side).and_then(|k| parse_metrics_key(&k))
+            {
+                refs.insert(SmolStr::new(glyph_name));
+            }
+        }
+    })
 }
 
 /// Recompute automatic composites and metrics-key dependents starting from `seed_glyphs`.

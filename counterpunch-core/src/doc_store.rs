@@ -495,15 +495,17 @@ pub enum GlyphSlot {
     Raw(Arc<Value>),
 }
 
+fn guides_array_has_legacy_shape(guides: &[Value]) -> bool {
+    guides.iter().filter_map(Value::as_object).any(|go| {
+        go.contains_key("angle") || go.get("pos").is_some_and(Value::is_array)
+    })
+}
+
 fn guides_have_legacy_shape(layer_obj: &Map<String, Value>) -> bool {
     layer_obj
         .get("guides")
         .and_then(Value::as_array)
-        .is_some_and(|guides| {
-            guides.iter().filter_map(Value::as_object).any(|go| {
-                go.contains_key("angle") || go.get("pos").is_some_and(Value::is_array)
-            })
-        })
+        .is_some_and(|guides| guides_array_has_legacy_shape(guides))
 }
 
 fn is_non_opaque_shape(shape: &babelfont::Shape) -> bool {
@@ -528,6 +530,26 @@ fn shapes_have_explicit_smooth(shapes: &[Value]) -> (bool, bool) {
             let (s, sm) = nodes_have_explicit_smooth(nodes);
             (saw || s, smooth || sm)
         })
+}
+
+fn update_layer_json_flags(lo: &Map<String, Value>, json_flags: &mut u8) -> bool {
+    if lo.contains_key("anchors") {
+        *json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
+    }
+    if lo.contains_key("format_specific") {
+        *json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+    }
+    if lo.contains_key("guides") {
+        *json_flags |= FLAG_EMIT_EMPTY_GUIDES;
+    }
+    if let Some(Value::Array(shapes)) = lo.get("shapes") {
+        let (saw, smooth) = shapes_have_explicit_smooth(shapes);
+        if smooth {
+            *json_flags |= FLAG_EMIT_SMOOTH_FALSE;
+        }
+        return saw;
+    }
+    false
 }
 
 impl GlyphSlot {
@@ -560,22 +582,7 @@ impl GlyphSlot {
                 {
                     return Self::Raw(Arc::new(Value::Object(obj)));
                 }
-                if lo.contains_key("anchors") {
-                    json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
-                }
-                if lo.contains_key("format_specific") {
-                    json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                }
-                if lo.contains_key("guides") {
-                    json_flags |= FLAG_EMIT_EMPTY_GUIDES;
-                }
-                if let Some(Value::Array(shapes)) = lo.get("shapes") {
-                    let (saw, smooth) = shapes_have_explicit_smooth(shapes);
-                    saw_any_node |= saw;
-                    if smooth {
-                        json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                    }
-                }
+                saw_any_node |= update_layer_json_flags(lo, &mut json_flags);
             }
         }
         if !saw_any_node {
@@ -1614,6 +1621,21 @@ impl RustDoc {
         }
     }
 
+    fn set_raw_xy_object(
+        obj: Option<&mut Map<String, Value>>,
+        nx: serde_json::Number,
+        ny: serde_json::Number,
+        revision: &mut u64,
+    ) -> bool {
+        let Some(obj) = obj else {
+            return false;
+        };
+        obj.insert("x".to_string(), Value::Number(nx));
+        obj.insert("y".to_string(), Value::Number(ny));
+        *revision += 1;
+        true
+    }
+
     pub fn node_set_xy(
         &mut self,
         glyph_idx: usize,
@@ -1652,27 +1674,20 @@ impl RustDoc {
                 false
             }
             GlyphSlot::Raw(g) => {
-                let Some(shape) = Self::get_raw_shape_mut(g, layer_idx, shape_idx) else {
-                    return false;
-                };
-                let nodes = if shape.get("nodes").is_some() {
-                    shape.get_mut("nodes").and_then(Value::as_array_mut)
-                } else {
-                    shape
-                        .get_mut("Path")
-                        .and_then(|p| p.get_mut("nodes"))
-                        .and_then(Value::as_array_mut)
-                };
-                let Some(node) = nodes
+                let node = Self::get_raw_shape_mut(g, layer_idx, shape_idx)
+                    .and_then(|shape| {
+                        if shape.get("nodes").is_some() {
+                            shape.get_mut("nodes").and_then(Value::as_array_mut)
+                        } else {
+                            shape
+                                .get_mut("Path")
+                                .and_then(|p| p.get_mut("nodes"))
+                                .and_then(Value::as_array_mut)
+                        }
+                    })
                     .and_then(|a| a.get_mut(node_idx))
-                    .and_then(Value::as_object_mut)
-                else {
-                    return false;
-                };
-                node.insert("x".to_string(), Value::Number(nx));
-                node.insert("y".to_string(), Value::Number(ny));
-                self.revision += 1;
-                true
+                    .and_then(Value::as_object_mut);
+                Self::set_raw_xy_object(node, nx, ny, &mut self.revision)
             }
         }
     }
@@ -1745,18 +1760,12 @@ impl RustDoc {
                 true
             }
             GlyphSlot::Raw(g) => {
-                let Some(anchor) = Self::get_raw_layer_mut(g, layer_idx)
+                let anchor = Self::get_raw_layer_mut(g, layer_idx)
                     .and_then(|l| l.get_mut("anchors"))
                     .and_then(Value::as_array_mut)
                     .and_then(|a| a.get_mut(anchor_idx))
-                    .and_then(Value::as_object_mut)
-                else {
-                    return false;
-                };
-                anchor.insert("x".to_string(), Value::Number(nx));
-                anchor.insert("y".to_string(), Value::Number(ny));
-                self.revision += 1;
-                true
+                    .and_then(Value::as_object_mut);
+                Self::set_raw_xy_object(anchor, nx, ny, &mut self.revision)
             }
         }
     }
@@ -2728,54 +2737,15 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                 [PathSeg::Key(k), PathSeg::Index(l)] if k == "layers" => {
                     if *l < t.glyph.layers.len() {
                         if let Some(lo) = value.as_object() {
-                            let guides_ok = lo
-                                .get("guides")
-                                .and_then(Value::as_array)
-                                .is_none_or(|guides| {
-                                    !guides.iter().any(|gd| {
-                                        gd.as_object().is_some_and(|go| {
-                                            go.contains_key("angle")
-                                                || go.get("pos").is_some_and(Value::is_array)
-                                        })
-                                    })
-                                });
                             if lo.contains_key("shapes")
                                 && !lo.keys().any(|key| !is_known_babelfont_layer_key(key))
-                                && guides_ok
+                                && !guides_have_legacy_shape(lo)
                             {
                                 if let Ok(layer) =
                                     serde_json::from_value::<babelfont::Layer>(value.clone())
                                 {
-                                    let no_opaque = layer.shapes.iter().all(|s| {
-                                        matches!(
-                                            s,
-                                            babelfont::Shape::Path(_)
-                                                | babelfont::Shape::Component(_)
-                                        )
-                                    });
-                                    if no_opaque {
-                                        if lo.contains_key("anchors") {
-                                            t.json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
-                                        }
-                                        if lo.contains_key("guides") {
-                                            t.json_flags |= FLAG_EMIT_EMPTY_GUIDES;
-                                        }
-                                        if lo.contains_key("format_specific") {
-                                            t.json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                                        }
-                                        if let Some(Value::Array(shapes)) = lo.get("shapes") {
-                                            if shapes.iter().any(|s| {
-                                                s.get("nodes").and_then(Value::as_array).is_some_and(
-                                                    |nodes| {
-                                                        nodes
-                                                            .iter()
-                                                            .any(|n| n.get("smooth").is_some())
-                                                    },
-                                                )
-                                            }) {
-                                                t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                                            }
-                                        }
+                                    if layer.shapes.iter().all(is_non_opaque_shape) {
+                                        update_layer_json_flags(lo, &mut t.json_flags);
                                         Arc::make_mut(&mut t.glyph).layers[*l] = layer;
                                         return true;
                                     }
@@ -2802,18 +2772,8 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                             if let Ok(shapes) =
                                 serde_json::from_value::<Vec<babelfont::Shape>>(value.clone())
                             {
-                                let no_opaque = shapes.iter().all(|s| {
-                                    matches!(
-                                        s,
-                                        babelfont::Shape::Path(_) | babelfont::Shape::Component(_)
-                                    )
-                                });
-                                if no_opaque {
-                                    if arr.iter().any(|s| {
-                                        s.get("nodes").and_then(Value::as_array).is_some_and(
-                                            |nodes| nodes.iter().any(|n| n.get("smooth").is_some()),
-                                        )
-                                    }) {
+                                if shapes.iter().all(is_non_opaque_shape) {
+                                    if shapes_have_explicit_smooth(arr).1 {
                                         t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
                                     }
                                     Arc::make_mut(&mut t.glyph).layers[*l].shapes = shapes;
@@ -2841,13 +2801,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                 {
                     if *l < t.glyph.layers.len() {
                         if let Some(arr) = value.as_array() {
-                            let has_legacy = arr.iter().any(|gd| {
-                                gd.as_object().is_some_and(|go| {
-                                    go.contains_key("angle")
-                                        || go.get("pos").is_some_and(Value::is_array)
-                                })
-                            });
-                            if !has_legacy {
+                            if !guides_array_has_legacy_shape(arr) {
                                 if let Ok(guides) =
                                     serde_json::from_value::<Vec<babelfont::Guide>>(value.clone())
                                 {
@@ -2890,14 +2844,13 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                         if let Ok(shape) =
                             serde_json::from_value::<babelfont::Shape>(value.clone())
                         {
-                            if matches!(
-                                shape,
-                                babelfont::Shape::Path(_) | babelfont::Shape::Component(_)
-                            ) {
-                                if let Some(nodes) = value.get("nodes").and_then(Value::as_array) {
-                                    if nodes.iter().any(|n| n.get("smooth").is_some()) {
-                                        t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                                    }
+                            if is_non_opaque_shape(&shape) {
+                                if value
+                                    .get("nodes")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|nodes| nodes_have_explicit_smooth(nodes).1)
+                                {
+                                    t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
                                 }
                                 Arc::make_mut(&mut t.glyph).layers[*l].shapes[*si] = shape;
                                 return true;
@@ -2916,7 +2869,7 @@ fn set_glyph_slot_path(slot: &mut GlyphSlot, sub: &[PathSeg], value: Value) -> b
                             if let Ok(nodes) =
                                 serde_json::from_value::<Vec<babelfont::Node>>(value.clone())
                             {
-                                if arr.iter().any(|nd| nd.get("smooth").is_some()) {
+                                if nodes_have_explicit_smooth(arr).1 {
                                     t.json_flags |= FLAG_EMIT_SMOOTH_FALSE;
                                 }
                                 if let babelfont::Shape::Path(p) =

@@ -72,6 +72,45 @@ impl FontDelta {
             && self.upm.is_none()
             && self.version.is_none()
     }
+
+    fn merge_from(&mut self, incoming: &FontDelta) {
+        for (name, val) in &incoming.glyphs {
+            self.glyphs.insert(name.clone(), val.clone());
+        }
+        if let Some(v) = &incoming.glyph_order {
+            self.glyph_order = Some(v.clone());
+        }
+        if let Some(v) = &incoming.stations {
+            self.stations = Some(v.clone());
+        }
+        if let Some(v) = &incoming.axes {
+            self.axes = Some(v.clone());
+        }
+        if let Some(v) = &incoming.instances {
+            self.instances = Some(v.clone());
+        }
+        if let Some(v) = &incoming.features {
+            self.features = Some(v.clone());
+        }
+        if let Some(v) = &incoming.names {
+            self.names = Some(v.clone());
+        }
+        if let Some(v) = &incoming.first_kern_groups {
+            self.first_kern_groups = Some(v.clone());
+        }
+        if let Some(v) = &incoming.second_kern_groups {
+            self.second_kern_groups = Some(v.clone());
+        }
+        if let Some(v) = &incoming.format_specific {
+            self.format_specific = Some(v.clone());
+        }
+        if let Some(v) = incoming.upm {
+            self.upm = Some(v);
+        }
+        if let Some(v) = incoming.version {
+            self.version = Some(v);
+        }
+    }
 }
 
 /// Summary of files/sections dirty in a delta chain—used for sparse package saves
@@ -389,54 +428,17 @@ impl FontLayer {
     fn merge_delta_chain(chain: Vec<&FontDelta>) -> FontDelta {
         let mut merged = FontDelta::default();
         for d in chain.into_iter().rev() {
-            for (name, val) in &d.glyphs {
-                merged.glyphs.insert(name.clone(), val.clone());
-            }
-            if let Some(v) = &d.glyph_order {
-                merged.glyph_order = Some(v.clone());
-            }
-            if let Some(v) = &d.stations {
-                merged.stations = Some(v.clone());
-            }
-            if let Some(v) = &d.axes {
-                merged.axes = Some(v.clone());
-            }
-            if let Some(v) = &d.instances {
-                merged.instances = Some(v.clone());
-            }
-            if let Some(v) = &d.features {
-                merged.features = Some(v.clone());
-            }
-            if let Some(v) = &d.names {
-                merged.names = Some(v.clone());
-            }
-            if let Some(v) = &d.first_kern_groups {
-                merged.first_kern_groups = Some(v.clone());
-            }
-            if let Some(v) = &d.second_kern_groups {
-                merged.second_kern_groups = Some(v.clone());
-            }
-            if let Some(v) = &d.format_specific {
-                merged.format_specific = Some(v.clone());
-            }
-            if let Some(v) = d.upm {
-                merged.upm = Some(v);
-            }
-            if let Some(v) = d.version {
-                merged.version = Some(v);
-            }
+            merged.merge_from(d);
         }
         merged
     }
 
-    /// Compute the merged delta accumulated from `self` down to (but not
-    /// including) the first frozen ancestor whose `Arc` pointer is in `stop_at`.
-    pub fn flatten_delta_until(&self, stop_at: &HashSet<*const FontLayer>) -> FontDelta {
+    fn flatten_delta_with_stop(&self, stop_at: Option<&HashSet<*const FontLayer>>) -> FontDelta {
         let mut chain: Vec<&FontDelta> = Vec::new();
         chain.push(&self.delta);
         let mut cursor = &self.parent;
         while let FontParent::Layer(layer) = cursor {
-            if stop_at.contains(&Arc::as_ptr(layer)) {
+            if stop_at.is_some_and(|set| set.contains(&Arc::as_ptr(layer))) {
                 break;
             }
             chain.push(&layer.delta);
@@ -445,16 +447,15 @@ impl FontLayer {
         Self::merge_delta_chain(chain)
     }
 
+    /// Compute the merged delta accumulated from `self` down to (but not
+    /// including) the first frozen ancestor whose `Arc` pointer is in `stop_at`.
+    pub fn flatten_delta_until(&self, stop_at: &HashSet<*const FontLayer>) -> FontDelta {
+        self.flatten_delta_with_stop(Some(stop_at))
+    }
+
     /// Compute the merged delta accumulated from the root `Base` up to `self`.
     pub fn flatten_delta(&self) -> FontDelta {
-        let mut chain: Vec<&FontDelta> = Vec::new();
-        chain.push(&self.delta);
-        let mut cursor = &self.parent;
-        while let FontParent::Layer(layer) = cursor {
-            chain.push(&layer.delta);
-            cursor = &layer.parent;
-        }
-        Self::merge_delta_chain(chain)
+        self.flatten_delta_with_stop(None)
     }
 
     /// Build a `DirtyReport` summarizing what changed in this branch relative to `Base`.
@@ -465,42 +466,7 @@ impl FontLayer {
 
     /// Apply a `FontDelta` onto `self` (used when promoting a speculative clone to live).
     pub fn apply_delta(&mut self, incoming: &FontDelta) {
-        for (name, val) in &incoming.glyphs {
-            self.delta.glyphs.insert(name.clone(), val.clone());
-        }
-        if let Some(v) = &incoming.glyph_order {
-            self.delta.glyph_order = Some(v.clone());
-        }
-        if let Some(v) = &incoming.stations {
-            self.delta.stations = Some(v.clone());
-        }
-        if let Some(v) = &incoming.axes {
-            self.delta.axes = Some(v.clone());
-        }
-        if let Some(v) = &incoming.instances {
-            self.delta.instances = Some(v.clone());
-        }
-        if let Some(v) = &incoming.features {
-            self.delta.features = Some(v.clone());
-        }
-        if let Some(v) = &incoming.names {
-            self.delta.names = Some(v.clone());
-        }
-        if let Some(v) = &incoming.first_kern_groups {
-            self.delta.first_kern_groups = Some(v.clone());
-        }
-        if let Some(v) = &incoming.second_kern_groups {
-            self.delta.second_kern_groups = Some(v.clone());
-        }
-        if let Some(v) = &incoming.format_specific {
-            self.delta.format_specific = Some(v.clone());
-        }
-        if let Some(v) = incoming.upm {
-            self.delta.upm = Some(v);
-        }
-        if let Some(v) = incoming.version {
-            self.delta.version = Some(v);
-        }
+        self.delta.merge_from(incoming);
     }
 
     /// Materialize a full `babelfont::Font` (or a subset when `subset_glyphs` is `Some`).
