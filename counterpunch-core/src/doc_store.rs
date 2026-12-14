@@ -495,6 +495,41 @@ pub enum GlyphSlot {
     Raw(Arc<Value>),
 }
 
+fn guides_have_legacy_shape(layer_obj: &Map<String, Value>) -> bool {
+    layer_obj
+        .get("guides")
+        .and_then(Value::as_array)
+        .is_some_and(|guides| {
+            guides.iter().filter_map(Value::as_object).any(|go| {
+                go.contains_key("angle") || go.get("pos").is_some_and(Value::is_array)
+            })
+        })
+}
+
+fn is_non_opaque_shape(shape: &babelfont::Shape) -> bool {
+    matches!(
+        shape,
+        babelfont::Shape::Path(_) | babelfont::Shape::Component(_)
+    )
+}
+
+fn nodes_have_explicit_smooth(nodes: &[Value]) -> (bool, bool) {
+    (
+        !nodes.is_empty(),
+        nodes.iter().any(|n| n.get("smooth").is_some()),
+    )
+}
+
+fn shapes_have_explicit_smooth(shapes: &[Value]) -> (bool, bool) {
+    shapes
+        .iter()
+        .filter_map(|s| s.get("nodes").and_then(Value::as_array))
+        .fold((false, false), |(saw, smooth), nodes| {
+            let (s, sm) = nodes_have_explicit_smooth(nodes);
+            (saw || s, smooth || sm)
+        })
+}
+
 impl GlyphSlot {
     /// Ingest a JSON glyph into `GlyphSlot::Typed` whenever it is a valid
     /// `babelfont::Glyph` (preserving `id` and any extra top-level keys losslessly),
@@ -509,54 +544,36 @@ impl GlyphSlot {
         }
         // If any layer carries unknown keys or omits `shapes` (hand-crafted partial test mocks), keep Raw.
         // Also detect lossless JSON key-presence flags for empty anchors/guides and `smooth: false`.
-        let mut json_flags: u8 = if obj.contains_key("exported") {
-            FLAG_EMIT_EXPORTED_TRUE
-        } else {
-            0
-        };
+        let mut json_flags: u8 = 0;
+        if obj.contains_key("exported") {
+            json_flags |= FLAG_EMIT_EXPORTED_TRUE;
+        }
         if obj.contains_key("format_specific") {
             json_flags |= FLAG_EMIT_EMPTY_GLYPH_FORMAT_SPECIFIC;
         }
         let mut saw_any_node = false;
         if let Some(Value::Array(layers)) = obj.get("layers") {
-            for l in layers {
-                if let Some(lo) = l.as_object() {
-                    if !lo.contains_key("shapes")
-                        || lo.keys().any(|k| !is_known_babelfont_layer_key(k))
-                    {
-                        return Self::Raw(Arc::new(Value::Object(obj)));
-                    }
-                    if lo.contains_key("anchors") {
-                        json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
-                    }
-                    if lo.contains_key("format_specific") {
-                        json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
-                    }
-                    if lo.contains_key("guides") {
-                        json_flags |= FLAG_EMIT_EMPTY_GUIDES;
-                        if let Some(Value::Array(guides)) = lo.get("guides") {
-                            for gd in guides {
-                                if let Some(go) = gd.as_object() {
-                                    if go.contains_key("angle")
-                                        || go.get("pos").is_some_and(Value::is_array)
-                                    {
-                                        return Self::Raw(Arc::new(Value::Object(obj)));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(Value::Array(shapes)) = lo.get("shapes") {
-                        for s in shapes {
-                            if let Some(Value::Array(nodes)) = s.get("nodes") {
-                                for n in nodes {
-                                    saw_any_node = true;
-                                    if n.get("smooth").is_some() {
-                                        json_flags |= FLAG_EMIT_SMOOTH_FALSE;
-                                    }
-                                }
-                            }
-                        }
+            for lo in layers.iter().filter_map(Value::as_object) {
+                if !lo.contains_key("shapes")
+                    || lo.keys().any(|k| !is_known_babelfont_layer_key(k))
+                    || guides_have_legacy_shape(lo)
+                {
+                    return Self::Raw(Arc::new(Value::Object(obj)));
+                }
+                if lo.contains_key("anchors") {
+                    json_flags |= FLAG_EMIT_EMPTY_ANCHORS;
+                }
+                if lo.contains_key("format_specific") {
+                    json_flags |= FLAG_EMIT_EMPTY_LAYER_FORMAT_SPECIFIC;
+                }
+                if lo.contains_key("guides") {
+                    json_flags |= FLAG_EMIT_EMPTY_GUIDES;
+                }
+                if let Some(Value::Array(shapes)) = lo.get("shapes") {
+                    let (saw, smooth) = shapes_have_explicit_smooth(shapes);
+                    saw_any_node |= saw;
+                    if smooth {
+                        json_flags |= FLAG_EMIT_SMOOTH_FALSE;
                     }
                 }
             }
@@ -586,44 +603,26 @@ impl GlyphSlot {
             }
         }
 
-        match serde_json::from_value::<babelfont::Glyph>(Value::Object(obj.clone())) {
-            Ok(glyph) => {
-                // If any path/component shape degraded to Shape::Opaque (e.g. partial test node missing `smooth`/`closed`), keep Raw.
-                let has_degraded_opaque = glyph.layers.iter().any(|l| {
-                    l.shapes.iter().any(|s| {
-                        !matches!(s, babelfont::Shape::Path(_) | babelfont::Shape::Component(_))
-                    })
-                });
-                if has_degraded_opaque {
-                    if let Some(id_str) = id {
-                        obj.insert("id".to_string(), Value::String(id_str));
-                    }
-                    for (k, v) in extras {
-                        obj.insert(k, v);
-                    }
-                    return Self::Raw(Arc::new(Value::Object(obj)));
-                }
-                Self::Typed(TypedGlyph {
+        // If any path/component shape degraded to Shape::Opaque (e.g. partial test node missing `smooth`/`closed`), keep Raw.
+        if let Ok(glyph) = serde_json::from_value::<babelfont::Glyph>(Value::Object(obj.clone())) {
+            if glyph
+                .layers
+                .iter()
+                .all(|l| l.shapes.iter().all(is_non_opaque_shape))
+            {
+                return Self::Typed(TypedGlyph {
                     glyph: Arc::new(glyph),
                     id,
-                    extras: if extras.is_empty() {
-                        None
-                    } else {
-                        Some(Arc::new(extras))
-                    },
+                    extras: (!extras.is_empty()).then(|| Arc::new(extras)),
                     json_flags,
-                })
-            }
-            Err(_) => {
-                if let Some(id_str) = id {
-                    obj.insert("id".to_string(), Value::String(id_str));
-                }
-                for (k, v) in extras {
-                    obj.insert(k, v);
-                }
-                Self::Raw(Arc::new(Value::Object(obj)))
+                });
             }
         }
+        if let Some(id_str) = id {
+            obj.insert("id".to_string(), Value::String(id_str));
+        }
+        obj.extend(extras);
+        Self::Raw(Arc::new(Value::Object(obj)))
     }
 
     pub fn name(&self) -> Option<&str> {

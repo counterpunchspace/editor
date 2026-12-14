@@ -76,44 +76,60 @@ def _normalize_kerning_key(key: Any) -> str:
     return str(key)
 
 
-class _ReadOnlySequence(Sequence[T]):
-    """Read-only sequence view over a live collection (prevents silent detached-list mutations)."""
+def _resolve_index(items: Sequence[Any], index: int) -> int:
+    n = len(items)
+    idx = index if index >= 0 else n + index
+    if idx < 0 or idx >= n:
+        raise IndexError(index)
+    return idx
 
-    def __init__(self, items: list[T]) -> None:
-        self._items = tuple(items)
+
+class _SequenceProxy(Sequence[T]):
+    """Shared Sequence implementation for read-only and deletable live sequence views."""
+
+    def _items_list(self) -> list[T]:
+        raise NotImplementedError
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._items_list())
 
     def __getitem__(self, index: int | slice) -> Any:
-        if isinstance(index, slice):
-            return list(self._items[index])
-        return self._items[index]
+        return self._items_list()[index]
 
     def __iter__(self) -> Iterator[T]:
-        return iter(self._items)
+        return iter(self._items_list())
 
     def __contains__(self, value: object) -> bool:
-        return value in self._items
+        return value in self._items_list()
 
     def __eq__(self, other: object) -> bool:
-        if isinstance(other, _ReadOnlySequence):
-            return self._items == other._items
+        if isinstance(other, _SequenceProxy):
+            return self._items_list() == other._items_list()
         if isinstance(other, (list, tuple)):
-            return list(self._items) == list(other)
+            return self._items_list() == list(other)
         return NotImplemented
 
     def to_py(self) -> list[T]:
-        return list(self._items)
+        return self._items_list()
 
     def __repr__(self) -> str:
-        return repr(list(self._items))
+        return repr(self._items_list())
 
     def __str__(self) -> str:
         return self.__repr__()
 
 
-class _DeletableSequence(Sequence[T]):
+class _ReadOnlySequence(_SequenceProxy[T]):
+    """Read-only sequence view over a live collection (prevents silent detached-list mutations)."""
+
+    def __init__(self, items: list[T]) -> None:
+        self._items = tuple(items)
+
+    def _items_list(self) -> list[T]:
+        return list(self._items)
+
+
+class _DeletableSequence(_SequenceProxy[T]):
     """Live sequence supporting `del seq[i]` and `seq.pop(i)` routed to Rust mutations."""
 
     def __init__(
@@ -124,54 +140,19 @@ class _DeletableSequence(Sequence[T]):
         self._read_fn = read_fn
         self._delete_fn = delete_fn
 
-    def __len__(self) -> int:
-        return len(self._read_fn())
-
-    def __getitem__(self, index: int | slice) -> Any:
-        items = self._read_fn()
-        if isinstance(index, slice):
-            return items[index]
-        return items[index]
-
-    def __iter__(self) -> Iterator[T]:
-        return iter(self._read_fn())
-
-    def __contains__(self, value: object) -> bool:
-        return value in self._read_fn()
+    def _items_list(self) -> list[T]:
+        return self._read_fn()
 
     def __delitem__(self, index: int) -> None:
-        items = self._read_fn()
-        n = len(items)
-        idx = index if index >= 0 else n + index
-        if idx < 0 or idx >= n:
-            raise IndexError(index)
+        idx = _resolve_index(self._read_fn(), index)
         self._delete_fn(idx)
 
     def pop(self, index: int = -1) -> T:
         items = self._read_fn()
-        n = len(items)
-        idx = index if index >= 0 else n + index
-        if idx < 0 or idx >= n:
-            raise IndexError(index)
+        idx = _resolve_index(items, index)
         item = items[idx]
         self._delete_fn(idx)
         return item
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, (_DeletableSequence, _ReadOnlySequence)):
-            return list(self) == list(other)
-        if isinstance(other, (list, tuple)):
-            return list(self) == list(other)
-        return NotImplemented
-
-    def to_py(self) -> list[T]:
-        return self._read_fn()
-
-    def __repr__(self) -> str:
-        return repr(self._read_fn())
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 class _CodepointsProxy(MutableSequence[int]):
@@ -419,35 +400,34 @@ class _TransformProxy:
         d = self._font._drawing_json(self._glyph_name, self._drawing_id)
         return d["shapes"][self._shape_index].get("transform") or {}
 
+    def _pair(self, key: str, default: tuple[float, float]) -> list[float]:
+        val = self._data().get(key)
+        return [float(val[0]), float(val[1])] if val else [default[0], default[1]]
+
+    def _set(self, **kwargs: Any) -> None:
+        _core.set_component_transform(
+            self._font._handle,
+            self._glyph_name,
+            self._drawing_id,
+            self._shape_index,
+            **kwargs,
+        )
+
     @property
     def translation(self) -> list[float]:
-        t = self._data().get("translation")
-        return [float(t[0]), float(t[1])] if t else [0.0, 0.0]
+        return self._pair("translation", (0.0, 0.0))
 
     @translation.setter
     def translation(self, value: Sequence[float]) -> None:
-        _core.set_component_transform(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._shape_index,
-            translation=(float(value[0]), float(value[1])),
-        )
+        self._set(translation=(float(value[0]), float(value[1])))
 
     @property
     def scale(self) -> list[float]:
-        s = self._data().get("scale")
-        return [float(s[0]), float(s[1])] if s else [1.0, 1.0]
+        return self._pair("scale", (1.0, 1.0))
 
     @scale.setter
     def scale(self, value: Sequence[float]) -> None:
-        _core.set_component_transform(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._shape_index,
-            scale=(float(value[0]), float(value[1])),
-        )
+        self._set(scale=(float(value[0]), float(value[1])))
 
     @property
     def rotation(self) -> float:
@@ -455,28 +435,15 @@ class _TransformProxy:
 
     @rotation.setter
     def rotation(self, value: float) -> None:
-        _core.set_component_transform(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._shape_index,
-            rotation=float(value),
-        )
+        self._set(rotation=float(value))
 
     @property
     def skew(self) -> list[float]:
-        sk = self._data().get("skew")
-        return [float(sk[0]), float(sk[1])] if sk else [0.0, 0.0]
+        return self._pair("skew", (0.0, 0.0))
 
     @skew.setter
     def skew(self, value: Sequence[float]) -> None:
-        _core.set_component_transform(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._shape_index,
-            skew=(float(value[0]), float(value[1])),
-        )
+        self._set(skew=(float(value[0]), float(value[1])))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -652,31 +619,25 @@ class Station(_HandleProxy):
     def guides(self) -> Sequence[Guide]:
         return _ReadOnlySequence([Guide(g) for g in (self._data().get("guides") or [])])
 
-    @property
-    def kerning(self) -> _AttrDictProxy:
+    def _kerning_proxy(
+        self, field: str, setter: Callable[[int, str, str, int | None], None]
+    ) -> _AttrDictProxy:
         return _AttrDictProxy(
-            read_fn=lambda: self._data().get("kerning") or {},
-            write_fn=lambda k, v: _core.set_kerning_pair(
+            read_fn=lambda: self._data().get(field) or {},
+            write_fn=lambda k, v: setter(
                 self._font._handle, self._id, k, int(round(float(v)))
             ),
-            delete_fn=lambda k: _core.set_kerning_pair(
-                self._font._handle, self._id, k, None
-            ),
+            delete_fn=lambda k: setter(self._font._handle, self._id, k, None),
             normalize_key=_normalize_kerning_key,
         )
 
     @property
+    def kerning(self) -> _AttrDictProxy:
+        return self._kerning_proxy("kerning", _core.set_kerning_pair)
+
+    @property
     def kerning_rtl(self) -> _AttrDictProxy:
-        return _AttrDictProxy(
-            read_fn=lambda: self._data().get("kerning_rtl") or {},
-            write_fn=lambda k, v: _core.set_kerning_rtl_pair(
-                self._font._handle, self._id, k, int(round(float(v)))
-            ),
-            delete_fn=lambda k: _core.set_kerning_rtl_pair(
-                self._font._handle, self._id, k, None
-            ),
-            normalize_key=_normalize_kerning_key,
-        )
+        return self._kerning_proxy("kerning_rtl", _core.set_kerning_rtl_pair)
 
     def _identity_key(self) -> tuple[Any, ...]:
         return (self._font._handle, self._id)
@@ -966,21 +927,29 @@ class Anchor(_HandleProxy):
     def id(self) -> str | None:
         return self._data().get("id")
 
+    def _update(
+        self,
+        x: float | None = None,
+        y: float | None = None,
+        name: str | None = None,
+    ) -> None:
+        _core.update_anchor(
+            self._font._handle,
+            self._glyph_name,
+            self._drawing_id,
+            self._anchor_index,
+            x,
+            y,
+            name,
+        )
+
     @property
     def name(self) -> str:
         return str(self._data().get("name", ""))
 
     @name.setter
     def name(self, value: str) -> None:
-        _core.update_anchor(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._anchor_index,
-            None,
-            None,
-            str(value),
-        )
+        self._update(name=str(value))
 
     @property
     def x(self) -> float:
@@ -988,15 +957,7 @@ class Anchor(_HandleProxy):
 
     @x.setter
     def x(self, value: float) -> None:
-        _core.update_anchor(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._anchor_index,
-            float(value),
-            None,
-            None,
-        )
+        self._update(x=float(value))
 
     @property
     def y(self) -> float:
@@ -1004,15 +965,7 @@ class Anchor(_HandleProxy):
 
     @y.setter
     def y(self, value: float) -> None:
-        _core.update_anchor(
-            self._font._handle,
-            self._glyph_name,
-            self._drawing_id,
-            self._anchor_index,
-            None,
-            float(value),
-            None,
-        )
+        self._update(y=float(value))
 
     def _identity_key(self) -> tuple[Any, ...]:
         return (self._font._handle, self._glyph_name, self._drawing_id, self._anchor_index)

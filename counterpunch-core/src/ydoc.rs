@@ -1280,7 +1280,14 @@ fn sync_drawing_json_into_ymap(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    sync_indexed_items_into_ymap(txn, drawing_map, "anchorsById", "anchorOrder", anchors);
+    sync_indexed_items_into_ymap(
+        txn,
+        drawing_map,
+        "anchors",
+        "anchorsById",
+        "anchorOrder",
+        anchors,
+    );
 
     // Guides (`guidesById` + `guideOrder`)
     let guides = lobj
@@ -1288,7 +1295,14 @@ fn sync_drawing_json_into_ymap(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    sync_indexed_items_into_ymap(txn, drawing_map, "guidesById", "guideOrder", guides);
+    sync_indexed_items_into_ymap(
+        txn,
+        drawing_map,
+        "guides",
+        "guidesById",
+        "guideOrder",
+        guides,
+    );
 
     Ok(())
 }
@@ -1304,6 +1318,12 @@ fn sync_drawing_geometry_into_ymap(
         Some(Value::Any(Any::String(raw))) => serde_json::from_str(&raw).ok(),
         _ => None,
     };
+
+    // CT-39: Remove legacy flat `shapes` key if present before the early return so
+    // deleting all shapes from a legacy flat-array drawing does not resurrect them.
+    if drawing_map.get(txn, "shapes").is_some() {
+        drawing_map.remove(txn, "shapes");
+    }
 
     // If a legacy drawing has no shapes and had no topology, keep it minimal unless shapes added
     if shapes.is_empty() && prev_topo.is_none() {
@@ -1425,11 +1445,6 @@ fn sync_drawing_geometry_into_ymap(
         }
     }
 
-    // Remove legacy flat `shapes` key if present
-    if drawing_map.get(txn, "shapes").is_some() {
-        drawing_map.remove(txn, "shapes");
-    }
-
     let topology_changed = match &prev_topo {
         None => true,
         Some(prev) => prev.shapes != next_shapes,
@@ -1465,7 +1480,7 @@ fn sync_drawing_geometry_into_ymap(
     retain_ymap_keys(txn, &sd_map, |k| desired_shape_data.contains_key(k));
     for (sid, data_obj) in &desired_shape_data {
         let entry_map = get_or_insert_child_map(txn, &sd_map, sid);
-        reconcile_ymap_from_json_object(txn, &entry_map, data_obj, None);
+        reconcile_ymap_from_json_object(txn, &entry_map, data_obj, None, true);
     }
 
     Ok(())
@@ -1474,10 +1489,18 @@ fn sync_drawing_geometry_into_ymap(
 fn sync_indexed_items_into_ymap(
     txn: &mut TransactionMut<'_>,
     drawing_map: &MapRef,
+    flat_key: &str,
     by_id_key: &str,
     order_key: &str,
     items: &[JsonValue],
 ) {
+    // CT-39: Remove legacy flat `anchors`/`guides` key if present before early
+    // return so deleting all items from a legacy flat-array drawing does not
+    // resurrect them on next hydrate.
+    if drawing_map.get(txn, flat_key).is_some() {
+        drawing_map.remove(txn, flat_key);
+    }
+
     let has_existing = drawing_map.get(txn, by_id_key).is_some();
     if items.is_empty() && !has_existing {
         return;
@@ -1536,7 +1559,7 @@ fn sync_indexed_items_into_ymap(
         let item_map = get_or_insert_child_map(txn, &by_id, &item_id);
         set_if_changed_any(txn, &item_map, "id", Any::String(item_id.clone().into()));
         // CT-24: Remove keys omitted by serde (e.g. cleared anchor/guide name, color, format_specific).
-        reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"));
+        reconcile_ymap_from_json_object(txn, &item_map, iobj, Some("id"), true);
     }
 
     // Remove deleted entries
@@ -1621,7 +1644,7 @@ fn sync_features_into_ymap(
     for map_key in ["classes", "prefixes"] {
         if let Some(JsonValue::Object(desired)) = fobj.get(map_key) {
             let child = get_or_insert_child_map(txn, features_map, map_key);
-            reconcile_ymap_from_json_object(txn, &child, desired, None);
+            reconcile_ymap_from_json_object(txn, &child, desired, None, false);
         }
     }
 
@@ -1787,7 +1810,13 @@ fn sync_core_font_into_ymap(
     if let Some(JsonValue::Object(fs_obj)) = font_obj.get("format_specific") {
         if !fs_obj.is_empty() || font_map.get(txn, "format_specific").is_some() {
             let fs_map = get_or_insert_child_map(txn, font_map, "format_specific");
-            reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, Some("com.counterpunch.cloud"));
+            reconcile_ymap_from_json_object(
+                txn,
+                &fs_map,
+                fs_obj,
+                Some("com.counterpunch.cloud"),
+                false,
+            );
         }
     }
 
@@ -2039,13 +2068,45 @@ fn retain_ymap_keys(txn: &mut TransactionMut<'_>, map: &MapRef, mut keep: impl F
     }
 }
 
+fn is_empty_ycontainer<T: ReadTxn>(txn: &T, val: &Value) -> bool {
+    match val {
+        Value::YMap(m) => m.len(txn) == 0,
+        Value::YArray(a) => a.len(txn) == 0,
+        _ => false,
+    }
+}
+
 fn reconcile_ymap_from_json_object(
     txn: &mut TransactionMut<'_>,
     map: &MapRef,
     obj: &JsonMap<String, JsonValue>,
     skip_key: Option<&str>,
+    preserve_empty_containers: bool,
 ) {
-    retain_ymap_keys(txn, map, |k| skip_key == Some(k) || obj.contains_key(k));
+    let stale: Vec<String> = map
+        .iter(&*txn)
+        .filter(|(k, v)| {
+            if skip_key == Some(*k) || obj.contains_key(*k) {
+                return false;
+            }
+            // CT-38: Preserve already-empty serde-skipped Y.Map/Y.Array containers
+            // on struct-object elements so we do not emit Yjs remove ops that clobber
+            // concurrent browser insertions into those containers (still remove
+            // `kerning`/`kerning_rtl` to preserve CT-16b).
+            if preserve_empty_containers
+                && *k != "kerning"
+                && *k != "kerning_rtl"
+                && is_empty_ycontainer(&*txn, v)
+            {
+                return false;
+            }
+            true
+        })
+        .map(|(k, _)| k.to_string())
+        .collect();
+    for k in stale {
+        map.remove(txn, k.as_str());
+    }
     for (k, v) in obj {
         if skip_key == Some(k.as_str()) {
             continue;
@@ -2061,7 +2122,7 @@ fn reconcile_optional_format_specific_ymap(
 ) {
     if let Some(JsonValue::Object(fs_obj)) = fs_val {
         let fs_map = get_or_insert_child_map(txn, parent, "format_specific");
-        reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, None);
+        reconcile_ymap_from_json_object(txn, &fs_map, fs_obj, None, false);
     } else if let Some(Value::YMap(fs_map)) = parent.get(txn, "format_specific") {
         // CT-24: Empty `format_specific` in place, preserving the Y.Map container.
         retain_ymap_keys(txn, &fs_map, |_| false);
@@ -2172,7 +2233,7 @@ fn set_if_changed_ytype(
         // CT-21: Reconcile nested Y.Maps in place instead of replacing the whole
         // container so concurrent edits to sibling keys merge cleanly in CRDT.
         if let (JsonValue::Object(obj), Value::YMap(child_map)) = (val, &existing) {
-            reconcile_ymap_from_json_object(txn, child_map, obj, None);
+            reconcile_ymap_from_json_object(txn, child_map, obj, None, false);
             return;
         }
         // CT-37: Reconcile same-length Y.Array<Y.Map> containers (`masters`,
@@ -2213,7 +2274,7 @@ fn set_if_changed_ytype(
                 }
                 if can_reconcile {
                     for (obj, elem_map) in pairs {
-                        reconcile_ymap_from_json_object(txn, &elem_map, obj, None);
+                        reconcile_ymap_from_json_object(txn, &elem_map, obj, None, true);
                     }
                     return;
                 }
@@ -2427,6 +2488,24 @@ fn normalize_component_transform_json(v: Option<&JsonValue>) -> JsonValue {
     })
 }
 
+fn ensure_unique_json_id(
+    obj: &mut JsonMap<String, JsonValue>,
+    used: &mut HashSet<String>,
+) -> String {
+    let mut id = obj
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if !used.insert(id.clone()) {
+        id = Uuid::new_v4().to_string();
+        used.insert(id.clone());
+    }
+    obj.insert("id".to_string(), JsonValue::String(id.clone()));
+    id
+}
+
 /// Encode a single glyph JSON object into a Counterpunch-compliant Yjs v1
 /// binary shard update (`doc.getMap("glyph")`), matching `fillGlyphYMap` +
 /// `drawingToYMap` + `writeDrawingGeometry` in `change-bridge-ydoc.ts`.
@@ -2540,17 +2619,7 @@ pub fn encode_glyph_json_to_ydoc_v1(
                     if !is_path && !is_comp {
                         continue;
                     }
-                    let mut shape_id = sobj
-                        .get("id")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| Uuid::new_v4().to_string());
-                    if !used_shape_ids.insert(shape_id.clone()) {
-                        shape_id = Uuid::new_v4().to_string();
-                        used_shape_ids.insert(shape_id.clone());
-                    }
-                    sobj.insert("id".to_string(), JsonValue::String(shape_id.clone()));
+                    let shape_id = ensure_unique_json_id(sobj, &mut used_shape_ids);
 
                     if is_path {
                         let closed = sobj
@@ -2568,17 +2637,7 @@ pub fn encode_glyph_json_to_ydoc_v1(
                                 let Some(nobj) = nval.as_object_mut() else {
                                     continue;
                                 };
-                                let mut nid = nobj
-                                    .get("id")
-                                    .and_then(JsonValue::as_str)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                if !used_node_ids.insert(nid.clone()) {
-                                    nid = Uuid::new_v4().to_string();
-                                    used_node_ids.insert(nid.clone());
-                                }
-                                nobj.insert("id".to_string(), JsonValue::String(nid.clone()));
+                                let nid = ensure_unique_json_id(nobj, &mut used_node_ids);
                                 let x = nobj.get("x").and_then(JsonValue::as_f64).unwrap_or(0.0);
                                 let y = nobj.get("y").and_then(JsonValue::as_f64).unwrap_or(0.0);
                                 let nt = nobj
@@ -2671,17 +2730,7 @@ pub fn encode_glyph_json_to_ydoc_v1(
                         let Some(iobj) = item.as_object_mut() else {
                             continue;
                         };
-                        let mut item_id = iobj
-                            .get("id")
-                            .and_then(JsonValue::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| Uuid::new_v4().to_string());
-                        if !seen_ids.insert(item_id.clone()) {
-                            item_id = Uuid::new_v4().to_string();
-                            seen_ids.insert(item_id.clone());
-                        }
-                        iobj.insert("id".to_string(), JsonValue::String(item_id.clone()));
+                        let item_id = ensure_unique_json_id(iobj, &mut seen_ids);
                         let imap = by_id.insert(&mut txn, item_id.as_str(), MapPrelim::<Any>::new());
                         for (k, v) in iobj.iter() {
                             insert_json_as_ytype(&mut txn, &imap, k, v);
@@ -3754,5 +3803,271 @@ mod stage4b_tests {
                 .get(&babelfont::MetricType::CapHeight),
             Some(&725)
         );
+    }
+
+    #[test]
+    fn ct38_preserve_empty_serde_skipped_containers_on_concurrent_master_edit() {
+        let initial_masters = serde_json::json!([
+            {
+                "id": "m-reg",
+                "name": {"dflt": "Regular"},
+                "location": {"wght": 400},
+                "metrics": {"Ascender": 800, "XHeight": 500, "Descender": -200},
+                "guides": [],
+                "format_specific": {}
+            }
+        ]);
+
+        let seed_doc = Doc::with_options(yrs::Options::with_client_id(1));
+        {
+            let mut txn = seed_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(&mut txn, &font_map, "masters", &initial_masters);
+            font_map.insert(&mut txn, "glyphOrder", ArrayPrelim::from(Vec::<Any>::new()));
+        }
+        let seed_bytes = encode_ydoc_state(&seed_doc);
+
+        let (mut py_state, mut py_font) =
+            CloudRoomState::from_document_set(&[("font-core", &seed_bytes)]).unwrap();
+
+        let browser_doc = Doc::with_options(yrs::Options::with_client_id(2));
+        {
+            let mut txn = browser_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(&seed_bytes).unwrap());
+        }
+        let browser_sv_before = browser_doc.transact().state_vector();
+
+        // Python pushes a metrics edit on masters[0] while guides & format_specific are empty
+        // (and thus omitted by serde `skip_serializing_if`).
+        py_font.masters[0]
+            .metrics
+            .insert(babelfont::MetricType::XHeight, 540);
+        let py_updates = py_state
+            .encode_push_updates(&py_font, &[], &[], true)
+            .unwrap();
+        let (_, py_core_update) = py_updates
+            .iter()
+            .find(|(id, _)| id == "font-core")
+            .expect("font-core update must be emitted");
+
+        // Browser concurrently inserts into masters[0].guides (Y.Array) and
+        // masters[0].format_specific (Y.Map).
+        {
+            let mut txn = browser_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            let Value::YArray(masters_arr) = font_map.get(&txn, "masters").unwrap() else {
+                panic!("masters must be Y.Array");
+            };
+            let Value::YMap(m0) = masters_arr.get(&txn, 0).unwrap() else {
+                panic!("masters[0] must be Y.Map");
+            };
+            let Value::YArray(guides_arr) = m0.get(&txn, "guides").unwrap() else {
+                panic!("masters[0].guides must be Y.Array");
+            };
+            push_json_as_ytype(
+                &mut txn,
+                &guides_arr,
+                &serde_json::json!({
+                    "id": "g-1",
+                    "name": "Cap Guide",
+                    "pos": { "x": 0.0, "y": 700.0, "angle": 0.0 }
+                }),
+            );
+            let Value::YMap(fs_map) = m0.get(&txn, "format_specific").unwrap() else {
+                panic!("masters[0].format_specific must be Y.Map");
+            };
+            fs_map.insert(&mut txn, "com.example.note", Any::String("kept".into()));
+        }
+        let browser_diff = browser_doc
+            .transact()
+            .encode_state_as_update_v1(&browser_sv_before);
+
+        // Merge in both directions.
+        {
+            let mut txn = browser_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(py_core_update).unwrap());
+        }
+        let merged_py_font = py_state
+            .apply_remote_updates(&[("font-core", &browser_diff)])
+            .unwrap();
+        let browser_merged_bytes = encode_ydoc_state(&browser_doc);
+        let (_, merged_browser_font) =
+            CloudRoomState::from_document_set(&[("font-core", &browser_merged_bytes)]).unwrap();
+
+        for merged in [&merged_py_font, &merged_browser_font] {
+            assert_eq!(
+                merged.masters[0]
+                    .metrics
+                    .get(&babelfont::MetricType::XHeight),
+                Some(&540)
+            );
+            assert_eq!(merged.masters[0].guides.len(), 1);
+            assert_eq!(
+                merged.masters[0].guides[0].name.as_deref(),
+                Some("Cap Guide")
+            );
+            assert_eq!(
+                merged.masters[0].format_specific.get("com.example.note"),
+                Some(&serde_json::json!("kept"))
+            );
+        }
+    }
+
+    #[test]
+    fn ct39_legacy_flat_arrays_full_deletion_does_not_resurrect() {
+        let core_doc = Doc::with_options(yrs::Options::with_client_id(1));
+        {
+            let mut txn = core_doc.transact_mut();
+            let font_map = txn.get_or_insert_map("font");
+            font_map.insert(&mut txn, "upm", Any::Number(1000.0));
+            font_map.insert(
+                &mut txn,
+                "version",
+                ArrayPrelim::from([Any::Number(1.0), Any::Number(0.0)]),
+            );
+            font_map.insert(&mut txn, "axes", ArrayPrelim::from(Vec::<Any>::new()));
+            font_map.insert(&mut txn, "instances", ArrayPrelim::from(Vec::<Any>::new()));
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "masters",
+                &serde_json::json!([{
+                    "id": "m1",
+                    "name": { "dflt": "Regular" },
+                    "location": {},
+                    "metrics": {}
+                }]),
+            );
+            font_map.insert(
+                &mut txn,
+                "glyphOrder",
+                ArrayPrelim::from(vec![Any::String("A".into())]),
+            );
+            insert_json_as_ytype(
+                &mut txn,
+                &font_map,
+                "glyphCatalog",
+                &serde_json::json!({
+                    "g-A": { "glyphId": "g-A", "name": "A", "codepoints": [65], "exported": true }
+                }),
+            );
+        }
+        let core_bytes = encode_ydoc_state(&core_doc);
+
+        // Legacy glyph shard using flat `shapes`, `anchors`, `guides` arrays
+        // (no `geometryTopology`, `anchorsById`, or `guidesById`).
+        let glyph_doc = Doc::with_options(yrs::Options::with_client_id(2));
+        {
+            let mut txn = glyph_doc.transact_mut();
+            let gmap = txn.get_or_insert_map("glyph");
+            gmap.insert(&mut txn, "id", Any::String("g-A".into()));
+            gmap.insert(&mut txn, "name", Any::String("A".into()));
+            gmap.insert(&mut txn, "category", Any::String("Base".into()));
+            gmap.insert(&mut txn, "exported", Any::Bool(true));
+            let layers = gmap.insert(&mut txn, "layers", MapPrelim::<Any>::new());
+            let dmap = layers.insert(&mut txn, "m1", MapPrelim::<Any>::new());
+            dmap.insert(&mut txn, "id", Any::String("m1".into()));
+            dmap.insert(&mut txn, "width", Any::Number(600.0));
+            insert_json_as_ytype(
+                &mut txn,
+                &dmap,
+                "master",
+                &serde_json::json!({ "type": "DefaultForMaster", "master": "m1" }),
+            );
+            insert_json_as_ytype(
+                &mut txn,
+                &dmap,
+                "shapes",
+                &serde_json::json!([{
+                    "closed": true,
+                    "nodes": [
+                        { "x": 10.0, "y": 20.0, "nodetype": "Line", "smooth": false },
+                        { "x": 110.0, "y": 20.0, "nodetype": "Line", "smooth": false }
+                    ]
+                }]),
+            );
+            insert_json_as_ytype(
+                &mut txn,
+                &dmap,
+                "anchors",
+                &serde_json::json!([{ "name": "top", "x": 60.0, "y": 700.0 }]),
+            );
+            insert_json_as_ytype(
+                &mut txn,
+                &dmap,
+                "guides",
+                &serde_json::json!([{ "name": "g1", "pos": { "x": 0.0, "y": 500.0, "angle": 0.0 } }]),
+            );
+            gmap.insert(
+                &mut txn,
+                "layerOrder",
+                ArrayPrelim::from(vec![Any::String("m1".into())]),
+            );
+        }
+        let glyph_bytes = encode_ydoc_state(&glyph_doc);
+
+        let (mut state, mut font) = CloudRoomState::from_document_set(&[
+            ("font-core", &core_bytes),
+            ("glyph:g-A", &glyph_bytes),
+        ])
+        .unwrap();
+
+        let layer0 = &font.glyphs.get("A").unwrap().layers[0];
+        assert_eq!(layer0.shapes.len(), 1);
+        assert_eq!(layer0.anchors.len(), 1);
+        assert_eq!(layer0.guides.len(), 1);
+
+        // Delete all shapes, anchors, and guides.
+        {
+            let layer = &mut font.glyphs.get_mut("A").unwrap().layers[0];
+            layer.shapes.clear();
+            layer.anchors.clear();
+            layer.guides.clear();
+        }
+        let updates = state
+            .encode_push_updates(&font, &["A".to_string()], &[], false)
+            .unwrap();
+        assert!(
+            updates.iter().any(|(id, _)| id == "glyph:g-A"),
+            "full deletion on legacy flat-array drawing must emit a glyph shard update"
+        );
+        state.commit_push();
+
+        // Verify legacy flat keys were removed from the stored Y.Doc.
+        {
+            let doc = state.docs.get("glyph:g-A").unwrap();
+            let txn = doc.transact();
+            let gmap = txn.get_map("glyph").unwrap();
+            let Value::YMap(layers) = gmap.get(&txn, "layers").unwrap() else {
+                panic!()
+            };
+            let Value::YMap(dmap) = layers.get(&txn, "m1").unwrap() else {
+                panic!()
+            };
+            assert!(dmap.get(&txn, "shapes").is_none());
+            assert!(dmap.get(&txn, "anchors").is_none());
+            assert!(dmap.get(&txn, "guides").is_none());
+        }
+
+        // Re-hydrate from persisted bytes and confirm nothing resurrected.
+        let updated_core = encode_ydoc_state(state.docs.get("font-core").unwrap());
+        let updated_glyph = encode_ydoc_state(state.docs.get("glyph:g-A").unwrap());
+        let (_, rehydrated) = CloudRoomState::from_document_set(&[
+            ("font-core", &updated_core),
+            ("glyph:g-A", &updated_glyph),
+        ])
+        .unwrap();
+        let layer0_after = &rehydrated.glyphs.get("A").unwrap().layers[0];
+        assert!(layer0_after.shapes.is_empty());
+        assert!(layer0_after.anchors.is_empty());
+        assert!(layer0_after.guides.is_empty());
     }
 }

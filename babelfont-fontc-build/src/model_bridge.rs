@@ -158,6 +158,45 @@ fn parse_path_segs(path_json: &str) -> Result<Vec<PathSeg>, JsValue> {
     serde_json::from_str(path_json).map_err(err_to_js)
 }
 
+fn parse_string_list_json(json: &str) -> Result<Vec<String>, JsValue> {
+    if json.is_empty() || json == "[]" {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(json).map_err(err_to_js)
+}
+
+fn encode_hydrated_glyph_entry(
+    glyph_id: String,
+    mut glyph_val: serde_json::Value,
+    base_cid: u64,
+    idx: usize,
+    ensure_layer_shapes: bool,
+) -> Result<(String, serde_json::Value, Vec<u8>), JsValue> {
+    if let Some(obj) = glyph_val.as_object_mut() {
+        obj.insert(
+            "id".to_string(),
+            serde_json::Value::String(glyph_id.clone()),
+        );
+        if ensure_layer_shapes {
+            if let Some(layers) = obj
+                .get_mut("layers")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for layer in layers {
+                    if let Some(lo) = layer.as_object_mut() {
+                        lo.entry("shapes".to_string())
+                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                    }
+                }
+            }
+        }
+    }
+    let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
+    let bytes = counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(&mut glyph_val, cid)
+        .map_err(err_to_js)?;
+    Ok((glyph_id, glyph_val, bytes))
+}
+
 #[wasm_bindgen]
 pub fn doc_open_json(json: &str) -> Result<u32, JsValue> {
     DOC_STORE.with(|cell| cell.borrow_mut().open_json(json).map_err(err_to_js))
@@ -260,11 +299,7 @@ pub fn doc_publish_shared_active_font_delta(
     changed_glyphs_json: &str,
     merge_into_existing: bool,
 ) -> Result<f64, JsValue> {
-    let changed: Vec<String> = if changed_glyphs_json.is_empty() || changed_glyphs_json == "[]" {
-        Vec::new()
-    } else {
-        serde_json::from_str(changed_glyphs_json).map_err(err_to_js)?
-    };
+    let changed = parse_string_list_json(changed_glyphs_json)?;
     if changed.is_empty() {
         return doc_publish_shared_active_font(handle, merge_into_existing);
     }
@@ -310,11 +345,7 @@ pub fn doc_publish_shared_preview_glyphs(
     handle: u32,
     glyph_names_json: &str,
 ) -> Result<usize, JsValue> {
-    let names: Vec<String> = if glyph_names_json.is_empty() || glyph_names_json == "[]" {
-        Vec::new()
-    } else {
-        serde_json::from_str(glyph_names_json).map_err(err_to_js)?
-    };
+    let names = parse_string_list_json(glyph_names_json)?;
     if names.is_empty() {
         SHARED_PREVIEW_GLYPHS.store(None);
         return Ok(0);
@@ -747,29 +778,18 @@ pub fn ydoc_hydrate_local_glyphs_batch(
     items_json: &str,
     client_id_base: f64,
 ) -> Result<Vec<u8>, JsValue> {
-    let mut items: Vec<HydrateGlyphItemJs> =
-        serde_json::from_str(items_json).map_err(err_to_js)?;
+    let items: Vec<HydrateGlyphItemJs> = serde_json::from_str(items_json).map_err(err_to_js)?;
     let base_cid = (client_id_base.max(1.0) as u64) & 0x7fff_ffff;
     let mut encoded_glyphs: Vec<(String, serde_json::Value, Vec<u8>)> =
         Vec::with_capacity(items.len());
-    for (idx, item) in items.iter_mut().enumerate() {
-        if let Some(obj) = item.glyph_json.as_object_mut() {
-            obj.insert(
-                "id".to_string(),
-                serde_json::Value::String(item.glyph_id.clone()),
-            );
-        }
-        let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
-        let bytes = counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(
-            &mut item.glyph_json,
-            cid,
-        )
-        .map_err(err_to_js)?;
-        encoded_glyphs.push((
-            item.glyph_id.clone(),
-            std::mem::take(&mut item.glyph_json),
-            bytes,
-        ));
+    for (idx, item) in items.into_iter().enumerate() {
+        encoded_glyphs.push(encode_hydrated_glyph_entry(
+            item.glyph_id,
+            item.glyph_json,
+            base_cid,
+            idx,
+            false,
+        )?);
     }
 
     with_doc_mut(handle, |doc| {
@@ -876,28 +896,13 @@ pub fn ydoc_hydrate_local_glyphs_from_shared_worker(
         };
         let mut glyph_val = serde_json::to_value(glyph).map_err(err_to_js)?;
         sanitize_empty_ref_components(&mut glyph_val);
-        if let Some(obj) = glyph_val.as_object_mut() {
-            obj.insert(
-                "id".to_string(),
-                serde_json::Value::String(pair.glyph_id.clone()),
-            );
-            if let Some(layers) = obj
-                .get_mut("layers")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for layer in layers {
-                    if let Some(lo) = layer.as_object_mut() {
-                        lo.entry("shapes".to_string())
-                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                    }
-                }
-            }
-        }
-        let cid = ((base_cid.wrapping_add(idx as u64)) & 0x7fff_ffff).max(1);
-        let bytes =
-            counterpunch_core::ydoc::encode_glyph_json_to_ydoc_v1(&mut glyph_val, cid)
-                .map_err(err_to_js)?;
-        encoded_glyphs.push((pair.glyph_id.clone(), glyph_val, bytes));
+        encoded_glyphs.push(encode_hydrated_glyph_entry(
+            pair.glyph_id.clone(),
+            glyph_val,
+            base_cid,
+            idx,
+            true,
+        )?);
     }
 
     let mut updated_arcs: Vec<Arc<babelfont::Glyph>> = Vec::new();
