@@ -3245,6 +3245,1436 @@ export function ydoc_hydrate_local_glyphs_from_shared_worker(handle, pairs_json,
     return v2;
 }
 
+/**
+ * @param {Uint8Array} update
+ * @param {string} document_id
+ */
+export function yjs_assert_complete_glyph_state(update, document_id) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_assert_complete_glyph_state(ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {Uint8Array} bytes
+ * @param {string} document_id
+ */
+export function yjs_assert_encodable_state(bytes, document_id) {
+    const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_assert_encodable_state(ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+export function yjs_clear_all_broken_documents() {
+    wasm.yjs_clear_all_broken_documents();
+}
+
+/**
+ * @param {string} document_id
+ */
+export function yjs_clear_broken_document(document_id) {
+    const ptr0 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    wasm.yjs_clear_broken_document(ptr0, len0);
+}
+
+/**
+ * @param {Uint8Array} update
+ * @returns {number}
+ */
+export function yjs_count_encoded_structs(update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_count_encoded_structs(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {Uint8Array} sv_bytes
+ * @returns {string}
+ */
+export function yjs_decode_state_vector_json(sv_bytes) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passArray8ToWasm0(sv_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.yjs_decode_state_vector_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {Uint8Array} state_vector
+ * @returns {Uint8Array}
+ */
+export function yjs_diff_update(update, state_vector) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passArray8ToWasm0(state_vector, wasm.__wbindgen_malloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_diff_update(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * @returns {Uint8Array}
+ */
+export function yjs_empty_doc_state() {
+    const ret = wasm.yjs_empty_doc_state();
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {Uint8Array} update
+ * @returns {Uint8Array}
+ */
+export function yjs_encode_state_vector_from_update(update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_encode_state_vector_from_update(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * @param {Uint8Array} update
+ * @returns {Uint8Array}
+ */
+export function yjs_ensure_core_has_glyphs_map(update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_ensure_core_has_glyphs_map(ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {string} map_name
+ * @param {string} key_name
+ * @returns {string}
+ */
+export function yjs_extract_root_map_string_values_json(update, map_name, key_name) {
+    let deferred5_0;
+    let deferred5_1;
+    try {
+        const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(key_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.yjs_extract_root_map_string_values_json(ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+            ptr4 = 0; len4 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+    } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+    }
+}
+
+/**
+ * @param {Uint8Array} update
+ * @returns {string}
+ */
+export function yjs_inspect_update_json(update) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.yjs_inspect_update_json(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {string} document_id
+ * @returns {boolean}
+ */
+export function yjs_is_complete_document_state(update, document_id) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_is_complete_document_state(ptr0, len0, ptr1, len1);
+    return ret !== 0;
+}
+
+/**
+ * @returns {string}
+ */
+export function yjs_list_broken_documents_json() {
+    let deferred1_0;
+    let deferred1_1;
+    try {
+        const ret = wasm.yjs_list_broken_documents_json();
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+    } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * @param {Array<any>} updates
+ * @returns {Uint8Array}
+ */
+export function yjs_merge_updates(updates) {
+    const ret = wasm.yjs_merge_updates(updates);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {Uint8Array} update
+ * @param {number} target_bytes
+ * @param {number} max_bytes
+ * @returns {any}
+ */
+export function yjs_split_update(update, target_bytes, max_bytes) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yjs_split_update(ptr0, len0, target_bytes, max_bytes);
+    return ret;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @param {number} len
+ */
+export function yrs_array_delete(handle, arr_id, index, len) {
+    const ret = wasm.yrs_array_delete(handle, arr_id, index, len);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @returns {any}
+ */
+export function yrs_array_get(handle, arr_id, index) {
+    const ret = wasm.yrs_array_get(handle, arr_id, index);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @returns {number}
+ */
+export function yrs_array_insert_new_array(handle, arr_id, index) {
+    const ret = wasm.yrs_array_insert_new_array(handle, arr_id, index);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @returns {number}
+ */
+export function yrs_array_insert_new_map(handle, arr_id, index) {
+    const ret = wasm.yrs_array_insert_new_map(handle, arr_id, index);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @param {string} initial
+ * @returns {number}
+ */
+export function yrs_array_insert_new_text(handle, arr_id, index, initial) {
+    const ptr0 = passStringToWasm0(initial, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_array_insert_new_text(handle, arr_id, index, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @param {number} index
+ * @param {any} value
+ */
+export function yrs_array_insert_primitive(handle, arr_id, index, value) {
+    const ret = wasm.yrs_array_insert_primitive(handle, arr_id, index, value);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @returns {number}
+ */
+export function yrs_array_len(handle, arr_id) {
+    const ret = wasm.yrs_array_len(handle, arr_id);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} update
+ */
+export function yrs_doc_apply_update_v1(handle, update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_apply_update_v1(handle, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} update
+ * @param {string} document_id
+ */
+export function yrs_doc_apply_update_with_integrity(handle, update, document_id) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_apply_update_with_integrity(handle, ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} document_id
+ */
+export function yrs_doc_assert_encodable(handle, document_id) {
+    const ptr0 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_assert_encodable(handle, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ */
+export function yrs_doc_begin_txn(handle) {
+    const ret = wasm.yrs_doc_begin_txn(handle);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} update
+ * @param {string} document_id
+ * @returns {string}
+ */
+export function yrs_doc_classify_unsent_row_json(handle, update, document_id) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(document_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.yrs_doc_classify_unsent_row_json(handle, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @returns {number}
+ */
+export function yrs_doc_client_id(handle) {
+    const ret = wasm.yrs_doc_client_id(handle);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * @param {number | null | undefined} client_id
+ * @param {boolean} skip_gc
+ * @returns {number}
+ */
+export function yrs_doc_create(client_id, skip_gc) {
+    const ret = wasm.yrs_doc_create(!isLikeNone(client_id), isLikeNone(client_id) ? 0 : client_id, skip_gc);
+    return ret >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} key
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_delete_map_entry(handle, root_map_name, key) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_delete_map_entry(handle, ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} path_json
+ * @returns {boolean}
+ */
+export function yrs_doc_delete_path(handle, root_map_name, path_json) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(path_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_delete_path(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @returns {boolean}
+ */
+export function yrs_doc_destroy(handle) {
+    const ret = wasm.yrs_doc_destroy(handle);
+    return ret !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} state_vector
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_encode_diff_v1(handle, state_vector) {
+    const ptr0 = passArray8ToWasm0(state_vector, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_encode_diff_v1(handle, ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v2;
+}
+
+/**
+ * @param {number} handle
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_encode_snapshot_v1(handle) {
+    const ret = wasm.yrs_doc_encode_snapshot_v1(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {number} handle
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_encode_state_v1(handle) {
+    const ret = wasm.yrs_doc_encode_state_v1(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {number} handle
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_encode_state_vector_v1(handle) {
+    const ret = wasm.yrs_doc_encode_state_vector_v1(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {number} handle
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_end_txn(handle) {
+    const ret = wasm.yrs_doc_end_txn(handle);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} name
+ * @returns {number}
+ */
+export function yrs_doc_get_array_ref(handle, name) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_get_array_ref(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} key
+ * @returns {any}
+ */
+export function yrs_doc_get_map_entry_json(handle, root_map_name, key) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_get_map_entry_json(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @returns {string}
+ */
+export function yrs_doc_get_map_json(handle, root_map_name) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.yrs_doc_get_map_json(handle, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} name
+ * @returns {number}
+ */
+export function yrs_doc_get_map_ref(handle, name) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_get_map_ref(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} path_json
+ * @returns {any}
+ */
+export function yrs_doc_get_path_json(handle, root_map_name, path_json) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(path_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_get_path_json(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * @param {number} handle
+ * @param {number} client_id
+ * @returns {number}
+ */
+export function yrs_doc_get_state_clock(handle, client_id) {
+    const ret = wasm.yrs_doc_get_state_clock(handle, client_id);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_text_name
+ * @returns {string}
+ */
+export function yrs_doc_get_text(handle, root_text_name) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(root_text_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.yrs_doc_get_text(handle, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} name
+ * @returns {number}
+ */
+export function yrs_doc_get_text_ref(handle, name) {
+    const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_get_text_ref(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function yrs_doc_has_deleted_map_key(handle, root_map_name, key) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_has_deleted_map_key(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @returns {boolean}
+ */
+export function yrs_doc_has_deletions(handle) {
+    const ret = wasm.yrs_doc_has_deletions(handle);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @returns {boolean}
+ */
+export function yrs_doc_has_no_pending_state(handle) {
+    const ret = wasm.yrs_doc_has_no_pending_state(handle);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} key
+ * @param {number} seed_client
+ * @param {number} seed_clock
+ * @returns {boolean}
+ */
+export function yrs_doc_is_untouched_seed_entry(handle, root_map_name, key, seed_client, seed_clock) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_is_untouched_seed_entry(handle, ptr0, len0, ptr1, len1, seed_client, seed_clock);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} update
+ * @returns {boolean}
+ */
+export function yrs_doc_is_update_noop(handle, update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_is_update_noop(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {Uint8Array} snapshot
+ * @returns {string}
+ */
+export function yrs_doc_keys_changed_since_snapshot_json(handle, root_map_name, snapshot) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(snapshot, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.yrs_doc_keys_changed_since_snapshot_json(handle, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} path_json
+ * @returns {string}
+ */
+export function yrs_doc_path_keys_json(handle, root_map_name, path_json) {
+    let deferred4_0;
+    let deferred4_1;
+    try {
+        const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(path_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.yrs_doc_path_keys_json(handle, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+            ptr3 = 0; len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+    } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} path_json
+ * @returns {number}
+ */
+export function yrs_doc_path_kind(handle, root_map_name, path_json) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(path_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_path_kind(handle, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0];
+}
+
+/**
+ * @param {number} handle
+ * @returns {string}
+ */
+export function yrs_doc_read_glyph_json(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_doc_read_glyph_json(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} key
+ * @param {string} value_json
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_set_map_entry_json(handle, root_map_name, key, value_json) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_set_map_entry_json(handle, ptr0, len0, ptr1, len1, ptr2, len2);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v4 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v4;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_map_name
+ * @param {string} path_json
+ * @param {string} value_json
+ */
+export function yrs_doc_set_path_json(handle, root_map_name, path_json, value_json) {
+    const ptr0 = passStringToWasm0(root_map_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(path_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_set_path_json(handle, ptr0, len0, ptr1, len1, ptr2, len2);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} root_text_name
+ * @param {string} content
+ * @returns {Uint8Array}
+ */
+export function yrs_doc_set_text(handle, root_text_name, content) {
+    const ptr0 = passStringToWasm0(root_text_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(content, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_set_text(handle, ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * @param {number} handle
+ * @returns {number}
+ */
+export function yrs_doc_struct_count(handle) {
+    const ret = wasm.yrs_doc_struct_count(handle);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {string} features_json
+ */
+export function yrs_doc_sync_features_json(handle, features_json) {
+    const ptr0 = passStringToWasm0(features_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_sync_features_json(handle, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {string} glyph_json
+ */
+export function yrs_doc_sync_glyph_json(handle, glyph_json) {
+    const ptr0 = passStringToWasm0(glyph_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_sync_glyph_json(handle, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @returns {string}
+ */
+export function yrs_doc_take_last_sync_revisions_json(handle) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_doc_take_last_sync_revisions_json(handle);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {Uint8Array} update
+ * @returns {boolean}
+ */
+export function yrs_doc_unsent_row_is_integrated(handle, update) {
+    const ptr0 = passArray8ToWasm0(update, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_doc_unsent_row_is_integrated(handle, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ */
+export function yrs_map_clear(handle, map_id) {
+    const ret = wasm.yrs_map_clear(handle, map_id);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ */
+export function yrs_map_delete(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_delete(handle, map_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @returns {any}
+ */
+export function yrs_map_get(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_get(handle, map_id, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function yrs_map_has(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_has(handle, map_id, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @returns {string | undefined}
+ */
+export function yrs_map_item_id_json(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_item_id_json(handle, map_id, ptr0, len0);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    let v2;
+    if (ret[0] !== 0) {
+        v2 = getStringFromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    }
+    return v2;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {Array<any>}
+ */
+export function yrs_map_keys(handle, map_id) {
+    const ret = wasm.yrs_map_keys(handle, map_id);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {string}
+ */
+export function yrs_map_read_drawing_json(handle, map_id) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_map_read_drawing_json(handle, map_id);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {string}
+ */
+export function yrs_map_read_glyph_json(handle, map_id) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_map_read_glyph_json(handle, map_id);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} obj_json
+ */
+export function yrs_map_replace_from_json(handle, map_id, obj_json) {
+    const ptr0 = passStringToWasm0(obj_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_replace_from_json(handle, map_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @param {string} value_json
+ */
+export function yrs_map_set_json(handle, map_id, key, value_json) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(value_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_set_json(handle, map_id, ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @returns {number}
+ */
+export function yrs_map_set_new_array(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_set_new_array(handle, map_id, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @returns {number}
+ */
+export function yrs_map_set_new_map(handle, map_id, key) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_set_new_map(handle, map_id, ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @param {string} initial
+ * @returns {number}
+ */
+export function yrs_map_set_new_text(handle, map_id, key, initial) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(initial, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_set_new_text(handle, map_id, ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} key
+ * @param {any} value
+ */
+export function yrs_map_set_primitive(handle, map_id, key, value) {
+    const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_set_primitive(handle, map_id, ptr0, len0, value);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {number}
+ */
+export function yrs_map_size(handle, map_id) {
+    const ret = wasm.yrs_map_size(handle, map_id);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} drawing_id
+ * @param {string} drawing_json
+ */
+export function yrs_map_sync_drawing_json(handle, map_id, drawing_id, drawing_json) {
+    const ptr0 = passStringToWasm0(drawing_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(drawing_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_sync_drawing_json(handle, map_id, ptr0, len0, ptr1, len1);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @param {string} glyph_json
+ */
+export function yrs_map_sync_glyph_json(handle, map_id, glyph_json) {
+    const ptr0 = passStringToWasm0(glyph_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_map_sync_glyph_json(handle, map_id, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} arr_id
+ * @returns {string}
+ */
+export function yrs_ref_array_to_json(handle, arr_id) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_ref_array_to_json(handle, arr_id);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} map_id
+ * @returns {string}
+ */
+export function yrs_ref_map_to_json(handle, map_id) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_ref_map_to_json(handle, map_id);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} text_id
+ * @param {number} index
+ * @param {number} len
+ */
+export function yrs_text_delete(handle, text_id, index, len) {
+    const ret = wasm.yrs_text_delete(handle, text_id, index, len);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} text_id
+ * @param {number} index
+ * @param {string} chunk
+ */
+export function yrs_text_insert(handle, text_id, index, chunk) {
+    const ptr0 = passStringToWasm0(chunk, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.yrs_text_insert(handle, text_id, index, ptr0, len0);
+    if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+    }
+}
+
+/**
+ * @param {number} handle
+ * @param {number} text_id
+ * @returns {number}
+ */
+export function yrs_text_len(handle, text_id) {
+    const ret = wasm.yrs_text_len(handle, text_id);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] >>> 0;
+}
+
+/**
+ * @param {number} handle
+ * @param {number} text_id
+ * @returns {string}
+ */
+export function yrs_text_to_string(handle, text_id) {
+    let deferred2_0;
+    let deferred2_1;
+    try {
+        const ret = wasm.yrs_text_to_string(handle, text_id);
+        var ptr1 = ret[0];
+        var len1 = ret[1];
+        if (ret[3]) {
+            ptr1 = 0; len1 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred2_0 = ptr1;
+        deferred2_1 = len1;
+        return getStringFromWasm0(ptr1, len1);
+    } finally {
+        wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+    }
+}
+
 function __wbg_get_imports(memory) {
     const import0 = {
         __proto__: null,
@@ -3271,6 +4701,12 @@ function __wbg_get_imports(memory) {
         __wbg___wbindgen_is_undefined_1296fcc83c2da07a: function(arg0) {
             const ret = arg0 === undefined;
             return ret;
+        },
+        __wbg___wbindgen_number_get_3330675b4e5c3680: function(arg0, arg1) {
+            const obj = arg1;
+            const ret = typeof(obj) === 'number' ? obj : undefined;
+            getDataViewMemory0().setFloat64(arg0 + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
+            getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
         },
         __wbg___wbindgen_string_get_7b8bc463f6cbeefe: function(arg0, arg1) {
             const obj = arg1;
@@ -3313,6 +4749,10 @@ function __wbg_get_imports(memory) {
         }, arguments); },
         __wbg_getTime_4b23931c93d819bb: function(arg0) {
             const ret = arg0.getTime();
+            return ret;
+        },
+        __wbg_get_229657ec2da079cd: function(arg0, arg1) {
+            const ret = arg0[arg1 >>> 0];
             return ret;
         },
         __wbg_get_89f3a4c398b4872e: function() { return handleError(function (arg0, arg1) {
@@ -3382,10 +4822,18 @@ function __wbg_get_imports(memory) {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_new_with_length_107656ef9fde9f97: function(arg0) {
+            const ret = new Array(arg0 >>> 0);
+            return ret;
+        },
         __wbg_new_with_length_3217a89bbca17214: function(arg0) {
             const ret = new Uint8Array(arg0 >>> 0);
             return ret;
         },
+        __wbg_parse_b03588c4ad83b7b2: function() { return handleError(function (arg0, arg1) {
+            const ret = JSON.parse(getStringFromWasm0(arg0, arg1));
+            return ret;
+        }, arguments); },
         __wbg_prototypesetcall_37f00e1be5c4015a: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },
@@ -3397,6 +4845,9 @@ function __wbg_get_imports(memory) {
             const ret = Reflect.set(arg0, arg1, arg2);
             return ret;
         }, arguments); },
+        __wbg_set_601f3e1d081df3ac: function(arg0, arg1, arg2) {
+            arg0[arg1 >>> 0] = arg2;
+        },
         __wbg_stack_3b0d974bbf31e44f: function(arg0, arg1) {
             const ret = arg1.stack;
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -3420,6 +4871,10 @@ function __wbg_get_imports(memory) {
             const ret = typeof window === 'undefined' ? null : window;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
         },
+        __wbg_stringify_ab2dc46051bc59b7: function() { return handleError(function (arg0) {
+            const ret = JSON.stringify(arg0);
+            return ret;
+        }, arguments); },
         __wbg_subarray_a61f483a625b1793: function(arg0, arg1, arg2) {
             const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
             return ret;
@@ -3427,7 +4882,12 @@ function __wbg_get_imports(memory) {
         __wbg_warn_998077100f0e7387: function(arg0) {
             console.warn(arg0);
         },
-        __wbindgen_cast_0000000000000001: function(arg0, arg1) {
+        __wbindgen_cast_0000000000000001: function(arg0) {
+            // Cast intrinsic for `F64 -> Externref`.
+            const ret = arg0;
+            return ret;
+        },
+        __wbindgen_cast_0000000000000002: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;

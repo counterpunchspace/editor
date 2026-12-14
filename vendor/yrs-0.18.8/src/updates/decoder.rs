@@ -82,6 +82,10 @@ impl<'a> DecoderV1<'a> {
         DecoderV1 { cursor }
     }
 
+    pub fn pos(&self) -> usize {
+        self.cursor.next
+    }
+
     fn read_id(&mut self) -> Result<ID, Error> {
         let client: u32 = self.read_var()?;
         let clock = self.read_var()?;

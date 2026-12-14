@@ -4,7 +4,7 @@
  * MAX_COMPACTION_DECODED_STRUCTS Yjs structs. A font with a part that does
  * not fit is refused with a message that names the part.
  */
-import * as Y from 'yjs';
+import { countEncodedStructsV1 } from '../rust-yrs';
 import {
     MAX_COMPACTION_DECODED_STRUCTS,
     MAX_SHARD_BYTES
@@ -72,7 +72,7 @@ function adviceFor(documentId: string): string {
 
 /** Yjs structs in an encoded document, as the cloud's compactor counts them. */
 export function countEncodedStructs(bytes: Uint8Array): number {
-    return Y.decodeUpdate(bytes).structs.length;
+    return countEncodedStructsV1(bytes);
 }
 
 /** The rooms of an upload that do not fit, each with a readable message. */

@@ -6,7 +6,8 @@
  * touches the Yjs API directly when reading/writing document data.
  */
 
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
+import { ensureCoreHasGlyphsMapV1 } from './rust-yrs';
 import { generateStableId, isDeepEqual } from './babelfont-model';
 import {
     describeDrawingStationViolation,
@@ -198,12 +199,17 @@ function kernGroupsFromY(value: unknown): Record<string, string[]> {
     return result;
 }
 
-function indexFeatureIdsByTag(byIdMap: Y.Map<unknown>): Map<unknown, string[]> {
+function indexFeatureIdsByTag(
+    byIdMap: Y.Map<unknown>,
+    preferredOrder: readonly string[] = []
+): Map<unknown, string[]> {
     const idsByTag = new Map<unknown, string[]>();
-    yMapForEach(byIdMap, (entry, existingId) => {
-        if (!isYMap(entry)) {
+    const visited = new Set<string>();
+    const addEntry = (entry: unknown, existingId: string) => {
+        if (visited.has(existingId) || !isYMap(entry)) {
             return;
         }
+        visited.add(existingId);
         const tag = yMapGet(entry, 'tag');
         let list = idsByTag.get(tag);
         if (!list) {
@@ -211,6 +217,12 @@ function indexFeatureIdsByTag(byIdMap: Y.Map<unknown>): Map<unknown, string[]> {
             idsByTag.set(tag, list);
         }
         list.push(existingId);
+    };
+    for (const existingId of preferredOrder) {
+        addEntry(yMapGet(byIdMap, existingId), existingId);
+    }
+    yMapForEach(byIdMap, (entry, existingId) => {
+        addEntry(entry, existingId);
     });
     return idsByTag;
 }
@@ -897,7 +909,9 @@ export function applyIndexedMapArray(
     const nextIds: string[] = [];
     const seenIds = new Set<string>();
     const existingFeatureIdsByTag =
-        arrayKey === 'features' ? indexFeatureIdsByTag(byIdMap) : undefined;
+        arrayKey === 'features'
+            ? indexFeatureIdsByTag(byIdMap, currentOrder)
+            : undefined;
 
     for (const item of nextArray) {
         if (
@@ -1465,6 +1479,20 @@ export function fromYType(value: unknown): unknown {
             return fromYDrawingMap(value);
         }
 
+        // Fast path: attached plain data maps (axes, masters, instances,
+        // kerning, anchors, guides, format_specific, names, etc.) convert in
+        // a single Rust `ymap_to_json` call instead of per-key WASM crossings.
+        const sub = value._item?.parentSub;
+        if (
+            value.doc &&
+            sub !== 'font' &&
+            sub !== 'glyphs' &&
+            sub !== 'features' &&
+            !yMapHas(value, 'featuresById')
+        ) {
+            return value.toJSON();
+        }
+
         yMapForEach(value, (v: unknown, k: string) => {
             if (k === 'featuresById' || k === 'featureOrder') {
                 return;
@@ -1952,22 +1980,7 @@ export function yDocToJson(fontMap: Y.Map<unknown>): Record<string, unknown> {
  * empty map into a *copy* of the update so the live CRDT is unchanged.
  */
 export function ensureCoreUpdateHasGlyphsMap(update: Uint8Array): Uint8Array {
-    if (!update?.byteLength) {
-        return update;
-    }
-    const doc = new Y.Doc({ gc: false });
-    try {
-        Y.applyUpdate(doc, update);
-        const font = doc.getMap('font');
-        const glyphs = font.get('glyphs');
-        if (glyphs instanceof Y.Map) {
-            return update;
-        }
-        font.set('glyphs', new Y.Map());
-        return Y.encodeStateAsUpdate(doc);
-    } finally {
-        doc.destroy();
-    }
+    return ensureCoreHasGlyphsMapV1(update);
 }
 
 // ── Deep path access on Y.Doc ───────────────────────────────────────

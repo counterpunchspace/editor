@@ -1,4 +1,4 @@
-import * as Y from 'yjs';
+import * as Y from '../rust-yrs';
 import { getPathSegments } from '../change-log';
 import { applyUpdateWithIntegrity } from '../yjs-update-integrity';
 import {

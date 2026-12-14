@@ -31,7 +31,7 @@ import {
     timelineSpanEnd,
     timelineSpanStart
 } from './perf-timeline';
-import * as Y from 'yjs';
+import { mergeYjsUpdates } from './rust-yrs';
 import {
     FONT_JSON_FINGERPRINT_PREFIX,
     fingerprintFontJson
@@ -849,7 +849,7 @@ export class FontCompilation {
         }
         this._queuedWorkerDocumentReplaces.set(documentId, {
             ...queued,
-            bytes: Y.mergeUpdates([queued.bytes, update])
+            bytes: mergeYjsUpdates([queued.bytes, update])
         });
     }
 
@@ -1461,7 +1461,7 @@ export class FontCompilation {
         const replaceBytes = current?.length
             ? current
             : options?.mergeUpdate
-              ? Y.mergeUpdates([queued.bytes, options.mergeUpdate])
+              ? mergeYjsUpdates([queued.bytes, options.mergeUpdate])
               : queued.bytes;
         await this.replaceWorkerDocuments(
             [{ documentId, bytes: replaceBytes }],

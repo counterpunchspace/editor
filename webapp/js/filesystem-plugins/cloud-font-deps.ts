@@ -4,7 +4,7 @@
  * denormalized projection repaired from converged glyph bodies.
  */
 
-import * as Y from 'yjs';
+import * as Y from '../rust-yrs';
 import {
     asRecord,
     catalogFromCoreJson,

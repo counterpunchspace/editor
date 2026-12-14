@@ -1,84 +1,55 @@
 /**
- * Read Y.Map / Y.Array contents without triggering Yjs
- * `warnPrematureAccess` while types are still prelim (not yet on a Doc).
+ * Helpers for reading Rust-backed YrsMap / YrsArray values (both prelim and
+ * attached) and distinguishing plain JS objects from Yrs types.
  */
 
-import * as Y from 'yjs';
-
-function prelimMap(map: Y.Map<unknown>): Map<string, unknown> | undefined {
-    return (map as unknown as { _prelimContent?: Map<string, unknown> })
-        ._prelimContent;
-}
-
-function prelimArray(arr: Y.Array<unknown>): unknown[] | undefined {
-    return (arr as unknown as { _prelimContent?: unknown[] })._prelimContent;
-}
+import * as Y from './rust-yrs';
 
 export function yMapGet(map: Y.Map<unknown>, key: string): unknown {
-    if (map.doc) {
-        return map.get(key);
-    }
-    return prelimMap(map)?.get(key);
+    return map.get(key);
 }
 
 export function yMapHas(map: Y.Map<unknown>, key: string): boolean {
-    if (map.doc) {
-        return map.has(key);
-    }
-    return Boolean(prelimMap(map)?.has(key));
+    return map.has(key);
 }
 
 export function yMapKeys(map: Y.Map<unknown>): string[] {
-    if (map.doc) {
-        return Array.from(map.keys());
-    }
-    const prelim = prelimMap(map);
-    return prelim ? Array.from(prelim.keys()) : [];
+    return Array.from(map.keys());
 }
 
 export function yMapSize(map: Y.Map<unknown>): number {
-    if (map.doc) {
-        return map.size;
-    }
-    return prelimMap(map)?.size ?? 0;
+    return map.size;
 }
 
 export function yMapForEach(
     map: Y.Map<unknown>,
     fn: (value: unknown, key: string, map: Y.Map<unknown>) => void
 ): void {
-    if (map.doc) {
-        map.forEach(fn);
-        return;
-    }
-    prelimMap(map)?.forEach((value: unknown, key: string) => {
-        fn(value, key, map);
-    });
+    map.forEach(fn);
 }
 
 export function yArrayToArray(arr: Y.Array<unknown>): unknown[] {
-    if (arr.doc) {
-        return arr.toArray();
-    }
-    return [...(prelimArray(arr) ?? [])];
+    return arr.toArray();
 }
 
 export function isYMap(v: unknown): v is Y.Map<unknown> {
     return (
-        !!v &&
-        typeof (v as { get?: unknown }).get === 'function' &&
-        typeof (v as { forEach?: unknown }).forEach === 'function' &&
-        typeof (v as { set?: unknown }).set === 'function' &&
-        typeof (v as { insert?: unknown }).insert !== 'function'
+        v instanceof Y.Map ||
+        (!!v &&
+            typeof (v as { get?: unknown }).get === 'function' &&
+            typeof (v as { forEach?: unknown }).forEach === 'function' &&
+            typeof (v as { set?: unknown }).set === 'function' &&
+            typeof (v as { insert?: unknown }).insert !== 'function')
     );
 }
 
 export function isYArray(v: unknown): v is Y.Array<unknown> {
     return (
-        !!v &&
-        typeof (v as { insert?: unknown }).insert === 'function' &&
-        typeof (v as { push?: unknown }).push === 'function' &&
-        typeof (v as { toArray?: unknown }).toArray === 'function'
+        v instanceof Y.Array ||
+        (!!v &&
+            typeof (v as { insert?: unknown }).insert === 'function' &&
+            typeof (v as { push?: unknown }).push === 'function' &&
+            typeof (v as { toArray?: unknown }).toArray === 'function')
     );
 }
 
@@ -89,6 +60,7 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
         !Array.isArray(v) &&
         !(v instanceof Y.Map) &&
         !(v instanceof Y.Array) &&
+        !(v instanceof Y.Text) &&
         !(v instanceof Y.Doc)
     );
 }

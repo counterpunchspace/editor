@@ -798,6 +798,178 @@ export function ydoc_hydrate_local_glyphs_batch(handle: number, items_json: stri
  */
 export function ydoc_hydrate_local_glyphs_from_shared_worker(handle: number, pairs_json: string, client_id_base: number): Uint8Array;
 
+export function yjs_assert_complete_glyph_state(update: Uint8Array, document_id: string): void;
+
+export function yjs_assert_encodable_state(bytes: Uint8Array, document_id: string): void;
+
+export function yjs_clear_all_broken_documents(): void;
+
+export function yjs_clear_broken_document(document_id: string): void;
+
+export function yjs_count_encoded_structs(update: Uint8Array): number;
+
+export function yjs_decode_state_vector_json(sv_bytes: Uint8Array): string;
+
+export function yjs_diff_update(update: Uint8Array, state_vector: Uint8Array): Uint8Array;
+
+export function yjs_empty_doc_state(): Uint8Array;
+
+export function yjs_encode_state_vector_from_update(update: Uint8Array): Uint8Array;
+
+export function yjs_ensure_core_has_glyphs_map(update: Uint8Array): Uint8Array;
+
+export function yjs_extract_root_map_string_values_json(update: Uint8Array, map_name: string, key_name: string): string;
+
+export function yjs_inspect_update_json(update: Uint8Array): string;
+
+export function yjs_is_complete_document_state(update: Uint8Array, document_id: string): boolean;
+
+export function yjs_list_broken_documents_json(): string;
+
+export function yjs_merge_updates(updates: Array<any>): Uint8Array;
+
+export function yjs_split_update(update: Uint8Array, target_bytes: number, max_bytes: number): any;
+
+export function yrs_array_delete(handle: number, arr_id: number, index: number, len: number): void;
+
+export function yrs_array_get(handle: number, arr_id: number, index: number): any;
+
+export function yrs_array_insert_new_array(handle: number, arr_id: number, index: number): number;
+
+export function yrs_array_insert_new_map(handle: number, arr_id: number, index: number): number;
+
+export function yrs_array_insert_new_text(handle: number, arr_id: number, index: number, initial: string): number;
+
+export function yrs_array_insert_primitive(handle: number, arr_id: number, index: number, value: any): void;
+
+export function yrs_array_len(handle: number, arr_id: number): number;
+
+export function yrs_doc_apply_update_v1(handle: number, update: Uint8Array): void;
+
+export function yrs_doc_apply_update_with_integrity(handle: number, update: Uint8Array, document_id: string): void;
+
+export function yrs_doc_assert_encodable(handle: number, document_id: string): void;
+
+export function yrs_doc_begin_txn(handle: number): void;
+
+export function yrs_doc_classify_unsent_row_json(handle: number, update: Uint8Array, document_id: string): string;
+
+export function yrs_doc_client_id(handle: number): number;
+
+export function yrs_doc_create(client_id: number | null | undefined, skip_gc: boolean): number;
+
+export function yrs_doc_delete_map_entry(handle: number, root_map_name: string, key: string): Uint8Array;
+
+export function yrs_doc_delete_path(handle: number, root_map_name: string, path_json: string): boolean;
+
+export function yrs_doc_destroy(handle: number): boolean;
+
+export function yrs_doc_encode_diff_v1(handle: number, state_vector: Uint8Array): Uint8Array;
+
+export function yrs_doc_encode_snapshot_v1(handle: number): Uint8Array;
+
+export function yrs_doc_encode_state_v1(handle: number): Uint8Array;
+
+export function yrs_doc_encode_state_vector_v1(handle: number): Uint8Array;
+
+export function yrs_doc_end_txn(handle: number): Uint8Array;
+
+export function yrs_doc_get_array_ref(handle: number, name: string): number;
+
+export function yrs_doc_get_map_entry_json(handle: number, root_map_name: string, key: string): any;
+
+export function yrs_doc_get_map_json(handle: number, root_map_name: string): string;
+
+export function yrs_doc_get_map_ref(handle: number, name: string): number;
+
+export function yrs_doc_get_path_json(handle: number, root_map_name: string, path_json: string): any;
+
+export function yrs_doc_get_state_clock(handle: number, client_id: number): number;
+
+export function yrs_doc_get_text(handle: number, root_text_name: string): string;
+
+export function yrs_doc_get_text_ref(handle: number, name: string): number;
+
+export function yrs_doc_has_deleted_map_key(handle: number, root_map_name: string, key: string): boolean;
+
+export function yrs_doc_has_deletions(handle: number): boolean;
+
+export function yrs_doc_has_no_pending_state(handle: number): boolean;
+
+export function yrs_doc_is_untouched_seed_entry(handle: number, root_map_name: string, key: string, seed_client: number, seed_clock: number): boolean;
+
+export function yrs_doc_is_update_noop(handle: number, update: Uint8Array): boolean;
+
+export function yrs_doc_keys_changed_since_snapshot_json(handle: number, root_map_name: string, snapshot: Uint8Array): string;
+
+export function yrs_doc_path_keys_json(handle: number, root_map_name: string, path_json: string): string;
+
+export function yrs_doc_path_kind(handle: number, root_map_name: string, path_json: string): number;
+
+export function yrs_doc_read_glyph_json(handle: number): string;
+
+export function yrs_doc_set_map_entry_json(handle: number, root_map_name: string, key: string, value_json: string): Uint8Array;
+
+export function yrs_doc_set_path_json(handle: number, root_map_name: string, path_json: string, value_json: string): void;
+
+export function yrs_doc_set_text(handle: number, root_text_name: string, content: string): Uint8Array;
+
+export function yrs_doc_struct_count(handle: number): number;
+
+export function yrs_doc_sync_features_json(handle: number, features_json: string): void;
+
+export function yrs_doc_sync_glyph_json(handle: number, glyph_json: string): void;
+
+export function yrs_doc_take_last_sync_revisions_json(handle: number): string;
+
+export function yrs_doc_unsent_row_is_integrated(handle: number, update: Uint8Array): boolean;
+
+export function yrs_map_clear(handle: number, map_id: number): void;
+
+export function yrs_map_delete(handle: number, map_id: number, key: string): void;
+
+export function yrs_map_get(handle: number, map_id: number, key: string): any;
+
+export function yrs_map_has(handle: number, map_id: number, key: string): boolean;
+
+export function yrs_map_item_id_json(handle: number, map_id: number, key: string): string | undefined;
+
+export function yrs_map_keys(handle: number, map_id: number): Array<any>;
+
+export function yrs_map_read_drawing_json(handle: number, map_id: number): string;
+
+export function yrs_map_read_glyph_json(handle: number, map_id: number): string;
+
+export function yrs_map_replace_from_json(handle: number, map_id: number, obj_json: string): void;
+
+export function yrs_map_set_json(handle: number, map_id: number, key: string, value_json: string): void;
+
+export function yrs_map_set_new_array(handle: number, map_id: number, key: string): number;
+
+export function yrs_map_set_new_map(handle: number, map_id: number, key: string): number;
+
+export function yrs_map_set_new_text(handle: number, map_id: number, key: string, initial: string): number;
+
+export function yrs_map_set_primitive(handle: number, map_id: number, key: string, value: any): void;
+
+export function yrs_map_size(handle: number, map_id: number): number;
+
+export function yrs_map_sync_drawing_json(handle: number, map_id: number, drawing_id: string, drawing_json: string): void;
+
+export function yrs_map_sync_glyph_json(handle: number, map_id: number, glyph_json: string): void;
+
+export function yrs_ref_array_to_json(handle: number, arr_id: number): string;
+
+export function yrs_ref_map_to_json(handle: number, map_id: number): string;
+
+export function yrs_text_delete(handle: number, text_id: number, index: number, len: number): void;
+
+export function yrs_text_insert(handle: number, text_id: number, index: number, chunk: string): void;
+
+export function yrs_text_len(handle: number, text_id: number): number;
+
+export function yrs_text_to_string(handle: number, text_id: number): string;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -862,6 +1034,17 @@ export interface InitOutput {
     readonly unload_ydoc_documents: (a: number, b: number) => [number, number, number];
     readonly validate_feature_source_with_full_filter_pipeline: (a: any) => [number, number];
     readonly version: () => [number, number];
+    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
+    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
+    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
+    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
+    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
+    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
+    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
+    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly doc_anchor_get_x: (a: number, b: number, c: number, d: number) => number;
     readonly doc_anchor_get_y: (a: number, b: number, c: number, d: number) => number;
     readonly doc_anchor_set_xy: (a: number, b: number, c: number, d: number, e: number, f: number) => number;
@@ -930,11 +1113,6 @@ export interface InitOutput {
     readonly doc_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
     readonly doc_to_json: (a: number) => [number, number, number, number];
     readonly doc_value_kind: (a: number, b: number, c: number) => [number, number, number];
-    readonly get_font_axes: (a: number, b: number) => [number, number, number, number];
-    readonly get_font_features_with_tables: (a: number, b: number) => [number, number, number, number];
-    readonly get_glyph_name: (a: number, b: number, c: number) => [number, number, number, number];
-    readonly get_glyph_order: (a: number, b: number) => [number, number, number, number];
-    readonly get_stylistic_set_names: (a: number, b: number) => [number, number, number, number];
     readonly harfrust_create_font: (a: number, b: number) => [number, number, number];
     readonly harfrust_destroy_font: (a: number) => void;
     readonly harfrust_glyph_h_advance: (a: number, b: number) => number;
@@ -948,12 +1126,92 @@ export interface InitOutput {
     readonly ydoc_encode_geometry_topology: (a: number, b: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_batch: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_from_shared_worker: (a: number, b: number, c: number, d: number) => [number, number, number, number];
-    readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];
-    readonly add_master_with_interpolated_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly refine_layer_snapshots_yjs: (a: number, b: number, c: number, d: number, e: any) => [number, number, number];
-    readonly reinterpolate_layer_yjs: (a: number, b: number, c: number, d: number) => [number, number, number];
-    readonly reinterpolate_master_layers_yjs: (a: number, b: number) => [number, number, number];
-    readonly remove_masters_yjs: (a: number, b: number) => [number, number, number];
+    readonly yjs_assert_complete_glyph_state: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yjs_assert_encodable_state: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yjs_clear_all_broken_documents: () => void;
+    readonly yjs_clear_broken_document: (a: number, b: number) => void;
+    readonly yjs_count_encoded_structs: (a: number, b: number) => [number, number, number];
+    readonly yjs_decode_state_vector_json: (a: number, b: number) => [number, number, number, number];
+    readonly yjs_diff_update: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly yjs_empty_doc_state: () => [number, number];
+    readonly yjs_encode_state_vector_from_update: (a: number, b: number) => [number, number, number, number];
+    readonly yjs_ensure_core_has_glyphs_map: (a: number, b: number) => [number, number, number, number];
+    readonly yjs_extract_root_map_string_values_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly yjs_inspect_update_json: (a: number, b: number) => [number, number, number, number];
+    readonly yjs_is_complete_document_state: (a: number, b: number, c: number, d: number) => number;
+    readonly yjs_list_broken_documents_json: () => [number, number];
+    readonly yjs_merge_updates: (a: any) => [number, number, number, number];
+    readonly yjs_split_update: (a: number, b: number, c: number, d: number) => any;
+    readonly yrs_array_delete: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_array_get: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_array_insert_new_array: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_array_insert_new_map: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_array_insert_new_text: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_array_insert_primitive: (a: number, b: number, c: number, d: any) => [number, number];
+    readonly yrs_array_len: (a: number, b: number) => [number, number, number];
+    readonly yrs_doc_apply_update_v1: (a: number, b: number, c: number) => [number, number];
+    readonly yrs_doc_apply_update_with_integrity: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly yrs_doc_assert_encodable: (a: number, b: number, c: number) => [number, number];
+    readonly yrs_doc_begin_txn: (a: number) => [number, number];
+    readonly yrs_doc_classify_unsent_row_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_doc_client_id: (a: number) => [number, number, number];
+    readonly yrs_doc_create: (a: number, b: number, c: number) => number;
+    readonly yrs_doc_delete_map_entry: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_doc_delete_path: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_doc_destroy: (a: number) => number;
+    readonly yrs_doc_encode_diff_v1: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly yrs_doc_encode_snapshot_v1: (a: number) => [number, number, number, number];
+    readonly yrs_doc_encode_state_v1: (a: number) => [number, number, number, number];
+    readonly yrs_doc_encode_state_vector_v1: (a: number) => [number, number, number, number];
+    readonly yrs_doc_end_txn: (a: number) => [number, number, number, number];
+    readonly yrs_doc_get_array_ref: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_doc_get_map_entry_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_doc_get_map_json: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly yrs_doc_get_map_ref: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_doc_get_path_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_doc_get_state_clock: (a: number, b: number) => [number, number, number];
+    readonly yrs_doc_get_text: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly yrs_doc_get_text_ref: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_doc_has_deleted_map_key: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_doc_has_deletions: (a: number) => [number, number, number];
+    readonly yrs_doc_has_no_pending_state: (a: number) => [number, number, number];
+    readonly yrs_doc_is_untouched_seed_entry: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly yrs_doc_is_update_noop: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_doc_keys_changed_since_snapshot_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_doc_path_keys_json: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_doc_path_kind: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+    readonly yrs_doc_read_glyph_json: (a: number) => [number, number, number, number];
+    readonly yrs_doc_set_map_entry_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly yrs_doc_set_path_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+    readonly yrs_doc_set_text: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+    readonly yrs_doc_struct_count: (a: number) => [number, number, number];
+    readonly yrs_doc_sync_features_json: (a: number, b: number, c: number) => [number, number];
+    readonly yrs_doc_sync_glyph_json: (a: number, b: number, c: number) => [number, number];
+    readonly yrs_doc_take_last_sync_revisions_json: (a: number) => [number, number, number, number];
+    readonly yrs_doc_unsent_row_is_integrated: (a: number, b: number, c: number) => [number, number, number];
+    readonly yrs_map_clear: (a: number, b: number) => [number, number];
+    readonly yrs_map_delete: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_get: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly yrs_map_has: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly yrs_map_item_id_json: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+    readonly yrs_map_keys: (a: number, b: number) => [number, number, number];
+    readonly yrs_map_read_drawing_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_map_read_glyph_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_map_replace_from_json: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_map_set_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly yrs_map_set_new_array: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly yrs_map_set_new_map: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly yrs_map_set_new_text: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
+    readonly yrs_map_set_primitive: (a: number, b: number, c: number, d: number, e: any) => [number, number];
+    readonly yrs_map_size: (a: number, b: number) => [number, number, number];
+    readonly yrs_map_sync_drawing_json: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly yrs_map_sync_glyph_json: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_ref_array_to_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_ref_map_to_json: (a: number, b: number) => [number, number, number, number];
+    readonly yrs_text_delete: (a: number, b: number, c: number, d: number) => [number, number];
+    readonly yrs_text_insert: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly yrs_text_len: (a: number, b: number) => [number, number, number];
+    readonly yrs_text_to_string: (a: number, b: number) => [number, number, number, number];
     readonly memory: WebAssembly.Memory;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

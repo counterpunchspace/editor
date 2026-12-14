@@ -7,7 +7,7 @@
  * in Rust/Yrs.
  */
 
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
 import { recordCollabTrace } from './collab-trace';
 import { getRustDocBackend } from './rust-doc-store';
 import {
@@ -34,12 +34,7 @@ export function isYTypeNewInCurrentTransaction(
     if (!doc) {
         return true;
     }
-    const item = type._item;
-    const transaction = doc._transaction;
-    if (!item || !transaction) {
-        return false;
-    }
-    return item.id.clock >= (transaction.beforeState.get(item.id.client) ?? 0);
+    return doc._currentTxnId > 0 && type._createdInTxnId === doc._currentTxnId;
 }
 
 /**
@@ -676,15 +671,17 @@ export function assertDrawingGeometryComplete(
         drawingMap,
         DRAWING_SHAPE_DATA_KEY
     );
+    const positions = positionMap.toJSON();
+    const shapeData = shapeDataMap.toJSON();
     for (const shape of topology.shapes) {
-        if (yMapGet(shapeDataMap, shape.id) === undefined) {
+        if (shapeData[shape.id] === undefined) {
             throw new DrawingGeometryIntegrityError(
                 `Missing data for ${shape.k === PATH_KIND ? 'path' : 'component'} ${shape.id}.`
             );
         }
         if (shape.k === PATH_KIND) {
             for (const nodeId of shape.n) {
-                if (yMapGet(positionMap, nodeId) === undefined) {
+                if (positions[nodeId] === undefined) {
                     throw new DrawingGeometryIntegrityError(
                         `Missing position for node ${nodeId}.`
                     );
@@ -710,13 +707,12 @@ export function readDrawingGeometry(
         drawingMap,
         DRAWING_SHAPE_DATA_KEY
     );
+    const positions = positionsMap.toJSON();
+    const shapeData = shapeDataMap.toJSON();
     return reconstructShapesFromGeometryWithLookup(
         topology,
-        (nodeId) => yMapGet(positionsMap, nodeId),
-        (shapeId) => {
-            const raw = yMapGet(shapeDataMap, shapeId);
-            return raw === undefined ? undefined : yValueToJson(raw);
-        },
+        (nodeId) => positions[nodeId],
+        (shapeId) => shapeData[shapeId],
         true
     );
 }

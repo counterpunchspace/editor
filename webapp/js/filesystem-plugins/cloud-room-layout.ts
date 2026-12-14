@@ -14,7 +14,7 @@
  * rebase. See strategy/CLOUD_COLLABORATION_ARCHITECTURE.md.
  */
 
-import * as Y from 'yjs';
+import * as Y from '../rust-yrs';
 import { fromYType } from '../change-bridge-ydoc';
 import { flattenKerningMap } from '../delete-glyphs-preflight';
 

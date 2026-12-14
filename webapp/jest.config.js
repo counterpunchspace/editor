@@ -15,6 +15,7 @@ module.exports = {
         '^\\.\\.\/wasm-dist\/babelfont_fontc_web$':
             '<rootDir>/tests/__mocks__/babelfontWasmMock.js',
         '^\\.\\.\/\\.\\.\\/wasm-dist\/babelfont_fontc_web$':
-            '<rootDir>/tests/__mocks__/babelfontWasmMock.js'
+            '<rootDir>/tests/__mocks__/babelfontWasmMock.js',
+        '^yjs$': '<rootDir>/js/rust-yrs.ts'
     }
 };

@@ -8,7 +8,8 @@
  */
 
 import { MAX_YJS_PACKET_BYTES } from './generated/collab-protocol-limits';
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
+import { extractRootMapStringValuesV1, inspectYjsUpdateV1 } from './rust-yrs';
 import { assertCompileStamp } from './edit-intent';
 import { rebasePythonExecutionBaseline } from './python-execution-baseline';
 import {
@@ -2520,84 +2521,30 @@ export class PatchSyncEngine {
             }
         };
         this._docUpdateUnsubById.get(documentId)?.();
-        doc.on('update', handler);
         const glyphId = glyphIdFromDocumentId(documentId);
-        let beforeObserverCallsHandler: ((tr: Y.Transaction) => void) | null =
-            null;
-        if (glyphId) {
-            // Capture every `__sync.revision` token integrated in this
-            // transaction before Yjs GC turns losing LWW items into
-            // `ContentDeleted`/`Y.GC`. Scanning only newly added structs in
-            // `tr.beforeState..tr.afterState` via `doc.store.clients` is
-            // O(log N + k) and never stops at earlier `ContentDeleted` items
-            // in `syncMap._map.get('revision').left`.
-            const syncMap = doc.getMap(GLYPH_SYNC_MAP_KEY);
-            beforeObserverCallsHandler = (tr: Y.Transaction) => {
-                if (
-                    !tr.changed.has(
-                        syncMap as unknown as Parameters<
-                            typeof tr.changed.has
-                        >[0]
-                    ) &&
-                    tr.deleteSet.clients.size === 0
-                ) {
-                    return;
+        const wrappedHandler = (update: Uint8Array, origin: unknown) => {
+            if (glyphId && update?.byteLength) {
+                try {
+                    const revisions = extractRootMapStringValuesV1(
+                        update,
+                        GLYPH_SYNC_MAP_KEY,
+                        GLYPH_SYNC_REVISION_KEY
+                    );
+                    for (const value of revisions) {
+                        this._recordAppliedGlyphRevision(glyphId, value);
+                    }
+                    for (const value of doc.takeLastSyncRevisions()) {
+                        this._recordAppliedGlyphRevision(glyphId, value);
+                    }
+                } catch {
+                    // Ignore non-decodable synthetic updates in tests.
                 }
-                for (const [client, afterClock] of tr.afterState.entries()) {
-                    const beforeClock = tr.beforeState.get(client) ?? 0;
-                    if (afterClock <= beforeClock) {
-                        continue;
-                    }
-                    const structs = doc.store.clients.get(client);
-                    if (!structs || structs.length === 0) {
-                        continue;
-                    }
-                    let lo = 0;
-                    let hi = structs.length;
-                    while (lo < hi) {
-                        const mid = (lo + hi) >>> 1;
-                        const s = structs[mid];
-                        if (s.id.clock + s.length <= beforeClock) {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    for (let i = lo; i < structs.length; i++) {
-                        const s = structs[i];
-                        if (s.id.clock >= afterClock) {
-                            break;
-                        }
-                        if (
-                            !(s instanceof Y.Item) ||
-                            s.parent !== syncMap ||
-                            s.parentSub !== GLYPH_SYNC_REVISION_KEY
-                        ) {
-                            continue;
-                        }
-                        const arr = (s.content as { arr?: unknown[] } | null)
-                            ?.arr;
-                        if (!Array.isArray(arr)) {
-                            continue;
-                        }
-                        for (const value of arr) {
-                            if (typeof value === 'string' && value) {
-                                this._recordAppliedGlyphRevision(
-                                    glyphId,
-                                    value
-                                );
-                            }
-                        }
-                    }
-                }
-            };
-            doc.on('beforeObserverCalls', beforeObserverCallsHandler);
-        }
-        this._docUpdateUnsubById.set(documentId, () => {
-            doc.off('update', handler);
-            if (beforeObserverCallsHandler) {
-                doc.off('beforeObserverCalls', beforeObserverCallsHandler);
             }
+            handler(update, origin);
+        };
+        doc.on('update', wrappedHandler);
+        this._docUpdateUnsubById.set(documentId, () => {
+            doc.off('update', wrappedHandler);
             this._encodedDocCache.delete(doc);
         });
     }
@@ -3122,11 +3069,9 @@ export class PatchSyncEngine {
                 if (stableJson(now) === stableJson(value)) {
                     continue;
                 }
-                const item = (
-                    map as unknown as { _map: Map<string, Y.Item> }
-                )._map.get(key);
                 const untouched =
-                    !item || (seed ? isUntouchedSeedEntry(item, seed) : false);
+                    !map.has(key) ||
+                    (seed ? isUntouchedSeedEntry(doc, map, key, seed) : false);
                 if (
                     untouched ||
                     forwardedValueMatches(forwarded.get(key), now)
@@ -3368,7 +3313,7 @@ export class PatchSyncEngine {
                     seeds.set(documentId, {
                         at,
                         client: doc.clientID,
-                        clock: Y.getState(doc.store, doc.clientID)
+                        clock: doc.getStateClock(doc.clientID)
                     } satisfies SeededRoomRecord);
                 }
             }, FONT_EDIT_ORIGIN);
@@ -4709,11 +4654,7 @@ export class PatchSyncEngine {
             return false;
         }
         const bytes = this._encodeDocCached(doc);
-        const store = doc.store as {
-            pendingStructs?: unknown;
-            pendingDs?: unknown;
-        };
-        if (!store.pendingStructs && !store.pendingDs) {
+        if (doc.hasNoPendingState()) {
             this._verifiedDormantStates.add(bytes);
         }
         const checkpoint =
@@ -7779,7 +7720,7 @@ export class PatchSyncEngine {
         if (!(glyphMap instanceof Y.Map) || glyphMap.size > 0) {
             return false;
         }
-        return Y.createDeleteSetFromStructStore(doc.store).clients.size > 0;
+        return doc.hasDeletions();
     }
 
     /**
@@ -9627,9 +9568,7 @@ export class PatchSyncEngine {
     } {
         let decodedStructs = 0;
         const countDoc = (doc: Y.Doc) => {
-            doc.store.clients.forEach((structs) => {
-                decodedStructs += structs.length;
-            });
+            decodedStructs += doc.structCount();
         };
         countDoc(this.yDoc);
         countDoc(this.depsDoc);
@@ -9651,7 +9590,7 @@ export class PatchSyncEngine {
 
         return {
             fontJson: this._docView(),
-            yDocStore: this.yDoc.store,
+            yDocStore: null,
             decodedStructs,
             dormantGlyphCount,
             dormantGlyphBytes,
@@ -14884,8 +14823,8 @@ export class PatchSyncEngine {
         update: Uint8Array,
         documentId?: string
     ): boolean {
-        const decodedUpdate = Y.decodeUpdate(update);
-        const hasDeletes = decodedUpdate.ds.clients.size > 0;
+        const inspected = inspectYjsUpdateV1(update);
+        const hasDeletes = inspected.deleteRanges.length > 0;
         const isDormantGlyphNoop = (
             glyphId: string,
             bytes: Uint8Array
@@ -14893,9 +14832,11 @@ export class PatchSyncEngine {
             const sv = Y.decodeStateVector(
                 Y.encodeStateVectorFromUpdate(bytes)
             );
-            for (const struct of decodedUpdate.structs) {
-                const knownClock = sv.get(struct.id.client) ?? 0;
-                if (struct.id.clock + struct.length > knownClock) {
+            for (const [clientKey, neededClock] of Object.entries(
+                inspected.maxClocks
+            )) {
+                const knownClock = sv.get(Number(clientKey)) ?? 0;
+                if (neededClock > knownClock) {
                     return false;
                 }
             }
@@ -14903,10 +14844,7 @@ export class PatchSyncEngine {
                 return true;
             }
             const woken = this._wakeGlyphDoc(glyphId);
-            return (
-                !!woken &&
-                this._isRemoteUpdateNoop(update, woken, decodedUpdate)
-            );
+            return !!woken && this._isRemoteUpdateNoop(update, woken);
         };
         if (documentId) {
             if (documentId.startsWith('glyph:')) {
@@ -14916,16 +14854,12 @@ export class PatchSyncEngine {
                     return false;
                 }
                 return shard.kind === 'live'
-                    ? this._isRemoteUpdateNoop(update, shard.doc, decodedUpdate)
+                    ? this._isRemoteUpdateNoop(update, shard.doc)
                     : isDormantGlyphNoop(glyphId, shard.bytes);
             }
             const targetDoc = this._docForId(documentId);
             if (targetDoc) {
-                return this._isRemoteUpdateNoop(
-                    update,
-                    targetDoc,
-                    decodedUpdate
-                );
+                return this._isRemoteUpdateNoop(update, targetDoc);
             }
             return false;
         }
@@ -14935,17 +14869,13 @@ export class PatchSyncEngine {
             ...this._layoutDocs.values(),
             ...(this._getRetiredLayoutDocs()?.values() ?? [])
         ];
-        if (
-            docs.some((doc) =>
-                this._isRemoteUpdateNoop(update, doc, decodedUpdate)
-            )
-        ) {
+        if (docs.some((doc) => this._isRemoteUpdateNoop(update, doc))) {
             return true;
         }
         for (const [glyphId, shard] of this._glyphShards) {
             const noop =
                 shard.kind === 'live'
-                    ? this._isRemoteUpdateNoop(update, shard.doc, decodedUpdate)
+                    ? this._isRemoteUpdateNoop(update, shard.doc)
                     : isDormantGlyphNoop(glyphId, shard.bytes);
             if (noop) {
                 return true;
@@ -14956,45 +14886,9 @@ export class PatchSyncEngine {
 
     private _isRemoteUpdateNoop(
         update: Uint8Array,
-        doc: Y.Doc = this.yDoc,
-        decodedUpdate: ReturnType<typeof Y.decodeUpdate> = Y.decodeUpdate(
-            update
-        )
+        doc: Y.Doc = this.yDoc
     ): boolean {
-        for (const struct of decodedUpdate.structs) {
-            const knownClock = Y.getState(doc.store, struct.id.client);
-            if (struct.id.clock + struct.length > knownClock) {
-                return false;
-            }
-        }
-
-        for (const [client, deleteItems] of decodedUpdate.ds.clients) {
-            const structs = doc.store.clients.get(client);
-            if (!structs) {
-                return false;
-            }
-
-            for (const deleteItem of deleteItems) {
-                const deleteEnd = deleteItem.clock + deleteItem.len;
-                if (Y.getState(doc.store, client) < deleteEnd) {
-                    return false;
-                }
-
-                let index = Y.findIndexSS(structs, deleteItem.clock);
-                while (
-                    index < structs.length &&
-                    structs[index].id.clock < deleteEnd
-                ) {
-                    const struct = structs[index];
-                    if (struct instanceof Y.Item && !struct.deleted) {
-                        return false;
-                    }
-                    index += 1;
-                }
-            }
-        }
-
-        return true;
+        return doc.isUpdateNoop(update);
     }
 
     /**

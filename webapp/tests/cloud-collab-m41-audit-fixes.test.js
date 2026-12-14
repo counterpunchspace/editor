@@ -85,50 +85,28 @@ describe('Mega-Round 41 collab audit fixes', () => {
         const base = Y.encodeStateAsUpdate(source);
         const svBefore = Y.encodeStateVector(source);
 
-        // Edit inserts 'c' AND deletes 'a' in one transaction.
-        source.transact(() => {
-            source.getMap('glyph').set('c', 3);
-            source.getMap('glyph').delete('a');
-        });
+        // Edit inserts 'c' AND deletes 'a'; capture the intermediate structs-only
+        // delta before deleting 'a' to simulate a mid-part crash where the leading
+        // struct part landed without the final DeleteSet part.
+        source.getMap('glyph').set('c', 3);
+        const structsOnlyDelta = Y.encodeStateAsUpdate(source, svBefore);
+        source.getMap('glyph').delete('a');
         const fullDelta = Y.encodeStateAsUpdate(source, svBefore);
 
-        // Simulate a mid-part crash: room state has the inserted struct 'c'
-        // but NOT the deletion of 'a'.
-        const decoded = Y.decodeUpdate(fullDelta);
-        const structsOnlyDoc = new Y.Doc();
-        Y.applyUpdate(structsOnlyDoc, base);
-        const structsOnlyUpdate = Y.encodeStateAsUpdate(
-            (() => {
-                const tmp = new Y.Doc();
-                Y.applyUpdate(tmp, base);
-                Y.applyUpdate(tmp, fullDelta);
-                // Reconstruct a doc holding base + inserted 'c' without deleting 'a'
-                // by applying the struct from decoded directly into a fresh doc?
-                // Simpler: build an update that only encodes the structs without ds.
-                return tmp;
-            })()
-        );
-        expect(structsOnlyUpdate.byteLength).toBeGreaterThan(0);
-
-        // Directly test with a doc that has base + 'c' (via applying fullDelta
-        // then verifying) vs a doc where 'a' is NOT deleted:
+        // Apply fullDelta to target: integrated is true.
         const target = new Y.Doc();
         Y.applyUpdate(target, base);
-        // Manually strip the DeleteSet by creating an update with empty ds
-        // using Y.encodeUpdateV2? Easier: apply a custom update that has
-        // structs from `decoded.structs` and empty ds, OR verify that after
-        // applying `fullDelta` it IS integrated, and when we un-delete the
-        // target item's `deleted` flag it is NOT integrated.
         Y.applyUpdate(target, fullDelta);
         expect(unsentRowIsIntegrated(target, fullDelta)).toBe(true);
 
-        // Flip the deleted struct back to live (simulating leading part landed
-        // without final DeleteSet part).
-        const clientStructs = target.store.clients.get(source.clientID);
-        const deletedStruct = clientStructs.find((s) => s.deleted);
-        expect(deletedStruct).toBeDefined();
-        deletedStruct.deleted = false;
-        expect(unsentRowIsIntegrated(target, fullDelta)).toBe(false);
+        // Apply only structsOnlyDelta (struct 'c' present, deletion of 'a' missing):
+        // unsentRowIsIntegrated must return false because DeleteSet is still live.
+        const partial = new Y.Doc();
+        Y.applyUpdate(partial, base);
+        Y.applyUpdate(partial, structsOnlyDelta);
+        expect(unsentRowIsIntegrated(partial, fullDelta)).toBe(false);
+        target.destroy();
+        partial.destroy();
     });
 
     test('#1934.1: catchUpCloudDocument merges contiguous tail parts into one applyDocumentCatchUp call', async () => {

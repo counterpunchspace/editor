@@ -58,6 +58,7 @@ import init, {
     save_cached_font_source_entries,
     designspace_source_files,
     ufo_glyph_files_for_paths,
+    yjs_ensure_core_has_glyphs_map,
     load_ufo_glyphs,
     set_shared_memory_unified_mode,
     sync_shared_font_on_worker,
@@ -77,7 +78,6 @@ import {
     type ApplyYjsUpdateDrawingTarget
 } from './apply-yjs-update-metadata';
 // Keep the WASM import static so development rebuilds re-emit its worker chunk.
-import { ensureCoreUpdateHasGlyphsMap } from './change-bridge-ydoc';
 import { fingerprintFontJson } from './font-json-fingerprint';
 import {
     adoptUniqueTransferableBytes,
@@ -422,7 +422,9 @@ function normalizeSeedDocumentBytes(
     state: Uint8Array | ArrayBufferLike
 ): Uint8Array {
     const raw = state instanceof Uint8Array ? state : new Uint8Array(state);
-    return documentId === 'font-core' ? ensureCoreUpdateHasGlyphsMap(raw) : raw;
+    return documentId === 'font-core'
+        ? yjs_ensure_core_has_glyphs_map(raw)
+        : raw;
 }
 
 function applyCompileFeatureOverlay(data: { featureOverlay?: unknown }): void {
@@ -1809,7 +1811,7 @@ const handleSeedYdocMessage = typedWorkerHandler(
         } else {
             const raw =
                 state instanceof Uint8Array ? state : new Uint8Array(state);
-            init_ydoc_from_state(ensureCoreUpdateHasGlyphsMap(raw));
+            init_ydoc_from_state(yjs_ensure_core_has_glyphs_map(raw));
         }
         return { success: true };
     },

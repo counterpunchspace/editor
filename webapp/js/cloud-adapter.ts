@@ -21,7 +21,7 @@ import {
     EnvelopeTooLargeError,
     fitEnvelopeForWire
 } from './cloud-envelope-budget';
-import * as Y from 'yjs';
+import { inspectYjsUpdateV1 } from './rust-yrs';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import {
     MetadataFreeRemoteUpdateError,
@@ -200,25 +200,12 @@ export function describeRefusedRemoteUpdate(
         bytes: update.length
     };
     try {
-        const decoded = Y.decodeUpdate(update);
-        const keys = new Set<string>();
-        const yjsClients = new Set<number>();
-        for (const struct of decoded.structs) {
-            yjsClients.add(struct.id.client);
-            const item = struct as unknown as {
-                parent?: unknown;
-                parentSub?: string | null;
-            };
-            if (typeof item.parentSub === 'string') {
-                keys.add(item.parentSub);
-            }
-            if (typeof item.parent === 'string') {
-                keys.add(`root:${item.parent}`);
-            }
-        }
-        summary.yjsClients = [...yjsClients];
-        summary.keys = [...keys].slice(0, 40);
-        summary.deletes = decoded.ds.clients.size;
+        const inspected = inspectYjsUpdateV1(update);
+        summary.yjsClients = inspected.clients;
+        summary.keys = inspected.parentSubs.slice(0, 40);
+        summary.deletes = new Set(
+            inspected.deleteRanges.map(([client]) => client)
+        ).size;
     } catch (error) {
         summary.decodeError = toError(error).message;
     }

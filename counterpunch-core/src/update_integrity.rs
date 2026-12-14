@@ -23,7 +23,7 @@ use yrs::types::{
     TYPE_REFS_XML_FRAGMENT, TYPE_REFS_XML_HOOK, TYPE_REFS_XML_TEXT,
 };
 use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
-use yrs::{DeleteSet, OffsetKind, ReadTxn, StateVector, TransactionMut, Update, ID};
+use yrs::{DeleteSet, OffsetKind, ReadTxn, StateVector, Transact, TransactionMut, Update, ID};
 
 /// Prefix of the error string for an update that depends on missing clocks.
 pub const CLOCK_GAP_ERROR: &str = "ClockGapError";
@@ -42,7 +42,7 @@ fn clock_gap(document_id: &str, detail: String) -> String {
 }
 
 /// Refuse to touch a document an earlier apply left damaged.
-fn assert_document_not_broken(document_id: &str) -> Result<(), String> {
+pub fn assert_document_not_broken(document_id: &str) -> Result<(), String> {
     match lock_broken_documents()
         .as_ref()
         .and_then(|broken| broken.get(document_id))
@@ -71,8 +71,101 @@ pub fn clear_all_broken_documents() {
     *lock_broken_documents() = None;
 }
 
+pub fn list_broken_documents() -> Vec<(String, String)> {
+    let guard = lock_broken_documents();
+    let Some(map) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, String)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+/// Gate for bytes that stand for a whole document (seeds, linked-window
+/// snapshots/catch-ups, Save As). Refuses broken documents or bytes that
+/// leave pending structs/deletions when applied to a fresh Doc.
+pub fn assert_encodable_state_v1(bytes: &[u8], document_id: &str) -> Result<(), String> {
+    assert_document_not_broken(document_id)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let probe = yrs::Doc::new();
+    let update = Update::decode_v1(bytes).map_err(|e| decode_error(document_id, e))?;
+    let mut txn = probe.transact_mut();
+    txn.apply_update(update);
+    assert_no_pending_state(&txn, document_id)
+}
+
+/// Pre-apply integrity check on an existing `Doc` without mutating it.
+pub fn assert_update_integrates_on_doc(
+    doc: &yrs::Doc,
+    update: &[u8],
+    document_id: &str,
+) -> Result<(), String> {
+    let prepared = prepare_update_for_apply(update, document_id)?;
+    let txn = doc.transact();
+    assert_no_pending_state(&txn, document_id)?;
+    let sv = txn.state_vector();
+    prepared.check_against(&sv, document_id)
+}
+
+/// Verify that `update` contains a complete glyph state (either a non-empty `name`
+/// string or a complete deleted glyph tombstone where `glyph` is empty and `name`
+/// was deleted), with no clock gaps. Mirrors `yjs-update-integrity.ts::assertCompleteGlyphState`.
+pub fn assert_complete_glyph_state_v1(update: &[u8], document_id: &str) -> Result<(), String> {
+    use yrs::types::Value;
+    use yrs::{Any, Map, Options};
+    let mut opts = Options::default();
+    opts.skip_gc = true;
+    let probe = yrs::Doc::with_options(opts);
+    let prepared = prepare_update_for_apply(update, document_id)?;
+    let mut txn = probe.transact_mut();
+    let local = txn.state_vector();
+    prepared.check_against(&local, document_id)?;
+    txn.apply_update(prepared.decoded);
+    assert_no_pending_state(&txn, document_id)?;
+
+    let glyph_map = txn.get_map("glyph");
+    let has_name = glyph_map
+        .as_ref()
+        .and_then(|m| m.get(&txn, "name"))
+        .map(|v| matches!(v, Value::Any(Any::String(s)) if !s.is_empty()))
+        .unwrap_or(false);
+    let is_empty_map = glyph_map
+        .as_ref()
+        .map(|m| m.len(&txn) == 0)
+        .unwrap_or(true);
+    let is_complete_deleted_glyph =
+        is_empty_map && txn.store().has_deleted_map_key("glyph", "name");
+
+    if !has_name && !is_complete_deleted_glyph {
+        return Err(clock_gap(
+            document_id,
+            "a delta for a glyph this window does not hold; only its complete state can make it"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// True when `update` can construct `document_id` from an empty document without gaps.
+/// Mirrors `yjs-update-integrity.ts::isCompleteDocumentState`.
+pub fn is_complete_document_state_v1(update: &[u8], document_id: &str) -> bool {
+    if document_id.starts_with("glyph:") {
+        assert_complete_glyph_state_v1(update, document_id).is_ok()
+    } else {
+        let mut opts = yrs::Options::default();
+        opts.skip_gc = true;
+        let probe = yrs::Doc::with_options(opts);
+        assert_update_integrates_on_doc(&probe, update, document_id).is_ok()
+    }
+}
+
 /// Err when the document holds structs or deletions waiting for clocks it lacks.
-fn assert_no_pending_state<T: ReadTxn>(txn: &T, document_id: &str) -> Result<(), String> {
+pub fn assert_no_pending_state<T: ReadTxn>(txn: &T, document_id: &str) -> Result<(), String> {
     let store = txn.store();
     if let Some(pending) = store.pending_update() {
         let missing: Vec<String> = pending
@@ -82,13 +175,13 @@ fn assert_no_pending_state<T: ReadTxn>(txn: &T, document_id: &str) -> Result<(),
             .collect();
         return Err(clock_gap(
             document_id,
-            format!("pending structs wait for {}", missing.join(", ")),
+            format!("could not place pending structs; wait for {}", missing.join(", ")),
         ));
     }
     if store.pending_ds().is_some() {
         return Err(clock_gap(
             document_id,
-            "pending deletions wait for unknown structs".to_string(),
+            "could not place pending deletions; wait for unknown structs".to_string(),
         ));
     }
     Ok(())

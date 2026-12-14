@@ -14,7 +14,7 @@ import {
     HeldDocumentDeltas,
     subscribeDocumentLoaded
 } from './cloud-adapter-held-deltas';
-import { isCompleteDocumentState } from './yjs-update-integrity';
+import { isCompleteDocumentStateV1 } from './rust-yrs';
 import {
     documentInstanceOf,
     unsentRowIsIntegrated
@@ -2613,7 +2613,7 @@ export class WindowSync {
         if (
             packet.collaborationMessage?.source === 'window-sync.catch-up' ||
             (!this._heldUntilLoaded.has(documentId) &&
-                isCompleteDocumentState(
+                isCompleteDocumentStateV1(
                     toUint8Array(packet.update),
                     documentId
                 ))

@@ -15,7 +15,7 @@
  * (`CloudPartedInboundBuffer`), so the edit lands as one change; the room
  * keeps marked envelopes out of its mutation history.
  */
-import * as Y from 'yjs';
+import { mergeYjsUpdates } from './rust-yrs';
 import {
     collaborationMessageKey,
     type CloudEnvelopePart,
@@ -193,7 +193,7 @@ export class CloudPartedInboundBuffer {
                 this._held.delete(lastKey);
                 return {
                     kind: 'apply',
-                    update: Y.mergeUpdates([...held.updates, update]),
+                    update: mergeYjsUpdates([...held.updates, update]),
                     envelopes
                 };
             }
@@ -245,7 +245,7 @@ export class CloudPartedInboundBuffer {
             updates.push(...held.updates);
         }
         this._held.clear();
-        return Y.mergeUpdates(updates);
+        return mergeYjsUpdates(updates);
     }
 
     /** Forget every held part (their rows are replayed by the room). */
@@ -262,7 +262,7 @@ export class CloudPartedInboundBuffer {
         for (const [key, held] of this._held) {
             if (now - held.firstAt >= holdMs) {
                 this._held.delete(key);
-                expired.push(Y.mergeUpdates(held.updates));
+                expired.push(mergeYjsUpdates(held.updates));
             }
         }
         return expired;

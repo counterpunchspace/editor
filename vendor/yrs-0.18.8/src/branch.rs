@@ -287,6 +287,12 @@ impl Branch {
         self.content_len
     }
 
+    pub fn map_entry_id(&self, key: &str) -> Option<(u64, u32)> {
+        let ptr = self.map.get(key)?;
+        let id = ptr.id();
+        Some((id.client, id.clock))
+    }
+
     /// Get iterator over (String, Block) entries of a map component of a current root type.
     /// Deleted blocks are skipped by this iterator.
     pub(crate) fn entries<'a, T: ReadTxn + 'a>(&'a self, txn: &'a T) -> Entries<'a, &'a T, T> {

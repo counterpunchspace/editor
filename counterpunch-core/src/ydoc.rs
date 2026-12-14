@@ -962,7 +962,7 @@ fn normalize_features_json(val: &mut JsonValue) {
     }
 }
 
-fn reconstruct_glyph_json<T: ReadTxn>(txn: &T, glyph_map: &MapRef) -> CoreResult<JsonValue> {
+pub fn reconstruct_glyph_json<T: ReadTxn>(txn: &T, glyph_map: &MapRef) -> CoreResult<JsonValue> {
     let JsonValue::Object(mut obj) = ymap_to_json(txn, glyph_map) else {
         return Err(CoreError::Hydration("glyph root is not a map".into()));
     };
@@ -997,7 +997,7 @@ fn reconstruct_glyph_json<T: ReadTxn>(txn: &T, glyph_map: &MapRef) -> CoreResult
     Ok(JsonValue::Object(obj))
 }
 
-fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
+pub fn reconstruct_layer_json(val: JsonValue) -> CoreResult<JsonValue> {
     let JsonValue::Object(mut obj) = val else {
         return Ok(val);
     };
@@ -1121,7 +1121,7 @@ fn format_packed_xy(x: f64, y: f64) -> String {
 
 // ── JSON → Y.Doc Incremental Writers (100% Counterpunch Schema Compliant) ───
 
-fn sync_glyph_json_into_ymap(
+pub fn sync_glyph_json_into_ymap(
     txn: &mut TransactionMut<'_>,
     glyph_map: &MapRef,
     glyph_json: &JsonValue,
@@ -1201,7 +1201,7 @@ fn sync_glyph_json_into_ymap(
     Ok(())
 }
 
-fn sync_drawing_json_into_ymap(
+pub fn sync_drawing_json_into_ymap(
     txn: &mut TransactionMut<'_>,
     drawing_map: &MapRef,
     drawing_id: &str,
@@ -1631,7 +1631,7 @@ fn serialize_font_header_fields(font: &Font) -> CoreResult<JsonMap<String, JsonV
     Ok(header)
 }
 
-fn sync_features_into_ymap(
+pub fn sync_features_into_ymap(
     txn: &mut TransactionMut<'_>,
     features_map: &MapRef,
     features_val: &JsonValue,
@@ -2315,7 +2315,7 @@ fn json_to_any(val: &JsonValue) -> Any {
     }
 }
 
-fn ymap_to_json<T: ReadTxn>(txn: &T, map: &MapRef) -> JsonValue {
+pub fn ymap_to_json<T: ReadTxn>(txn: &T, map: &MapRef) -> JsonValue {
     let mut out = JsonMap::new();
     for (k, v) in map.iter(txn) {
         out.insert(k.to_string(), yval_to_json(txn, v));
@@ -2323,7 +2323,7 @@ fn ymap_to_json<T: ReadTxn>(txn: &T, map: &MapRef) -> JsonValue {
     JsonValue::Object(out)
 }
 
-fn yarray_to_json<T: ReadTxn>(txn: &T, arr: &yrs::ArrayRef) -> JsonValue {
+pub fn yarray_to_json<T: ReadTxn>(txn: &T, arr: &yrs::ArrayRef) -> JsonValue {
     let mut out = Vec::new();
     for v in arr.iter(txn) {
         out.push(yval_to_json(txn, v));
@@ -2331,7 +2331,7 @@ fn yarray_to_json<T: ReadTxn>(txn: &T, arr: &yrs::ArrayRef) -> JsonValue {
     JsonValue::Array(out)
 }
 
-fn yval_to_json<T: ReadTxn>(txn: &T, val: Value) -> JsonValue {
+pub fn yval_to_json<T: ReadTxn>(txn: &T, val: Value) -> JsonValue {
     match val {
         Value::Any(any) => any_to_json(any),
         Value::YMap(m) => ymap_to_json(txn, &m),
@@ -2374,7 +2374,7 @@ fn any_to_json(any: Any) -> JsonValue {
 
 // ── Exact `change-bridge-ydoc.ts`-compatible Glyph Shard Encoder (Stage 4b) ─
 
-fn insert_json_as_ytype(
+pub fn insert_json_as_ytype(
     txn: &mut TransactionMut<'_>,
     map: &MapRef,
     key: &str,
@@ -2399,7 +2399,7 @@ fn insert_json_as_ytype(
     }
 }
 
-fn push_json_as_ytype(
+pub fn push_json_as_ytype(
     txn: &mut TransactionMut<'_>,
     arr: &yrs::ArrayRef,
     val: &JsonValue,

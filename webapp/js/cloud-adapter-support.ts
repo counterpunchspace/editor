@@ -3,7 +3,7 @@
  * The WebSocket transport + outbox class lives in cloud-adapter.ts.
  */
 
-import * as Y from 'yjs';
+import { mergeYjsUpdates } from './rust-yrs';
 import { isCollabTraceOn, recordCollabTrace } from './collab-trace';
 import { BrokenDocumentError, ClockGapError } from './yjs-update-integrity';
 import { assertEncodableDocumentState } from './cloud-document-encode-gate';
@@ -1491,7 +1491,7 @@ export function mergeContiguousTailUpdates(
         return nonEmpty;
     }
     try {
-        return [Y.mergeUpdates(nonEmpty)];
+        return [mergeYjsUpdates(nonEmpty)];
     } catch {
         return nonEmpty;
     }

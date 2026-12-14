@@ -24,9 +24,15 @@ pub mod shaping;
 #[cfg(feature = "ydoc")]
 pub mod drawing_geometry;
 #[cfg(feature = "ydoc")]
+pub mod room_move;
+#[cfg(feature = "ydoc")]
 pub mod update_integrity;
 #[cfg(feature = "ydoc")]
+pub mod update_split;
+#[cfg(feature = "ydoc")]
 pub mod ydoc;
+#[cfg(feature = "ydoc")]
+pub mod yjs_utils;
 
 pub use error::{CoreError, CoreResult};
 pub use handles::{FontHandle, FontOpenOptions};

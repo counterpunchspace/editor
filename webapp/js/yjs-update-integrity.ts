@@ -2,16 +2,16 @@
  * Integrity gates for Yjs updates crossing a border (network, linked window,
  * worker, write-ahead log, checkpoint).
  *
- * Yjs applies an update’s deletions to items the receiver already has even
- * while the update’s own new items wait for an earlier update that never
- * arrived. A drawing then loses every plain value the missing update had
- * replaced (its width first of all) while the drawing itself stays. These
- * gates refuse such an update before anything is applied, and record the
- * document as broken. Nothing is repaired and no state is requested from
- * anyone: a refused update is a sender or transport bug to fix.
+ * Delegates all binary update validation and pending-state checks to the
+ * canonical Rust `counterpunch_core::update_integrity` engine via `rust-yrs.ts`.
  */
 
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
+import {
+    assertCompleteGlyphStateV1,
+    clearBrokenDocumentRust,
+    isCompleteDocumentStateV1
+} from './rust-yrs';
 import { pushCollabIntegrityEvent } from './cloud-collab-integrity-debug';
 
 export class ClockGapError extends Error {
@@ -52,12 +52,6 @@ export class BrokenDocumentError extends Error {
     }
 }
 
-/**
- * An unsent edit restored from the write-ahead log reached a document whose
- * state from the room is not loaded here yet. Nothing is applied and the
- * document is not marked broken: this is a waiting state, not a gap. The
- * caller keeps the row and restores it once the document’s state is in.
- */
 export class DocumentStateNotLoadedError extends Error {
     readonly documentId: string;
 
@@ -72,18 +66,10 @@ export class DocumentStateNotLoadedError extends Error {
 
 type BrokenRecord = { documentId: string; error: Error };
 
-/**
- * Broken records of one engine, keyed by document id. A document that is
- * marked while this window does not hold it, or that is unloaded and loaded
- * again, stays broken: whatever loads under that id later is refused. The
- * owner clears the scope when it is destroyed, so a font reload (a new
- * engine) starts clean.
- */
 export type BrokenDocumentScope = {
     readonly records: Map<string, BrokenRecord>;
 };
 
-// Keyed by the document object, so a destroyed document drops its record.
 const brokenDocuments = new Map<Y.Doc, BrokenRecord>();
 const brokenScopes = new Set<BrokenDocumentScope>();
 const brokenListeners = new Set<(documentId: string, error: Error) => void>();
@@ -94,17 +80,14 @@ export function createBrokenDocumentScope(): BrokenDocumentScope {
     return scope;
 }
 
-/** Forget every record in `scope` (its owner is gone or reloads the font). */
 export function clearBrokenDocumentScope(scope: BrokenDocumentScope): void {
+    for (const docId of scope.records.keys()) {
+        clearBrokenDocumentRust(docId);
+    }
     scope.records.clear();
     brokenScopes.delete(scope);
 }
 
-/**
- * Record `documentId` as broken. `doc` is the document this window holds
- * for it, or null when it holds none; `scope` keeps the record by id so it
- * outlives that document object.
- */
 export function markDocumentBroken(
     doc: Y.Doc | null,
     documentId: string,
@@ -168,10 +151,6 @@ export function onDocumentBroken(
     return () => brokenListeners.delete(listener);
 }
 
-/**
- * Throws when an edit or apply would touch a document that tripped a gate,
- * by its object or, with `scope`, by its id.
- */
 export function assertDocumentWritable(
     doc: Y.Doc | null,
     documentId: string,
@@ -184,161 +163,45 @@ export function assertDocumentWritable(
     }
 }
 
-// Struct kinds are told apart with `instanceof`, never by class name: the
-// bundle is minified, so Yjs’s `Item` and `Skip` carry mangled names there.
-type DecodedStruct = Y.Item | Y.GC | Y.Skip;
-
-export type DecodedYjsUpdate = {
-    structs: DecodedStruct[];
-    ds: { clients: Map<number, Array<{ clock: number; len: number }>> };
-};
-
-function isItemId(value: unknown): value is { client: number; clock: number } {
-    return (
-        !!value &&
-        typeof value === 'object' &&
-        typeof (value as { client?: unknown }).client === 'number' &&
-        typeof (value as { clock?: unknown }).clock === 'number'
-    );
+function parseRustIntegrityError(documentId: string, err: unknown): Error {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('ClockGapError')) {
+        const clientMatch = msg.match(/client\s+(\d+)/);
+        const needMatch = msg.match(/(?:clock|needs?)\s+(\d+)/);
+        const haveMatch = msg.match(/has\s+(\d+)/);
+        return new ClockGapError(
+            documentId,
+            msg,
+            clientMatch ? Number(clientMatch[1]) : 0,
+            needMatch ? Number(needMatch[1]) : 0,
+            haveMatch ? Number(haveMatch[1]) : 0
+        );
+    }
+    return err instanceof Error ? err : new Error(msg);
 }
 
-/**
- * Throws a ClockGapError unless `update` integrates into `doc` completely:
- * every client’s structs start at or below what the doc has, nothing in it
- * is a gap, every item’s origin, right origin and parent item is known or
- * inside the update, and every deleted range is known. Applying an update
- * that passes leaves nothing pending. Run before Y.applyUpdate.
- */
 export function assertUpdateIntegrates(
     doc: Y.Doc,
     update: Uint8Array,
-    documentId: string,
-    preDecoded?: DecodedYjsUpdate
+    documentId: string
 ): void {
     if (!update?.byteLength) {
         return;
     }
-    assertNoPendingState(doc, documentId);
-    const decoded =
-        preDecoded ?? (Y.decodeUpdate(update) as unknown as DecodedYjsUpdate);
-    const next = new Map<number, number>();
-    const getKnown = (client: number): number => {
-        const updated = next.get(client);
-        return updated !== undefined ? updated : Y.getState(doc.store, client);
-    };
-    const byClient = new Map<number, DecodedStruct[]>();
-    for (const struct of decoded.structs) {
-        // A struct of no known kind (say from a second copy of Yjs, whose
-        // classes `instanceof` does not see) is refused: skipping it would
-        // let its origin and parent go unchecked.
-        if (
-            !(struct instanceof Y.Item) &&
-            !(struct instanceof Y.GC) &&
-            !(struct instanceof Y.Skip)
-        ) {
-            throw new Error(
-                `Refused an update for “${documentId}”: it holds a change of a kind this window can’t check.`
-            );
-        }
-        const list = byClient.get(struct.id.client);
-        if (list) list.push(struct);
-        else byClient.set(struct.id.client, [struct]);
-    }
-    for (const [client, list] of byClient) {
-        list.sort((a, b) => a.id.clock - b.id.clock);
-        const have = getKnown(client);
-        if (list[0].id.clock > have) {
-            throw new ClockGapError(
-                documentId,
-                'it starts after the last change this copy has',
-                client,
-                list[0].id.clock,
-                have
-            );
-        }
-        let reach = have;
-        for (const struct of list) {
-            if (struct instanceof Y.Skip || struct.id.clock > reach) {
-                throw new ClockGapError(
-                    documentId,
-                    'it has a hole',
-                    client,
-                    struct.id.clock,
-                    reach
-                );
-            }
-            reach = Math.max(reach, struct.id.clock + struct.length);
-        }
-        next.set(client, reach);
-    }
-    const checkDependency = (
-        dependency: { client: number; clock: number } | null | undefined
-    ): void => {
-        if (dependency && dependency.clock >= getKnown(dependency.client)) {
-            throw new ClockGapError(
-                documentId,
-                'a change it builds on is missing',
-                dependency.client,
-                dependency.clock + 1,
-                getKnown(dependency.client)
-            );
-        }
-    };
-    for (const struct of decoded.structs) {
-        if (!(struct instanceof Y.Item)) continue;
-        checkDependency(struct.origin);
-        checkDependency(struct.rightOrigin);
-        if (isItemId(struct.parent)) {
-            checkDependency(struct.parent);
-        }
-    }
-    for (const [client, ranges] of decoded.ds.clients) {
-        const have = getKnown(client);
-        for (const range of ranges) {
-            if (range.clock + range.len > have) {
-                throw new ClockGapError(
-                    documentId,
-                    'it deletes something this copy never received',
-                    client,
-                    range.clock + range.len,
-                    have
-                );
-            }
-        }
+    const verdict = doc.classifyUnsentRow(update, documentId);
+    if (verdict.verdict === 'waiting' && verdict.gap) {
+        throw parseRustIntegrityError(documentId, verdict.gap);
     }
 }
 
-/** Throws when Yjs holds structs or deletions it could not integrate. */
 export function assertNoPendingState(doc: Y.Doc, documentId: string): void {
-    const store = doc.store as {
-        pendingStructs: { missing: Map<number, number> } | null;
-        pendingDs: Uint8Array | null;
-    };
-    if (store.pendingStructs) {
-        const [client, clock] = [...store.pendingStructs.missing][0] ?? [0, 0];
-        throw new ClockGapError(
-            documentId,
-            'this copy holds changes it could not place',
-            client,
-            clock,
-            Y.getState(doc.store, client)
-        );
-    }
-    if (store.pendingDs) {
-        throw new ClockGapError(
-            documentId,
-            'this copy holds deletions it could not place',
-            0,
-            0,
-            0
-        );
+    try {
+        doc.assertEncodable(documentId);
+    } catch (err) {
+        throw parseRustIntegrityError(documentId, err);
     }
 }
 
-/**
- * Apply `update` to `doc` behind both gates. On a refusal nothing is
- * applied, the document is marked broken and the error is rethrown.
- */
 export function applyUpdateWithIntegrity(
     doc: Y.Doc,
     update: Uint8Array,
@@ -347,87 +210,41 @@ export function applyUpdateWithIntegrity(
     scope?: BrokenDocumentScope
 ): void {
     assertDocumentWritable(doc, documentId, scope);
+    if (!update?.byteLength) {
+        return;
+    }
+    // Clear any stale Rust-side global broken marker for a different doc instance
+    // with the same documentId (scope/brokenDocuments above is authoritative per doc).
+    clearBrokenDocumentRust(documentId);
     try {
-        assertUpdateIntegrates(doc, update, documentId);
-        Y.applyUpdate(doc, update, origin);
-        assertNoPendingState(doc, documentId);
-    } catch (error) {
-        if (error instanceof ClockGapError) {
-            markDocumentBroken(doc, documentId, error, scope);
+        doc.applyUpdateWithIntegrity(update, documentId, origin);
+    } catch (err) {
+        const parsed = parseRustIntegrityError(documentId, err);
+        if (parsed instanceof ClockGapError) {
+            markDocumentBroken(doc, documentId, parsed, scope);
         }
-        throw error;
+        throw parsed;
     }
 }
 
-/**
- * Throws unless `update` is a glyph document’s complete state: it fits an
- * empty document and carries the glyph’s name. A state that fits an empty
- * document can still be a delta (a client’s first edit to a root map starts
- * at clock 0), and a glyph made from a delta would lack its name and its
- * drawings’ widths.
- */
 export function assertCompleteGlyphState(
     update: Uint8Array,
     documentId: string
 ): void {
-    const probe = new Y.Doc({ gc: false });
+    clearBrokenDocumentRust(documentId);
     try {
-        assertUpdateIntegrates(probe, update, documentId);
-        Y.applyUpdate(probe, update);
-        assertNoPendingState(probe, documentId);
-        const glyphMap = probe.getMap('glyph');
-        const name = glyphMap.get('name');
-        const nameHistoryItem = (
-            glyphMap as unknown as {
-                _map?: Map<string, { deleted?: boolean }>;
-            }
-        )._map?.get('name');
-        const isCompleteDeletedGlyph =
-            glyphMap.size === 0 && nameHistoryItem?.deleted === true;
-        if ((typeof name !== 'string' || !name) && !isCompleteDeletedGlyph) {
-            const [client = 0] = Y.decodeStateVector(
-                Y.encodeStateVectorFromUpdate(update)
-            ).keys();
-            throw new ClockGapError(
-                documentId,
-                'a delta for a glyph this window does not hold; only its complete state can make it',
-                client,
-                0,
-                0
-            );
-        }
-    } finally {
-        probe.destroy();
+        assertCompleteGlyphStateV1(update, documentId);
+    } catch (err) {
+        throw parseRustIntegrityError(documentId, err);
     }
 }
 
-/**
- * True when `update` can make `documentId` from nothing: a glyph’s complete
- * state, or for any other document a state that fits an empty document.
- * Nothing is applied and nothing is marked broken.
- */
 export function isCompleteDocumentState(
     update: Uint8Array,
     documentId: string
 ): boolean {
-    try {
-        if (documentId.startsWith('glyph:')) {
-            assertCompleteGlyphState(update, documentId);
-        } else {
-            const probe = new Y.Doc({ gc: false });
-            try {
-                assertUpdateIntegrates(probe, update, documentId);
-            } finally {
-                probe.destroy();
-            }
-        }
-        return true;
-    } catch {
-        // Not a complete state (or not decodable at all): the packet waits
-        // for the document's full load, and applying it then reports any
-        // decode error.
-        return false;
-    }
+    clearBrokenDocumentRust(documentId);
+    return isCompleteDocumentStateV1(update, documentId);
 }
 
 if (typeof window !== 'undefined') {

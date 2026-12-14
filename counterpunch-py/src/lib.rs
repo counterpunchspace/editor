@@ -618,6 +618,15 @@ fn rebuild_automatic_composites_for_glyphs(
     Ok(Vec::new())
 }
 
+#[pyfunction]
+fn split_yjs_update(
+    update: &[u8],
+    target_bytes: usize,
+    max_bytes: usize,
+) -> Option<Vec<Vec<u8>>> {
+    counterpunch_core::update_split::split_yjs_update_v1(update, target_bytes, max_bytes)
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_path, m)?)?;
@@ -696,5 +705,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         rebuild_automatic_composites_for_glyphs,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(split_yjs_update, m)?)?;
     Ok(())
 }

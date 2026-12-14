@@ -1,4 +1,4 @@
-import * as Y from 'yjs';
+import { inspectYjsUpdateV1 } from './rust-yrs';
 import type { CollaborationMessageEnvelope } from './collaboration-message';
 import { Logger } from './logger';
 
@@ -230,18 +230,10 @@ function minClocksByClient(record: CloudWalRecord): Map<number, number> | null {
         return null;
     }
     try {
-        const decoded = Y.decodeUpdate(bytes) as {
-            structs?: Array<{ id?: { client: number; clock: number } }>;
-        };
+        const inspected = inspectYjsUpdateV1(bytes);
         const clocks = new Map<number, number>();
-        for (const struct of decoded.structs ?? []) {
-            if (struct instanceof Y.Skip || !struct?.id) {
-                continue;
-            }
-            const prev = clocks.get(struct.id.client);
-            if (prev === undefined || struct.id.clock < prev) {
-                clocks.set(struct.id.client, struct.id.clock);
-            }
+        for (const [clientKey, clock] of Object.entries(inspected.minClocks)) {
+            clocks.set(Number(clientKey), clock);
         }
         return clocks.size > 0 ? clocks : null;
     } catch {

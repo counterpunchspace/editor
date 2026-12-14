@@ -5,7 +5,7 @@
 // "editing" font: Recompiled on demand with subset of glyphs for display in canvas
 
 import APP_SETTINGS from './settings';
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
 import {
     fontCompilation,
     fullFontCompilation,

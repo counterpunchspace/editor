@@ -2,7 +2,8 @@
  * Gate for bytes that stand for a whole document: seeds, linked-window
  * snapshots and catch-ups, Save As. They must never carry a hole.
  */
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
+import { assertEncodableStateV1 } from './rust-yrs';
 import {
     assertNoPendingState,
     BrokenDocumentError,
@@ -22,9 +23,8 @@ export function assertDocumentNotBroken(documentId: string): void {
 }
 
 /**
- * O(1) gate for a live in-memory `Y.Doc`: checks broken status and verifies
- * that `doc.store` holds no unplaced structs or deletions, without allocating
- * a probe `Y.Doc` or re-decoding bytes.
+ * O(1) gate for a live in-memory Rust `yrs::Doc`: checks broken status and
+ * verifies that the store holds no unplaced structs or deletions.
  */
 export function assertEncodableLiveDoc(doc: Y.Doc, documentId: string): void {
     assertDocumentNotBroken(documentId);
@@ -33,8 +33,7 @@ export function assertEncodableLiveDoc(doc: Y.Doc, documentId: string): void {
 
 /**
  * Throws while the document is marked broken, or when the encoded state
- * holds changes Yjs could not place (they would be passed on as if the
- * document were complete).
+ * holds changes yrs could not place.
  */
 export function assertEncodableDocumentState(
     bytes: Uint8Array,
@@ -44,13 +43,7 @@ export function assertEncodableDocumentState(
     if (!bytes.byteLength) {
         return;
     }
-    const probe = new Y.Doc();
-    try {
-        Y.applyUpdate(probe, bytes);
-        assertNoPendingState(probe, documentId);
-    } finally {
-        probe.destroy();
-    }
+    assertEncodableStateV1(bytes, documentId);
 }
 
 /** The same gate for every shard of a seed (Save As, room move). */

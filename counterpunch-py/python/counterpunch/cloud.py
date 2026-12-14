@@ -485,7 +485,29 @@ class CloudSession:
         return all_updates
 
     def push_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
-        """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`."""
+        """Push one incremental Yjs v1 update to `POST /room/:id/shards/:path/live`.
+
+        Oversized updates (> MAX_YJS_PACKET_BYTES - 1024) are automatically split
+        using canonical Rust `counterpunch_core::update_split::split_yjs_update_v1`
+        so the Durable Object validator/compactor memory cap is never exceeded.
+        """
+        max_part_bytes = 1048576 - 1024
+        target_part_bytes = 1048576 // 2
+        if len(update_bytes) > max_part_bytes:
+            parts = _core.split_yjs_update(update_bytes, target_part_bytes, max_part_bytes)
+            if not parts:
+                raise RuntimeError(
+                    f"Update for shard '{shard_id}' ({len(update_bytes)} bytes) exceeds "
+                    f"the cloud packet limit ({max_part_bytes} bytes) and cannot be split."
+                )
+            last_res: dict[str, object] = {"ok": True}
+            for part in parts:
+                last_res = self._push_single_shard_update(shard_id, bytes(part))
+            return last_res
+        return self._push_single_shard_update(shard_id, update_bytes)
+
+    def _push_single_shard_update(self, shard_id: str, update_bytes: bytes) -> dict[str, object]:
+        """Push one sized Yjs v1 update to `POST /room/:id/shards/:path/live`."""
         self._ensure_fresh_room_token()
 
         self.seq += 1

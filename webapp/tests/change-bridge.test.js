@@ -2759,8 +2759,10 @@ describe('ChangeBridge', () => {
             Y.Map
         );
         expect(
-            Object.keys(fromYType(bridge.getYValue([CORE_GLYPH_CATALOG_KEY])))
-        ).toEqual(Object.keys(owned.glyphCatalog));
+            Object.keys(
+                fromYType(bridge.getYValue([CORE_GLYPH_CATALOG_KEY]))
+            ).sort()
+        ).toEqual(Object.keys(owned.glyphCatalog).sort());
         expect(fromYType(bridge.getYValue([CORE_CODEPOINT_INDEX_KEY]))).toEqual(
             owned.codepointIndex
         );

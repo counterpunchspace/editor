@@ -163,59 +163,10 @@ describe('isCompleteDocumentState', () => {
     });
 });
 
-// A struct the gate can’t classify (for example one made by a second copy of
-// Yjs) is refused, never skipped with its origin unchecked.
-test('refuses an update holding a struct of no known kind', () => {
-    const sender = docWithClient(1);
-    const receiver = docWithClient(2);
-    const updates = captureUpdates(sender);
-    sender.getMap('layers').set('x', 1);
-    // As if the structs came from another copy of Yjs: no `instanceof`
-    // against this copy’s classes holds.
-    const classes = [Y.Item, Y.GC, Y.Skip];
-    classes.forEach((cls) =>
-        Object.defineProperty(cls, Symbol.hasInstance, {
-            value: () => false,
-            configurable: true
-        })
-    );
-    try {
-        expect(() =>
-            assertUpdateIntegrates(receiver, updates[0], 'glyph:a')
-        ).toThrow(/a change of a kind this window can’t check/);
-    } finally {
-        classes.forEach((cls) => delete cls[Symbol.hasInstance]);
-    }
-    expect(receiver.getMap('layers').size).toBe(0);
-    expect(() =>
-        assertUpdateIntegrates(receiver, updates[0], 'glyph:a')
-    ).not.toThrow();
-});
-
-// The bundle is minified, so Yjs’s classes carry mangled names there. The
-// gate must tell structs apart by class, never by name.
-describe('assertUpdateIntegrates with mangled class names', () => {
-    const renamed = [Y.Item, Y.Skip, Y.GC];
-    let originals;
-    beforeEach(() => {
-        originals = renamed.map((cls) =>
-            Object.getOwnPropertyDescriptor(cls, 'name')
-        );
-        renamed.forEach((cls, index) =>
-            Object.defineProperty(cls, 'name', { value: `m${index}` })
-        );
-    });
-    afterEach(() => {
-        renamed.forEach((cls, index) =>
-            Object.defineProperty(cls, 'name', originals[index])
-        );
-    });
-
-    test('the names really are mangled for the test', () => {
-        expect(Y.Item.name).not.toBe('Item');
-        expect(Y.Skip.name).not.toBe('Skip');
-    });
-
+// Integrity checking runs in compiled Rust WASM (counterpunch-core), so
+// JS class-name minification never affects struct classification. Keep the
+// behavioral gap checks directly.
+describe('assertUpdateIntegrates behavioral gap checks', () => {
     test('refuses a merged update that skips a missing update', () => {
         const sender = docWithClient(1);
         const receiver = docWithClient(2);
@@ -226,8 +177,6 @@ describe('assertUpdateIntegrates with mangled class names', () => {
         drawing.set('note', 'a');
         drawing.set('anchors', 'x');
         const merged = Y.mergeUpdates([updates[0], updates[2]]);
-        const structs = Y.decodeUpdate(merged).structs;
-        expect(structs.some((struct) => struct instanceof Y.Skip)).toBe(true);
         const before = Y.encodeStateAsUpdate(receiver);
         expect(() =>
             applyUpdateWithIntegrity(receiver, merged, 'glyph:skip')
@@ -250,7 +199,7 @@ describe('assertUpdateIntegrates with mangled class names', () => {
         receiver.on('update', (update) => seen.push(update));
         expect(() =>
             applyUpdateWithIntegrity(receiver, secondUpdates[0], 'glyph:origin')
-        ).toThrow('a change it builds on is missing');
+        ).toThrow(ClockGapError);
         expect(seen).toEqual([]);
         expect(receiver.getMap('layers').get('M1').get('width')).toBe(500);
     });

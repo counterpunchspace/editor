@@ -368,6 +368,194 @@ impl Store {
         let ptr = BranchPtr::from(branch);
         self.node_registry.remove(&ptr);
     }
+
+    /// True when every clock in `[clock, clock + len)` is deleted or GC'd in this store.
+    pub fn is_range_deleted(&self, client: ClientID, clock: u32, len: u32) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(blocks) = self.blocks.get_client(&client) else {
+            return false;
+        };
+        let end = clock.saturating_add(len);
+        let mut cursor = clock;
+        while cursor < end {
+            let Some(idx) = blocks.find_pivot(cursor) else {
+                return false;
+            };
+            let cell = &blocks[idx];
+            if !cell.is_deleted() {
+                return false;
+            }
+            let next = cell.clock_end().saturating_add(1);
+            if next <= cursor {
+                return false;
+            }
+            cursor = next;
+        }
+        true
+    }
+
+    /// Return root-map keys of `root_map_name` whose items were created or deleted
+    /// after `snapshot` was taken. Mirrors `cloud-room-move.ts::keysChangedSinceSnapshot`.
+    pub fn keys_changed_since_snapshot(
+        &self,
+        root_map_name: &str,
+        snapshot: &Snapshot,
+    ) -> Vec<String> {
+        let Some(root_branch) = self.types.get(root_map_name) else {
+            return Vec::new();
+        };
+        let root_ptr = BranchPtr::from(root_branch);
+        let mut keys = HashSet::new();
+        for (&client, blocks) in self.blocks.iter() {
+            let known = snapshot.state_map.get(&client);
+            for cell in blocks.iter() {
+                let BlockCell::Block(item) = cell else {
+                    continue;
+                };
+                let created_late = item.id.clock.saturating_add(item.len) > known;
+                let deleted_late = item.is_deleted() && !snapshot.delete_set.is_deleted(&item.id);
+                if !created_late && !deleted_late {
+                    continue;
+                }
+                // Walk up parent chain to find the root_map_name entry key.
+                let mut current_up: Option<ItemPtr> = None;
+                for _ in 0..64 {
+                    let current: &crate::block::Item = match &current_up {
+                        Some(p) => p,
+                        None => item,
+                    };
+                    match &current.parent {
+                        crate::types::TypePtr::Branch(branch) => {
+                            if *branch == root_ptr {
+                                if let Some(sub) = &current.parent_sub {
+                                    keys.insert(sub.to_string());
+                                }
+                                break;
+                            }
+                            let Some(up) = branch.item else {
+                                break;
+                            };
+                            current_up = Some(up);
+                        }
+                        crate::types::TypePtr::Named(name) => {
+                            if name.as_ref() == root_map_name {
+                                if let Some(sub) = &current.parent_sub {
+                                    keys.insert(sub.to_string());
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = keys.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    /// True when the root map entry `key` in `root_map_name` is still untouched
+    /// since the rebase seed (`seed_client`, `seed_clock`): every item in the
+    /// subtree is live, created by `seed_client`, with `clock < seed_clock`.
+    pub fn is_untouched_seed_entry(
+        &self,
+        root_map_name: &str,
+        key: &str,
+        seed_client: ClientID,
+        seed_clock: u32,
+    ) -> bool {
+        let Some(root_branch) = self.types.get(root_map_name) else {
+            return false;
+        };
+        let Some(&entry_ptr) = root_branch.map.get(key) else {
+            return false;
+        };
+        fn walk(ptr: ItemPtr, seed_client: ClientID, seed_clock: u32) -> bool {
+            let item: &crate::block::Item = &*ptr;
+            if item.is_deleted() || item.id.client != seed_client || item.id.clock >= seed_clock {
+                return false;
+            }
+            if let ItemContent::Type(branch) = &item.content {
+                for &child in branch.map.values() {
+                    if !walk(child, seed_client, seed_clock) {
+                        return false;
+                    }
+                }
+                let mut cur = branch.start;
+                while let Some(child) = cur {
+                    if !walk(child, seed_client, seed_clock) {
+                        return false;
+                    }
+                    cur = child.right;
+                }
+            }
+            true
+        }
+        walk(entry_ptr, seed_client, seed_clock)
+    }
+
+    /// True when `root_map_name` has a history entry for `key` that is marked deleted.
+    pub fn has_deleted_map_key(&self, root_map_name: &str, key: &str) -> bool {
+        self.types
+            .get(root_map_name)
+            .and_then(|branch| branch.map.get(key))
+            .map(|ptr| ptr.is_deleted())
+            .unwrap_or(false)
+    }
+
+    /// Collect all string values written to `root_map_name[key_name]` by items
+    /// with clocks `>= before_sv.get(client)`. Called inside an active
+    /// `TransactionMut` before drop/GC so both winning and losing LWW writes
+    /// are captured even when `gc: true` and `HAS_ORIGIN` omitted parent info
+    /// on the wire.
+    pub fn extract_root_map_string_values_since(
+        &self,
+        root_map_name: &str,
+        key_name: &str,
+        before_sv: &StateVector,
+    ) -> Vec<String> {
+        let Some(root_branch) = self.types.get(root_map_name) else {
+            return Vec::new();
+        };
+        let root_ptr = BranchPtr::from(root_branch);
+        let mut out: Vec<String> = Vec::new();
+        for (client, list) in self.blocks.iter() {
+            let before_clock = before_sv.get(client);
+            for cell in list.iter() {
+                let BlockCell::Block(item) = cell else {
+                    continue;
+                };
+                if item.id.clock.saturating_add(item.len) <= before_clock {
+                    continue;
+                }
+                if item.parent_sub.as_deref() != Some(key_name) {
+                    continue;
+                }
+                let matches_root = match &item.parent {
+                    crate::types::TypePtr::Branch(branch) => *branch == root_ptr,
+                    crate::types::TypePtr::Named(name) => name.as_ref() == root_map_name,
+                    _ => false,
+                };
+                if !matches_root {
+                    continue;
+                }
+                if let ItemContent::Any(values) = &item.content {
+                    for val in values {
+                        if let crate::Any::String(s) = val {
+                            let s_str = s.to_string();
+                            if !out.contains(&s_str) {
+                                out.push(s_str);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Encode for Store {

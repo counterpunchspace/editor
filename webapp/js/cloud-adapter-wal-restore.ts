@@ -11,13 +11,9 @@
  * changes the document already holds is skipped. Only a row that still
  * does not fit once the room’s complete state is in is a real gap.
  */
-import * as Y from 'yjs';
+import * as Y from './rust-yrs';
 import { recordCollabTrace } from './collab-trace';
-import {
-    ClockGapError,
-    assertUpdateIntegrates,
-    type DecodedYjsUpdate
-} from './yjs-update-integrity';
+import { ClockGapError, assertUpdateIntegrates } from './yjs-update-integrity';
 
 export type UnsentRowVerdict =
     /** Every change it carries is in the document already. */
@@ -44,106 +40,15 @@ export function documentInstanceOf(
     return doc instanceof Y.Doc ? doc : null;
 }
 
-function isRangeDeletedInStore(
-    doc: Y.Doc,
-    client: number,
-    clock: number,
-    len: number
-): boolean {
-    if (len <= 0) {
-        return true;
-    }
-    const structs = doc.store.clients.get(client);
-    if (!structs?.length) {
-        return false;
-    }
-    const targetEnd = clock + len;
-    let lo = 0;
-    let hi = structs.length - 1;
-    let idx = structs.length;
-    while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        const struct = structs[mid];
-        if (struct.id.clock + struct.length <= clock) {
-            lo = mid + 1;
-        } else {
-            idx = mid;
-            hi = mid - 1;
-        }
-    }
-    let pos = clock;
-    while (pos < targetEnd && idx < structs.length) {
-        const struct = structs[idx];
-        if (struct.id.clock > pos || !struct.deleted) {
-            return false;
-        }
-        pos = Math.min(targetEnd, struct.id.clock + struct.length);
-        idx += 1;
-    }
-    return pos >= targetEnd;
-}
-
-/**
- * True when the row carries at least one change and the document holds all
- * of them (both inserted structs and deletions). A row of deletions alone is
- * never counted as held: deleting twice is harmless, so it simply applies again.
- */
 export function unsentRowIsIntegrated(
     doc: Y.Doc,
     update: Uint8Array,
-    docState?: Map<number, number>,
-    preDecoded?: DecodedYjsUpdate
+    _docState?: Map<number, number>
 ): boolean {
     if (!update?.byteLength) {
         return true;
     }
-    // Where each client's changes in the row end. Y's own
-    // `encodeStateVectorFromUpdate` leaves out clients whose changes in
-    // the update do not start at clock 0, which is every delta.
-    const decoded =
-        preDecoded ?? (Y.decodeUpdate(update) as unknown as DecodedYjsUpdate);
-    const rowState = new Map<number, number>();
-    for (const struct of decoded.structs) {
-        if (struct instanceof Y.Skip) {
-            continue;
-        }
-        const end = struct.id.clock + struct.length;
-        if (end > (rowState.get(struct.id.client) ?? 0)) {
-            rowState.set(struct.id.client, end);
-        }
-    }
-    if (rowState.size === 0) {
-        return false;
-    }
-    for (const [client, clock] of rowState) {
-        const have = docState
-            ? (docState.get(client) ?? 0)
-            : Y.getState(doc.store, client);
-        if (have < clock) {
-            return false;
-        }
-    }
-    // A parted edit sends structs in leading parts and its DeleteSet in the
-    // final part. If a crash/reload happened after leading parts were ACKed
-    // but before the final part, `doc` holds every struct but not the
-    // deletions; verify every deleted range is already deleted in `doc.store`.
-    const ds = (
-        decoded as {
-            ds?: {
-                clients?: Map<number, Array<{ clock: number; len: number }>>;
-            };
-        }
-    ).ds;
-    if (ds?.clients?.size) {
-        for (const [client, deleteItems] of ds.clients) {
-            for (const item of deleteItems) {
-                if (!isRangeDeletedInStore(doc, client, item.clock, item.len)) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
+    return doc.unsentRowIsIntegrated(update);
 }
 
 /**
@@ -155,7 +60,7 @@ export function classifyUnsentRow(
     doc: Y.Doc | null,
     update: Uint8Array,
     documentId: string,
-    docState?: Map<number, number>
+    _docState?: Map<number, number>
 ): { verdict: UnsentRowVerdict; gap?: ClockGapError } {
     if (!doc) {
         return { verdict: 'waiting' };
@@ -163,12 +68,11 @@ export function classifyUnsentRow(
     if (!update?.byteLength) {
         return { verdict: 'integrated' };
     }
-    const decoded = Y.decodeUpdate(update) as unknown as DecodedYjsUpdate;
-    if (unsentRowIsIntegrated(doc, update, docState, decoded)) {
+    if (doc.unsentRowIsIntegrated(update)) {
         return { verdict: 'integrated' };
     }
     try {
-        assertUpdateIntegrates(doc, update, documentId, decoded);
+        assertUpdateIntegrates(doc, update, documentId);
     } catch (error) {
         if (error instanceof ClockGapError) {
             return { verdict: 'waiting', gap: error };

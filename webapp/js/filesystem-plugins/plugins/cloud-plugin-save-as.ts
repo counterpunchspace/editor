@@ -1,5 +1,5 @@
 /** CloudPlugin saveAs pipeline. */
-import * as Y from 'yjs';
+import { diffYjsUpdateV1, encodeStateVectorFromUpdateV1 } from '../../rust-yrs';
 import {
     CloudAdapter,
     type CloudSeededShardAttestation
@@ -83,8 +83,8 @@ function computeSaveAsShardDelta(
     latestBytes: Uint8Array
 ): Uint8Array | null {
     try {
-        const stateVector = Y.encodeStateVectorFromUpdate(previousBytes);
-        const diff = Y.diffUpdate(latestBytes, stateVector);
+        const stateVector = encodeStateVectorFromUpdateV1(previousBytes);
+        const diff = diffYjsUpdateV1(latestBytes, stateVector);
         return diff.byteLength > 2 ? diff : null;
     } catch {
         return latestBytes.byteLength > 0 ? latestBytes : null;
