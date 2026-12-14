@@ -31028,102 +31028,120 @@ test.describe('cloud collaboration fuzz', () => {
                         y0: number;
                     } | null = null;
                     let lastHoverDiag: Record<string, unknown> | null = null;
+                    let candidateNodeIdx = 0;
                     await expect
                         .poll(
                             async () => {
                                 // Re-read live node screen coordinates on each
                                 // poll so any viewport pan animation from
                                 // selectGlyphByIndex cannot shift the target
-                                // away from the cursor before hover lands.
-                                const livePt = await mainPage.evaluate(() => {
-                                    const w = window as any;
-                                    const gc = w.glyphCanvas;
-                                    const oe = gc?.outlineEditor;
-                                    const node =
-                                        oe?.drawingData?.shapes?.[0]
-                                            ?.nodes?.[0];
-                                    if (
-                                        !gc?.canvas ||
-                                        !oe ||
-                                        !node ||
-                                        typeof gc.toGlyphLocal !== 'function'
-                                    ) {
-                                        return null;
-                                    }
-                                    // Invert gc.toGlyphLocal directly so the
-                                    // pointer lands on the exact pixel that
-                                    // updateHoveredPointAndAnchor hit-tests.
-                                    const p0 = gc.toGlyphLocal(0, 0);
-                                    const px = gc.toGlyphLocal(100, 0);
-                                    const py = gc.toGlyphLocal(0, 100);
-                                    const dx = px.glyphX - p0.glyphX;
-                                    const dy = py.glyphY - p0.glyphY;
-                                    if (!dx || !dy) return null;
-                                    let canvasX =
-                                        ((node.x - p0.glyphX) / dx) * 100;
-                                    let canvasY =
-                                        ((node.y - p0.glyphY) / dy) * 100;
-                                    const frame =
-                                        gc.getCanvasContentFrame?.() ?? {
-                                            left: 0,
-                                            top: 0,
-                                            width: gc.canvas.clientWidth,
-                                            height: gc.canvas.clientHeight
+                                // away from the cursor, and cycling nodes avoids
+                                // a random Phase 1 guide landing on nodes[0]
+                                // (FH-38).
+                                const nodeIdx = candidateNodeIdx++;
+                                const livePt = await mainPage.evaluate(
+                                    (idx) => {
+                                        const w = window as any;
+                                        const gc = w.glyphCanvas;
+                                        const oe = gc?.outlineEditor;
+                                        const nodes =
+                                            oe?.drawingData?.shapes?.[0]
+                                                ?.nodes ?? [];
+                                        const node =
+                                            nodes.length > 0
+                                                ? nodes[idx % nodes.length]
+                                                : null;
+                                        if (
+                                            !gc?.canvas ||
+                                            !oe ||
+                                            !node ||
+                                            typeof gc.toGlyphLocal !==
+                                                'function'
+                                        ) {
+                                            return null;
+                                        }
+                                        // Invert gc.toGlyphLocal directly so the
+                                        // pointer lands on the exact pixel that
+                                        // updateHoveredPointAndAnchor hit-tests.
+                                        const p0 = gc.toGlyphLocal(0, 0);
+                                        const px = gc.toGlyphLocal(100, 0);
+                                        const py = gc.toGlyphLocal(0, 100);
+                                        const dx = px.glyphX - p0.glyphX;
+                                        const dy = py.glyphY - p0.glyphY;
+                                        if (!dx || !dy) return null;
+                                        let canvasX =
+                                            ((node.x - p0.glyphX) / dx) * 100;
+                                        let canvasY =
+                                            ((node.y - p0.glyphY) / dy) * 100;
+                                        const frame =
+                                            gc.getCanvasContentFrame?.() ?? {
+                                                left: 0,
+                                                top: 0,
+                                                width: gc.canvas.clientWidth,
+                                                height: gc.canvas.clientHeight
+                                            };
+                                        const vm = gc.viewportManager;
+                                        const rect0 =
+                                            gc.canvas.getBoundingClientRect();
+                                        const startCovered =
+                                            document.elementFromPoint(
+                                                rect0.left + canvasX,
+                                                rect0.top + canvasY
+                                            ) !== gc.canvas;
+                                        const endCovered =
+                                            document.elementFromPoint(
+                                                rect0.left + canvasX + 35,
+                                                rect0.top + canvasY + 15
+                                            ) !== gc.canvas;
+                                        if (
+                                            vm &&
+                                            (startCovered ||
+                                                endCovered ||
+                                                canvasX < frame.left + 40 ||
+                                                canvasX >
+                                                    frame.left +
+                                                        frame.width -
+                                                        60 ||
+                                                canvasY < frame.top + 40 ||
+                                                canvasY >
+                                                    frame.top +
+                                                        frame.height -
+                                                        60)
+                                        ) {
+                                            vm.panX +=
+                                                frame.left +
+                                                frame.width * 0.5 -
+                                                canvasX;
+                                            vm.panY +=
+                                                frame.top +
+                                                frame.height * 0.5 -
+                                                canvasY;
+                                            gc.render();
+                                            const p0b = gc.toGlyphLocal(0, 0);
+                                            const pxb = gc.toGlyphLocal(100, 0);
+                                            const pyb = gc.toGlyphLocal(0, 100);
+                                            const dxb = pxb.glyphX - p0b.glyphX;
+                                            const dyb = pyb.glyphY - p0b.glyphY;
+                                            if (!dxb || !dyb) return null;
+                                            canvasX =
+                                                ((node.x - p0b.glyphX) / dxb) *
+                                                100;
+                                            canvasY =
+                                                ((node.y - p0b.glyphY) / dyb) *
+                                                100;
+                                        }
+                                        const rect =
+                                            gc.canvas.getBoundingClientRect();
+                                        return {
+                                            clientX: rect.left + canvasX,
+                                            clientY: rect.top + canvasY,
+                                            panX: vm?.panX ?? 0,
+                                            panY: vm?.panY ?? 0,
+                                            scale: vm?.scale ?? 1
                                         };
-                                    const vm = gc.viewportManager;
-                                    const rect0 =
-                                        gc.canvas.getBoundingClientRect();
-                                    const startCovered =
-                                        document.elementFromPoint(
-                                            rect0.left + canvasX,
-                                            rect0.top + canvasY
-                                        ) !== gc.canvas;
-                                    const endCovered =
-                                        document.elementFromPoint(
-                                            rect0.left + canvasX + 35,
-                                            rect0.top + canvasY + 15
-                                        ) !== gc.canvas;
-                                    if (
-                                        vm &&
-                                        (startCovered ||
-                                            endCovered ||
-                                            canvasX < frame.left + 40 ||
-                                            canvasX >
-                                                frame.left + frame.width - 60 ||
-                                            canvasY < frame.top + 40 ||
-                                            canvasY >
-                                                frame.top + frame.height - 60)
-                                    ) {
-                                        vm.panX +=
-                                            frame.left +
-                                            frame.width * 0.5 -
-                                            canvasX;
-                                        vm.panY +=
-                                            frame.top +
-                                            frame.height * 0.5 -
-                                            canvasY;
-                                        gc.render();
-                                        const p0b = gc.toGlyphLocal(0, 0);
-                                        const pxb = gc.toGlyphLocal(100, 0);
-                                        const pyb = gc.toGlyphLocal(0, 100);
-                                        const dxb = pxb.glyphX - p0b.glyphX;
-                                        const dyb = pyb.glyphY - p0b.glyphY;
-                                        if (!dxb || !dyb) return null;
-                                        canvasX =
-                                            ((node.x - p0b.glyphX) / dxb) * 100;
-                                        canvasY =
-                                            ((node.y - p0b.glyphY) / dyb) * 100;
-                                    }
-                                    const rect =
-                                        gc.canvas.getBoundingClientRect();
-                                    return {
-                                        clientX: rect.left + canvasX,
-                                        clientY: rect.top + canvasY,
-                                        panX: vm?.panX ?? 0,
-                                        panY: vm?.panY ?? 0,
-                                        scale: vm?.scale ?? 1
-                                    };
-                                });
+                                    },
+                                    nodeIdx
+                                );
                                 if (!livePt) return false;
                                 startX = livePt.clientX;
                                 startY = livePt.clientY;
@@ -32390,78 +32408,94 @@ test.describe('cloud collaboration fuzz', () => {
                         x0: number;
                         y0: number;
                     } | null = null;
+                    let candidateNodeIdx208b = 0;
                     await expect
                         .poll(
                             async () => {
-                                const livePt = await mainPage.evaluate(() => {
-                                    const w = window as any;
-                                    const gc = w.glyphCanvas;
-                                    const oe = gc?.outlineEditor;
-                                    const node =
-                                        oe?.drawingData?.shapes?.[0]
-                                            ?.nodes?.[0];
-                                    if (
-                                        !gc?.canvas ||
-                                        !oe ||
-                                        !node ||
-                                        typeof gc.toGlyphLocal !== 'function'
-                                    ) {
-                                        return null;
-                                    }
-                                    const p0 = gc.toGlyphLocal(0, 0);
-                                    const px = gc.toGlyphLocal(100, 0);
-                                    const py = gc.toGlyphLocal(0, 100);
-                                    const dx = px.glyphX - p0.glyphX;
-                                    const dy = py.glyphY - p0.glyphY;
-                                    if (!dx || !dy) return null;
-                                    let canvasX =
-                                        ((node.x - p0.glyphX) / dx) * 100;
-                                    let canvasY =
-                                        ((node.y - p0.glyphY) / dy) * 100;
-                                    const frame =
-                                        gc.getCanvasContentFrame?.() ?? {
-                                            left: 0,
-                                            top: 0,
-                                            width: gc.canvas.clientWidth,
-                                            height: gc.canvas.clientHeight
+                                const nodeIdx = candidateNodeIdx208b++;
+                                const livePt = await mainPage.evaluate(
+                                    (idx) => {
+                                        const w = window as any;
+                                        const gc = w.glyphCanvas;
+                                        const oe = gc?.outlineEditor;
+                                        const nodes =
+                                            oe?.drawingData?.shapes?.[0]
+                                                ?.nodes ?? [];
+                                        const node =
+                                            nodes.length > 0
+                                                ? nodes[idx % nodes.length]
+                                                : null;
+                                        if (
+                                            !gc?.canvas ||
+                                            !oe ||
+                                            !node ||
+                                            typeof gc.toGlyphLocal !==
+                                                'function'
+                                        ) {
+                                            return null;
+                                        }
+                                        const p0 = gc.toGlyphLocal(0, 0);
+                                        const px = gc.toGlyphLocal(100, 0);
+                                        const py = gc.toGlyphLocal(0, 100);
+                                        const dx = px.glyphX - p0.glyphX;
+                                        const dy = py.glyphY - p0.glyphY;
+                                        if (!dx || !dy) return null;
+                                        let canvasX =
+                                            ((node.x - p0.glyphX) / dx) * 100;
+                                        let canvasY =
+                                            ((node.y - p0.glyphY) / dy) * 100;
+                                        const frame =
+                                            gc.getCanvasContentFrame?.() ?? {
+                                                left: 0,
+                                                top: 0,
+                                                width: gc.canvas.clientWidth,
+                                                height: gc.canvas.clientHeight
+                                            };
+                                        const vm = gc.viewportManager;
+                                        if (
+                                            vm &&
+                                            (canvasX < frame.left + 24 ||
+                                                canvasX >
+                                                    frame.left +
+                                                        frame.width -
+                                                        24 ||
+                                                canvasY < frame.top + 24 ||
+                                                canvasY >
+                                                    frame.top +
+                                                        frame.height -
+                                                        24)
+                                        ) {
+                                            vm.panX +=
+                                                frame.left +
+                                                frame.width * 0.5 -
+                                                canvasX;
+                                            vm.panY +=
+                                                frame.top +
+                                                frame.height * 0.5 -
+                                                canvasY;
+                                            gc.render();
+                                            const p0b = gc.toGlyphLocal(0, 0);
+                                            const pxb = gc.toGlyphLocal(100, 0);
+                                            const pyb = gc.toGlyphLocal(0, 100);
+                                            const dxb = pxb.glyphX - p0b.glyphX;
+                                            const dyb = pyb.glyphY - p0b.glyphY;
+                                            if (!dxb || !dyb) return null;
+                                            canvasX =
+                                                ((node.x - p0b.glyphX) / dxb) *
+                                                100;
+                                            canvasY =
+                                                ((node.y - p0b.glyphY) / dyb) *
+                                                100;
+                                        }
+                                        const rect =
+                                            gc.canvas.getBoundingClientRect();
+                                        return {
+                                            clientX: rect.left + canvasX,
+                                            clientY: rect.top + canvasY
                                         };
-                                    const vm = gc.viewportManager;
-                                    if (
-                                        vm &&
-                                        (canvasX < frame.left + 24 ||
-                                            canvasX >
-                                                frame.left + frame.width - 24 ||
-                                            canvasY < frame.top + 24 ||
-                                            canvasY >
-                                                frame.top + frame.height - 24)
-                                    ) {
-                                        vm.panX +=
-                                            frame.left +
-                                            frame.width * 0.5 -
-                                            canvasX;
-                                        vm.panY +=
-                                            frame.top +
-                                            frame.height * 0.5 -
-                                            canvasY;
-                                        gc.render();
-                                        const p0b = gc.toGlyphLocal(0, 0);
-                                        const pxb = gc.toGlyphLocal(100, 0);
-                                        const pyb = gc.toGlyphLocal(0, 100);
-                                        const dxb = pxb.glyphX - p0b.glyphX;
-                                        const dyb = pyb.glyphY - p0b.glyphY;
-                                        if (!dxb || !dyb) return null;
-                                        canvasX =
-                                            ((node.x - p0b.glyphX) / dxb) * 100;
-                                        canvasY =
-                                            ((node.y - p0b.glyphY) / dyb) * 100;
-                                    }
-                                    const rect =
-                                        gc.canvas.getBoundingClientRect();
-                                    return {
-                                        clientX: rect.left + canvasX,
-                                        clientY: rect.top + canvasY
-                                    };
-                                });
+                                    },
+                                    nodeIdx
+                                );
                                 if (!livePt) return false;
                                 startX = livePt.clientX;
                                 startY = livePt.clientY;
