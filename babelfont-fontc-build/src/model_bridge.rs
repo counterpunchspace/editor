@@ -2895,13 +2895,6 @@ fn with_yrs_doc<R>(handle: u32, f: impl FnOnce(&yrs::Doc) -> Result<R, JsValue>)
     with_yrs_entry(handle, |entry| f(&entry.doc))
 }
 
-fn with_yrs_doc_mut<R>(
-    handle: u32,
-    f: impl FnOnce(&mut yrs::Doc) -> Result<R, JsValue>,
-) -> Result<R, JsValue> {
-    with_yrs_entry_mut(handle, |entry| f(&mut entry.doc))
-}
-
 fn make_yrs_ref_js(kind: &str, id: u32) -> JsValue {
     let obj = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&obj, &JsValue::from_str("__yrsRef"), &JsValue::from_str(kind));

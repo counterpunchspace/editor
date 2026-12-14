@@ -1,29 +1,13 @@
 use counterpunch_core::batch_ops::{
-    background_action, build_reinterpolated_layer_with_stub as core_build_reinterpolated_layer_with_stub,
-    collect_background_entries, collect_reinterpolation_targets, former_free_drawing,
-    interpolation_stub_font as core_interpolation_stub_font, layer_copy_edits, layer_id_for_batch,
-    layers_for_new_master_with_stub as core_layers_for_new_master_with_stub,
-    masters_for_core_storage, merge_reinterpolated_layer, parse_add_master_batch_payload,
-    regenerate_reinterpolation_targets, require_reinterpolation_target,
-    resolve_background_entry_edit as core_resolve_background_entry_edit,
-    restore_free_drawing as core_restore_free_drawing, stations_after_adding,
-    stations_after_removing, write_moved_background as core_write_moved_background,
-    AxisMasterCopyPlan, BackgroundAction, BatchChangeRecorder, BatchMetadata,
-    BatchValueOperation, EditRecorder, LayerSnapshotOverride, ReinterpolationTarget,
-};
-#[cfg(test)]
-use counterpunch_core::batch_ops::{
-    clone_font_without_target_layer, layers_for_new_master as core_layers_for_new_master,
-    moved_background, owners_link, relinked_background, target_location_for_layer,
-    BackgroundEntry, LayerEdit, FORMER_FREE_DRAWING_KEY,
-};
-#[cfg(test)]
-use counterpunch_core::drawing_geometry::{
-    DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
-};
-#[cfg(test)]
-use counterpunch_core::ydoc_write::{
-    array_edits, invalid_width_write, ArrayEdit, DRAWING_INDEXED_COLLECTIONS,
+    apply_axis_copy_layers, apply_reinterpolated_layers, apply_remove_masters_layers,
+    build_reinterpolated_layer_with_stub, collect_background_entries,
+    collect_reinterpolation_targets, encode_glyph_edits, glyph_document_id,
+    interpolation_stub_font, layer_id_for_batch, layers_for_new_master_with_stub,
+    masters_for_core_storage, parse_add_master_batch_payload,
+    regenerate_reinterpolation_targets, require_reinterpolation_target, stations_after_adding,
+    stations_after_removing, AxisMasterCopyPlan, BatchChangeRecorder, BatchMetadata,
+    BatchValueOperation, ClonedGlyphDoc, EditRecorder, GlyphWriteStore, LayerSnapshotOverride,
+    ReinterpolationTarget,
 };
 use counterpunch_core::ydoc_write::{self as core_ydoc_write, KeptEntries};
 use crate::update_integrity::apply_update_with_integrity;
@@ -32,18 +16,11 @@ use crate::{
     ydoc_get_layer_json_from_core_txn, ydoc_get_top_level_json_with_txn, DORMANT_GLYPH_STATES,
     FONT_CORE_DOCUMENT_ID, GLYPH_DOCS, GLYPH_ID_BY_NAME, Y_DOC,
 };
-use babelfont::{Layer, LayerType, Master};
 use js_sys::{Array as JsArray, Object, Reflect, Uint8Array};
 use serde_json::Value as JsonValue;
-#[cfg(test)]
-use serde_json::Map as JsonMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use wasm_bindgen::prelude::*;
-#[cfg(test)]
-use crate::interpolation::interpolate_glyph_layer;
-#[cfg(test)]
-use yrs::{Any, Array, ArrayPrelim, MapPrelim};
-use yrs::{Doc, Map, ReadTxn, StateVector, Transact};
+use yrs::{Doc, ReadTxn, StateVector, Transact};
 
 /// Decode `full_state` into a fresh `yrs::Doc` through the update gate, then start recording.
 fn load_batch_clone_from_state(
@@ -64,15 +41,6 @@ fn load_batch_clone_from_state(
     Ok((clone_doc, recorder))
 }
 
-/// Load a fresh copy of `src` through the update gate, then start recording.
-#[cfg(test)]
-fn load_batch_clone(src: &Doc, document_id: &str) -> Result<(Doc, EditRecorder), JsValue> {
-    let full_state = src
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default());
-    load_batch_clone_from_state(&full_state, document_id)
-}
-
 fn clone_current_ydoc() -> Result<(Doc, EditRecorder), JsValue> {
     // CW-05: drop `Y_DOC` lock before decoding / `apply_update_with_integrity`
     // (which acquires `BROKEN_DOCUMENTS`).
@@ -87,17 +55,6 @@ fn clone_current_ydoc() -> Result<(Doc, EditRecorder), JsValue> {
         state
     };
     load_batch_clone_from_state(&full_state, FONT_CORE_DOCUMENT_ID)
-}
-
-fn glyph_shards_active() -> bool {
-    has_any_glyph_shards()
-}
-
-struct ClonedGlyphDoc {
-    glyph_id: String,
-    glyph_name: String,
-    doc: Doc,
-    edits: EditRecorder,
 }
 
 fn clone_glyph_doc_by_id(glyph_id: &str, name: &str) -> Result<Option<ClonedGlyphDoc>, JsValue> {
@@ -168,163 +125,17 @@ fn clone_named_glyph_docs(names: &HashSet<String>) -> Result<Vec<ClonedGlyphDoc>
     Ok(clones)
 }
 
-fn glyph_document_id(glyph_id: &str) -> String {
-    format!("glyph:{}", glyph_id)
-}
-
-/// A drawing from the font-core Y.Doc; Err when the stored drawing is malformed.
-fn layer_json_from_core<T: ReadTxn>(
-    glyph_name: &str,
-    layer_id: &str,
-    txn: &T,
-) -> Result<Option<JsonValue>, JsValue> {
-    ydoc_get_layer_json_from_core_txn(glyph_name, layer_id, txn)
-        .map_err(|error| JsValue::from_str(&error))
-}
-
 #[inline]
 fn to_js_err(error: String) -> JsValue {
     JsValue::from_str(&error)
 }
 
-fn glyph_root_maps(txn: &yrs::TransactionMut) -> Result<(yrs::MapRef, yrs::MapRef), JsValue> {
-    core_ydoc_write::glyph_root_maps(txn).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn json_values_equal(left: &JsonValue, right: &JsonValue) -> bool {
-    core_ydoc_write::json_values_equal(left, right)
-}
-
-fn sync_keyed_array_membership(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    next: &[JsonValue],
-) -> Result<(), JsValue> {
-    core_ydoc_write::sync_keyed_array_membership(txn, map, key, next).map_err(to_js_err)
-}
-
-fn write_keyed_list_value(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-    key_field: &str,
-    kept: KeptEntries<'_>,
-) -> Result<(), JsValue> {
-    core_ydoc_write::write_keyed_list_value(txn, map, key, value, key_field, kept)
-        .map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn with_canonical_component_transforms(layer_json: &JsonValue) -> JsonValue {
-    core_ydoc_write::with_canonical_component_transforms(layer_json)
-}
-
-#[cfg(test)]
-fn stored_collection_items<T: ReadTxn>(
-    txn: &T,
-    layer_map: &yrs::MapRef,
-    collection: &core_ydoc_write::IndexedCollection,
+fn read_core_layer(
+    txn: &yrs::TransactionMut<'_>,
+    glyph_name: &str,
     layer_id: &str,
-) -> Result<Vec<(String, Option<String>)>, String> {
-    core_ydoc_write::stored_collection_items(txn, layer_map, collection, layer_id)
-}
-
-#[cfg(test)]
-fn write_drawing(
-    txn: &mut yrs::TransactionMut,
-    glyph_map: &yrs::MapRef,
-    layers_map: &yrs::MapRef,
-    layer_id: &str,
-    layer_json: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::write_drawing(txn, glyph_map, layers_map, layer_id, layer_json)
-        .map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn merge_json_map(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    object: &JsonMap<String, JsonValue>,
-) -> Result<(), JsValue> {
-    core_ydoc_write::merge_json_map(txn, map, object).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn merge_json_map_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::merge_json_map_entry(txn, map, key, value).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn replace_json_map_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::replace_json_map_entry(txn, map, key, value).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn write_drawing_geometry(
-    txn: &mut yrs::TransactionMut,
-    layer_map: &yrs::MapRef,
-    layer_id: &str,
-    shapes: &[JsonValue],
-    client_id: u64,
-) -> Result<(), JsValue> {
-    core_ydoc_write::write_drawing_geometry(txn, layer_map, layer_id, shapes, client_id)
-        .map_err(to_js_err)
-}
-
-fn upsert_layer_on_glyph_root(
-    txn: &mut yrs::TransactionMut,
-    layer_id: &str,
-    layer_json: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::upsert_layer_on_glyph_root(txn, layer_id, layer_json).map_err(to_js_err)
-}
-
-fn remove_layer_on_glyph_root(
-    txn: &mut yrs::TransactionMut,
-    layer_id: &str,
-) -> Result<(), JsValue> {
-    core_ydoc_write::remove_layer_on_glyph_root(txn, layer_id).map_err(to_js_err)
-}
-
-fn layer_json_from_glyph_root<T: ReadTxn>(
-    txn: &T,
-    layer_id: &str,
-) -> Result<Option<JsonValue>, JsValue> {
-    let Some(glyph_map) = txn.get_map("glyph") else {
-        return Ok(None);
-    };
-    let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(txn, "layers") else {
-        return Ok(None);
-    };
-    let Some(layer_val) = layers_map.get(txn, layer_id) else {
-        return Ok(None);
-    };
-    crate::ydoc_layer_to_json(layer_id, layer_val, txn)
-        .map(Some)
-        .map_err(|error| JsValue::from_str(&error))
-}
-
-/// One packet per glyph clone that the batch edited.
-fn encode_glyph_edits(clones: &[ClonedGlyphDoc]) -> Result<Vec<(String, Vec<u8>)>, JsValue> {
-    clones
-        .iter()
-        .filter(|clone| clone.edits.has_edits())
-        .map(|clone| Ok((glyph_document_id(&clone.glyph_id), clone.edits.packet().map_err(to_js_err)?)))
-        .collect()
+) -> Result<Option<JsonValue>, String> {
+    ydoc_get_layer_json_from_core_txn(glyph_name, layer_id, txn)
 }
 
 /// `[{ documentId, update }]` packets from JS. An entry of any other shape
@@ -362,113 +173,6 @@ fn base_glyph_packets(value: &JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue
         .collect()
 }
 
-#[cfg(test)]
-fn set_json_map_entry(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    key: &str,
-    value: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::set_json_map_entry(txn, map, key, value).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn fill_json_map(
-    txn: &mut yrs::TransactionMut,
-    map: &yrs::MapRef,
-    object: &JsonMap<String, JsonValue>,
-) -> Result<(), JsValue> {
-    core_ydoc_write::fill_json_map(txn, map, object).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn fill_json_array(
-    txn: &mut yrs::TransactionMut,
-    array: &yrs::ArrayRef,
-    items: &[JsonValue],
-) -> Result<(), JsValue> {
-    core_ydoc_write::fill_json_array(txn, array, items).map_err(to_js_err)
-}
-
-fn glyph_maps_for_layer_edit<T: ReadTxn>(
-    txn: &T,
-    font_map: &yrs::MapRef,
-    glyph_name: &str,
-) -> Result<(yrs::MapRef, yrs::MapRef), JsValue> {
-    core_ydoc_write::glyph_maps_for_layer_edit(txn, font_map, glyph_name).map_err(to_js_err)
-}
-
-fn upsert_layer_json(
-    txn: &mut yrs::TransactionMut,
-    font_map: &yrs::MapRef,
-    glyph_name: &str,
-    layer_id: &str,
-    layer_json: &JsonValue,
-) -> Result<(), JsValue> {
-    core_ydoc_write::upsert_layer_json(txn, font_map, glyph_name, layer_id, layer_json)
-        .map_err(to_js_err)
-}
-
-fn remove_layer_json(
-    txn: &mut yrs::TransactionMut,
-    font_map: &yrs::MapRef,
-    glyph_name: &str,
-    layer_id: &str,
-) -> Result<(), JsValue> {
-    core_ydoc_write::remove_layer_json(txn, font_map, glyph_name, layer_id).map_err(to_js_err)
-}
-
-fn interpolation_stub_font(
-    font: &babelfont::Font,
-    next_axes: Option<&JsonValue>,
-) -> Result<babelfont::Font, JsValue> {
-    core_interpolation_stub_font(font, next_axes).map_err(to_js_err)
-}
-
-#[cfg(test)]
-fn layers_for_new_master(
-    font: &babelfont::Font,
-    glyph: &babelfont::Glyph,
-    new_master: &Master,
-    forced_location: fontdrasil::coords::DesignLocation,
-) -> Result<Vec<(String, JsonValue)>, JsValue> {
-    core_layers_for_new_master(font, glyph, new_master, forced_location).map_err(to_js_err)
-}
-
-fn layers_for_new_master_with_stub(
-    stub: &mut babelfont::Font,
-    glyph: &babelfont::Glyph,
-    new_master: &Master,
-    forced_location: fontdrasil::coords::DesignLocation,
-) -> Result<Vec<(String, JsonValue)>, JsValue> {
-    core_layers_for_new_master_with_stub(stub, glyph, new_master, forced_location)
-        .map_err(to_js_err)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_reinterpolated_layer_with_stub(
-    stub: &mut babelfont::Font,
-    glyph: &babelfont::Glyph,
-    glyph_name: &str,
-    source_layer: &Layer,
-    forced_layer_id: &str,
-    forced_master: LayerType,
-    forced_location: Option<fontdrasil::coords::DesignLocation>,
-    excluded_layer_id: Option<&str>,
-) -> Result<JsonValue, JsValue> {
-    core_build_reinterpolated_layer_with_stub(
-        stub,
-        glyph,
-        glyph_name,
-        source_layer,
-        forced_layer_id,
-        forced_master,
-        forced_location,
-        excluded_layer_id,
-    )
-    .map_err(to_js_err)
-}
-
 fn encode_result(update: Vec<u8>, metadata: &BatchMetadata) -> Result<JsValue, JsValue> {
     encode_result_packets(vec![(FONT_CORE_DOCUMENT_ID.to_string(), update)], metadata)
 }
@@ -481,40 +185,13 @@ fn encode_result_packets(
     packets: Vec<(String, Vec<u8>)>,
     metadata: &BatchMetadata,
 ) -> Result<JsValue, JsValue> {
-    let metadata_json = serde_json::json!({
-        "changedGlyphs": metadata.changed_glyphs,
-        "layerTargets": metadata
-            .layer_targets
-            .iter()
-            .map(|target| serde_json::json!({
-                "glyphName": target.glyph_name,
-                "layerId": target.layer_id,
-            }))
-            .collect::<Vec<JsonValue>>(),
-        "layerOperations": metadata
-            .layer_operations
-            .iter()
-            .map(|operation| serde_json::json!({
-                "glyphName": operation.glyph_name,
-                "layerId": operation.layer_id,
-                "oldValue": operation.old_value,
-                "newValue": operation.new_value,
-            }))
-            .collect::<Vec<JsonValue>>(),
-        "mastersOperation": metadata.masters_operation.as_ref().map(BatchValueOperation::to_json),
-        "axesOperation": metadata.axes_operation.as_ref().map(BatchValueOperation::to_json),
-        "instancesOperation": metadata.instances_operation.as_ref().map(BatchValueOperation::to_json),
-    });
+    let metadata_json = metadata.to_json();
     let first_update = packets
         .first()
         .map(|(_, bytes)| bytes.clone())
         .unwrap_or_default();
     let result = Object::new();
-    set_js_prop(
-        &result,
-        "update",
-        &Uint8Array::from(first_update.as_slice()),
-    )?;
+    set_js_prop(&result, "update", &Uint8Array::from(first_update.as_slice()))?;
     let updates = JsArray::new();
     for (document_id, bytes) in &packets {
         let packet = Object::new();
@@ -523,11 +200,7 @@ fn encode_result_packets(
         updates.push(&packet);
     }
     set_js_prop(&result, "updates", &updates)?;
-    set_js_prop(
-        &result,
-        "metadataJson",
-        &JsValue::from_str(&metadata_json.to_string()),
-    )?;
+    set_js_prop(&result, "metadataJson", &JsValue::from_str(&metadata_json.to_string()))?;
     Ok(result.into())
 }
 
@@ -547,171 +220,10 @@ fn encode_batch_outcome(
     match shard_clones {
         Some(clones) => {
             let mut packets = vec![(FONT_CORE_DOCUMENT_ID.to_string(), core_update)];
-            packets.extend(encode_glyph_edits(clones)?);
+            packets.extend(encode_glyph_edits(clones).map_err(to_js_err)?);
             encode_result_packets(packets, metadata)
         }
         None => encode_result(core_update, metadata),
-    }
-}
-
-enum GlyphWriteStore<'doc> {
-    Core {
-        txn: yrs::TransactionMut<'doc>,
-        font_map: yrs::MapRef,
-    },
-    Sharded {
-        clones: Vec<ClonedGlyphDoc>,
-        index: HashMap<String, usize>,
-        context: &'static str,
-        missing_verb: &'static str,
-    },
-}
-
-impl<'doc> GlyphWriteStore<'doc> {
-    fn core(txn: yrs::TransactionMut<'doc>, font_map: yrs::MapRef) -> Self {
-        Self::Core { txn, font_map }
-    }
-
-    fn core_from_doc(doc: &'doc Doc) -> Result<Self, JsValue> {
-        let txn = doc.transact_mut();
-        let font_map = txn
-            .get_map("font")
-            .ok_or_else(|| JsValue::from_str("Missing font map in cloned Y.Doc"))?;
-        Ok(Self::Core { txn, font_map })
-    }
-
-    fn sharded(
-        clones: Vec<ClonedGlyphDoc>,
-        context: &'static str,
-        missing_verb: &'static str,
-    ) -> Self {
-        let index: HashMap<String, usize> = clones
-            .iter()
-            .enumerate()
-            .map(|(i, clone)| (clone.glyph_name.clone(), i))
-            .collect();
-        Self::Sharded {
-            clones,
-            index,
-            context,
-            missing_verb,
-        }
-    }
-
-    fn is_sharded(&self) -> bool {
-        matches!(self, Self::Sharded { .. })
-    }
-
-    fn shard_doc_index(&self, glyph_name: &str) -> Result<usize, JsValue> {
-        match self {
-            Self::Sharded {
-                index,
-                context,
-                missing_verb,
-                ..
-            } => index.get(glyph_name).copied().ok_or_else(|| {
-                JsValue::from_str(&format!(
-                    "{}: glyph {} has drawings to {} but its glyph document is not loaded",
-                    context, glyph_name, missing_verb
-                ))
-            }),
-            Self::Core { .. } => unreachable!("shard_doc_index called on Core store"),
-        }
-    }
-
-    fn require_glyph(&self, glyph_name: &str) -> Result<(), JsValue> {
-        if self.is_sharded() {
-            self.shard_doc_index(glyph_name)?;
-        }
-        Ok(())
-    }
-
-    fn read_layer(&self, glyph_name: &str, layer_id: &str) -> Result<Option<JsonValue>, JsValue> {
-        match self {
-            Self::Core { txn, .. } => layer_json_from_core(glyph_name, layer_id, txn),
-            Self::Sharded { clones, .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                let txn = clones[idx].doc.transact();
-                layer_json_from_glyph_root(&txn, layer_id)
-            }
-        }
-    }
-
-    fn upsert_layer(
-        &mut self,
-        glyph_name: &str,
-        layer_id: &str,
-        value: &JsonValue,
-    ) -> Result<(), JsValue> {
-        match self {
-            Self::Core { txn, font_map } => {
-                upsert_layer_json(txn, font_map, glyph_name, layer_id, value)
-            }
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    upsert_layer_on_glyph_root(&mut txn, layer_id, value)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn upsert_and_record(
-        &mut self,
-        recorder: &mut BatchChangeRecorder,
-        glyph_name: String,
-        layer_id: String,
-        old_value: Option<JsonValue>,
-        new_value: JsonValue,
-    ) -> Result<(), JsValue> {
-        self.upsert_layer(&glyph_name, &layer_id, &new_value)?;
-        recorder.record(glyph_name, layer_id, old_value, Some(new_value));
-        Ok(())
-    }
-
-    fn remove_layer(&mut self, glyph_name: &str, layer_id: &str) -> Result<(), JsValue> {
-        match self {
-            Self::Core { txn, font_map } => remove_layer_json(txn, font_map, glyph_name, layer_id),
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    remove_layer_on_glyph_root(&mut txn, layer_id)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn with_layers_map_mut(
-        &mut self,
-        glyph_name: &str,
-        f: impl FnOnce(&mut yrs::TransactionMut, &yrs::MapRef) -> Result<(), JsValue>,
-    ) -> Result<(), JsValue> {
-        match self {
-            Self::Core { txn, font_map } => {
-                let (_, layers_map) = glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
-                f(txn, &layers_map)
-            }
-            Self::Sharded { .. } => {
-                let idx = self.shard_doc_index(glyph_name)?;
-                if let Self::Sharded { clones, .. } = self {
-                    let mut txn = clones[idx].doc.transact_mut();
-                    let (_, layers_map) = glyph_root_maps(&txn)?;
-                    f(&mut txn, &layers_map)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn into_shard_clones(self) -> Option<Vec<ClonedGlyphDoc>> {
-        match self {
-            Self::Core { .. } => None,
-            Self::Sharded { clones, .. } => Some(clones),
-        }
     }
 }
 
@@ -727,9 +239,7 @@ fn reinterpolate_targets_yjs(
     ),
     JsValue,
 > {
-    // Every drawing is rebuilt before anything is written: one that cannot
-    // be rebuilt refuses the whole edit, so it is never applied partially.
-    let mut interpolation_stub = interpolation_stub_font(font, None)?;
+    let mut interpolation_stub = interpolation_stub_font(font, None).map_err(to_js_err)?;
     let regenerated = regenerate_reinterpolation_targets(targets, |target| {
         let glyph = font
             .glyphs
@@ -750,18 +260,17 @@ fn reinterpolate_targets_yjs(
             target.layer.location.clone(),
             Some(&target.layer_id),
         )
-        .map_err(|error| error.as_string().unwrap_or_else(|| format!("{:?}", error)))
     })
     .map_err(|error| JsValue::from_str(&format!("{}: {}", context, error)))?;
 
-    let sharded = glyph_shards_active();
+    let sharded = has_any_glyph_shards();
     let core_clone = if sharded {
         None
     } else {
         Some(clone_current_ydoc()?)
     };
     let mut store = match &core_clone {
-        Some((doc, _)) => GlyphWriteStore::core_from_doc(doc)?,
+        Some((doc, _)) => GlyphWriteStore::core_from_doc(doc).map_err(to_js_err)?,
         None => {
             let names: HashSet<String> = regenerated
                 .iter()
@@ -771,69 +280,50 @@ fn reinterpolate_targets_yjs(
         }
     };
 
-    let mut recorder = BatchChangeRecorder::default();
-    for (target, regenerated_value) in regenerated {
-        let old_value = store
-            .read_layer(&target.glyph_name, &target.layer_id)?
-            .ok_or_else(|| {
-                JsValue::from_str(&format!(
-                    "Missing raw Y.Doc layer {}::{} during reinterpolation",
-                    target.glyph_name, target.layer_id
-                ))
-            })?;
-        let new_value = merge_reinterpolated_layer(&old_value, regenerated_value);
-        store.upsert_and_record(
-            &mut recorder,
-            target.glyph_name,
-            target.layer_id,
-            Some(old_value),
-            new_value,
-        )?;
-    }
-
+    let metadata =
+        apply_reinterpolated_layers(&mut store, regenerated, read_core_layer).map_err(to_js_err)?;
     let shard_clones = store.into_shard_clones();
-    let metadata = recorder.into_metadata(None, None, None);
     Ok((core_clone, shard_clones, metadata))
 }
 
 #[wasm_bindgen]
 pub fn reinterpolate_master_layers_yjs(master_id: &str) -> Result<JsValue, JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    let targets = collect_reinterpolation_targets(&font, master_id)
-        .map_err(|error| JsValue::from_str(&error))?;
+    let targets = collect_reinterpolation_targets(&font, master_id).map_err(to_js_err)?;
     if targets.is_empty() {
         return encode_empty_batch(Vec::new());
     }
     let (core_clone, shard_clones, metadata) =
         reinterpolate_targets_yjs(&font, targets, "reinterpolate_master_layers_yjs")?;
     match (core_clone, shard_clones) {
-        (None, Some(clones)) => encode_result_packets(encode_glyph_edits(&clones)?, &metadata),
+        (None, Some(clones)) => {
+            encode_result_packets(encode_glyph_edits(&clones).map_err(to_js_err)?, &metadata)
+        }
         (Some((_, edits)), None) => encode_batch_outcome(&edits, None, &metadata),
         _ => unreachable!(),
     }
 }
 
-/// The rebuilt drawing as `(document id, update, metadata)`. The document id
-/// is the glyph shard the drawing lives in when shards are loaded, so the
-/// update is never routed to the font-core document by mistake.
 fn build_reinterpolate_layer_batch(
     glyph_name: &str,
     layer_id: &str,
 ) -> Result<(String, Vec<u8>, BatchMetadata), JsValue> {
     let font = get_or_rebuild_font_cache()?;
-    let target = require_reinterpolation_target(&font, glyph_name, layer_id)
-        .map_err(|error| JsValue::from_str(&error))?;
+    let target = require_reinterpolation_target(&font, glyph_name, layer_id).map_err(to_js_err)?;
     let (core_clone, shard_clones, metadata) =
         reinterpolate_targets_yjs(&font, vec![target], "reinterpolate_layer_yjs")?;
-    // A rebuilt drawing equal to the stored one writes nothing: that is
-    // a real no-op, answered with an empty update for this glyph's own
-    // document, never a refusal.
     let (document_id, update) = match (core_clone, shard_clones) {
         (None, Some(clones)) => {
             let clone = &clones[0];
-            (glyph_document_id(&clone.glyph_id), clone.edits.packet()?)
+            (
+                glyph_document_id(&clone.glyph_id),
+                clone.edits.packet().map_err(to_js_err)?,
+            )
         }
-        (Some((_, edits)), None) => (FONT_CORE_DOCUMENT_ID.to_string(), edits.packet()?),
+        (Some((_, edits)), None) => (
+            FONT_CORE_DOCUMENT_ID.to_string(),
+            edits.packet().map_err(to_js_err)?,
+        ),
         _ => unreachable!(),
     };
     Ok((document_id, update, metadata))
@@ -845,12 +335,8 @@ pub fn reinterpolate_layer_yjs(glyph_name: &str, layer_id: &str) -> Result<JsVal
     encode_result_packets(vec![(document_id, update)], &metadata)
 }
 
-/// The stations the document stores, in order. A document without them, or
-/// with them in any other shape, is refused.
 fn stored_stations<T: ReadTxn>(txn: &T) -> Result<Vec<JsonValue>, JsValue> {
-    match ydoc_get_top_level_json_with_txn("masters", txn)
-        .map_err(|error| JsValue::from_str(&error))?
-    {
+    match ydoc_get_top_level_json_with_txn("masters", txn).map_err(to_js_err)? {
         Some(JsonValue::Array(stations)) => Ok(stations),
         Some(_) => Err(JsValue::from_str(
             "Refusing to edit stations: they are not stored as a list",
@@ -873,7 +359,7 @@ fn open_glyph_write_store<'doc>(
         .get_map("font")
         .ok_or_else(|| JsValue::from_str("Missing font map in cloned Y.Doc"))?;
     edit_core(&mut txn, &font_map)?;
-    if glyph_shards_active() {
+    if has_any_glyph_shards() {
         drop(txn);
         Ok(GlyphWriteStore::sharded(load_shards()?, operation, action))
     } else {
@@ -901,7 +387,7 @@ fn write_masters_for_axis_copy(
 ) -> Result<(), JsValue> {
     let is_layout_2 = crate::layout_kerning_range(txn).is_some();
     let core_masters = masters_for_core_storage(masters, is_layout_2);
-    write_keyed_list_value(
+    core_ydoc_write::write_keyed_list_value(
         txn,
         font_map,
         "masters",
@@ -909,6 +395,7 @@ fn write_masters_for_axis_copy(
         "id",
         KeptEntries::Fields(&["location"]),
     )
+    .map_err(to_js_err)
 }
 
 fn sync_masters_list(
@@ -923,7 +410,8 @@ fn sync_masters_list(
             "Refusing to write stations: they are not a list",
         ));
     };
-    sync_keyed_array_membership(txn, font_map, "masters", items)
+    core_ydoc_write::sync_keyed_array_membership(txn, font_map, "masters", items)
+        .map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -931,7 +419,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
     let (new_master, interpolation_locations, next_axes) =
         parse_add_master_batch_payload(master_json).map_err(|error| JsValue::from_str(&error))?;
     let font = get_or_rebuild_font_cache()?;
-    let mut interpolation_stub = interpolation_stub_font(&font, next_axes.as_ref())?;
+    let mut interpolation_stub = interpolation_stub_font(&font, next_axes.as_ref()).map_err(to_js_err)?;
     let (clone_doc, edits) = clone_current_ydoc()?;
 
     // The station list comes from the cloned document, never from the
@@ -971,14 +459,15 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         |txn, font_map| {
             if axes_operation.is_some() {
                 if let Some(axes_json) = next_axes.as_ref() {
-                    write_keyed_list_value(
+                    core_ydoc_write::write_keyed_list_value(
                         txn,
                         font_map,
                         "axes",
                         axes_json,
                         "tag",
                         KeptEntries::Merged,
-                    )?;
+                    )
+                    .map_err(to_js_err)?;
                 }
             }
             sync_masters_list(txn, font_map, &next_masters_json)
@@ -993,7 +482,7 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
         if glyph_name.is_empty() || (store.is_sharded() && glyph.layers.is_empty()) {
             continue;
         }
-        store.require_glyph(&glyph_name)?;
+        store.require_glyph(&glyph_name).map_err(to_js_err)?;
         let forced_location = interpolation_locations
             .get(&glyph_name)
             .cloned()
@@ -1003,14 +492,18 @@ pub fn add_master_with_interpolated_layers_yjs(master_json: &str) -> Result<JsVa
             glyph,
             &new_master,
             forced_location,
-        )? {
-            store.upsert_and_record(
-                &mut recorder,
-                glyph_name.clone(),
-                layer_id,
-                None,
-                new_value,
-            )?;
+        )
+        .map_err(to_js_err)?
+        {
+            store
+                .upsert_and_record(
+                    &mut recorder,
+                    glyph_name.clone(),
+                    layer_id,
+                    None,
+                    new_value,
+                )
+                .map_err(to_js_err)?;
         }
     }
 
@@ -1051,15 +544,12 @@ pub fn refine_layer_snapshots_yjs(
         )?;
     }
 
-    let mut store = if glyph_shards_active() {
+    let mut store = if has_any_glyph_shards() {
         let names: HashSet<String> = overrides
             .iter()
             .map(|entry| entry.glyph_name.clone())
             .collect();
         let mut clones = clone_named_glyph_docs(&names)?;
-        // The base batch's own glyph packets first: the refined packet of a
-        // glyph replaces the base one, so it must carry the base's layers
-        // too (a new station's variation layer, for one).
         let base_packets = base_glyph_packets(&base_document_updates)?;
         for clone in clones.iter_mut() {
             let document_id = glyph_document_id(&clone.glyph_id);
@@ -1075,19 +565,23 @@ pub fn refine_layer_snapshots_yjs(
         }
         GlyphWriteStore::sharded(clones, "refine_layer_snapshots_yjs", "write")
     } else {
-        GlyphWriteStore::core_from_doc(&clone_doc)?
+        GlyphWriteStore::core_from_doc(&clone_doc).map_err(to_js_err)?
     };
 
     let mut recorder = BatchChangeRecorder::default();
     for override_entry in overrides {
-        let old_value = store.read_layer(&override_entry.glyph_name, &override_entry.layer_id)?;
-        store.upsert_and_record(
-            &mut recorder,
-            override_entry.glyph_name,
-            override_entry.layer_id,
-            old_value,
-            override_entry.layer,
-        )?;
+        let old_value = store
+            .read_layer(&override_entry.glyph_name, &override_entry.layer_id, read_core_layer)
+            .map_err(to_js_err)?;
+        store
+            .upsert_and_record(
+                &mut recorder,
+                override_entry.glyph_name,
+                override_entry.layer_id,
+                old_value,
+                override_entry.layer,
+            )
+            .map_err(to_js_err)?;
     }
 
     let shard_clones = store.into_shard_clones();
@@ -1096,33 +590,6 @@ pub fn refine_layer_snapshots_yjs(
         shard_clones.as_deref(),
         &recorder.into_metadata(None, None, None),
     )
-}
-
-fn restore_free_drawing(
-    txn: &mut yrs::TransactionMut,
-    layers_map: &yrs::MapRef,
-    layer_id: &str,
-    restored: &JsonValue,
-) -> Result<(), JsValue> {
-    core_restore_free_drawing(txn, layers_map, layer_id, restored).map_err(to_js_err)
-}
-
-fn write_moved_background(
-    txn: &mut yrs::TransactionMut,
-    layers_map: &yrs::MapRef,
-    layer_id: &str,
-    moved: &JsonValue,
-) -> Result<(), JsValue> {
-    core_write_moved_background(txn, layers_map, layer_id, moved).map_err(to_js_err)
-}
-
-fn resolve_background_entry_edit(
-    entry: &counterpunch_core::batch_ops::BackgroundEntry,
-    action: BackgroundAction,
-    old_value: Option<&JsonValue>,
-    owners: &[(String, Option<JsonValue>)],
-) -> Result<Option<JsonValue>, JsValue> {
-    core_resolve_background_entry_edit(entry, action, old_value, owners).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -1168,12 +635,7 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
         );
     }
     let background_entries = collect_background_entries(&font, &normalized_master_ids, &targets)
-        .map_err(|error| JsValue::from_str(&error))?;
-    // Where each removed station drawing went: its restored location, or
-    // `None` when it was removed. Its background follows it.
-    let mut restored_locations: HashMap<(String, String), Option<JsonValue>> = HashMap::new();
-
-    let mut recorder = BatchChangeRecorder::default();
+        .map_err(to_js_err)?;
 
     let mut store = open_glyph_write_store(
         &clone_doc,
@@ -1184,67 +646,15 @@ pub fn remove_masters_yjs(master_ids_json: &str) -> Result<JsValue, JsValue> {
             let names: HashSet<String> = targets
                 .iter()
                 .map(|t| t.glyph_name.clone())
-                .chain(
-                    background_entries
-                        .iter()
-                        .map(|entry| entry.glyph_name.clone()),
-                )
+                .chain(background_entries.iter().map(|e| e.glyph_name.clone()))
                 .collect();
             clone_named_glyph_docs(&names)
         },
     )?;
 
-    for target in targets {
-        let old_value = store.read_layer(&target.glyph_name, &target.layer_id)?;
-        let restored = former_free_drawing(&target.layer_id, old_value.as_ref())
-            .map_err(|error| JsValue::from_str(&error))?;
-        match &restored {
-            Some(restored) => {
-                store.with_layers_map_mut(&target.glyph_name, |txn, layers_map| {
-                    restore_free_drawing(txn, layers_map, &target.layer_id, restored)
-                })?;
-            }
-            None => store.remove_layer(&target.glyph_name, &target.layer_id)?,
-        }
-        restored_locations.insert(
-            (target.glyph_name.clone(), target.layer_id.clone()),
-            restored
-                .as_ref()
-                .map(|restored| restored["location"].clone()),
-        );
-        recorder.record(target.glyph_name, target.layer_id, old_value, restored);
-    }
-
-    for entry in &background_entries {
-        let action = background_action(entry, &restored_locations)
-            .map_err(|error| JsValue::from_str(&error))?;
-        if action == BackgroundAction::Keep {
-            continue;
-        }
-        let old_value = store.read_layer(&entry.glyph_name, &entry.layer_id)?;
-        let mut owners = Vec::new();
-        if let BackgroundAction::FollowOwners(owner_ids) = &action {
-            for owner_id in owner_ids {
-                let stored = store.read_layer(&entry.glyph_name, owner_id)?;
-                owners.push((owner_id.clone(), stored));
-            }
-        }
-        let new_value = resolve_background_entry_edit(entry, action, old_value.as_ref(), &owners)?;
-        match &new_value {
-            Some(moved) => {
-                store.with_layers_map_mut(&entry.glyph_name, |txn, layers_map| {
-                    write_moved_background(txn, layers_map, &entry.layer_id, moved)
-                })?;
-            }
-            None => store.remove_layer(&entry.glyph_name, &entry.layer_id)?,
-        }
-        recorder.record(
-            entry.glyph_name.clone(),
-            entry.layer_id.clone(),
-            old_value,
-            new_value,
-        );
-    }
+    let recorder =
+        apply_remove_masters_layers(&mut store, targets, &background_entries, read_core_layer)
+            .map_err(to_js_err)?;
 
     finish_batch_store(
         &edits,
@@ -1298,65 +708,40 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
         .collect::<Result<_, String>>()
         .map_err(|error| JsValue::from_str(&error))?;
 
-    let mut recorder = BatchChangeRecorder::default();
     let mut store = open_glyph_write_store(
         &clone_doc,
         "add_axis_with_master_copies_yjs",
         "copy",
         |txn, font_map| {
-            // Existing axes stay as stored; existing stations and instances
-            // only gain the new axis in their location. Each is edited in place,
-            // so a collaborator's concurrent kerning or metrics edit survives.
-            write_keyed_list_value(
+            core_ydoc_write::write_keyed_list_value(
                 txn,
                 font_map,
                 "axes",
                 &plan.axes,
                 "tag",
                 KeptEntries::Untouched,
-            )?;
+            )
+            .map_err(to_js_err)?;
             write_masters_for_axis_copy(txn, font_map, &plan.masters)?;
             if let Some(instances) = plan.instances.as_ref() {
-                write_keyed_list_value(
+                core_ydoc_write::write_keyed_list_value(
                     txn,
                     font_map,
                     "instances",
                     instances,
                     "id",
                     KeptEntries::Fields(&["location"]),
-                )?;
+                )
+                .map_err(to_js_err)?;
             }
             Ok(())
         },
         clone_all_glyph_docs,
     )?;
 
-    for (glyph_name, layer_ids) in &glyph_layer_ids {
-        if store.is_sharded() && layer_ids.is_empty() {
-            continue;
-        }
-        store.require_glyph(glyph_name)?;
-        let layers: Vec<(String, JsonValue)> = layer_ids
-            .iter()
-            .map(|id| {
-                Ok(store
-                    .read_layer(glyph_name, id)?
-                    .map(|json| (id.clone(), json)))
-            })
-            .filter_map(Result::transpose)
-            .collect::<Result<_, JsValue>>()?;
-        let layer_edits = layer_copy_edits(&layers, &plan)
-            .map_err(|error| JsValue::from_str(&format!("{}: {}", glyph_name, error)))?;
-        for edit in layer_edits {
-            store.upsert_and_record(
-                &mut recorder,
-                glyph_name.to_string(),
-                edit.layer_id,
-                edit.old_value,
-                edit.new_value,
-            )?;
-        }
-    }
+    let recorder =
+        apply_axis_copy_layers(&mut store, &glyph_layer_ids, &plan, read_core_layer)
+            .map_err(to_js_err)?;
 
     finish_batch_store(
         &edits,
@@ -1380,6 +765,33 @@ pub fn add_axis_with_master_copies_yjs(plan_json: &str) -> Result<JsValue, JsVal
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpolation::interpolate_glyph_layer;
+    use babelfont::{Layer, LayerType, Master};
+    use counterpunch_core::batch_ops::{
+        background_action, clone_font_without_target_layer, former_free_drawing, layer_copy_edits,
+        layers_for_new_master, merge_reinterpolated_layer, moved_background, owners_link,
+        relinked_background, restore_free_drawing,
+        target_location_for_layer, write_moved_background, BackgroundAction, BackgroundEntry,
+        LayerEdit, FORMER_FREE_DRAWING_KEY,
+    };
+    use std::collections::HashMap;
+    use counterpunch_core::drawing_geometry::{
+        DRAWING_NODE_POSITIONS_KEY, DRAWING_SHAPE_DATA_KEY,
+    };
+    use counterpunch_core::ydoc_write::{
+        array_edits, fill_json_array, invalid_width_write, json_values_equal, merge_json_map,
+        merge_json_map_entry, replace_json_map_entry, set_json_map_entry, stored_collection_items,
+        sync_keyed_array_membership, with_canonical_component_transforms, write_drawing,
+        write_drawing_geometry, write_keyed_list_value, ArrayEdit, DRAWING_INDEXED_COLLECTIONS,
+    };
+    use yrs::{Any, Array, ArrayPrelim, Map, MapPrelim};
+
+    fn load_batch_clone(src: &Doc, document_id: &str) -> Result<(Doc, EditRecorder), JsValue> {
+        let full_state = src
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        load_batch_clone_from_state(&full_state, document_id)
+    }
 
     fn whole_drawing(id: &str, width: f64) -> JsonValue {
         serde_json::json!({

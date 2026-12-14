@@ -983,6 +983,364 @@ pub struct BatchMetadata {
     pub instances_operation: Option<BatchValueOperation>,
 }
 
+impl BatchMetadata {
+    pub fn to_json(&self) -> JsonValue {
+        serde_json::json!({
+            "changedGlyphs": self.changed_glyphs,
+            "layerTargets": self.layer_targets.iter().map(|t| serde_json::json!({
+                "glyphName": t.glyph_name, "layerId": t.layer_id,
+            })).collect::<Vec<JsonValue>>(),
+            "layerOperations": self.layer_operations.iter().map(|op| serde_json::json!({
+                "glyphName": op.glyph_name, "layerId": op.layer_id,
+                "oldValue": op.old_value, "newValue": op.new_value,
+            })).collect::<Vec<JsonValue>>(),
+            "mastersOperation": self.masters_operation.as_ref().map(BatchValueOperation::to_json),
+            "axesOperation": self.axes_operation.as_ref().map(BatchValueOperation::to_json),
+            "instancesOperation": self.instances_operation.as_ref().map(BatchValueOperation::to_json),
+        })
+    }
+}
+
+pub struct ClonedGlyphDoc {
+    pub glyph_id: String,
+    pub glyph_name: String,
+    pub doc: yrs::Doc,
+    pub edits: EditRecorder,
+}
+
+pub fn glyph_document_id(glyph_id: &str) -> String {
+    format!("glyph:{}", glyph_id)
+}
+
+pub fn encode_glyph_edits(clones: &[ClonedGlyphDoc]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    clones
+        .iter()
+        .filter(|c| c.edits.has_edits())
+        .map(|c| Ok((glyph_document_id(&c.glyph_id), c.edits.packet()?)))
+        .collect()
+}
+
+pub enum GlyphWriteStore<'doc> {
+    Core {
+        txn: yrs::TransactionMut<'doc>,
+        font_map: yrs::MapRef,
+    },
+    Sharded {
+        clones: Vec<ClonedGlyphDoc>,
+        index: HashMap<String, usize>,
+        context: &'static str,
+        missing_verb: &'static str,
+    },
+}
+
+impl<'doc> GlyphWriteStore<'doc> {
+    pub fn core(txn: yrs::TransactionMut<'doc>, font_map: yrs::MapRef) -> Self {
+        Self::Core { txn, font_map }
+    }
+
+    pub fn core_from_doc(doc: &'doc yrs::Doc) -> Result<Self, String> {
+        use yrs::{ReadTxn, Transact};
+        let txn = doc.transact_mut();
+        let font_map = txn
+            .get_map("font")
+            .ok_or_else(|| "Missing font map in cloned Y.Doc".to_string())?;
+        Ok(Self::Core { txn, font_map })
+    }
+
+    pub fn sharded(
+        clones: Vec<ClonedGlyphDoc>,
+        context: &'static str,
+        missing_verb: &'static str,
+    ) -> Self {
+        let index: HashMap<String, usize> = clones
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.glyph_name.clone(), i))
+            .collect();
+        Self::Sharded {
+            clones,
+            index,
+            context,
+            missing_verb,
+        }
+    }
+
+    pub fn is_sharded(&self) -> bool {
+        matches!(self, Self::Sharded { .. })
+    }
+
+    pub fn shard_doc_index(&self, glyph_name: &str) -> Result<usize, String> {
+        match self {
+            Self::Sharded {
+                index,
+                context,
+                missing_verb,
+                ..
+            } => index.get(glyph_name).copied().ok_or_else(|| {
+                format!(
+                    "{}: glyph {} has drawings to {} but its glyph document is not loaded",
+                    context, glyph_name, missing_verb
+                )
+            }),
+            Self::Core { .. } => unreachable!("shard_doc_index called on Core store"),
+        }
+    }
+
+    pub fn require_glyph(&self, glyph_name: &str) -> Result<(), String> {
+        if self.is_sharded() {
+            self.shard_doc_index(glyph_name)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_layer<F>(&self, glyph_name: &str, layer_id: &str, read_core: F) -> Result<Option<JsonValue>, String>
+    where
+        F: FnOnce(&yrs::TransactionMut<'doc>, &str, &str) -> Result<Option<JsonValue>, String>,
+    {
+        use yrs::{Map, ReadTxn, Transact};
+        match self {
+            Self::Core { txn, .. } => read_core(txn, glyph_name, layer_id),
+            Self::Sharded { clones, .. } => {
+                let idx = self.shard_doc_index(glyph_name)?;
+                let txn = clones[idx].doc.transact();
+                let Some(glyph_map) = txn.get_map("glyph") else {
+                    return Ok(None);
+                };
+                let Some(yrs::types::Value::YMap(layers_map)) = glyph_map.get(&txn, "layers") else {
+                    return Ok(None);
+                };
+                let Some(yrs::types::Value::YMap(layer_map)) = layers_map.get(&txn, layer_id) else {
+                    return Ok(None);
+                };
+                let mut traces = Vec::new();
+                let layer_json = crate::ydoc_read::from_ydrawing_map(
+                    &txn,
+                    &layer_map,
+                    Some(glyph_name),
+                    &mut traces,
+                )
+                .map_err(|e| format!("drawing {layer_id}: {}", e.prefixed()))?;
+                crate::ydoc_write::validate_drawing_identity(layer_id, &layer_json)?;
+                Ok(Some(layer_json))
+            }
+        }
+    }
+
+    pub fn upsert_layer(
+        &mut self,
+        glyph_name: &str,
+        layer_id: &str,
+        value: &JsonValue,
+    ) -> Result<(), String> {
+        use yrs::Transact;
+        match self {
+            Self::Core { txn, font_map } => {
+                crate::ydoc_write::upsert_layer_json(txn, font_map, glyph_name, layer_id, value)
+            }
+            Self::Sharded { .. } => {
+                let idx = self.shard_doc_index(glyph_name)?;
+                if let Self::Sharded { clones, .. } = self {
+                    let mut txn = clones[idx].doc.transact_mut();
+                    crate::ydoc_write::upsert_layer_on_glyph_root(&mut txn, layer_id, value)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn upsert_and_record(
+        &mut self,
+        recorder: &mut BatchChangeRecorder,
+        glyph_name: String,
+        layer_id: String,
+        old_value: Option<JsonValue>,
+        new_value: JsonValue,
+    ) -> Result<(), String> {
+        self.upsert_layer(&glyph_name, &layer_id, &new_value)?;
+        recorder.record(glyph_name, layer_id, old_value, Some(new_value));
+        Ok(())
+    }
+
+    pub fn remove_layer(&mut self, glyph_name: &str, layer_id: &str) -> Result<(), String> {
+        use yrs::Transact;
+        match self {
+            Self::Core { txn, font_map } => {
+                crate::ydoc_write::remove_layer_json(txn, font_map, glyph_name, layer_id)
+            }
+            Self::Sharded { .. } => {
+                let idx = self.shard_doc_index(glyph_name)?;
+                if let Self::Sharded { clones, .. } = self {
+                    let mut txn = clones[idx].doc.transact_mut();
+                    crate::ydoc_write::remove_layer_on_glyph_root(&mut txn, layer_id)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn with_layers_map_mut(
+        &mut self,
+        glyph_name: &str,
+        f: impl FnOnce(&mut yrs::TransactionMut, &yrs::MapRef) -> Result<(), String>,
+    ) -> Result<(), String> {
+        use yrs::Transact;
+        match self {
+            Self::Core { txn, font_map } => {
+                let (_, layers_map) =
+                    crate::ydoc_write::glyph_maps_for_layer_edit(txn, font_map, glyph_name)?;
+                f(txn, &layers_map)
+            }
+            Self::Sharded { .. } => {
+                let idx = self.shard_doc_index(glyph_name)?;
+                if let Self::Sharded { clones, .. } = self {
+                    let mut txn = clones[idx].doc.transact_mut();
+                    let (_, layers_map) = crate::ydoc_write::glyph_root_maps(&txn)?;
+                    f(&mut txn, &layers_map)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn into_shard_clones(self) -> Option<Vec<ClonedGlyphDoc>> {
+        match self {
+            Self::Core { .. } => None,
+            Self::Sharded { clones, .. } => Some(clones),
+        }
+    }
+}
+
+pub fn apply_reinterpolated_layers<F>(
+    store: &mut GlyphWriteStore<'_>,
+    regenerated: Vec<(ReinterpolationTarget, JsonValue)>,
+    read_core: F,
+) -> Result<BatchMetadata, String>
+where
+    F: Fn(&yrs::TransactionMut<'_>, &str, &str) -> Result<Option<JsonValue>, String>,
+{
+    let mut recorder = BatchChangeRecorder::default();
+    for (target, regenerated_value) in regenerated {
+        let old_value = store
+            .read_layer(&target.glyph_name, &target.layer_id, &read_core)?
+            .ok_or_else(|| {
+                format!(
+                    "Missing raw Y.Doc layer {}::{} during reinterpolation",
+                    target.glyph_name, target.layer_id
+                )
+            })?;
+        let new_value = merge_reinterpolated_layer(&old_value, regenerated_value);
+        store.upsert_and_record(
+            &mut recorder,
+            target.glyph_name,
+            target.layer_id,
+            Some(old_value),
+            new_value,
+        )?;
+    }
+    Ok(recorder.into_metadata(None, None, None))
+}
+
+pub fn apply_remove_masters_layers<F>(
+    store: &mut GlyphWriteStore<'_>,
+    targets: Vec<ReinterpolationTarget>,
+    background_entries: &[BackgroundEntry],
+    read_core: F,
+) -> Result<BatchChangeRecorder, String>
+where
+    F: Fn(&yrs::TransactionMut<'_>, &str, &str) -> Result<Option<JsonValue>, String>,
+{
+    let mut restored_locations: HashMap<(String, String), Option<JsonValue>> = HashMap::new();
+    let mut recorder = BatchChangeRecorder::default();
+    for target in targets {
+        let old_value = store.read_layer(&target.glyph_name, &target.layer_id, &read_core)?;
+        let restored = former_free_drawing(&target.layer_id, old_value.as_ref())?;
+        match &restored {
+            Some(restored) => {
+                store.with_layers_map_mut(&target.glyph_name, |txn, layers_map| {
+                    restore_free_drawing(txn, layers_map, &target.layer_id, restored)
+                })?;
+            }
+            None => store.remove_layer(&target.glyph_name, &target.layer_id)?,
+        }
+        restored_locations.insert(
+            (target.glyph_name.clone(), target.layer_id.clone()),
+            restored.as_ref().map(|r| r["location"].clone()),
+        );
+        recorder.record(target.glyph_name, target.layer_id, old_value, restored);
+    }
+    for entry in background_entries {
+        let action = background_action(entry, &restored_locations)?;
+        if action == BackgroundAction::Keep {
+            continue;
+        }
+        let old_value = store.read_layer(&entry.glyph_name, &entry.layer_id, &read_core)?;
+        let mut owners = Vec::new();
+        if let BackgroundAction::FollowOwners(owner_ids) = &action {
+            for owner_id in owner_ids {
+                owners.push((
+                    owner_id.clone(),
+                    store.read_layer(&entry.glyph_name, owner_id, &read_core)?,
+                ));
+            }
+        }
+        let new_value = resolve_background_entry_edit(entry, action, old_value.as_ref(), &owners)?;
+        match &new_value {
+            Some(moved) => {
+                store.with_layers_map_mut(&entry.glyph_name, |txn, layers_map| {
+                    write_moved_background(txn, layers_map, &entry.layer_id, moved)
+                })?;
+            }
+            None => store.remove_layer(&entry.glyph_name, &entry.layer_id)?,
+        }
+        recorder.record(
+            entry.glyph_name.clone(),
+            entry.layer_id.clone(),
+            old_value,
+            new_value,
+        );
+    }
+    Ok(recorder)
+}
+
+pub fn apply_axis_copy_layers<F>(
+    store: &mut GlyphWriteStore<'_>,
+    glyph_layer_ids: &[(String, Vec<String>)],
+    plan: &AxisMasterCopyPlan,
+    read_core: F,
+) -> Result<BatchChangeRecorder, String>
+where
+    F: Fn(&yrs::TransactionMut<'_>, &str, &str) -> Result<Option<JsonValue>, String>,
+{
+    let mut recorder = BatchChangeRecorder::default();
+    for (glyph_name, layer_ids) in glyph_layer_ids {
+        if store.is_sharded() && layer_ids.is_empty() {
+            continue;
+        }
+        store.require_glyph(glyph_name)?;
+        let layers: Vec<(String, JsonValue)> = layer_ids
+            .iter()
+            .map(|id| {
+                Ok(store
+                    .read_layer(glyph_name, id, &read_core)?
+                    .map(|json| (id.clone(), json)))
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<_, String>>()?;
+        let layer_edits =
+            layer_copy_edits(&layers, plan).map_err(|e| format!("{}: {}", glyph_name, e))?;
+        for edit in layer_edits {
+            store.upsert_and_record(
+                &mut recorder,
+                glyph_name.to_string(),
+                edit.layer_id,
+                edit.old_value,
+                edit.new_value,
+            )?;
+        }
+    }
+    Ok(recorder)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayerSnapshotOverride {
