@@ -374,6 +374,9 @@ export class GlyphOverviewFilterManager {
      * loaded filter subscribes to `glyph.qa.changed`.
      */
     private glyphQaIssuesByName: Map<string, boolean> = new Map();
+    private static readonly PYTHON_FILTER_SLICE_BUDGET_MS = 8;
+    private static readonly PYTHON_FILTER_INITIAL_BATCH_SIZE = 8;
+    private static readonly PYTHON_FILTER_MAX_BATCH_SIZE = 256;
     private qaFullRecheckTimer: ReturnType<typeof setTimeout> | null = null;
 
     constructor() {
@@ -900,12 +903,20 @@ export class GlyphOverviewFilterManager {
             return;
         }
         this.glyphDataCache = null;
+        const generation = this.openGeneration;
+        let sliceStart = performance.now();
 
         for (const plugin of this.getAllLoadedPlugins()) {
+            if (generation !== this.openGeneration) {
+                return;
+            }
             const changed = await this.applyCommittedChanges(
                 plugin,
                 batch.changes
             );
+            if (generation !== this.openGeneration) {
+                return;
+            }
             if (!changed) {
                 continue;
             }
@@ -913,6 +924,13 @@ export class GlyphOverviewFilterManager {
                 this.applyCachedFilterResults(plugin);
             } else {
                 this.updatePluginCount(plugin);
+            }
+            if (
+                performance.now() - sliceStart >=
+                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
+            ) {
+                await this.yieldToMainThread();
+                sliceStart = performance.now();
             }
         }
     }
@@ -1156,8 +1174,13 @@ export class GlyphOverviewFilterManager {
             return;
         }
         this.glyphDataCache = null;
+        const generation = this.openGeneration;
+        let sliceStart = performance.now();
 
         for (const plugin of this.getAllLoadedPlugins()) {
+            if (generation !== this.openGeneration) {
+                return;
+            }
             const glyphsToClassify: object[] = [];
             for (const change of lifecycleChanges) {
                 if (change.kind === 'deleted') {
@@ -1175,13 +1198,27 @@ export class GlyphOverviewFilterManager {
                 }
             }
             if (glyphsToClassify.length > 0) {
-                this.classifyGlyphs(plugin, glyphsToClassify);
+                const cancelled = await this.classifyGlyphsChunked(
+                    plugin,
+                    glyphsToClassify,
+                    () => generation !== this.openGeneration
+                );
+                if (cancelled) {
+                    return;
+                }
             }
             this.derivePluginResults(plugin);
             if (this.isActive(plugin)) {
                 this.applyCachedFilterResults(plugin);
             } else {
                 this.updatePluginCount(plugin);
+            }
+            if (
+                performance.now() - sliceStart >=
+                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
+            ) {
+                await this.yieldToMainThread();
+                sliceStart = performance.now();
             }
         }
     }
@@ -1952,15 +1989,23 @@ export class GlyphOverviewFilterManager {
             classifications: new Map()
         };
 
+        let timedOut = false;
         let timeoutId: number | undefined;
         try {
             await Promise.race([
-                Promise.resolve().then(() => {
-                    this.classifyGlyphs(plugin, font.glyphs || []);
-                    this.derivePluginResults(plugin);
-                }),
+                (async () => {
+                    const cancelled = await this.classifyGlyphsChunked(
+                        plugin,
+                        font.glyphs || [],
+                        () => timedOut
+                    );
+                    if (!cancelled) {
+                        this.derivePluginResults(plugin);
+                    }
+                })(),
                 new Promise<never>((_, reject) => {
                     timeoutId = window.setTimeout(() => {
+                        timedOut = true;
                         reject(
                             new Error(
                                 `Filter timed out after ${this.FILTER_TIMEOUT_MS}ms`
@@ -2998,10 +3043,22 @@ export class GlyphOverviewFilterManager {
         }, delayMs);
     }
 
-    private async rebuildFilterCache(plugin: GlyphFilterPlugin): Promise<void> {
+    private async rebuildFilterCache(
+        plugin: GlyphFilterPlugin,
+        shouldCancel?: () => boolean
+    ): Promise<void> {
+        const generation = this.openGeneration;
+        const isCancelled = (): boolean =>
+            generation !== this.openGeneration || shouldCancel?.() === true;
         if (!this.isBuiltinJsPlugin(plugin)) {
             await this.ensurePyodideLoaded();
+            if (isCancelled()) {
+                return;
+            }
             await this.ensureLocalSparseGlyphsForPythonFilter();
+            if (isCancelled()) {
+                return;
+            }
         }
         // Filters read `glyph.glyphData`; before the catalog loads it is
         // empty and every glyph would land in No Category. A failed load
@@ -3037,7 +3094,18 @@ export class GlyphOverviewFilterManager {
                 );
             }
         }
-        this.classifyGlyphs(plugin, glyphs);
+        if (this.isBuiltinJsPlugin(plugin)) {
+            this.classifyGlyphs(plugin, glyphs);
+        } else {
+            const cancelled = await this.classifyGlyphsChunked(
+                plugin,
+                glyphs,
+                isCancelled
+            );
+            if (cancelled) {
+                return;
+            }
+        }
         this.derivePluginResults(plugin);
         this.stampFilterCache(plugin);
     }
@@ -3046,6 +3114,7 @@ export class GlyphOverviewFilterManager {
         plugin: GlyphFilterPlugin,
         changes: readonly GlyphFilterChange[]
     ): Promise<boolean> {
+        const generation = this.openGeneration;
         const names = new Set<string>();
         for (const change of changes) {
             const glyphName = change.metadata.glyphName;
@@ -3073,7 +3142,14 @@ export class GlyphOverviewFilterManager {
             }
         }
         if (glyphsToClassify.length > 0) {
-            this.classifyGlyphs(plugin, glyphsToClassify);
+            const cancelled = await this.classifyGlyphsChunked(
+                plugin,
+                glyphsToClassify,
+                () => generation !== this.openGeneration
+            );
+            if (cancelled) {
+                return false;
+            }
         }
         this.derivePluginResults(plugin);
         return true;
@@ -3252,6 +3328,95 @@ export class GlyphOverviewFilterManager {
         }
         lookups?.set(glyph.name, result);
         return result;
+    }
+
+    private yieldToMainThread(): Promise<void> {
+        if (
+            typeof window !== 'undefined' &&
+            typeof window.requestAnimationFrame === 'function' &&
+            typeof document !== 'undefined' &&
+            document.visibilityState === 'visible'
+        ) {
+            return new Promise((resolve) => {
+                window.requestAnimationFrame(() => {
+                    window.setTimeout(resolve, 0);
+                });
+            });
+        }
+        return new Promise((resolve) => {
+            window.setTimeout(resolve, 0);
+        });
+    }
+
+    /**
+     * Classify glyphs in adaptive time-budgeted slices so Python filters yield
+     * back to the browser between chunks instead of freezing the UI. Returns
+     * `true` when aborted early by `shouldCancel`.
+     */
+    private async classifyGlyphsChunked(
+        plugin: GlyphFilterPlugin,
+        glyphs: ReadonlyArray<{ name?: string }>,
+        shouldCancel?: () => boolean
+    ): Promise<boolean> {
+        if (
+            this.isBuiltinJsPlugin(plugin) ||
+            glyphs.length <=
+                GlyphOverviewFilterManager.PYTHON_FILTER_INITIAL_BATCH_SIZE
+        ) {
+            if (shouldCancel?.()) {
+                return true;
+            }
+            this.classifyGlyphs(plugin, glyphs);
+            return false;
+        }
+
+        const namedGlyphs = glyphs.filter(
+            (glyph): glyph is { name: string } =>
+                typeof glyph?.name === 'string' && glyph.name.length > 0
+        );
+        if (namedGlyphs.length === 0) {
+            return false;
+        }
+
+        this.ensureFilterSource(plugin);
+
+        let offset = 0;
+        let batchSize =
+            GlyphOverviewFilterManager.PYTHON_FILTER_INITIAL_BATCH_SIZE;
+        while (offset < namedGlyphs.length) {
+            if (shouldCancel?.()) {
+                return true;
+            }
+            const batch = namedGlyphs.slice(offset, offset + batchSize);
+            const startedAt = performance.now();
+            this.classifyGlyphs(plugin, batch);
+            const elapsedMs = performance.now() - startedAt;
+            offset += batch.length;
+
+            if (offset < namedGlyphs.length) {
+                if (elapsedMs <= 0) {
+                    batchSize = Math.min(
+                        GlyphOverviewFilterManager.PYTHON_FILTER_MAX_BATCH_SIZE,
+                        batchSize * 2
+                    );
+                } else {
+                    const scaled = Math.round(
+                        batchSize *
+                            (GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS /
+                                elapsedMs)
+                    );
+                    batchSize = Math.max(
+                        1,
+                        Math.min(
+                            GlyphOverviewFilterManager.PYTHON_FILTER_MAX_BATCH_SIZE,
+                            Math.min(batchSize * 2, scaled)
+                        )
+                    );
+                }
+                await this.yieldToMainThread();
+            }
+        }
+        return shouldCancel?.() === true;
     }
 
     private classifyGlyphs(
@@ -3546,9 +3711,10 @@ export class GlyphOverviewFilterManager {
     private async executeFilter(
         plugin: GlyphFilterPlugin,
         _unusedSnapshot: string | null,
-        _unusedBatch: GlyphFilterChangeBatch
+        _unusedBatch: GlyphFilterChangeBatch,
+        shouldCancel?: () => boolean
     ): Promise<FilterExecutionResult> {
-        await this.rebuildFilterCache(plugin);
+        await this.rebuildFilterCache(plugin, shouldCancel);
         return {
             results: plugin.lastResults || [],
             groups: plugin.groups || {},
@@ -3969,6 +4135,7 @@ export class GlyphOverviewFilterManager {
         }
 
         // Run all built-in plugins and user filters to update counts
+        let sliceStart = performance.now();
         for (const plugin of this.getAllLoadedPlugins()) {
             if (generation !== this.openGeneration) {
                 return;
@@ -3982,6 +4149,13 @@ export class GlyphOverviewFilterManager {
                 FULL_FILTER_REBUILD_BATCH,
                 generation
             );
+            if (
+                performance.now() - sliceStart >=
+                GlyphOverviewFilterManager.PYTHON_FILTER_SLICE_BUDGET_MS
+            ) {
+                await this.yieldToMainThread();
+                sliceStart = performance.now();
+            }
         }
     }
 
@@ -4022,13 +4196,20 @@ export class GlyphOverviewFilterManager {
 
         this.inFlightCountRequests += 1;
         let countTimeoutId: number | null = null;
+        let timedOut = false;
         try {
             const countTimeoutMs = this.FILTER_TIMEOUT_MS + 2000;
             const execResult = (await Promise.race([
-                this.executeFilter(plugin, snapshotJson, changeBatch),
+                this.executeFilter(
+                    plugin,
+                    snapshotJson,
+                    changeBatch,
+                    () => timedOut || generation !== this.openGeneration
+                ),
                 new Promise<never>((_, reject) => {
                     countTimeoutId = window.setTimeout(() => {
                         countTimeoutId = null;
+                        timedOut = true;
                         reject(
                             new Error(
                                 `Count refresh timeout after ${countTimeoutMs}ms`

@@ -692,5 +692,73 @@ describe('GlyphOverviewFilterManager combined filters', () => {
             ).not.toThrow();
             expect([...store.keys()]).toEqual([]);
         });
+
+        test('time-slices Python filters across batches and yields between slices', async () => {
+            const { store, pyodide } = createStrictPyodideMock();
+            window.pyodide = pyodide;
+
+            const userFilter = {
+                ...makeFilter('user.sliced', ['glyph.name.changed']),
+                isUserFilter: true,
+                pythonCode:
+                    "EVENT_TYPES = ['glyph.name.changed']\ndef classify_glyph(glyph):\n    return glyph.name.endswith('a')\n"
+            };
+            const glyphs = Array.from({ length: 40 }, (_, i) => ({
+                name: i % 2 === 0 ? `glyph_${i}_a` : `glyph_${i}_b`
+            }));
+
+            const yieldSpy = jest
+                .spyOn(manager, 'yieldToMainThread')
+                .mockImplementation(async () => {
+                    // Globals must be cleaned up before yielding to the browser.
+                    expect([...store.keys()]).toEqual([]);
+                });
+            const classifySpy = jest.spyOn(manager, 'classifyGlyphs');
+
+            const cancelled = await manager.classifyGlyphsChunked(
+                userFilter,
+                glyphs
+            );
+
+            expect(cancelled).toBe(false);
+            expect(yieldSpy.mock.calls.length).toBeGreaterThan(0);
+            expect(classifySpy.mock.calls.length).toBeGreaterThan(1);
+            expect(userFilter.classifications.size).toBe(20);
+            expect([...store.keys()]).toEqual([]);
+        });
+
+        test('aborts time-sliced rebuildFilterCache when openGeneration changes mid-run', async () => {
+            const { pyodide } = createStrictPyodideMock();
+            window.pyodide = pyodide;
+            window.currentFontModel = {
+                glyphs: Array.from({ length: 40 }, (_, i) => ({
+                    name: `glyph_${i}_a`
+                }))
+            };
+            const userFilter = {
+                ...makeFilter('user.cancelled', ['glyph.name.changed']),
+                isUserFilter: true,
+                pythonCode:
+                    "EVENT_TYPES = ['glyph.name.changed']\ndef classify_glyph(glyph):\n    return True\n"
+            };
+
+            jest.spyOn(manager, 'ensurePyodideLoaded').mockResolvedValue(
+                undefined
+            );
+            jest.spyOn(
+                manager,
+                'ensureLocalSparseGlyphsForPythonFilter'
+            ).mockResolvedValue(undefined);
+            jest.spyOn(manager, 'yieldToMainThread').mockImplementationOnce(
+                async () => {
+                    manager.openGeneration += 1;
+                }
+            );
+
+            await manager.rebuildFilterCache(userFilter);
+
+            expect(userFilter.classifications.size).toBeLessThan(40);
+            expect(userFilter.cachedOpenGeneration).toBeUndefined();
+        });
     });
 });
