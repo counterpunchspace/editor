@@ -219,6 +219,17 @@ export function doc_open_json(json: string): number;
 export function doc_parse_metrics_key(raw: string): string;
 
 /**
+ * Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
+ * (`join_bez` curve fitting). Returns JSON array of surviving nodes.
+ */
+export function doc_path_delete_keeping_shape(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number, node_indices_json: string, tolerance: number): boolean;
+
+/**
+ * Reverse a path's contour direction in place inside `RustDoc`.
+ */
+export function doc_path_reverse(handle: number, glyph_idx: number, layer_idx: number, shape_idx: number): boolean;
+
+/**
  * Preflight glyph deletions directly in Rust (`counterpunch_core::preflight`).
  */
 export function doc_preflight_delete_glyphs(handle: number, names_json: string): string;
@@ -260,6 +271,12 @@ export function doc_publish_shared_preview_glyphs(handle: number, glyph_names_js
  * using cached reverse dependency maps. Returns JSON array of mutated glyph names.
  */
 export function doc_recompose_cascade(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, publish_mode: number): string;
+
+/**
+ * Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
+ * and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+ */
+export function doc_recompose_cascade_ex(handle: number, seed_glyphs_json: string, station_id: string | null | undefined, allowed_glyphs_json: string | null | undefined, preserve_glyphs_json: string | null | undefined, skip_self_glyphs_json: string | null | undefined, publish_mode: number): string;
 
 /**
  * Rebuild automatic composites affected by kerning group membership changes.
@@ -698,6 +715,18 @@ export function validate_feature_source_with_full_filter_pipeline(options: any):
 export function version(): string;
 
 /**
+ * Decode a compact `GeometryTopology` string back to JSON using
+ * `counterpunch_core::drawing_geometry`.
+ */
+export function ydoc_decode_geometry_topology(raw: string): string;
+
+/**
+ * Encode a `GeometryTopology` JSON string into its canonical compact string
+ * representation using `counterpunch_core::drawing_geometry`.
+ */
+export function ydoc_encode_geometry_topology(topology_json: string): string;
+
+/**
  * Batch-hydrate local sparse glyphs directly in Rust:
  * 1. Encodes each glyph into a Counterpunch-compliant Yjs v1 shard via `yrs`
  *    (stamping stable node/shape/anchor/guide IDs in place).
@@ -818,12 +847,15 @@ export interface InitOutput {
     readonly doc_object_keys_json: (a: number, b: number, c: number) => [number, number, number, number];
     readonly doc_open_json: (a: number, b: number) => [number, number, number];
     readonly doc_parse_metrics_key: (a: number, b: number) => [number, number, number, number];
+    readonly doc_path_delete_keeping_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number];
+    readonly doc_path_reverse: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_preflight_delete_glyphs: (a: number, b: number, c: number) => [number, number, number, number];
     readonly doc_preflight_manual_component_conversion: (a: number) => [number, number, number, number];
     readonly doc_publish_shared_active_font: (a: number, b: number) => [number, number, number];
     readonly doc_publish_shared_active_font_delta: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly doc_publish_shared_preview_glyphs: (a: number, b: number, c: number) => [number, number, number];
     readonly doc_recompose_cascade: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly doc_recompose_cascade_ex: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_group_membership: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly doc_recompose_for_kerning_pair: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly doc_resolve_ltr_kerning: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => number;
@@ -850,6 +882,8 @@ export interface InitOutput {
     readonly harfrust_shape: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly is_shared_memory_unified_mode: () => number;
     readonly set_shared_memory_unified_mode: (a: number) => void;
+    readonly ydoc_decode_geometry_topology: (a: number, b: number) => [number, number, number, number];
+    readonly ydoc_encode_geometry_topology: (a: number, b: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_batch: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly ydoc_hydrate_local_glyphs_from_shared_worker: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly add_axis_with_master_copies_yjs: (a: number, b: number) => [number, number, number];

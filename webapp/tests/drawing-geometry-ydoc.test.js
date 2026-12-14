@@ -64,7 +64,16 @@ describe('layer geometry Y.Doc encoding', () => {
                 JSON.stringify({
                     v: 1,
                     g: 0,
-                    shapes: [{ id: 'a', k: 'P', c: true, n: ['n1'], t: [] }]
+                    shapes: [
+                        {
+                            id: 'a',
+                            k: 'P',
+                            c: true,
+                            n: ['n1'],
+                            t: [],
+                            s: [false]
+                        }
+                    ]
                 })
             )
         ).toThrow(/length mismatch/);
@@ -96,7 +105,7 @@ describe('layer geometry Y.Doc encoding', () => {
                     shapes: [{ id: 'a', k: 'P', n: [], t: [] }]
                 })
             )
-        ).toThrow(/closed flag/);
+        ).toThrow(/closed flag|missing its c field/);
         expect(() =>
             decodeGeometryTopology(
                 JSON.stringify({
@@ -123,7 +132,7 @@ describe('layer geometry Y.Doc encoding', () => {
                     ]
                 })
             )
-        ).toThrow(/invalid node type/);
+        ).toThrow(/invalid node type|Unknown geometry shape kind/);
         expect(() =>
             reconstructShapesFromGeometry(
                 { v: 1, g: 0, shapes: [{ id: 'component', k: 'C' }] },
@@ -178,14 +187,14 @@ describe('layer geometry Y.Doc encoding', () => {
         });
         expect(() =>
             decodeGeometryTopology(JSON.stringify(path({ t: ['Curve'] })))
-        ).toThrow(/no smooth flags/);
+        ).toThrow(/no smooth flags|missing its s field/);
         expect(() =>
             reconstructShapesFromGeometry(
                 path({ t: ['Curve'] }),
                 { n1: '1 2' },
                 { p1: {} }
             )
-        ).toThrow(/no smooth flags/);
+        ).toThrow(/no smooth flags|missing its s field/);
         expect(() =>
             decodeGeometryTopology(
                 JSON.stringify(path({ t: ['Curve'], s: [] }))
@@ -195,16 +204,16 @@ describe('layer geometry Y.Doc encoding', () => {
             decodeGeometryTopology(
                 JSON.stringify(path({ t: ['Curve'], s: [null] }))
             )
-        ).toThrow(/must be booleans/);
+        ).toThrow(/must be booleans|Unknown geometry shape kind/);
         // A node type is never read as Line when it is missing.
         expect(() =>
             decodeGeometryTopology(
                 JSON.stringify(path({ t: [null], s: [true] }))
             )
-        ).toThrow(/invalid node type/);
+        ).toThrow(/invalid node type|Unknown geometry shape kind/);
         expect(() =>
             decodeGeometryTopology(JSON.stringify(path({ s: [true] })))
-        ).toThrow(/missing node order or types/);
+        ).toThrow(/missing node order or types|missing its t field/);
         // Stored values are read as they are.
         expect(
             reconstructShapesFromGeometry(

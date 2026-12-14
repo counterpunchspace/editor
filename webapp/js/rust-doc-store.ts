@@ -168,6 +168,31 @@ export interface RustDocBackend {
         stationId: string | undefined,
         publishMode: number
     ): string;
+    doc_recompose_cascade_ex?(
+        handle: number,
+        seedGlyphsJson: string,
+        stationId: string | undefined,
+        allowedGlyphsJson: string | undefined,
+        preserveGlyphsJson: string | undefined,
+        skipSelfGlyphsJson: string | undefined,
+        publishMode: number
+    ): string;
+    doc_path_delete_keeping_shape?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number,
+        nodeIndicesJson: string,
+        tolerance: number
+    ): boolean;
+    doc_path_reverse?(
+        handle: number,
+        glyphIdx: number,
+        layerIdx: number,
+        shapeIdx: number
+    ): boolean;
+    ydoc_encode_geometry_topology?(topologyJson: string): string;
+    ydoc_decode_geometry_topology?(raw: string): string;
     doc_recompose_for_kerning_pair?(
         handle: number,
         firstKey: string,
@@ -576,23 +601,121 @@ export function runRustRecomposeCascade(
     handle: number,
     seedGlyphNames: string[],
     stationId?: string,
-    publishMode = 0
+    publishMode = 0,
+    options?: {
+        allowedGlyphNames?: Iterable<string>;
+        preserveGlyphNames?: Iterable<string>;
+        skipSelfGlyphNames?: Iterable<string>;
+    }
 ): string[] | null {
     const backend = getRustDocBackend();
-    if (typeof backend.doc_recompose_cascade !== 'function') {
+    const hasFilter =
+        Boolean(options?.allowedGlyphNames) ||
+        Boolean(options?.preserveGlyphNames) ||
+        Boolean(options?.skipSelfGlyphNames);
+    try {
+        let raw: string;
+        if (hasFilter) {
+            if (typeof backend.doc_recompose_cascade_ex !== 'function') {
+                return null;
+            }
+            raw = backend.doc_recompose_cascade_ex(
+                handle,
+                JSON.stringify(seedGlyphNames),
+                stationId,
+                options?.allowedGlyphNames
+                    ? JSON.stringify(Array.from(options.allowedGlyphNames))
+                    : undefined,
+                options?.preserveGlyphNames
+                    ? JSON.stringify(Array.from(options.preserveGlyphNames))
+                    : undefined,
+                options?.skipSelfGlyphNames
+                    ? JSON.stringify(Array.from(options.skipSelfGlyphNames))
+                    : undefined,
+                publishMode
+            );
+        } else {
+            if (typeof backend.doc_recompose_cascade !== 'function') {
+                return null;
+            }
+            raw = backend.doc_recompose_cascade(
+                handle,
+                JSON.stringify(seedGlyphNames),
+                stationId,
+                publishMode
+            );
+        }
+        const mutated = raw ? (JSON.parse(raw) as string[]) : [];
+        if (mutated.length > 0) {
+            syncReadWindowAfterRustMutation(handle, mutated);
+        }
+        return mutated;
+    } catch {
         return null;
     }
-    const raw = backend.doc_recompose_cascade(
-        handle,
-        JSON.stringify(seedGlyphNames),
-        stationId,
-        publishMode
-    );
-    const mutated = raw ? (JSON.parse(raw) as string[]) : [];
-    if (mutated.length > 0) {
-        syncReadWindowAfterRustMutation(handle, mutated);
+}
+
+export function runRustPreflightManualComponentConversion(handle: number): {
+    convertibleGlyphNames: string[];
+    compositeGlyphCount: number;
+} | null {
+    const backend = getRustDocBackend();
+    if (
+        typeof backend.doc_preflight_manual_component_conversion !== 'function'
+    ) {
+        return null;
     }
-    return mutated;
+    try {
+        const raw = backend.doc_preflight_manual_component_conversion(handle);
+        if (!raw || raw === 'null') return null;
+        const parsed = JSON.parse(raw) as {
+            convertible_glyph_names?: string[];
+            composite_glyph_count?: number;
+        };
+        if (!Array.isArray(parsed.convertible_glyph_names)) return null;
+        return {
+            convertibleGlyphNames: parsed.convertible_glyph_names,
+            compositeGlyphCount: parsed.composite_glyph_count ?? 0
+        };
+    } catch {
+        return null;
+    }
+}
+
+export function runRustOutlineCompatibility(
+    handle: number,
+    glyphName: string
+): {
+    compatible: boolean;
+    drawingCount: number;
+    referenceDrawingId?: string;
+    incompatibleDrawingIds: string[];
+} | null {
+    const backend = getRustDocBackend();
+    if (typeof backend.doc_calculate_outline_compatibility !== 'function') {
+        return null;
+    }
+    try {
+        const raw = backend.doc_calculate_outline_compatibility(
+            handle,
+            glyphName
+        );
+        if (!raw || raw === 'null') return null;
+        const parsed = JSON.parse(raw) as {
+            compatible: boolean;
+            drawing_count: number;
+            reference_drawing_id?: string | null;
+            incompatible_drawing_ids: string[];
+        };
+        return {
+            compatible: parsed.compatible,
+            drawingCount: parsed.drawing_count,
+            referenceDrawingId: parsed.reference_drawing_id ?? undefined,
+            incompatibleDrawingIds: parsed.incompatible_drawing_ids
+        };
+    } catch {
+        return null;
+    }
 }
 
 export function runRustRecomposeForKerningPair(

@@ -42,7 +42,7 @@ use font_introspection::{MAX_LIST_SIZE, MAX_QUERY_COUNT, MAX_REQUEST_BYTES};
 mod interpolation;
 
 // A drawing's outline as the Y.Doc stores it (port of drawing-geometry-ydoc.ts)
-mod drawing_geometry;
+use counterpunch_core::drawing_geometry;
 
 // Rust-authored Yjs batch operations for master add / reinterpolation
 mod batch_yjs_ops;
@@ -60,7 +60,7 @@ mod path_boolean;
 mod cache_memory;
 
 // Quality gate for outside Yjs update bytes
-mod update_integrity;
+use counterpunch_core::update_integrity;
 
 /// Acquire a global cache mutex, recovering from `PoisonError` so a single
 /// unexpected panic never permanently wedges subsequent WASM calls or tests.

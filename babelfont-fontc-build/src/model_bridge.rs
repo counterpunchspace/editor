@@ -1695,3 +1695,166 @@ pub fn doc_convert_matching_manual_components(
         serde_json::to_string(&converted).map_err(err_to_js)
     })
 }
+
+/// Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
+/// and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+#[wasm_bindgen]
+pub fn doc_recompose_cascade_ex(
+    handle: u32,
+    seed_glyphs_json: &str,
+    station_id: Option<String>,
+    allowed_glyphs_json: Option<String>,
+    preserve_glyphs_json: Option<String>,
+    skip_self_glyphs_json: Option<String>,
+    publish_mode: u8,
+) -> Result<String, JsValue> {
+    let seeds: Vec<SmolStr> = parse_string_list_json(seed_glyphs_json)?
+        .into_iter()
+        .map(SmolStr::from)
+        .collect();
+    if seeds.is_empty() {
+        return Ok("[]".to_string());
+    }
+    let allowed: Option<HashSet<SmolStr>> = match allowed_glyphs_json {
+        Some(ref j) if !j.is_empty() => Some(
+            parse_string_list_json(j)?
+                .into_iter()
+                .map(SmolStr::from)
+                .collect(),
+        ),
+        _ => None,
+    };
+    let preserve: Option<HashSet<SmolStr>> = match preserve_glyphs_json {
+        Some(ref j) if !j.is_empty() => Some(
+            parse_string_list_json(j)?
+                .into_iter()
+                .map(SmolStr::from)
+                .collect(),
+        ),
+        _ => None,
+    };
+    let skip_self: Option<HashSet<SmolStr>> = match skip_self_glyphs_json {
+        Some(ref j) if !j.is_empty() => Some(
+            parse_string_list_json(j)?
+                .into_iter()
+                .map(SmolStr::from)
+                .collect(),
+        ),
+        _ => None,
+    };
+    with_doc_mut_result(handle, || "[]".to_string(), |doc| {
+        let maps = doc.dependency_maps().map_err(err_to_js)?;
+        let opts = counterpunch_core::recomposition::RecomposeOptions {
+            allowed_glyphs: allowed.as_ref(),
+            preserve_glyphs: preserve.as_ref(),
+            skip_self_glyphs: skip_self.as_ref(),
+        };
+        let (cascaded, modified) = doc
+            .with_layer_mut(|layer| {
+                counterpunch_core::recomposition::recompose_cascade_with_options(
+                    layer,
+                    &seeds,
+                    station_id.as_deref(),
+                    &maps,
+                    &opts,
+                )
+            })
+            .map_err(err_to_js)?;
+        publish_modified_glyphs_from_doc(doc, &modified, publish_mode);
+        let out: Vec<&str> = cascaded.iter().map(|s| s.as_str()).collect();
+        serde_json::to_string(&out).map_err(err_to_js)
+    })
+}
+
+/// Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
+/// (`join_bez` curve fitting). Returns JSON array of surviving nodes.
+#[wasm_bindgen]
+pub fn doc_path_delete_keeping_shape(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+    node_indices_json: &str,
+    tolerance: f64,
+) -> Result<bool, JsValue> {
+    let indices: Vec<usize> = serde_json::from_str(node_indices_json).map_err(err_to_js)?;
+    if indices.is_empty() {
+        return Ok(false);
+    }
+    with_doc_mut_result(handle, || false, |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok(false);
+        };
+        let (changed, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
+                    return false;
+                };
+                let Some(d) = g.layers.get_mut(layer_idx) else {
+                    return false;
+                };
+                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
+                    return false;
+                };
+                let tol = if tolerance.is_finite() && tolerance > 0.0 {
+                    tolerance
+                } else {
+                    1000.0
+                };
+                p.delete_keeping_shape(&indices, tol).is_ok()
+            })
+            .map_err(err_to_js)?;
+        Ok(changed)
+    })
+}
+
+/// Reverse a path's contour direction in place inside `RustDoc`.
+#[wasm_bindgen]
+pub fn doc_path_reverse(
+    handle: u32,
+    glyph_idx: usize,
+    layer_idx: usize,
+    shape_idx: usize,
+) -> Result<bool, JsValue> {
+    with_doc_mut_result(handle, || false, |doc| {
+        let Some(glyph_name) = doc.glyphs.get(glyph_idx).and_then(|s| s.name()).map(SmolStr::new)
+        else {
+            return Ok(false);
+        };
+        let (changed, _) = doc
+            .with_layer_mut(|layer| {
+                let Some(g) = layer.get_glyph_mut(glyph_name.as_str()) else {
+                    return false;
+                };
+                let Some(d) = g.layers.get_mut(layer_idx) else {
+                    return false;
+                };
+                let Some(babelfont::Shape::Path(p)) = d.shapes.get_mut(shape_idx) else {
+                    return false;
+                };
+                p.reverse();
+                true
+            })
+            .map_err(err_to_js)?;
+        Ok(changed)
+    })
+}
+
+/// Encode a `GeometryTopology` JSON string into its canonical compact string
+/// representation using `counterpunch_core::drawing_geometry`.
+#[wasm_bindgen]
+pub fn ydoc_encode_geometry_topology(topology_json: &str) -> Result<String, JsValue> {
+    let topology: counterpunch_core::drawing_geometry::GeometryTopology =
+        serde_json::from_str(topology_json).map_err(err_to_js)?;
+    counterpunch_core::drawing_geometry::encode_geometry_topology(&topology).map_err(err_to_js)
+}
+
+/// Decode a compact `GeometryTopology` string back to JSON using
+/// `counterpunch_core::drawing_geometry`.
+#[wasm_bindgen]
+pub fn ydoc_decode_geometry_topology(raw: &str) -> Result<String, JsValue> {
+    let topology =
+        counterpunch_core::drawing_geometry::decode_geometry_topology(raw).map_err(err_to_js)?;
+    serde_json::to_string(&topology).map_err(err_to_js)
+}

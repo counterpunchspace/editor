@@ -1072,6 +1072,28 @@ impl RustDoc {
         }
         if !map.contains_key("masters") {
             map.insert("masters".to_string(), Value::Array(Vec::new()));
+        } else if let Some(Value::Array(masters)) = map.get_mut("masters") {
+            for m in masters.iter_mut() {
+                if let Some(mo) = m.as_object_mut() {
+                    if let Some(Value::String(s)) = mo.get("name").cloned() {
+                        let mut i18n = Map::new();
+                        i18n.insert("dflt".to_string(), Value::String(s));
+                        mo.insert("name".to_string(), Value::Object(i18n));
+                    }
+                    if !mo.contains_key("metrics") {
+                        mo.insert("metrics".to_string(), Value::Object(Map::new()));
+                    }
+                    if !mo.contains_key("location") {
+                        mo.insert("location".to_string(), Value::Object(Map::new()));
+                    }
+                    if !mo.contains_key("kerning") {
+                        mo.insert("kerning".to_string(), Value::Object(Map::new()));
+                    }
+                    if !mo.contains_key("guides") {
+                        mo.insert("guides".to_string(), Value::Array(Vec::new()));
+                    }
+                }
+            }
         }
         map.insert("glyphs".to_string(), Value::Array(Vec::new()));
         let mut root = Value::Object(map);

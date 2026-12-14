@@ -1056,6 +1056,43 @@ export function doc_parse_metrics_key(raw) {
 }
 
 /**
+ * Delete nodes from a path in Rust using canonical `babelfont::Path::delete_keeping_shape`
+ * (`join_bez` curve fitting). Returns JSON array of surviving nodes.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @param {string} node_indices_json
+ * @param {number} tolerance
+ * @returns {boolean}
+ */
+export function doc_path_delete_keeping_shape(handle, glyph_idx, layer_idx, shape_idx, node_indices_json, tolerance) {
+    const ptr0 = passStringToWasm0(node_indices_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.doc_path_delete_keeping_shape(handle, glyph_idx, layer_idx, shape_idx, ptr0, len0, tolerance);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
+ * Reverse a path's contour direction in place inside `RustDoc`.
+ * @param {number} handle
+ * @param {number} glyph_idx
+ * @param {number} layer_idx
+ * @param {number} shape_idx
+ * @returns {boolean}
+ */
+export function doc_path_reverse(handle, glyph_idx, layer_idx, shape_idx) {
+    const ret = wasm.doc_path_reverse(handle, glyph_idx, layer_idx, shape_idx);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return ret[0] !== 0;
+}
+
+/**
  * Preflight glyph deletions directly in Rust (`counterpunch_core::preflight`).
  * @param {number} handle
  * @param {string} names_json
@@ -1194,6 +1231,47 @@ export function doc_recompose_cascade(handle, seed_glyphs_json, station_id, publ
         return getStringFromWasm0(ptr3, len3);
     } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+    }
+}
+
+/**
+ * Scoped cascading recomposition supporting `allowed_glyphs`, `preserve_glyphs`,
+ * and `skip_self_glyphs` (so live drags with visible-scope filtering run 100% in Rust).
+ * @param {number} handle
+ * @param {string} seed_glyphs_json
+ * @param {string | null | undefined} station_id
+ * @param {string | null | undefined} allowed_glyphs_json
+ * @param {string | null | undefined} preserve_glyphs_json
+ * @param {string | null | undefined} skip_self_glyphs_json
+ * @param {number} publish_mode
+ * @returns {string}
+ */
+export function doc_recompose_cascade_ex(handle, seed_glyphs_json, station_id, allowed_glyphs_json, preserve_glyphs_json, skip_self_glyphs_json, publish_mode) {
+    let deferred7_0;
+    let deferred7_1;
+    try {
+        const ptr0 = passStringToWasm0(seed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        var ptr1 = isLikeNone(station_id) ? 0 : passStringToWasm0(station_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        var ptr2 = isLikeNone(allowed_glyphs_json) ? 0 : passStringToWasm0(allowed_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len2 = WASM_VECTOR_LEN;
+        var ptr3 = isLikeNone(preserve_glyphs_json) ? 0 : passStringToWasm0(preserve_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len3 = WASM_VECTOR_LEN;
+        var ptr4 = isLikeNone(skip_self_glyphs_json) ? 0 : passStringToWasm0(skip_self_glyphs_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len4 = WASM_VECTOR_LEN;
+        const ret = wasm.doc_recompose_cascade_ex(handle, ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, publish_mode);
+        var ptr6 = ret[0];
+        var len6 = ret[1];
+        if (ret[3]) {
+            ptr6 = 0; len6 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred7_0 = ptr6;
+        deferred7_1 = len6;
+        return getStringFromWasm0(ptr6, len6);
+    } finally {
+        wasm.__wbindgen_free(deferred7_0, deferred7_1, 1);
     }
 }
 
@@ -2818,6 +2896,60 @@ export function version() {
         return getStringFromWasm0(ret[0], ret[1]);
     } finally {
         wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+    }
+}
+
+/**
+ * Decode a compact `GeometryTopology` string back to JSON using
+ * `counterpunch_core::drawing_geometry`.
+ * @param {string} raw
+ * @returns {string}
+ */
+export function ydoc_decode_geometry_topology(raw) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(raw, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.ydoc_decode_geometry_topology(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+    }
+}
+
+/**
+ * Encode a `GeometryTopology` JSON string into its canonical compact string
+ * representation using `counterpunch_core::drawing_geometry`.
+ * @param {string} topology_json
+ * @returns {string}
+ */
+export function ydoc_encode_geometry_topology(topology_json) {
+    let deferred3_0;
+    let deferred3_1;
+    try {
+        const ptr0 = passStringToWasm0(topology_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.ydoc_encode_geometry_topology(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+            ptr2 = 0; len2 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+    } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
     }
 }
 

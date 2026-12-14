@@ -387,6 +387,15 @@ pub fn recompose_cascade(
     recompose_cascade_with_maps(layer, seed_glyphs, station_filter, &maps)
 }
 
+/// Optional scope filters for [`recompose_cascade_with_options`], matching the
+/// browser editor's visible-scope live-drag and preserve-glyph contracts.
+#[derive(Debug, Clone, Default)]
+pub struct RecomposeOptions<'a> {
+    pub allowed_glyphs: Option<&'a HashSet<SmolStr>>,
+    pub preserve_glyphs: Option<&'a HashSet<SmolStr>>,
+    pub skip_self_glyphs: Option<&'a HashSet<SmolStr>>,
+}
+
 /// Same as [`recompose_cascade`], but reuses precomputed [`DependencyMaps`] for
 /// O(affected_glyphs) live-drag ticks without rescanning the entire font.
 pub fn recompose_cascade_with_maps(
@@ -394,6 +403,24 @@ pub fn recompose_cascade_with_maps(
     seed_glyphs: &[SmolStr],
     station_filter: Option<&str>,
     maps: &DependencyMaps,
+) -> BTreeSet<SmolStr> {
+    recompose_cascade_with_options(
+        layer,
+        seed_glyphs,
+        station_filter,
+        maps,
+        &RecomposeOptions::default(),
+    )
+}
+
+/// Full-featured cascading recomposition with precomputed [`DependencyMaps`]
+/// and optional `allowed_glyphs` / `preserve_glyphs` / `skip_self_glyphs` filters.
+pub fn recompose_cascade_with_options(
+    layer: &mut FontLayer,
+    seed_glyphs: &[SmolStr],
+    station_filter: Option<&str>,
+    maps: &DependencyMaps,
+    options: &RecomposeOptions<'_>,
 ) -> BTreeSet<SmolStr> {
     if seed_glyphs.is_empty() {
         return BTreeSet::new();
@@ -407,9 +434,18 @@ pub fn recompose_cascade_with_maps(
     let mut queued: HashSet<SmolStr> = HashSet::new();
 
     // First, if any seed itself is an automatic composite (e.g. component swapped or
-    // toggled on), recompute it directly.
+    // toggled on), recompute it directly unless skipped/preserved.
     for seed in seed_glyphs {
-        if recompute_single_glyph_automatic_drawings(layer, seed, station_filter) {
+        let allow_self = options
+            .allowed_glyphs
+            .map_or(true, |set| set.contains(seed))
+            && !options
+                .preserve_glyphs
+                .is_some_and(|set| set.contains(seed))
+            && !options
+                .skip_self_glyphs
+                .is_some_and(|set| set.contains(seed));
+        if allow_self && recompute_single_glyph_automatic_drawings(layer, seed, station_filter) {
             mutated.insert(seed.clone());
         }
         if queued.insert(seed.clone()) {
@@ -430,6 +466,18 @@ pub fn recompose_cascade_with_maps(
         // 1. Automatic composite dependents of `source`
         if let Some(comp_deps) = comp_rev.get(&source) {
             for dep in comp_deps {
+                if options
+                    .allowed_glyphs
+                    .is_some_and(|set| !set.contains(dep))
+                {
+                    continue;
+                }
+                if options
+                    .preserve_glyphs
+                    .is_some_and(|set| set.contains(dep))
+                {
+                    continue;
+                }
                 let is_auto = layer.get_glyph(dep).is_some_and(|g| {
                     g.layers.iter().any(|d| {
                         station_filter.map_or(true, |sid| drawing_station_id(d) == Some(sid))
@@ -443,9 +491,6 @@ pub fn recompose_cascade_with_maps(
                 if changed {
                     mutated.insert(dep.clone());
                 }
-                // Always propagate through automatic composites even if width/tx didn't
-                // change (e.g. a base's outline moved, shifting the composite's effective LSB
-                // for downstream metrics-key dependents like `m` with `=adieresis`).
                 if queued.insert(dep.clone()) {
                     queue.push_back(dep.clone());
                 }
@@ -455,6 +500,18 @@ pub fn recompose_cascade_with_maps(
         // 2. Metrics-key dependents of `source`
         if let Some(metric_deps) = metrics_rev.get(&source) {
             for dep in metric_deps {
+                if options
+                    .allowed_glyphs
+                    .is_some_and(|set| !set.contains(dep))
+                {
+                    continue;
+                }
+                if options
+                    .preserve_glyphs
+                    .is_some_and(|set| set.contains(dep))
+                {
+                    continue;
+                }
                 if recompute_single_glyph_metrics_keys(layer, dep, station_filter) {
                     mutated.insert(dep.clone());
                     if queued.insert(dep.clone()) {

@@ -21,6 +21,10 @@ pub mod compile;
 #[cfg(feature = "shaping")]
 pub mod shaping;
 #[cfg(feature = "ydoc")]
+pub mod drawing_geometry;
+#[cfg(feature = "ydoc")]
+pub mod update_integrity;
+#[cfg(feature = "ydoc")]
 pub mod ydoc;
 
 pub use error::{CoreError, CoreResult};

@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashSet;
 
-pub(crate) const GEOMETRY_TOPOLOGY_VERSION: u64 = 1;
-pub(crate) const DRAWING_GEOMETRY_TOPOLOGY_KEY: &str = "geometryTopology";
-pub(crate) const DRAWING_NODE_POSITIONS_KEY: &str = "nodePositionsById";
-pub(crate) const DRAWING_SHAPE_DATA_KEY: &str = "shapeDataById";
+pub const GEOMETRY_TOPOLOGY_VERSION: u64 = 1;
+pub const DRAWING_GEOMETRY_TOPOLOGY_KEY: &str = "geometryTopology";
+pub const DRAWING_NODE_POSITIONS_KEY: &str = "nodePositionsById";
+pub const DRAWING_SHAPE_DATA_KEY: &str = "shapeDataById";
 
 const PATH_KIND: &str = "P";
 const COMPONENT_KIND: &str = "C";
@@ -29,7 +29,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// writes them in JS, so both encode a topology to the same string.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum TopologyShape {
+pub enum TopologyShape {
     Path {
         id: String,
         k: String,
@@ -53,7 +53,7 @@ impl TopologyShape {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct GeometryTopology {
+pub struct GeometryTopology {
     pub v: u64,
     pub g: u64,
     pub shapes: Vec<TopologyShape>,
@@ -62,7 +62,7 @@ pub(crate) struct GeometryTopology {
 /// A drawing's shapes split for the Y.Doc. `positions` and `shape_data`
 /// keep the order JS writes them in.
 #[derive(Debug)]
-pub(crate) struct SplitGeometry {
+pub struct SplitGeometry {
     pub topology: GeometryTopology,
     pub positions: Vec<(String, String)>,
     pub shape_data: Vec<(String, JsonMap<String, JsonValue>)>,
@@ -173,7 +173,7 @@ fn assert_valid_topology(topology: &GeometryTopology) -> Result<(), String> {
 }
 
 /// `encodeGeometryTopology`: the topology as the JSON string JS writes.
-pub(crate) fn encode_geometry_topology(topology: &GeometryTopology) -> Result<String, String> {
+pub fn encode_geometry_topology(topology: &GeometryTopology) -> Result<String, String> {
     if topology.v != GEOMETRY_TOPOLOGY_VERSION {
         return Err(format!("Unknown geometry topology version {}.", topology.v));
     }
@@ -182,7 +182,7 @@ pub(crate) fn encode_geometry_topology(topology: &GeometryTopology) -> Result<St
 }
 
 /// `decodeGeometryTopology`: a stored topology, refused when it is not one.
-pub(crate) fn decode_geometry_topology(raw: &str) -> Result<GeometryTopology, String> {
+pub fn decode_geometry_topology(raw: &str) -> Result<GeometryTopology, String> {
     let parsed: JsonValue =
         serde_json::from_str(raw).map_err(|_| "geometryTopology is not valid JSON.".to_string())?;
     if parsed.get("v").and_then(JsonValue::as_u64) != Some(GEOMETRY_TOPOLOGY_VERSION) {
@@ -254,7 +254,7 @@ fn written_ids(shapes: &[JsonValue]) -> HashSet<String> {
 /// without a string `nodetype`, a path without a boolean `closed`, and a
 /// coordinate that is not a number. A missing `smooth` is `false`, as
 /// Babelfont leaves it out when it is.
-pub(crate) fn split_shapes_for_ydoc(
+pub fn split_shapes_for_ydoc(
     shapes: &[JsonValue],
     stored: Option<&GeometryTopology>,
     new_id: &mut dyn FnMut() -> String,
@@ -379,7 +379,7 @@ pub(crate) fn split_shapes_for_ydoc(
 
 /// The generation a newly split topology gets: one more than the stored
 /// one when its shapes changed (or when there is none), else the same.
-pub(crate) fn next_generation(stored: Option<&GeometryTopology>, shapes: &[TopologyShape]) -> u64 {
+pub fn next_generation(stored: Option<&GeometryTopology>, shapes: &[TopologyShape]) -> u64 {
     match stored {
         Some(stored) if stored.shapes == shapes => stored.g,
         Some(stored) => stored.g + 1,

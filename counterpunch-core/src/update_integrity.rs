@@ -26,15 +26,15 @@ use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
 use yrs::{DeleteSet, OffsetKind, ReadTxn, StateVector, TransactionMut, Update, ID};
 
 /// Prefix of the error string for an update that depends on missing clocks.
-pub(crate) const CLOCK_GAP_ERROR: &str = "ClockGapError";
+pub const CLOCK_GAP_ERROR: &str = "ClockGapError";
 /// Prefix of the error string for a document an earlier apply left damaged.
-pub(crate) const BROKEN_DOCUMENT_ERROR: &str = "BrokenDocumentError";
+pub const BROKEN_DOCUMENT_ERROR: &str = "BrokenDocumentError";
 
 /// Documents whose state can no longer be trusted, with the reason.
 static BROKEN_DOCUMENTS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 fn lock_broken_documents() -> std::sync::MutexGuard<'static, Option<HashMap<String, String>>> {
-    crate::lock_unpoisoned(&BROKEN_DOCUMENTS)
+    BROKEN_DOCUMENTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn clock_gap(document_id: &str, detail: String) -> String {
@@ -61,13 +61,13 @@ fn mark_document_broken(document_id: &str, reason: &str) {
 }
 
 /// A document seeded again from a whole state starts clean.
-pub(crate) fn clear_broken_document(document_id: &str) {
+pub fn clear_broken_document(document_id: &str) {
     if let Some(broken) = lock_broken_documents().as_mut() {
         broken.remove(document_id);
     }
 }
 
-pub(crate) fn clear_all_broken_documents() {
+pub fn clear_all_broken_documents() {
     *lock_broken_documents() = None;
 }
 
@@ -96,14 +96,14 @@ fn assert_no_pending_state<T: ReadTxn>(txn: &T, document_id: &str) -> Result<(),
 
 /// Pre-decoded update + extracted structural metadata so binary parsing and
 /// `BROKEN_DOCUMENTS` checks run outside any global Y.Doc mutex (CW-05).
-pub(crate) struct PreparedUpdate {
+pub struct PreparedUpdate {
     decoded: Update,
     client_segments: Vec<(ClientID, u32, u32)>,
     references: Vec<ID>,
     delete_set: DeleteSet,
 }
 
-pub(crate) enum PreparedApplyError {
+pub enum PreparedApplyError {
     /// Refused before `txn.apply_update` — document is unchanged.
     PreApply(String),
     /// `txn.apply_update` left pending state — caller must mark document broken
@@ -391,7 +391,7 @@ impl PreparedUpdate {
 
 /// CW-05 pre-lock step: check `BROKEN_DOCUMENTS` and decode the binary update
 /// before acquiring any global Y.Doc mutex.
-pub(crate) fn prepare_update_for_apply(
+pub fn prepare_update_for_apply(
     update: &[u8],
     document_id: &str,
 ) -> Result<PreparedUpdate, String> {
@@ -408,7 +408,7 @@ pub(crate) fn prepare_update_for_apply(
 
 /// CW-05 in-lock step: verify clock bounds and apply an already-decoded update
 /// without touching `BROKEN_DOCUMENTS` or performing binary decoding.
-pub(crate) fn apply_prepared_update_in_txn(
+pub fn apply_prepared_update_in_txn(
     txn: &mut TransactionMut,
     prepared: PreparedUpdate,
     document_id: &str,
@@ -427,7 +427,7 @@ pub(crate) fn apply_prepared_update_in_txn(
 
 /// CW-05 post-lock step: mark `document_id` broken in `BROKEN_DOCUMENTS` after
 /// the caller has dropped its outer Y.Doc mutex.
-pub(crate) fn finish_prepared_apply(
+pub fn finish_prepared_apply(
     document_id: &str,
     result: Result<(), PreparedApplyError>,
 ) -> Result<(), String> {
@@ -447,7 +447,7 @@ pub(crate) fn finish_prepared_apply(
 /// Callers that hold a global Y.Doc mutex must instead use
 /// `prepare_update_for_apply` -> `apply_prepared_update_in_txn` ->
 /// `finish_prepared_apply` so `BROKEN_DOCUMENTS` is never nested under a doc lock.
-pub(crate) fn apply_update_with_integrity(
+pub fn apply_update_with_integrity(
     txn: &mut TransactionMut,
     update: &[u8],
     document_id: &str,

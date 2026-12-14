@@ -28,6 +28,9 @@ import {
     registerRustDocForGC,
     retainRustDocToken,
     runRustMoveAnchorAndCascade,
+    runRustMoveNodeAndCascade,
+    runRustOutlineCompatibility,
+    runRustPreflightManualComponentConversion,
     runRustRecomposeCascade,
     runRustRecomposeForKerningGroupMembership,
     runRustRecomposeForKerningPair,
@@ -5768,6 +5771,44 @@ export class Node extends ArrayElementBase<Babelfont.Node, Path> {
                 suppressModelRecordingDepth > 0 ||
                 !isModelTrackChangesEnabled(this)
             ) {
+                const drawing = getDrawingForSelectableObject(this);
+                const shapeIdx = getPathIndex(path, 'shapes');
+                const addr = (
+                    drawing as unknown as {
+                        _getRustDocAddress?: () => {
+                            handle: number;
+                            glyphIdx: number;
+                            layerIdx: number;
+                        } | null;
+                    }
+                )?._getRustDocAddress?.();
+                if (addr && shapeIdx !== null) {
+                    const nextX = axis === 'x' ? value : this.x;
+                    const nextY = axis === 'y' ? value : this.y;
+                    const mutated = runRustMoveNodeAndCascade(
+                        addr.handle,
+                        addr.glyphIdx,
+                        addr.layerIdx,
+                        shapeIdx,
+                        this._index,
+                        nextX,
+                        nextY,
+                        0
+                    );
+                    if (mutated) {
+                        drawing?.invalidateLayoutCache();
+                        const font = drawing?.parent()?.parent() as Font | null;
+                        for (const name of mutated) {
+                            const g = font?.findGlyph(name);
+                            if (g) {
+                                for (const d of g.drawings || []) {
+                                    d.invalidateLayoutCache();
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 this.data[axis] = value;
                 recomputeMetricsKeysForSelectableObject(this);
                 return;
@@ -7426,7 +7467,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
                 );
                 if (mutated) {
                     drawing.invalidateLayoutCache();
-                    const font = drawing.getFont();
+                    const font = drawing.parent()?.parent() as Font | null;
                     for (const name of mutated) {
                         const g = font?.findGlyph(name);
                         if (g) {
@@ -7475,7 +7516,7 @@ export class Anchor extends ArrayElementBase<AnchorData, Drawing> {
                 );
                 if (mutated) {
                     drawing.invalidateLayoutCache();
-                    const font = drawing.getFont();
+                    const font = drawing.parent()?.parent() as Font | null;
                     for (const name of mutated) {
                         const g = font?.findGlyph(name);
                         if (g) {
@@ -15103,7 +15144,12 @@ export class Font extends ModelBase {
 
     private _tryRunRustRecomposeCascade(
         seedGlyphNames: Iterable<string>,
-        stationId?: string
+        stationId?: string,
+        options?: {
+            allowedGlyphNames?: Set<string>;
+            preserveGlyphNames?: Set<string>;
+            skipSelfGlyphNames?: Set<string>;
+        }
     ): Set<string> | null {
         if (this._docHandle <= 0) {
             return null;
@@ -15122,7 +15168,8 @@ export class Font extends ModelBase {
                 this._docHandle,
                 seeds,
                 stationId,
-                0
+                0,
+                options
             );
             if (!mutated) {
                 return null;
@@ -15156,10 +15203,7 @@ export class Font extends ModelBase {
             this._docHandle > 0 &&
             (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
             changedGlyphNames &&
-            changedGlyphNames.size > 0 &&
-            !options?.allowedGlyphNames &&
-            !options?.preserveGlyphNames &&
-            !options?.skipSelfGlyphNames
+            changedGlyphNames.size > 0
         ) {
             const preferredDrawingId = options?.preferredDrawingId ?? null;
             const preferredSourceGlyphName =
@@ -15173,7 +15217,12 @@ export class Font extends ModelBase {
                     : undefined;
             const rustResult = this._tryRunRustRecomposeCascade(
                 changedGlyphNames,
-                preferredStationId
+                preferredStationId,
+                {
+                    allowedGlyphNames: options?.allowedGlyphNames,
+                    preserveGlyphNames: options?.preserveGlyphNames,
+                    skipSelfGlyphNames: options?.skipSelfGlyphNames
+                }
             );
             if (rustResult !== null) {
                 recordCompileBenchRecomposition(
@@ -15710,6 +15759,14 @@ export class Font extends ModelBase {
         convertibleGlyphNames: string[];
         compositeGlyphCount: number;
     } {
+        if (this._docHandle > 0) {
+            const rustPreflight = runRustPreflightManualComponentConversion(
+                this._docHandle
+            );
+            if (rustPreflight) {
+                return rustPreflight;
+            }
+        }
         const sourceDataCache = new WeakMap<
             object,
             AutomaticCompositionSourceData
@@ -15974,12 +16031,16 @@ export class Font extends ModelBase {
                 (suppressModelRecordingDepth > 0 || !this._trackChanges) &&
                 changedGlyphNames &&
                 changedGlyphNames.size > 0 &&
-                !options?.allowedGlyphNames &&
-                !options?.preserveGlyphNames &&
                 !skipCompositeRebuild
             ) {
-                const rustResult =
-                    this._tryRunRustRecomposeCascade(changedGlyphNames);
+                const rustResult = this._tryRunRustRecomposeCascade(
+                    changedGlyphNames,
+                    undefined,
+                    {
+                        allowedGlyphNames: options?.allowedGlyphNames,
+                        preserveGlyphNames: options?.preserveGlyphNames
+                    }
+                );
                 if (rustResult !== null) {
                     return rustResult;
                 }

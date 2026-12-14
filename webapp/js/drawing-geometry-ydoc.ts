@@ -9,6 +9,7 @@
 
 import * as Y from 'yjs';
 import { recordCollabTrace } from './collab-trace';
+import { getRustDocBackend } from './rust-doc-store';
 import {
     isPlainObject,
     isYArray,
@@ -181,111 +182,25 @@ export function decodePackedXY(packed: unknown): { x: number; y: number } {
 }
 
 export function encodeGeometryTopology(topology: GeometryTopology): string {
-    if (topology.v !== GEOMETRY_TOPOLOGY_VERSION) {
-        throw new TypeError(`Unknown geometry topology version ${topology.v}.`);
+    const backend = getRustDocBackend();
+    try {
+        return backend.ydoc_encode_geometry_topology!(JSON.stringify(topology));
+    } catch (err) {
+        throw new TypeError(err instanceof Error ? err.message : String(err));
     }
-    assertValidTopology(topology);
-    return JSON.stringify(topology);
 }
 
 export function decodeGeometryTopology(raw: unknown): GeometryTopology {
     if (typeof raw !== 'string') {
         throw new TypeError('geometryTopology must be a JSON string.');
     }
-    let parsed: unknown;
+    const backend = getRustDocBackend();
     try {
-        parsed = JSON.parse(raw);
-    } catch {
-        throw new TypeError('geometryTopology is not valid JSON.');
-    }
-    if (!isPlainObject(parsed) || parsed.v !== GEOMETRY_TOPOLOGY_VERSION) {
-        throw new TypeError('Unknown or missing geometry topology version.');
-    }
-    if (
-        typeof parsed.g !== 'number' ||
-        !Number.isSafeInteger(parsed.g) ||
-        parsed.g < 0
-    ) {
-        throw new TypeError('geometryTopology is missing a valid generation.');
-    }
-    if (!Array.isArray(parsed.shapes)) {
-        throw new TypeError('geometryTopology.shapes must be an array.');
-    }
-    const topology = parsed as GeometryTopology;
-    assertValidTopology(topology);
-    return topology;
-}
-
-function assertValidTopology(topology: GeometryTopology): void {
-    if (!Number.isSafeInteger(topology.g) || topology.g < 0) {
-        throw new TypeError(
-            'geometryTopology generation must be a non-negative integer.'
-        );
-    }
-    const shapeIds = new Set<string>();
-    const nodeIds = new Set<string>();
-    for (const shape of topology.shapes) {
-        if (!shape || typeof shape.id !== 'string' || !shape.id) {
-            throw new TypeError('Each geometry shape must have a string id.');
-        }
-        if (shapeIds.has(shape.id)) {
-            throw new TypeError(`Duplicate shape id ${shape.id}.`);
-        }
-        shapeIds.add(shape.id);
-        if (shape.k === PATH_KIND) {
-            if (typeof shape.c !== 'boolean') {
-                throw new TypeError(
-                    `Path ${shape.id} closed flag must be a boolean.`
-                );
-            }
-            if (!Array.isArray(shape.n) || !Array.isArray(shape.t)) {
-                throw new TypeError(
-                    `Path ${shape.id} is missing node order or types.`
-                );
-            }
-            if (shape.n.length !== shape.t.length) {
-                throw new TypeError(
-                    `Path ${shape.id} node/type length mismatch.`
-                );
-            }
-            if (!Array.isArray(shape.s)) {
-                throw new TypeError(`Path ${shape.id} has no smooth flags.`);
-            }
-            if (shape.s.length !== shape.n.length) {
-                throw new TypeError(
-                    `Path ${shape.id} smooth-flag length mismatch.`
-                );
-            }
-            if (
-                shape.t.some(
-                    (type) =>
-                        typeof type !== 'string' ||
-                        !NODE_TYPES.has(type.toLowerCase())
-                )
-            ) {
-                throw new TypeError(
-                    `Path ${shape.id} contains an invalid node type.`
-                );
-            }
-            if (shape.s.some((smooth) => typeof smooth !== 'boolean')) {
-                throw new TypeError(
-                    `Path ${shape.id} smooth flags must be booleans.`
-                );
-            }
-            for (const nodeId of shape.n) {
-                if (typeof nodeId !== 'string' || !nodeId) {
-                    throw new TypeError('Node ids must be non-empty strings.');
-                }
-                if (nodeIds.has(nodeId)) {
-                    throw new TypeError(`Duplicate node id ${nodeId}.`);
-                }
-                nodeIds.add(nodeId);
-            }
-        } else if ((shape as { k: unknown }).k !== COMPONENT_KIND) {
-            throw new TypeError(
-                `Unknown geometry shape kind ${String((shape as { k: unknown }).k)}.`
-            );
-        }
+        return JSON.parse(
+            backend.ydoc_decode_geometry_topology!(raw)
+        ) as GeometryTopology;
+    } catch (err) {
+        throw new TypeError(err instanceof Error ? err.message : String(err));
     }
 }
 
@@ -369,7 +284,7 @@ function reconstructShapesFromGeometryWithLookup(
     skipValidate = false
 ): Unsafe[] {
     if (!skipValidate) {
-        assertValidTopology(topology);
+        decodeGeometryTopology(JSON.stringify(topology));
     }
     const shapes: Unsafe[] = [];
     for (const entry of topology.shapes) {
