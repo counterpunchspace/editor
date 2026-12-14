@@ -496,7 +496,36 @@ class _TransformProxy:
         return self.__repr__()
 
 
-class Axis:
+class _HandleProxy:
+    def _identity_key(self) -> tuple[Any, ...]:
+        raise NotImplementedError
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, type(self)) and self._identity_key() == other._identity_key()
+
+    def __hash__(self) -> int:
+        return hash((type(self).__name__, *self._identity_key()))
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+class _ShapeProxy(_HandleProxy):
+    def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
+        self._font = font
+        self._glyph_name = glyph_name
+        self._drawing_id = drawing_id
+        self._shape_index = shape_index
+
+    def _data(self) -> dict[str, Any]:
+        d = self._font._drawing_json(self._glyph_name, self._drawing_id)
+        return d["shapes"][self._shape_index]
+
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._glyph_name, self._drawing_id, self._shape_index)
+
+
+class Axis(_HandleProxy):
     def __init__(self, font: Font, axis_tag: str) -> None:
         self._font = font
         self._tag = axis_tag
@@ -531,11 +560,8 @@ class Axis:
     def max(self) -> float:
         return float(self._data()["max"])
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Axis) and self._font._handle == other._font._handle and self._tag == other._tag
-
-    def __hash__(self) -> int:
-        return hash(("Axis", self._font._handle, self._tag))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._tag)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -543,9 +569,6 @@ class Axis:
         df = _format_repr_number(d["default"]) if d.get("default") is not None else "?"
         hi = _format_repr_number(d["max"]) if d.get("max") is not None else "?"
         return f'<Axis "{_format_repr_name(d.get("name"))}" tag="{self.tag}" {lo}-{df}-{hi}>'
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 class Guide:
@@ -593,7 +616,7 @@ class Guide:
         return self.__repr__()
 
 
-class Station:
+class Station(_HandleProxy):
     def __init__(self, font: Font, station_id: str) -> None:
         self._font = font
         self._id = station_id
@@ -655,11 +678,8 @@ class Station:
             normalize_key=_normalize_kerning_key,
         )
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Station) and self._font._handle == other._font._handle and self._id == other._id
-
-    def __hash__(self) -> int:
-        return hash(("Station", self._font._handle, self._id))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -667,11 +687,8 @@ class Station:
         loc_part = f" {loc}" if loc else ""
         return f'<Station "{_format_repr_name(d.get("name"))}" id="{self.id}"{loc_part}>'
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Instance:
+class Instance(_HandleProxy):
     def __init__(self, font: Font, instance_id: str) -> None:
         self._font = font
         self._id = instance_id
@@ -694,11 +711,8 @@ class Instance:
     def location(self) -> _AttrDictProxy:
         return _AttrDictProxy(read_fn=lambda: self._data().get("location") or {})
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Instance) and self._font._handle == other._font._handle and self._id == other._id
-
-    def __hash__(self) -> int:
-        return hash(("Instance", self._font._handle, self._id))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -706,11 +720,8 @@ class Instance:
         loc_part = f" {loc}" if loc else ""
         return f'<Instance "{_format_repr_name(d.get("name"))}"{loc_part}>'
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Node:
+class Node(_HandleProxy):
     def __init__(
         self, font: Font, glyph_name: str, drawing_id: str, shape_index: int, node_index: int
     ) -> None:
@@ -770,40 +781,16 @@ class Node:
     def smooth(self) -> bool:
         return bool(self._data().get("smooth", False))
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Node)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._drawing_id == other._drawing_id
-            and self._shape_index == other._shape_index
-            and self._node_index == other._node_index
-        )
-
-    def __hash__(self) -> int:
-        return hash(
-            ("Node", self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, self._node_index)
-        )
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._glyph_name, self._drawing_id, self._shape_index, self._node_index)
 
     def __repr__(self) -> str:
         d = self._data()
         smooth = " smooth" if d.get("smooth", False) else ""
         return f"<Node ({_format_repr_number(d['x'])}, {_format_repr_number(d['y'])}) {d['nodetype']}{smooth}>"
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Path:
-    def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._font = font
-        self._glyph_name = glyph_name
-        self._drawing_id = drawing_id
-        self._shape_index = shape_index
-
-    def _data(self) -> dict[str, Any]:
-        d = self._font._drawing_json(self._glyph_name, self._drawing_id)
-        return d["shapes"][self._shape_index]
+class Path(_ShapeProxy):
 
     @property
     def closed(self) -> bool:
@@ -847,18 +834,6 @@ class Path:
     def __contains__(self, value: object) -> bool:
         return value in self.nodes
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Path)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._drawing_id == other._drawing_id
-            and self._shape_index == other._shape_index
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Path", self._font._handle, self._glyph_name, self._drawing_id, self._shape_index))
-
     def insertNode(
         self, index: int, x: float, y: float, nodetype: str = "Line", smooth: bool = False
     ) -> Node:
@@ -890,20 +865,8 @@ class Path:
         node_count = len(d.get("nodes") or [])
         return f"<Path {closed_str} {node_count} nodes>"
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Component:
-    def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._font = font
-        self._glyph_name = glyph_name
-        self._drawing_id = drawing_id
-        self._shape_index = shape_index
-
-    def _data(self) -> dict[str, Any]:
-        d = self._font._drawing_json(self._glyph_name, self._drawing_id)
-        return d["shapes"][self._shape_index]
+class Component(_ShapeProxy):
 
     @property
     def reference(self) -> str:
@@ -941,18 +904,6 @@ class Component:
             bool(value),
         )
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Component)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._drawing_id == other._drawing_id
-            and self._shape_index == other._shape_index
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Component", self._font._handle, self._glyph_name, self._drawing_id, self._shape_index))
-
     def __repr__(self) -> str:
         t = self.transform
         parts = [f'"{self.reference}"']
@@ -973,20 +924,8 @@ class Component:
             parts.append(f"skew={skew}")
         return f"<Component {' '.join(parts)}>"
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Shape:
-    def __init__(self, font: Font, glyph_name: str, drawing_id: str, shape_index: int) -> None:
-        self._font = font
-        self._glyph_name = glyph_name
-        self._drawing_id = drawing_id
-        self._shape_index = shape_index
-
-    def _data(self) -> dict[str, Any]:
-        d = self._font._drawing_json(self._glyph_name, self._drawing_id)
-        return d["shapes"][self._shape_index]
+class Shape(_ShapeProxy):
 
     def isPath(self) -> bool:
         return "nodes" in self._data()
@@ -1004,18 +943,6 @@ class Shape:
             raise TypeError("Shape is not a Component")
         return Component(self._font, self._glyph_name, self._drawing_id, self._shape_index)
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Shape)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._drawing_id == other._drawing_id
-            and self._shape_index == other._shape_index
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Shape", self._font._handle, self._glyph_name, self._drawing_id, self._shape_index))
-
     def __repr__(self) -> str:
         if self.isComponent():
             return f"<Shape:{self.asComponent()!r}>"
@@ -1023,11 +950,8 @@ class Shape:
             return f"<Shape:{self.asPath()!r}>"
         return "<Shape>"
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Anchor:
+class Anchor(_HandleProxy):
     def __init__(self, font: Font, glyph_name: str, drawing_id: str, anchor_index: int) -> None:
         self._font = font
         self._glyph_name = glyph_name
@@ -1090,28 +1014,16 @@ class Anchor:
             None,
         )
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Anchor)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._drawing_id == other._drawing_id
-            and self._anchor_index == other._anchor_index
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Anchor", self._font._handle, self._glyph_name, self._drawing_id, self._anchor_index))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._glyph_name, self._drawing_id, self._anchor_index)
 
     def __repr__(self) -> str:
         d = self._data()
         name = f' "{d["name"]}"' if d.get("name") else ""
         return f"<Anchor{name} ({_format_repr_number(d['x'])}, {_format_repr_number(d['y'])})>"
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Drawing:
+class Drawing(_HandleProxy):
     def __init__(self, font: Font, glyph_name: str, drawing_id: str) -> None:
         self._font = font
         self._glyph_name = glyph_name
@@ -1265,16 +1177,8 @@ class Drawing:
         sid = self.getStationId()
         return self._font.findStation(sid) if sid else None
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Drawing)
-            and self._font._handle == other._font._handle
-            and self._glyph_name == other._glyph_name
-            and self._id == other._id
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Drawing", self._font._handle, self._glyph_name, self._id))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._glyph_name, self._id)
 
     def __repr__(self) -> str:
         d = self._data()
@@ -1283,11 +1187,8 @@ class Drawing:
         width_str = _format_repr_number(d.get("width", 0))
         return f'<Drawing width={width_str} station="{station_id}" shapes={shapes_count}>'
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class FeatureVariationGlyph:
+class FeatureVariationGlyph(_HandleProxy):
     def __init__(self, glyph: Glyph, family_id: str) -> None:
         self._glyph = glyph
         self.id = family_id
@@ -1312,24 +1213,14 @@ class FeatureVariationGlyph:
             for e in self._glyph.getFeatureVariationDrawingEntries(self.id)
         ]
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, FeatureVariationGlyph)
-            and self._glyph == other._glyph
-            and self.id == other.id
-        )
-
-    def __hash__(self) -> int:
-        return hash(("FeatureVariationGlyph", self._glyph._font._handle, self._glyph.name, self.id))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._glyph._font._handle, self._glyph.name, self.id)
 
     def __repr__(self) -> str:
         return f'<FeatureVariationGlyph "{self.name}" {len(self.drawings)} drawings>'
 
-    def __str__(self) -> str:
-        return self.__repr__()
 
-
-class Glyph:
+class Glyph(_HandleProxy):
     def __init__(self, font: Font, name: str) -> None:
         self._font = font
         self._name = name
@@ -1437,23 +1328,13 @@ class Glyph:
                     )
         return entries
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Glyph)
-            and self._font._handle == other._font._handle
-            and self._name == other._name
-        )
-
-    def __hash__(self) -> int:
-        return hash(("Glyph", self._font._handle, self._name))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._font._handle, self._name)
 
     def __repr__(self) -> str:
         cps = self.codepoints
         cp_text = ", ".join(f"U+{cp:04X}" for cp in cps) if cps else "none"
         return f'<Glyph "{self.name}" [{cp_text}] {len(self.drawings)} drawings>'
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 class _GlyphCollection(Sequence[Glyph]):
@@ -1499,7 +1380,7 @@ class _GlyphCollection(Sequence[Glyph]):
         return self.__repr__()
 
 
-class Font:
+class Font(_HandleProxy):
     """Counterpunch Font handle backed directly by Rust `counterpunch-core`."""
 
     def __init__(
@@ -1971,11 +1852,8 @@ class Font:
     def analyzeOpenTypeCode(self, code: str) -> dict[str, bool]:
         return json.loads(_core.analyze_opentype_code_py(str(code)))
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, Font) and self._handle == other._handle
-
-    def __hash__(self) -> int:
-        return hash(("Font", self._handle))
+    def _identity_key(self) -> tuple[Any, ...]:
+        return (self._handle,)
 
     def __repr__(self) -> str:
         s = self._summary()
@@ -1985,9 +1863,6 @@ class Font:
         axis_count = len(s.get("axes") or [])
         info = f" {axis_count} axes, {station_count} stations" if station_count > 1 else ""
         return f'<Font "{family_name}" {glyph_count} glyphs{info}>'
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 def shape_ttf_bytes(

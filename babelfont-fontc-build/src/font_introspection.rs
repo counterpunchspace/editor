@@ -225,15 +225,13 @@ pub fn list_font_children(
     let limit = limit.min(MAX_LIST_SIZE);
 
     match path {
-        "/" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: vec![make_collection_child("/tables", "tables", "collection")],
-            truncated: false,
-            note: None,
-        }),
-        "/tables" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: vec![
+        "/" => Ok(children_result(
+            path,
+            vec![make_collection_child("/tables", "tables", "collection")],
+        )),
+        "/tables" => Ok(children_result(
+            path,
+            vec![
                 make_collection_child("/tables/head", "head", "table"),
                 make_collection_child("/tables/maxp", "maxp", "table"),
                 make_collection_child("/tables/name", "name", "table"),
@@ -242,52 +240,39 @@ pub fn list_font_children(
                 make_collection_child("/tables/cmap", "cmap", "table"),
                 make_collection_child("/tables/glyf", "glyf", "table"),
             ],
-            truncated: false,
-            note: None,
-        }),
-        "/tables/name" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: vec![make_collection_child(
+        )),
+        "/tables/name" => Ok(children_result(
+            path,
+            vec![make_collection_child(
                 "/tables/name/records",
                 "records",
                 "collection",
             )],
-            truncated: false,
-            note: None,
-        }),
+        )),
         "/tables/name/records" => list_name_records(&font, limit),
-        "/tables/fvar" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: vec![make_collection_child(
+        "/tables/fvar" => Ok(children_result(
+            path,
+            vec![make_collection_child(
                 "/tables/fvar/axes",
                 "axes",
                 "collection",
             )],
-            truncated: false,
-            note: None,
-        }),
+        )),
         "/tables/fvar/axes" => list_variation_axes(&font, limit),
-        "/tables/hmtx" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: vec![make_collection_child(
+        "/tables/hmtx" => Ok(children_result(
+            path,
+            vec![make_collection_child(
                 "/tables/hmtx/metrics",
                 "metrics",
                 "collection",
             )],
-            truncated: false,
-            note: None,
-        }),
+        )),
         "/tables/hmtx/metrics" => list_horizontal_metrics(&font, limit),
         "/tables/glyf" => list_glyph_children(&font, limit),
-        "/tables/cmap" => Ok(FontChildrenResult {
-            path: path.to_owned(),
-            children: Vec::new(),
-            truncated: false,
-            note: Some(
-                "cmap codepoints are inspect-only; enumerate exact codepoint paths directly."
-                    .to_owned(),
-            ),
-        }),
+        "/tables/cmap" => Ok(empty_children_note(
+            path,
+            "cmap codepoints are inspect-only; enumerate exact codepoint paths directly.",
+        )),
         _ => {
             if let Ok(FontPath::Name {
                 platform_id,
@@ -297,51 +282,86 @@ pub fn list_font_children(
             }) = parse_path(&format!("{path}/string"))
             {
                 let value = resolve_name(&font, platform_id, encoding_id, language_id, name_id)?;
-                return Ok(FontChildrenResult {
-                    path: path.to_owned(),
-                    children: vec![FontChildEntry {
-                        path: format!("{path}/string"),
-                        label: format!("nameID={name_id}"),
-                        kind: "leaf".to_owned(),
+                return Ok(children_result(
+                    path,
+                    vec![leaf_entry(
+                        format!("{path}/string"),
+                        format!("nameID={name_id}"),
                         value,
-                    }],
-                    truncated: false,
-                    note: None,
-                });
+                    )],
+                ));
             }
 
             if let Ok(FontPath::VariationAxis { index, field: None }) = parse_path(path) {
-                return Ok(FontChildrenResult {
-                    path: path.to_owned(),
-                    children: variation_axis_children(&font, index)?,
-                    truncated: false,
-                    note: None,
-                });
+                return Ok(children_result(
+                    path,
+                    variation_axis_children(&font, index)?,
+                ));
             }
 
             if let Ok(FontPath::HorizontalMetric { glyph_id, field: _ }) =
                 parse_path(&format!("{path}/advanceWidth"))
             {
-                return Ok(FontChildrenResult {
-                    path: path.to_owned(),
-                    children: horizontal_metric_children(&font, glyph_id)?,
-                    truncated: false,
-                    note: None,
-                });
+                return Ok(children_result(
+                    path,
+                    horizontal_metric_children(&font, glyph_id)?,
+                ));
             }
 
             if let Ok(FontPath::GlyphOutline { glyph_id }) = parse_path(&format!("{path}/outline"))
             {
-                return Ok(FontChildrenResult {
-                    path: path.to_owned(),
-                    children: glyph_outline_children(&font, glyph_id)?,
-                    truncated: false,
-                    note: None,
-                });
+                return Ok(children_result(
+                    path,
+                    glyph_outline_children(&font, glyph_id)?,
+                ));
             }
 
             Err(InspectionError::InvalidPath(path.to_owned()))
         }
+    }
+}
+
+fn children_result(path: &str, children: Vec<FontChildEntry>) -> FontChildrenResult {
+    FontChildrenResult {
+        path: path.to_owned(),
+        children,
+        truncated: false,
+        note: None,
+    }
+}
+
+fn empty_children_note(path: &str, note: &str) -> FontChildrenResult {
+    FontChildrenResult {
+        path: path.to_owned(),
+        children: Vec::new(),
+        truncated: false,
+        note: Some(note.to_owned()),
+    }
+}
+
+fn paginated_children_result(
+    path: &str,
+    mut children: Vec<FontChildEntry>,
+    limit: usize,
+) -> FontChildrenResult {
+    let truncated = children.len() > limit;
+    if truncated {
+        children.truncate(limit);
+    }
+    FontChildrenResult {
+        path: path.to_owned(),
+        children,
+        truncated,
+        note: None,
+    }
+}
+
+fn leaf_entry(path: String, label: impl Into<String>, value: Value) -> FontChildEntry {
+    FontChildEntry {
+        path,
+        label: label.into(),
+        kind: "leaf".to_owned(),
+        value,
     }
 }
 
@@ -361,12 +381,10 @@ fn list_name_records(
     let name = match font.name() {
         Ok(name) => name,
         Err(_) => {
-            return Ok(FontChildrenResult {
-                path: "/tables/name/records".to_owned(),
-                children: Vec::new(),
-                truncated: false,
-                note: Some("name table is missing".to_owned()),
-            })
+            return Ok(empty_children_note(
+                "/tables/name/records",
+                "name table is missing",
+            ))
         }
     };
     let data = name.string_data();
@@ -401,17 +419,11 @@ fn list_name_records(
         });
     }
 
-    let truncated = children.len() > limit;
-    if truncated {
-        children.truncate(limit);
-    }
-
-    Ok(FontChildrenResult {
-        path: "/tables/name/records".to_owned(),
+    Ok(paginated_children_result(
+        "/tables/name/records",
         children,
-        truncated,
-        note: None,
-    })
+        limit,
+    ))
 }
 
 fn variation_axis_to_json(axis: &read_fonts::tables::fvar::VariationAxisRecord) -> Value {
@@ -431,12 +443,10 @@ fn list_variation_axes(
     let fvar = match font.fvar() {
         Ok(fvar) => fvar,
         Err(_) => {
-            return Ok(FontChildrenResult {
-                path: "/tables/fvar/axes".to_owned(),
-                children: Vec::new(),
-                truncated: false,
-                note: Some("fvar table is missing".to_owned()),
-            })
+            return Ok(empty_children_note(
+                "/tables/fvar/axes",
+                "fvar table is missing",
+            ))
         }
     };
     let axes = fvar.axes().map_err(font_error)?;
@@ -450,17 +460,11 @@ fn list_variation_axes(
         });
     }
 
-    let truncated = children.len() > limit;
-    if truncated {
-        children.truncate(limit);
-    }
-
-    Ok(FontChildrenResult {
-        path: "/tables/fvar/axes".to_owned(),
+    Ok(paginated_children_result(
+        "/tables/fvar/axes",
         children,
-        truncated,
-        note: None,
-    })
+        limit,
+    ))
 }
 
 fn variation_axis_children(
@@ -477,36 +481,31 @@ fn variation_axis_children(
     };
 
     Ok(vec![
-        FontChildEntry {
-            path: format!("/tables/fvar/axes/index={index}/tag"),
-            label: "tag".to_owned(),
-            kind: "leaf".to_owned(),
-            value: json!(axis.axis_tag().to_string()),
-        },
-        FontChildEntry {
-            path: format!("/tables/fvar/axes/index={index}/minValue"),
-            label: "minValue".to_owned(),
-            kind: "leaf".to_owned(),
-            value: json!(axis.min_value().to_f32()),
-        },
-        FontChildEntry {
-            path: format!("/tables/fvar/axes/index={index}/defaultValue"),
-            label: "defaultValue".to_owned(),
-            kind: "leaf".to_owned(),
-            value: json!(axis.default_value().to_f32()),
-        },
-        FontChildEntry {
-            path: format!("/tables/fvar/axes/index={index}/maxValue"),
-            label: "maxValue".to_owned(),
-            kind: "leaf".to_owned(),
-            value: json!(axis.max_value().to_f32()),
-        },
-        FontChildEntry {
-            path: format!("/tables/fvar/axes/index={index}/flags"),
-            label: "flags".to_owned(),
-            kind: "leaf".to_owned(),
-            value: json!(axis.flags()),
-        },
+        leaf_entry(
+            format!("/tables/fvar/axes/index={index}/tag"),
+            "tag",
+            json!(axis.axis_tag().to_string()),
+        ),
+        leaf_entry(
+            format!("/tables/fvar/axes/index={index}/minValue"),
+            "minValue",
+            json!(axis.min_value().to_f32()),
+        ),
+        leaf_entry(
+            format!("/tables/fvar/axes/index={index}/defaultValue"),
+            "defaultValue",
+            json!(axis.default_value().to_f32()),
+        ),
+        leaf_entry(
+            format!("/tables/fvar/axes/index={index}/maxValue"),
+            "maxValue",
+            json!(axis.max_value().to_f32()),
+        ),
+        leaf_entry(
+            format!("/tables/fvar/axes/index={index}/flags"),
+            "flags",
+            json!(axis.flags()),
+        ),
     ])
 }
 
@@ -522,16 +521,7 @@ fn paginate_glyph_children(
     for gid in 0..count {
         children.push(build_entry(gid as u16)?);
     }
-    let truncated = children.len() > limit;
-    if truncated {
-        children.truncate(limit);
-    }
-    Ok(FontChildrenResult {
-        path: path.to_owned(),
-        children,
-        truncated,
-        note: None,
-    })
+    Ok(paginated_children_result(path, children, limit))
 }
 
 fn list_horizontal_metrics(
@@ -559,18 +549,16 @@ fn horizontal_metric_children(
     glyph_id: u16,
 ) -> Result<Vec<FontChildEntry>, InspectionError> {
     Ok(vec![
-        FontChildEntry {
-            path: format!("/tables/hmtx/metrics/gid={glyph_id}/advanceWidth"),
-            label: "advanceWidth".to_owned(),
-            kind: "leaf".to_owned(),
-            value: resolve_horizontal_metric(font, glyph_id, HorizontalMetricField::AdvanceWidth)?,
-        },
-        FontChildEntry {
-            path: format!("/tables/hmtx/metrics/gid={glyph_id}/sideBearing"),
-            label: "sideBearing".to_owned(),
-            kind: "leaf".to_owned(),
-            value: resolve_horizontal_metric(font, glyph_id, HorizontalMetricField::SideBearing)?,
-        },
+        leaf_entry(
+            format!("/tables/hmtx/metrics/gid={glyph_id}/advanceWidth"),
+            "advanceWidth",
+            resolve_horizontal_metric(font, glyph_id, HorizontalMetricField::AdvanceWidth)?,
+        ),
+        leaf_entry(
+            format!("/tables/hmtx/metrics/gid={glyph_id}/sideBearing"),
+            "sideBearing",
+            resolve_horizontal_metric(font, glyph_id, HorizontalMetricField::SideBearing)?,
+        ),
     ])
 }
 
@@ -578,12 +566,11 @@ fn glyph_outline_children(
     font: &FontRef<'_>,
     glyph_id: u16,
 ) -> Result<Vec<FontChildEntry>, InspectionError> {
-    Ok(vec![FontChildEntry {
-        path: format!("/tables/glyf/gid={glyph_id}/outline"),
-        label: "outline".to_owned(),
-        kind: "leaf".to_owned(),
-        value: resolve_glyph_outline(font, glyph_id)?,
-    }])
+    Ok(vec![leaf_entry(
+        format!("/tables/glyf/gid={glyph_id}/outline"),
+        "outline",
+        resolve_glyph_outline(font, glyph_id)?,
+    )])
 }
 
 fn list_glyph_children(

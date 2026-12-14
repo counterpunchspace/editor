@@ -704,16 +704,6 @@ pub fn doc_component_set_translation(
 }
 
 #[wasm_bindgen]
-pub fn doc_get_drawing_render_buffer(
-    handle: u32,
-    glyph_idx: usize,
-    layer_idx: usize,
-) -> Vec<f64> {
-    with_doc(handle, |d| d.drawing_render_buffer(glyph_idx, layer_idx))
-        .unwrap_or_else(|| vec![0.0])
-}
-
-#[wasm_bindgen]
 pub fn doc_glyph_drawing_indices(handle: u32, glyph_idx: usize) -> Vec<i32> {
     with_doc(handle, |d| d.glyph_drawing_indices(glyph_idx)).unwrap_or_else(|| vec![-1])
 }

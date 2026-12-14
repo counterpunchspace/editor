@@ -1825,113 +1825,30 @@ impl RustDoc {
         }
     }
 
-    /// Pack a drawing's path contours into `[pathCount, (closed, nodeCount, (x, y, typeCode, smooth)...), ...]`.
-    pub fn drawing_render_buffer(&self, glyph_idx: usize, layer_idx: usize) -> Vec<f64> {
-        match self.glyphs.get(glyph_idx) {
-            Some(GlyphSlot::Typed(t)) => {
-                let Some(layer) = t.glyph.layers.get(layer_idx) else {
-                    return vec![0.0];
-                };
-                let mut out = Vec::with_capacity(64);
-                let mut path_count = 0usize;
-                out.push(0.0);
-                for shape in &layer.shapes {
-                    let babelfont::Shape::Path(p) = shape else {
-                        continue;
-                    };
-                    path_count += 1;
-                    out.push(if p.closed { 1.0 } else { 0.0 });
-                    out.push(p.nodes.len() as f64);
-                    for n in &p.nodes {
-                        out.push(n.x);
-                        out.push(n.y);
-                        let tc = match n.nodetype {
-                            babelfont::NodeType::Move => 0.0,
-                            babelfont::NodeType::Line => 1.0,
-                            babelfont::NodeType::OffCurve => 2.0,
-                            babelfont::NodeType::QCurve => 4.0,
-                            _ => 3.0,
-                        };
-                        out.push(tc);
-                        out.push(if n.smooth { 1.0 } else { 0.0 });
-                    }
-                }
-                out[0] = path_count as f64;
-                out
-            }
-            Some(GlyphSlot::Raw(g)) => {
-                let Some(shapes) = g
-                    .get("layers")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.get(layer_idx))
-                    .and_then(|l| l.get("shapes"))
-                    .and_then(Value::as_array)
-                else {
-                    return vec![0.0];
-                };
-
-                let mut out = Vec::with_capacity(64);
-                let mut path_count = 0usize;
-                out.push(0.0);
-                for shape in shapes {
-                    let path_obj = if shape.get("nodes").is_some() {
-                        shape
-                    } else if let Some(p) = shape.get("Path") {
-                        p
-                    } else {
-                        continue;
-                    };
-                    let Some(nodes) = path_obj.get("nodes").and_then(Value::as_array) else {
-                        continue;
-                    };
-                    path_count += 1;
-                    let closed = path_obj
-                        .get("closed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    out.push(if closed { 1.0 } else { 0.0 });
-                    out.push(nodes.len() as f64);
-                    for n in nodes {
-                        out.push(n.get("x").and_then(Value::as_f64).unwrap_or(0.0));
-                        out.push(n.get("y").and_then(Value::as_f64).unwrap_or(0.0));
-                        let tc = match n.get("nodetype").and_then(Value::as_str).unwrap_or("Curve") {
-                            "Move" | "move" => 0.0,
-                            "Line" | "line" => 1.0,
-                            "OffCurve" | "offcurve" => 2.0,
-                            "QCurve" | "qcurve" => 4.0,
-                            _ => 3.0,
-                        };
-                        out.push(tc);
-                        let smooth = n.get("smooth").and_then(Value::as_bool).unwrap_or(false);
-                        out.push(if smooth { 1.0 } else { 0.0 });
-                    }
-                }
-                out[0] = path_count as f64;
-                out
-            }
-            None => vec![0.0],
-        }
-    }
-
     /// Compute the exact sorted & filtered foreground drawing indices for a glyph
     /// (matching `Glyph.drawings` in `babelfont-model.ts`).
     pub fn glyph_drawing_indices(&self, glyph_idx: usize) -> Vec<i32> {
-        let masters = self.meta.get("masters").and_then(Value::as_array);
-        match self.glyphs.get(glyph_idx) {
-            Some(GlyphSlot::Typed(t)) => {
-                let layers = &t.glyph.layers;
-                let Some(masters) = masters.filter(|m| !m.is_empty()) else {
-                    return (0..layers.len() as i32).collect();
-                };
-                let mut station_index_by_id: HashMap<&str, usize> =
-                    HashMap::with_capacity(masters.len());
-                for (idx, m) in masters.iter().enumerate() {
-                    if let Some(id) = m.get("id").and_then(Value::as_str) {
-                        station_index_by_id.entry(id).or_insert(idx);
-                    }
-                }
-                let mut filtered: Vec<(usize, usize, u8)> = Vec::with_capacity(layers.len());
-                for (i, layer) in layers.iter().enumerate() {
+        let layer_count = match self.glyphs.get(glyph_idx) {
+            Some(GlyphSlot::Typed(t)) => t.glyph.layers.len(),
+            Some(GlyphSlot::Raw(g)) => match g.get("layers").and_then(Value::as_array) {
+                Some(layers) => layers.len(),
+                None => return vec![-1],
+            },
+            None => return vec![-1],
+        };
+        let Some(masters) = self
+            .meta
+            .get("masters")
+            .and_then(Value::as_array)
+            .filter(|m| !m.is_empty())
+        else {
+            return (0..layer_count as i32).collect();
+        };
+        let station_index_by_id = build_station_index_map(masters);
+        let mut filtered: Vec<(usize, usize, u8)> = Vec::with_capacity(layer_count);
+        match &self.glyphs[glyph_idx] {
+            GlyphSlot::Typed(t) => {
+                for (i, layer) in t.glyph.layers.iter().enumerate() {
                     if layer.is_background || layer.is_feature_variation() {
                         continue;
                     }
@@ -1945,7 +1862,7 @@ impl RustDoc {
                     let has_brace_loc = layer
                         .location
                         .as_ref()
-                        .map(|loc| !loc.iter().next().is_none())
+                        .map(|loc| loc.iter().next().is_some())
                         .unwrap_or(false);
                     if !is_default && !(is_associated && has_brace_loc) {
                         continue;
@@ -1959,24 +1876,9 @@ impl RustDoc {
                     let rank = if is_default { 0u8 } else { 1u8 };
                     filtered.push((i, pos, rank));
                 }
-                filtered.sort_by_key(|&(_, pos, rank)| (pos, rank));
-                filtered.into_iter().map(|(i, _, _)| i as i32).collect()
             }
-            Some(GlyphSlot::Raw(g)) => {
-                let Some(layers) = g.get("layers").and_then(Value::as_array) else {
-                    return vec![-1];
-                };
-                let Some(masters) = masters.filter(|m| !m.is_empty()) else {
-                    return (0..layers.len() as i32).collect();
-                };
-                let mut station_index_by_id: HashMap<&str, usize> =
-                    HashMap::with_capacity(masters.len());
-                for (idx, m) in masters.iter().enumerate() {
-                    if let Some(id) = m.get("id").and_then(Value::as_str) {
-                        station_index_by_id.entry(id).or_insert(idx);
-                    }
-                }
-                let mut filtered: Vec<(usize, usize, u8)> = Vec::with_capacity(layers.len());
+            GlyphSlot::Raw(g) => {
+                let layers = g.get("layers").and_then(Value::as_array).unwrap();
                 for (i, layer) in layers.iter().enumerate() {
                     if !layer.is_object() {
                         continue;
@@ -1990,10 +1892,8 @@ impl RustDoc {
                         .get("is_background")
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
+                        || is_feature_variation_layer_val(layer)
                     {
-                        continue;
-                    }
-                    if is_feature_variation_layer_val(layer) {
                         continue;
                     }
                     let master_obj = layer.get("master").and_then(Value::as_object);
@@ -2010,12 +1910,12 @@ impl RustDoc {
                     if !is_default && !(is_associated && has_brace_loc) {
                         continue;
                     }
-                    let station_id = master_obj
+                    let Some(sid) = master_obj
                         .and_then(|m| m.get("master"))
                         .and_then(Value::as_str)
                         .or_else(|| layer.get("_station").and_then(Value::as_str))
-                        .or_else(|| layer.get("id").and_then(Value::as_str));
-                    let Some(sid) = station_id else {
+                        .or_else(|| layer.get("id").and_then(Value::as_str))
+                    else {
                         continue;
                     };
                     let Some(&pos) = station_index_by_id.get(sid) else {
@@ -2024,11 +1924,10 @@ impl RustDoc {
                     let rank = if is_default { 0u8 } else { 1u8 };
                     filtered.push((i, pos, rank));
                 }
-                filtered.sort_by_key(|&(_, pos, rank)| (pos, rank));
-                filtered.into_iter().map(|(i, _, _)| i as i32).collect()
             }
-            None => vec![-1],
         }
+        filtered.sort_by_key(|&(_, pos, rank)| (pos, rank));
+        filtered.into_iter().map(|(i, _, _)| i as i32).collect()
     }
 
     /// Return the shape indices of all paths in `(glyph_idx, layer_idx)`.
@@ -3370,6 +3269,16 @@ fn accumulate_typed_path_bounds(
     accumulate_points_bounds(&pts, path.closed, bounds);
 }
 
+fn build_station_index_map(masters: &[Value]) -> HashMap<&str, usize> {
+    let mut map = HashMap::with_capacity(masters.len());
+    for (idx, m) in masters.iter().enumerate() {
+        if let Some(id) = m.get("id").and_then(Value::as_str) {
+            map.entry(id).or_insert(idx);
+        }
+    }
+    map
+}
+
 fn is_tagged_drawing_station(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
@@ -3859,14 +3768,6 @@ mod tests {
             store.get(h2).unwrap().glyphs[0].as_typed_arc().unwrap(),
             &shared.glyphs[0],
         ));
-
-        // Packed render buffer
-        let buf = store.get(h2).unwrap().drawing_render_buffer(0, 0);
-        assert_eq!(buf[0], 1.0); // 1 path
-        assert_eq!(buf[1], 1.0); // closed
-        assert_eq!(buf[2], 3.0); // 3 nodes
-        assert_eq!(buf[3], 55.0);
-        assert_eq!(buf[4], 25.0);
 
         // Exact drawing bounds and streaming JSON
         let bounds = store.get(h2).unwrap().drawing_bounds(0, 0, false);

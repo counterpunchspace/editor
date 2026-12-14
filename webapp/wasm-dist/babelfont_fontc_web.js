@@ -619,19 +619,6 @@ export function doc_drawing_set_width(handle, glyph_idx, layer_idx, width) {
 
 /**
  * @param {number} handle
- * @param {number} glyph_idx
- * @param {number} layer_idx
- * @returns {Float64Array}
- */
-export function doc_get_drawing_render_buffer(handle, glyph_idx, layer_idx) {
-    const ret = wasm.doc_get_drawing_render_buffer(handle, glyph_idx, layer_idx);
-    var v1 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
-    return v1;
-}
-
-/**
- * @param {number} handle
  * @param {string} path_json
  * @returns {number}
  */
