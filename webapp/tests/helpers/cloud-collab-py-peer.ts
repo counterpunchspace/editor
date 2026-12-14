@@ -91,6 +91,7 @@ export type PyPeerFaultRule = {
     network_error?: boolean | string;
     body?: string | Record<string, unknown>;
     headers?: Record<string, string>;
+    only_stale_token?: boolean;
     remaining?: number;
     skip_first?: number;
 };

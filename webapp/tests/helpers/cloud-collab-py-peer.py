@@ -79,10 +79,12 @@ class _FaultInjector:
         if isinstance(url, urllib.request.Request):
             req_url = url.full_url
             req_method = (url.get_method() or "GET").upper()
+            req_auth = url.get_header("Authorization")
         else:
             req_url = str(url)
             data_arg = args[0] if args else kwargs.get("data")
             req_method = "POST" if data_arg is not None else "GET"
+            req_auth = None
 
         matched_rule: dict[str, Any] | None = None
         with self._lock:
@@ -97,6 +99,14 @@ class _FaultInjector:
                 url_contains = rule.get("url_contains")
                 if url_contains is not None and str(url_contains) not in req_url:
                     continue
+                if rule.get("only_stale_token"):
+                    expired_auth = rule.get("_expired_auth")
+                    if expired_auth is None:
+                        rule["_expired_auth"] = req_auth
+                    elif req_auth != expired_auth:
+                        # Client refreshed to a fresh room token: expire this stale-token rule.
+                        rule["remaining"] = 0
+                        continue
                 skip_first = int(rule.get("skip_first", 0))
                 if skip_first > 0:
                     rule["skip_first"] = skip_first - 1

@@ -25453,6 +25453,7 @@ test.describe('cloud collaboration fuzz', () => {
                                 url_contains: '/live',
                                 status: 401,
                                 body: { error: 'Room token expired' },
+                                only_stale_token: true,
                                 remaining: 4
                             }
                         ]);
