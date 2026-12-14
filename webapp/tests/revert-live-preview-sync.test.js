@@ -9,8 +9,9 @@ describe('CW-11: revertLivePreviewDrawings tracks shared font sync and dispatche
         const fm = Object.create(fontManagerProto);
         fm.workerCacheUpdatePromise = null;
         fm.fontSessionEpoch = 1;
+        const requestRecompileWithoutDataChange = jest.fn();
         Object.defineProperty(fm, 'currentFont', {
-            value: { id: 'font-1' },
+            value: { id: 'font-1', requestRecompileWithoutDataChange },
             configurable: true
         });
 
@@ -19,13 +20,16 @@ describe('CW-11: revertLivePreviewDrawings tracks shared font sync and dispatche
             resolveSync = resolve;
         });
         const syncSharedFont = jest.fn(() => syncPromise);
+        const checkAndSchedule = jest.fn();
         const prevFc = window.fontCompilation;
         const prevFm = window.fontManager;
+        const prevAutoCompile = window.autoCompileManager;
         window.fontCompilation = {
             isSharedMemoryUnifiedMode: () => true,
             syncSharedFont
         };
         window.fontManager = fm;
+        window.autoCompileManager = { checkAndSchedule };
 
         const events = [];
         const onGlyphChanged = (e) => events.push(e.detail);
@@ -47,8 +51,10 @@ describe('CW-11: revertLivePreviewDrawings tracks shared font sync and dispatche
                 changedGlyphs: ['adieresis', 'adieresis.ss01'],
                 metaChanged: false
             });
-            // Must not dispatch glyphChanged before syncSharedFont resolves.
+            // Must not dispatch glyphChanged or request recompile before syncSharedFont resolves.
             expect(events).toHaveLength(0);
+            expect(requestRecompileWithoutDataChange).not.toHaveBeenCalled();
+            expect(checkAndSchedule).not.toHaveBeenCalled();
 
             let awaited = false;
             const waitPromise = fm.awaitWorkerCacheUpdate().then(() => {
@@ -70,12 +76,16 @@ describe('CW-11: revertLivePreviewDrawings tracks shared font sync and dispatche
                 glyphNames: ['adieresis', 'adieresis.ss01'],
                 layerId: undefined
             });
+            expect(requestRecompileWithoutDataChange).toHaveBeenCalledTimes(1);
+            expect(checkAndSchedule).toHaveBeenCalledTimes(1);
         } finally {
             window.removeEventListener('glyphChanged', onGlyphChanged);
             if (prevFc === undefined) delete window.fontCompilation;
             else window.fontCompilation = prevFc;
             if (prevFm === undefined) delete window.fontManager;
             else window.fontManager = prevFm;
+            if (prevAutoCompile === undefined) delete window.autoCompileManager;
+            else window.autoCompileManager = prevAutoCompile;
         }
     });
 });

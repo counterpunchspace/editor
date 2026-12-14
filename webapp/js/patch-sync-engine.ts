@@ -15576,7 +15576,8 @@ export class PatchSyncEngine {
                 void fm
                     .syncSharedFontCacheForGlyphs(changedGlyphs, {
                         metaChanged: false,
-                        dispatchGlyphChanged: true
+                        dispatchGlyphChanged: true,
+                        requestRecompile: true
                     })
                     .catch((err: unknown) => {
                         console.warn(

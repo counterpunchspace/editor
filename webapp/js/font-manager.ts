@@ -7189,6 +7189,7 @@ class FontManager {
         options?: {
             metaChanged?: boolean;
             dispatchGlyphChanged?: boolean;
+            requestRecompile?: boolean;
         }
     ): Promise<void> {
         const uniqueGlyphNames = this.normalizeGlyphNames(changedGlyphs);
@@ -7196,6 +7197,7 @@ class FontManager {
         const isSupersededSession = this.createSessionFence();
         const metaChanged = options?.metaChanged === true;
         const dispatchGlyphChanged = options?.dispatchGlyphChanged === true;
+        const requestRecompile = options?.requestRecompile === true;
         const fc =
             (typeof window !== 'undefined'
                 ? (window as any).fontCompilation
@@ -7207,12 +7209,14 @@ class FontManager {
                     metaChanged
                 });
             }
-            if (
-                dispatchGlyphChanged &&
-                !isSupersededSession() &&
-                typeof window !== 'undefined'
-            ) {
-                this.dispatchGlyphChangedEvent(uniqueGlyphNames);
+            if (!isSupersededSession() && typeof window !== 'undefined') {
+                if (dispatchGlyphChanged) {
+                    this.dispatchGlyphChangedEvent(uniqueGlyphNames);
+                }
+                if (requestRecompile) {
+                    this.currentFont?.requestRecompileWithoutDataChange?.();
+                    (window as any).autoCompileManager?.checkAndSchedule?.();
+                }
             }
         })();
         return this.trackWorkerCacheUpdate(work);
